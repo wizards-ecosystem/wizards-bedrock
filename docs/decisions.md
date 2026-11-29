@@ -522,7 +522,7 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-504** Each world has its own clock: offset, precision and time page, started when the world
   is prepared on frames of its own arena and stopped when its record leaves the registry (amends
   D-501). The clock state sits in the world's registry entry rather than its record, because threads
-  and queues name it by a static reference for as long as they live, and none outlives the record.
+  and queues resolve it by node and generation without holding the record.
   A child's precision is its parent's or a coarser one its creator asks for in the version 2 world
   descriptor; a finer one is refused `LIMIT`.
 - **D-505** The raw time right is a world's counter access, fixed at creation. The root holds it, so

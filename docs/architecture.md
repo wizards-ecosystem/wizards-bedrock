@@ -191,8 +191,8 @@ clears `CR0.EM` and `CR4.DE`, `PGE`, `PCE` and `FSGSBASE`, writes zero to `IA32_
 `RDTSCP` or `RDPID` exists, and resets `RFLAGS`; bits the kernel does not own stay as the bootloader
 set them. With `PGE` clear no global translation survives a `CR3` load, so a shootdown's reload
 flushes everything the bootloader's tables left. With `CR4.TSD` set, `RDTSC`, `RDTSCP`, `TPAUSE` and
-`UMWAIT` raise #GP in ring 3 before they retire, and the fault path retires the program; the kernel
-never emulates them. Each task record carries the counter access of the space bound to it
+`UMWAIT` raise #GP in ring 3 before they retire, and `RDPRU` raises #UD (AMD's documented behaviour, unverified
+on AMD hardware here); the fault path retires the program and the kernel never emulates them. Each task record carries the counter access of the space bound to it
 (`cpu::CounterAccess`, set by `Binding::with_counter` and copied when the thread is bound, since a
 world's right is fixed at creation), and every switch writes `CR4.TSD` for the arriving thread when
 it differs, reading no world state, so the bit is clear in ring 3 exactly while a thread of a world
@@ -867,7 +867,7 @@ through `registry::clock` at each use, which reads the registry entry and takes 
 refreshed before every return to ring 3, and while a program's thread runs the scheduler arms its
 alarm at least every max(precision, 1 ms), so a program spinning in ring 3 sees time advance. The
 cost is one timer interrupt per millisecond on a processor running such a thread, and none while no
-world thread runs. Spawn takes the target world's clock (`registry::clock`) and maps that world's
+program's thread runs. Spawn takes the target world's clock (`registry::clock`) and maps that world's
 page.
 
 ## 7. Processes and the loader
