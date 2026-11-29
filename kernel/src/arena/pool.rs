@@ -113,9 +113,47 @@ impl<T, const N: usize> Pool<T, N> {
     where
         T: Sync,
     {
+        self.hold_where(local, || true)
+    }
+
+    // `admits` is read under the pool lock, so a hold it refuses is never seen by another caller.
+    pub(crate) fn hold_where(
+        &self,
+        local: Local<T>,
+        admits: impl FnOnce() -> bool,
+    ) -> Option<Hold<T>>
+    where
+        T: Sync,
+    {
         let mut state = self.state.lock_leaf();
         let page = state.directory.get_mut(local.index().page())?;
+        if !admits() {
+            return None;
+        }
         page.page.hold(local.index().slot(), local.generation())
+    }
+
+    // A hold that no other hold shared when it was taken.
+    pub(crate) fn hold_alone(&self, local: Local<T>) -> Result<Hold<T>, Removal>
+    where
+        T: Sync,
+    {
+        let mut state = self.state.lock_leaf();
+        let page = state
+            .directory
+            .get_mut(local.index().page())
+            .ok_or(Removal::Refused(Refusal::Stale))?;
+        let (slot, generation) = (local.index().slot(), local.generation());
+        let alone = page.page.get_mut(slot, generation).is_some();
+        let hold = page
+            .page
+            .hold(slot, generation)
+            .ok_or(Removal::Refused(Refusal::Stale))?;
+        if alone {
+            Ok(hold)
+        } else {
+            Err(Removal::Borrowed)
+        }
     }
 }
 
@@ -125,6 +163,18 @@ impl<T, const N: usize> Pool<T, N> {
         match self.release(local) {
             Ok(Released::Held) => Ok(None),
             Ok(Released::NowZero) | Err(Refusal::Condemned) => self.remove(local).map(Some),
+            Err(refusal) => Err(Removal::Refused(refusal)),
+        }
+    }
+
+    // As `destroy`, but the object drops in its slot under the pool lock, so its drop takes no
+    // lock and releases no frame; `true` once it is gone.
+    pub(crate) fn destroy_in_place(&self, local: Local<T>) -> Result<bool, Removal> {
+        match self.release(local) {
+            Ok(Released::Held) => Ok(false),
+            Ok(Released::NowZero) | Err(Refusal::Condemned) => {
+                self.end(local, ObjectPage::drop_in_place).map(|()| true)
+            }
             Err(refusal) => Err(Removal::Refused(refusal)),
         }
     }
@@ -149,6 +199,14 @@ impl<T, const N: usize> Pool<T, N> {
 
     // Keeps one empty page; any other page that empties closes, and its index keeps a floor.
     pub(crate) fn remove(&self, local: Local<T>) -> Result<T, Removal> {
+        self.end(local, ObjectPage::remove)
+    }
+
+    fn end<R>(
+        &self,
+        local: Local<T>,
+        end: impl FnOnce(&mut ObjectPage<T, N>, u16, u32) -> Result<R, Removal>,
+    ) -> Result<R, Removal> {
         let (value, closed) = {
             let mut guard = self.state.lock_leaf();
             let state = &mut *guard;
@@ -157,7 +215,7 @@ impl<T, const N: usize> Pool<T, N> {
                 .directory
                 .get_mut(ordinal)
                 .ok_or(Removal::Refused(Refusal::Stale))?;
-            let value = page.page.remove(local.index().slot(), local.generation())?;
+            let value = end(&mut page.page, local.index().slot(), local.generation())?;
             state.live -= 1;
             let (live, free, listed, floor) = (
                 page.page.live(),

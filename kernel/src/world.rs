@@ -167,8 +167,9 @@ impl World {
         random::fill_stream(&mut self.stream.lock(context), out)
     }
 
-    // Every object page goes back to the arena; a live object here outlived each of its holders.
-    fn release(self) {
+    // Every object page goes back to the arena, before the record drops in its slot; a live object
+    // here outlived each of its holders.
+    fn release(&self) {
         self.tables.close();
         self.queues.close();
         self.endpoints.close();

@@ -136,32 +136,33 @@ fn quiesce(node: NodeRef) -> Progress {
 // own slot and unspent budgets, so no set is fuller than its budget allows; each descendant returns
 // its own share when it detaches.
 fn detach(node: NodeRef) -> Progress {
-    let Some(world) = registry::take(node) else {
-        return Progress::Pending;
-    };
-    crate::channel::dissolve(&world);
-    for distance in 0..world.path.depth() {
-        if let Some(ancestor) = world
-            .path
-            .nearest(distance)
-            .and_then(|ancestor| registry::pin(ancestor, Admission::Teardown))
-        {
-            let removed = ancestor.life.lock_leaf().descendants.remove(node);
-            assert!(
-                removed.is_ok(),
-                "world {} was missing from an ancestor",
-                node.node
-            );
+    let retired = registry::retire(node, |world| {
+        crate::channel::dissolve(world);
+        for distance in 0..world.path.depth() {
+            if let Some(ancestor) = world
+                .path
+                .nearest(distance)
+                .and_then(|ancestor| registry::pin(ancestor, Admission::Teardown))
+            {
+                let removed = ancestor.life.lock_leaf().descendants.remove(node);
+                assert!(
+                    removed.is_ok(),
+                    "world {} was missing from an ancestor",
+                    node.node
+                );
+            }
         }
+        let unspent = world.life.lock_leaf().budgets;
+        let share = Limits {
+            descendants: unspent.descendants(),
+            threads: unspent.threads(),
+            handles: world.limits.handles,
+        };
+        super::create::credit_nearest(&world.path, share);
+    });
+    if !retired {
+        return Progress::Pending;
     }
-    let unspent = world.life.lock_leaf().budgets;
-    let share = Limits {
-        descendants: unspent.descendants(),
-        threads: unspent.threads(),
-        handles: world.limits.handles,
-    };
-    super::create::credit_nearest(&world.path, share);
-    world.release();
     registry::reclaim(node);
     Progress::Done
 }

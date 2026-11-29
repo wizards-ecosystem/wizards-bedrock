@@ -279,7 +279,9 @@ reached mutably, and its page cannot close or surrender. A closing page forgets 
 and zeroes the frame; a surrendered page forgets them and leaves the frame to dissolve. An object
 is built in its slot, so no large value crosses a kernel stack: `insert_with` writes the value its
 closure returns straight into the slot, and `insert_blank` copies a `Blank` constant there (a
-directory node, a handle block, a memory block, a space's records). A kernel `Pool` (`kernel/src/arena/pool.rs`) keeps one object type of one arena behind a
+directory node, a handle block, a memory block, a space's records). `drop_in_place` ends an
+unborrowed object's life in the slot state and drops it where it lies, so an object whose drop
+wipes a secret, as a world record does, never leaves a copy on a stack. A kernel `Pool` (`kernel/src/arena/pool.rs`) keeps one object type of one arena behind a
 leaf lock: its pages sit in a `Directory` (`kernel/src/arena/directory.rs`), a radix of 64-way
 nodes that are themselves object pages and whose depth grows with the highest ordinal, up to four
 levels. A `Local` names an object by page ordinal (22 bits), slot (10 bits) and generation. A pool
@@ -324,9 +326,11 @@ arena from earmarking or donating, and hands it to the reaper. The teardown
 down by itself; wakes its threads, each of which retires at its next return to ring 3, and waits
 until they are off the processor, every process's own teardown has released it and no spawn into
 it is in flight; repoints every record that still names one of its forwarded endpoints, while
-other worlds can still pin it; closes the pin word and waits for the counted pins to drain; takes the record, leaves every ancestor's set and
+other worlds can still pin it; closes the pin word and waits for the counted pins to drain; once no hold borrows the record,
+holds it alone (every later hold reads the state under the record pool's lock and refuses Closed),
+leaves every ancestor's set and
 only then credits the nearest ancestor still holding a set with its own slot and unspent budgets,
-releases every object page and bumps the node's generation; and then dissolves the arena,
+releases every object page, drops the record in its slot and bumps the node's generation; and then dissolves the arena,
 popping its surrendered list 512 frames at a time, each frame zeroed and credited once to the
 nearest Live ancestor, chosen again for every chunk. No step waits on another world's teardown.
 A descendant still dying returns its own share when it detaches, so each set holds at most the
@@ -835,7 +839,9 @@ mixer and placements derive from that world's key. Before it builds anything it 
 queue, table and birth endpoint can need, so a full arena refuses the spawn with nothing changed in
 any world but the given endpoint released. A spawn counts itself into the target world under its
 life lock, only while the world is Live, so a dying world refuses it with `NoWorld` and the
-teardown's `Quiesce` waits until a spawn in flight has finished or unwound. Before it binds the
+teardown's `Quiesce` waits until a spawn in flight has finished or unwound. That wait covers at
+most the spawns in flight, and a spawn's build reads its image from memory and waits only on TLB
+flushes, so it is bounded. Before it binds the
 space the spawn reads the world again and unwinds if it is no longer Live, and the one refusal
 after the binding, a thread that cannot start, releases it. Killing the world
 tears the process down through the world teardown. `ProcessConstruction` owns the space and

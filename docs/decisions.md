@@ -687,6 +687,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   fit: its drain comes after `Quiesce`, closing the pins makes the world Closed at once, so a late
   process could no longer resolve its world to tear down, and the pin count also holds foreign
   teardown pins that `Quiesce` must not wait on.
+- **D-734** A world record is dropped in its slot, never moved out, so its key and stream are wiped
+  where they lie and no copy reaches a kernel stack. The teardown holds the record alone once no
+  hold borrows it, and every hold of a world's record reads the state under the record pool's lock,
+  so none can join before the drop. Closing the record pool with the record still in it would also
+  keep it off the stack, but it forgets the record instead of dropping it.
 - **D-740** Each arena keeps its surrendered frames on a list linked through their frame records
   (amends D-525's scan): `surrender` turns the record from `Arena` to `Surrendered`, which keeps the
   arena and kind and adds a 26-bit link to the previous head, under the frame lock it already

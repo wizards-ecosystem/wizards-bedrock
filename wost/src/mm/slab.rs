@@ -201,6 +201,23 @@ impl<T, const N: usize> ObjectPage<T, N> {
     }
 
     pub fn remove(&mut self, slot: u16, generation: u32) -> Result<T, Removal> {
+        let at = self.end(slot, generation)?;
+        // SAFETY: the slot held a live object, its removal ended that life in the slot state, no
+        // hold borrows it and `&mut self` stops a new one, so this read moves it out once.
+        Ok(unsafe { self.object(at).read() })
+    }
+
+    // The object is dropped in its slot and never crosses a stack.
+    pub fn drop_in_place(&mut self, slot: u16, generation: u32) -> Result<(), Removal> {
+        let at = self.end(slot, generation)?;
+        // SAFETY: the slot held a live, aligned object inside the frame, its removal ended that
+        // life in the slot state, no hold borrows it and `&mut self` stops a new hold or insert
+        // until the drop returns, so it is dropped once and never read again.
+        unsafe { self.object(at).drop_in_place() };
+        Ok(())
+    }
+
+    fn end(&mut self, slot: u16, generation: u32) -> Result<usize, Removal> {
         let Some(at) = self.unborrowed(slot, generation) else {
             return Err(if self.slot_state().resolves(slot, generation) {
                 Removal::Borrowed
@@ -211,9 +228,7 @@ impl<T, const N: usize> ObjectPage<T, N> {
         self.slot_state_mut()
             .remove(slot, generation)
             .map_err(Removal::Refused)?;
-        // SAFETY: the slot held a live object, its removal ended that life in the slot state, no
-        // hold borrows it and `&mut self` stops a new one, so this read moves it out once.
-        Ok(unsafe { self.object(at).read() })
+        Ok(at)
     }
 }
 

@@ -192,7 +192,7 @@ pub(super) fn unpublished(node: NodeRef) -> bool {
     };
     let Some(world) = entry
         .records
-        .hold(entry.record())
+        .hold_where(entry.record(), || entry.state() == WorldState::Free)
         .filter(|world| world.node() == node)
     else {
         return false;
@@ -201,22 +201,25 @@ pub(super) fn unpublished(node: NodeRef) -> bool {
     entry.state() == WorldState::Free
 }
 
-// The record of a world that was prepared and never published, with its record pool closed;
-// `None` while a dying ancestor's teardown still holds it.
-pub(crate) fn withdraw(node: NodeRef) -> Option<World> {
+// Drops the record of a world that was prepared and never published in its slot and closes its
+// record pool; `false` while a dying ancestor's teardown still holds it.
+pub(crate) fn withdraw(node: NodeRef) -> bool {
     let Some(entry) =
         entry(node).filter(|entry| entry.is(node) && entry.state() == WorldState::Free)
     else {
         panic!("world {} was withdrawn though it was published", node.node);
     };
-    match entry.records.destroy(entry.record()) {
-        Ok(Some(world)) => {
+    if let Some(world) = entry.records.hold(entry.record()) {
+        world.release();
+    }
+    match entry.records.destroy_in_place(entry.record()) {
+        Ok(true) => {
             entry.records.close();
             entry.clock.stop();
-            Some(world)
+            true
         }
-        Err(Removal::Borrowed) => None,
-        Ok(None) | Err(Removal::Refused(_)) => {
+        Err(Removal::Borrowed) => false,
+        Ok(false) | Err(Removal::Refused(_)) => {
             panic!(
                 "the record of unpublished world {} has another holder",
                 node.node
@@ -235,10 +238,12 @@ pub(crate) fn clock(node: NodeRef) -> Option<&'static WorldClock> {
 // The world's own record while it is Live or Dying, checked again once held since nodes are reused.
 pub(crate) fn hold(node: NodeRef) -> Option<Hold<World>> {
     let entry = entry(node)?;
-    if !entry.state().admits(Admission::Teardown) || !entry.is(node) {
+    if !entry.is(node) {
         return None;
     }
-    let world = entry.records.hold(entry.record())?;
+    let world = entry
+        .records
+        .hold_where(entry.record(), || entry.state().admits(Admission::Teardown))?;
     (world.node() == node).then_some(world)
 }
 
@@ -266,24 +271,31 @@ pub(super) fn close(node: NodeRef) -> u64 {
     entry.word.load(Ordering::SeqCst) & PINS
 }
 
-// The record of a closed world once no pin or hold borrows it, with its record pool closed.
-pub(super) fn take(node: NodeRef) -> Option<World> {
-    let entry =
-        entry(node).filter(|entry| entry.is(node) && entry.state() == WorldState::Closed)?;
-    match entry.records.destroy(entry.record()) {
-        Ok(Some(world)) => {
-            entry.records.close();
-            entry.clock.stop();
-            Some(world)
-        }
-        Err(Removal::Borrowed) => None,
-        Ok(None) | Err(Removal::Refused(_)) => {
-            panic!(
-                "the record of closed world {} has another holder",
-                node.node
-            )
-        }
-    }
+// `leave` reads a closed world's record held alone, then it drops in its slot; `false` while
+// borrowed. A later hold reads Closed under the record pool's lock and refuses, so none borrows it.
+pub(super) fn retire(node: NodeRef, leave: impl FnOnce(&World)) -> bool {
+    let Some(entry) =
+        entry(node).filter(|entry| entry.is(node) && entry.state() == WorldState::Closed)
+    else {
+        return false;
+    };
+    let world = match entry.records.hold_alone(entry.record()) {
+        Ok(world) => world,
+        Err(Removal::Borrowed) => return false,
+        Err(Removal::Refused(_)) => panic!("closed world {} lost its record", node.node),
+    };
+    leave(&world);
+    world.release();
+    drop(world);
+    let Ok(true) = entry.records.destroy_in_place(entry.record()) else {
+        panic!(
+            "the record of closed world {} has another holder",
+            node.node
+        );
+    };
+    entry.records.close();
+    entry.clock.stop();
+    true
 }
 
 // Under a pin of the world, so the teardown reads every killer when it reclaims the node.
