@@ -62,10 +62,16 @@ pub(crate) fn step(node: NodeRef, step: WorldStep) -> Progress {
             Progress::Done
         }
         WorldStep::Quiesce => quiesce(node),
-        // What these release is held only by the world's processes, whose teardowns ran in Quiesce;
-        // endpoints are destroyed at Detach, once no other world can pin them.
-        WorldStep::DestroyObjects
-        | WorldStep::AbandonQueuesAndTables
+        // Endpoints are destroyed at Detach, once no other world can pin them; their forwards are
+        // unnamed here, while other worlds still can.
+        WorldStep::DestroyObjects => {
+            if let Some(world) = registry::hold(node) {
+                crate::channel::unname_forwarded(&world);
+            }
+            Progress::Done
+        }
+        // What these release is held only by the world's processes, whose teardowns ran in Quiesce.
+        WorldStep::AbandonQueuesAndTables
         | WorldStep::ClearSpaces
         | WorldStep::RevokeMappers
         | WorldStep::Reclaim

@@ -779,12 +779,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
   step. Forwarding stays only for a peer's write that races a re-home. Amends D-558 (the clause on
   other handles to a moved endpoint) and the endpoint rights of D-551 and the core design.
 - **D-718** A re-home freezes the old endpoint from its copy to its forward, inside one pin of its
-  world, and copies once. A commit into a frozen endpoint answers `FULL`, a close is recorded and
-  passed to the new home, and a repoint waits the freeze out, since the freeze is one pinned step
-  that waits on nothing. The peer's current record and the new home are then pointed at each
-  other before the old record is released, and a peer that can no longer be held closes the new
-  home. A copy checked and retried could be driven to retry without bound by a peer re-homed back
-  and forth, and a retry cap would refuse a read no party did wrong. Amends D-556.
+  world, and copies once. A close is recorded and passed to the new home, and a commit or a
+  repoint that meets the freeze waits it out holding nothing and then follows the forward, since
+  the freeze is one pinned step that waits on nothing; a commit refused `FULL` there would report
+  a full inbox that had room. The peer's current record and the new home are then pointed at each
+  other before the old record is released. A copy checked and retried could be driven to retry
+  without bound by a peer re-homed back and forth, and a retry cap would refuse a read no party did
+  wrong. Amends D-556.
 - **D-719** A handle in a re-homed inbox meets the admission rule of a direct write into the
   reader's world, checked on the frozen copy, and one refused arrives dead while its reference
   stays in the old record's transit slot for that record's destruction in its own world. A refused
@@ -795,9 +796,24 @@ number and is added here, as one entry or as an amending id on the entry it chan
   and a record page with its full directory path. A bound shared across one operation assumes no
   other insert takes the slots of a page it opened, which several processes in one world break.
   Amends D-711.
-- **D-721** A read that ends without taking the head message, or is cancelled after its wake,
-  wakes the next armed reader, instead of a write waking every armed reader, so a write still
-  readies one read.
+- **D-721** A read that ends without taking the head message, whatever it answers, or is cancelled
+  after its wake, wakes the next armed reader, instead of a write waking every armed reader, so a
+  write still readies one read. The pass is made at the one place a read completes, so no answer
+  can be left out of it, and a pass that finds no reader or an empty inbox does nothing.
+- **D-722** A forwarded record outlives every link that names it. The steps that follow links (a
+  write, a repoint, a close) reach a dying world's endpoints under a teardown pin, and a dying
+  world's `DestroyObjects` step, while other worlds can still pin it, points the other side's
+  record that still names one of its forwarded records at the forward, setting it only if it
+  still names the old record, so a later relink is never undone; destroying a forwarded record
+  does the same first. A re-home starts only while its world is live, checked under the old
+  record's lock, so that step sees every forward. A repoint then closes its new home only when the
+  peer closed, or was never forwarded and is gone or in a dying world. A teardown that waited for
+  each re-home in flight instead would let a reference into another world hold that world's
+  teardown. Amends D-557.
+- **D-723** A repoint names the peer's record in the new home only after relinking that record,
+  then reads the record back and closes the home if it is gone or links elsewhere without a
+  forward. The peer's close reads the home after it takes its own link, so one of the two always
+  sees the other, without holding two endpoint locks.
 - **D-481** The ring 3 witness is a cargo-built static `ET_EXEC` linked at `0x400000`, and the
   loader maps each segment at its `p_vaddr` with no per-program shift, because a position-dependent
   image holds absolute addresses that a shift breaks and the in-kernel loader takes no `ET_DYN`;

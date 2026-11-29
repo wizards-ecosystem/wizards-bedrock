@@ -482,12 +482,12 @@ impl<const N: usize> FreeList<N> {
 verus! {
 
 impl<const N: usize> Slots<N> {
-    // A teardown that must empty the page finds what is still live by this.
-    pub fn first_live(&self) -> (r: Option<Issued>)
+    // A teardown that must visit or empty the page finds what is still live by this.
+    pub fn live_from(&self, from: u16) -> (r: Option<Issued>)
         ensures
             r matches Some(issued) ==> self.resolves_to(issued.slot as int, issued.generation),
     {
-        let mut slot: u16 = 0;
+        let mut slot: u16 = from;
         while usize::from(slot) < N && slot < u16::MAX
             decreases u16::MAX - slot,
         {

@@ -92,11 +92,16 @@ impl<T, const N: usize> Pool<T, N> {
         }
     }
 
-    // Some object still live, for a teardown that must empty the pool.
-    pub(crate) fn any(&self) -> Option<Local<T>> {
+    // The first object live after `last` in index order, or the first of all, for a teardown that
+    // visits or empties the pool.
+    pub(crate) fn after(&self, last: Option<Local<T>>) -> Option<Local<T>> {
+        let (first, mut slot) = last.map_or((0, 0), |last| {
+            (last.index().page(), last.index().slot() + 1)
+        });
         let mut state = self.state.lock_leaf();
-        (0..state.directory.ordinals()).find_map(|ordinal| {
-            let issued = state.directory.get_mut(ordinal)?.page.first_live()?;
+        (first..state.directory.ordinals()).find_map(|ordinal| {
+            let from = core::mem::take(&mut slot);
+            let issued = state.directory.get_mut(ordinal)?.page.live_from(from)?;
             Some(Local::new(
                 Index::new(ordinal, issued.slot)?,
                 issued.generation,

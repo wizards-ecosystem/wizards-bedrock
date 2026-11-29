@@ -289,7 +289,8 @@ pub(super) fn serve_ready(
     }
 }
 
-// Reads now, or arms the parked entry; a message that lands between the two is read at once.
+// Reads now, or arms the parked entry; a message that lands between the two is read at once. A
+// read that ends without the head message may hold a write's wake, so it passes the wake on.
 fn settle(queue: &Queue, mut process: Process<'_, '_>, index: usize, entry: Pending) -> Outcome {
     let PendingKind::ChannelRead {
         handle,
@@ -309,9 +310,9 @@ fn settle(queue: &Queue, mut process: Process<'_, '_>, index: usize, entry: Pend
             0,
         )
     };
-    loop {
+    let completion = loop {
         if let Some(completion) = attempt(queue, &mut process, entry.token, &submission) {
-            return Outcome::Done(completion);
+            break completion;
         }
         let reader = Reader {
             queue: process.here,
@@ -325,9 +326,13 @@ fn settle(queue: &Queue, mut process: Process<'_, '_>, index: usize, entry: Pend
             return Outcome::Armed;
         }
         if armed == Err(ArmRefusal::Full) {
-            return Outcome::Done(refuse(entry.token, status::NO_ROOM));
+            break refuse(entry.token, status::NO_ROOM);
         }
+    };
+    if completion.status != status::OK {
+        channel::pass(process.world, endpoint);
     }
+    Outcome::Done(completion)
 }
 
 // `None` when the inbox is empty and the peer still open, so the read must wait. A call whose
@@ -359,7 +364,6 @@ fn attempt(
             } => (bytes, handles, foreign, call),
         };
         if bytes > room.bytes || handles > room.handles {
-            channel::pass(process.world, endpoint);
             return Some(Completion {
                 token,
                 status: status::TOO_SMALL,
@@ -374,14 +378,10 @@ fn attempt(
             match frames.map(|frames| pool::earmark(process.context, process.world.arena(), frames))
             {
                 Some(Ok(taken)) => earmark = Some(taken),
-                Some(Err(_)) | None => {
-                    channel::pass(process.world, endpoint);
-                    return Some(refuse(token, status::NO_MEMORY));
-                }
+                Some(Err(_)) | None => return Some(refuse(token, status::NO_MEMORY)),
             }
         }
         let Ok(mut slots) = process.table_ref.reserve_slots(handles + u16::from(call)) else {
-            channel::pass(process.world, endpoint);
             return Some(refuse(token, status::NO_HANDLE_SLOT));
         };
         let mut payload = [0; MESSAGE_BYTES as usize];

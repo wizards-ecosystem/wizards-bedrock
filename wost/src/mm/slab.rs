@@ -128,8 +128,8 @@ impl<T, const N: usize> ObjectPage<T, N> {
         self.slot_state().live()
     }
 
-    pub fn first_live(&self) -> Option<Issued> {
-        self.slot_state().first_live()
+    pub fn live_from(&self, slot: u16) -> Option<Issued> {
+        self.slot_state().live_from(slot)
     }
 
     // The least generation a later page at this page's index may start from; `None` once retired.

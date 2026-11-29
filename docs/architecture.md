@@ -323,8 +323,8 @@ arena from earmarking or donating, and hands it to the reaper. The teardown
 (`kernel/src/world/teardown.rs`) kills every descendant in its frozen set, each of which tears
 down by itself; wakes its threads, each of which retires at its next return to ring 3, and waits
 until they are off the processor, every process's own teardown has released it and no spawn into
-it is in flight; closes the pin
-word and waits for the counted pins to drain; takes the record, leaves every ancestor's set and
+it is in flight; repoints every record that still names one of its forwarded endpoints, while
+other worlds can still pin it; closes the pin word and waits for the counted pins to drain; takes the record, leaves every ancestor's set and
 only then credits the nearest ancestor still holding a set with its own slot and unspent budgets,
 releases every object page and bumps the node's generation; and then dissolves the arena,
 popping its surrendered list 512 frames at a time, each frame zeroed and credited once to the
@@ -600,22 +600,27 @@ declared room, reserving a table slot for each moved handle first; a message too
 `TOO_SMALL` with its size and stays queued. An empty inbox with an open peer arms the read: a pending
 entry in the reader's queue and a place in the endpoint's 8 armed readers. A write pops the oldest
 armed reader and marks its entry ready, and the reader's next `RingWait` performs the read in its
-own context. A read that ends without taking the head message (too small, no memory, no table slot,
-or cancelled after its wake) wakes the next armed reader, so no read waits while a message is
-queued. Once the inbox is empty and the peer is gone, a read answers `PEER_CLOSED`.
+own context. A woken read that ends without taking the head message, whatever it answers, or one
+cancelled after its wake, wakes the next armed reader, so no read waits while a message is queued. Once the inbox is empty and the peer is gone, a read answers `PEER_CLOSED`.
 
 A moved object stays in its sender's world while in transit. A read that takes an endpoint of
 another world re-homes it: the reader's world first earmarks, for each such endpoint, a data frame
 and a record page with its directory path, and a refusal answers `NO_MEMORY` with the message still
-queued. Under one pin of the old record's world, the kernel freezes the old record, copies its inbox
-and frame into a new endpoint in the reader's world, and forwards the old record to the new one. A
-write into a frozen record answers `FULL` and keeps its handles, and a peer's close during the
+queued. The head message cannot be skipped, so a reader that cannot afford its endpoints raises its
+reservation or closes the channel. Under one pin of the old record's world, and only while that
+world is live, the kernel freezes the old record, copies its inbox and frame into a new endpoint in
+the reader's world, and forwards the old record to the new one. A write that meets a frozen record
+waits the freeze out holding nothing and then follows the forward, and a peer's close during the
 freeze is passed to the new endpoint. The kernel then points the peer's current record at the new
-endpoint and the new endpoint at it, waiting out a peer frozen by its own re-home, and releases the
-old record, whose frame returns to the sender's world. A peer that can no longer be held is dying,
-so the new endpoint reads `PEER_CLOSED`. Since the moved reference was the endpoint's only one, no
-handle names the old record afterwards: only a peer's write that raced the repoint meets the
-forwarded record, and it follows it once. An object whose world is no longer live installs as a
+endpoint and the new endpoint at it, waiting out a peer frozen by its own re-home, reads the peer's
+record back so a close in between is not lost, and releases the old record, whose frame returns to
+the sender's world. A forward is followed even in a dying world; a peer that closed, or that was
+never forwarded and is gone or in a dying world, leaves the new endpoint `PEER_CLOSED`. A forwarded
+record outlives every link that names it: before a dying world closes to pins, its teardown points
+each record that still names one of its forwarded records at the forward, only if that record
+still names the old one, and destroying a forwarded record does the same first. Since the moved
+reference was the endpoint's only one, no handle names the old record afterwards: only a peer's
+write that raced the repoint meets the forwarded record, and it follows it. An object whose world is no longer live installs as a
 dead entry: every use answers `DEAD` and `Close` frees it. Each handle a re-homed inbox carries
 meets the rule of a direct write into the reader's world; one that may not enter, such as a memory
 object, arrives dead, and its reference stays in the old record until that record's own world
