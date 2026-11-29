@@ -49,7 +49,9 @@ impl Drop for WorldKey {
 struct SlotKey([AtomicU64; 4]);
 
 impl SlotKey {
-    const ZERO: Self = Self([const { AtomicU64::new(0) }; 4]);
+    const fn zero() -> Self {
+        Self([const { AtomicU64::new(0) }; 4])
+    }
 
     fn set(&self, key: &WorldKey) {
         for (word, bytes) in self.0.iter().zip(key.0.chunks_exact(8)) {
@@ -141,7 +143,7 @@ impl World {
     ) -> Self {
         Self {
             arena,
-            key: SlotKey::ZERO,
+            key: SlotKey::zero(),
             stream: SpinLock::new(Local::new(mm::wipe)),
             counter,
             path,
