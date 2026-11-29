@@ -302,7 +302,7 @@ fn reach_record(here: &World, record: Peer) -> Option<Reach<'_>> {
 fn visit<R>(here: &World, record: Peer, step: impl FnOnce(&mut State, bool) -> R) -> Option<R> {
     let there = reach_record(here, record)?;
     let done = step(
-        &mut *held(&there, record.endpoint).state.lock_leaf(),
+        &mut held(&there, record.endpoint).state.lock_leaf(),
         there.live(),
     );
     there.let_go(record.endpoint);
