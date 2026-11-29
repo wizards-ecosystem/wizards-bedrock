@@ -219,8 +219,6 @@ pub(crate) struct Thread {
     name: &'static str,
     entry: Option<(Entry, usize)>,
     owner: Option<ProcessRef>,
-    // The world whose time page this thread reads while it runs in ring 3.
-    clock: Option<&'static WorldClock>,
     wake: AtomicU64,
     sched: SpinLock<Leaf, Sched>,
 }
@@ -381,10 +379,11 @@ impl RunQueue {
         let runnable = self.ready + usize::from(!self.is_idle(running.at));
         let remaining = sched(running, |sched| sched.entity.remaining_slice());
         let slice_end = (runnable > 1).then(|| now.saturating_add(remaining));
-        // Only while a thread with a world clock runs, so an idle kernel still takes no alarm.
+        // Only while a program's thread runs, so an idle kernel still takes no alarm.
         let clock_refresh = running
-            .clock
-            .map(|clock| now.saturating_add(clock.refresh_interval_ns()));
+            .owner
+            .is_some()
+            .then(|| now.saturating_add(clock_of(running.at.world).refresh_interval_ns()));
         // Every sleeper is due once the clock is revoked.
         let earliest_sleeper = self.sleepers.as_ref().and_then(|first| {
             if time::is_calibrated() {
@@ -799,7 +798,6 @@ struct Prepared {
     name: &'static str,
     entry: (Entry, usize),
     owner: Option<ProcessRef>,
-    clock: Option<&'static WorldClock>,
 }
 
 fn take(earmark: &mut Earmark) -> ArenaFrame {
@@ -830,7 +828,6 @@ fn create(
         name: prepared.name,
         entry: Some(prepared.entry),
         owner: prepared.owner,
-        clock: prepared.clock,
         wake: AtomicU64::new(Word::default().bits()),
         sched: SpinLock::new(Sched::new(this_processor())),
     });
@@ -872,7 +869,6 @@ pub(crate) fn adopt_boot(context: &mut ThreadContext) {
         name: "boot",
         entry: None,
         owner: None,
-        clock: None,
         wake: AtomicU64::new(Word::default().bits()),
         sched: SpinLock::new(first),
     });
@@ -899,7 +895,6 @@ fn make_idle(context: &mut ThreadContext, root: NodeRef, cpu: usize) -> Result<(
         name: "idle",
         entry: (idle_loop, 0),
         owner: None,
-        clock: None,
     };
     let idle = resolved(create(context, root, prepared)?);
     QUEUES[cpu].lock(context).idle = Some(idle);
@@ -1005,7 +1000,6 @@ pub(crate) fn spawn(
             name,
             entry: (entry, argument),
             owner: None,
-            clock: None,
         },
     )?;
     mark_runnable(thread);
@@ -1018,7 +1012,6 @@ pub(crate) fn spawn_in_space(
     name: &'static str,
     entry: Entry,
     binding: Binding,
-    clock: &'static WorldClock,
     owner: ProcessRef,
     arrange: impl FnOnce(ThreadRef, Bound) -> Result<(), Bound>,
 ) -> Result<ThreadRef, SpaceSpawnError> {
@@ -1033,7 +1026,6 @@ pub(crate) fn spawn_in_space(
         name,
         entry: (entry, 0),
         owner: Some(owner),
-        clock: Some(clock),
     };
     let thread = match create(context, owner.world(), prepared) {
         Ok(thread) => thread,
@@ -1336,12 +1328,18 @@ pub(crate) fn retire(context: &mut ThreadContext) -> ! {
 
 // Before every return to ring 3, so a program's page never lags its own last kernel entry.
 pub(crate) fn refresh_clock() {
-    let clock = current()
-        .and_then(ThreadRef::hold)
-        .and_then(|held| held.clock);
-    if let Some(clock) = clock {
-        clock.now_ns();
+    let Some(thread) = current() else {
+        return;
+    };
+    if thread.hold().is_some_and(|held| held.owner.is_some()) {
+        clock_of(thread.world).now_ns();
     }
+}
+
+// A thread's record lies in its world's arena, so the world's generation outlasts the thread.
+fn clock_of(world: NodeRef) -> &'static WorldClock {
+    registry::clock(world)
+        .unwrap_or_else(|| panic!("a thread outlived the generation of its world's node"))
 }
 
 fn earliest(one: Option<u64>, other: Option<u64>) -> Option<u64> {

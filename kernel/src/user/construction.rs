@@ -338,7 +338,7 @@ fn build(
         );
         Ok(())
     };
-    let spawned = thread::spawn_in_space(context, name, cross, binding, clock, process, arrange);
+    let spawned = thread::spawn_in_space(context, name, cross, binding, process, arrange);
     let thread = match spawned {
         Ok(thread) => thread.id(),
         Err(failure) => {

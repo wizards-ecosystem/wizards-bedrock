@@ -525,10 +525,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   and queues name it by a static reference for as long as they live, and none outlives the record.
   A child's precision is its parent's or a coarser one its creator asks for in the version 2 world
   descriptor; a finer one is refused `LIMIT`.
-- **D-505** The raw time right is a world's counter access, fixed at creation. The root holds it,
-  so a grant has a source, and a child holds it only when its creator holds it and asks; a grant
-  from a world without it is refused `DENIED`. Spawn binds a space with its world's access, each
-  task slot keeps it, and every switch writes `CR4.TSD` for the arriving slot when it differs,
+- **D-505** The raw time right is a world's counter access, fixed at creation. The root holds it, so
+  a grant has a source, and a child holds it only when its creator holds it and asks; a grant from a
+  world without it is refused `DENIED`. Spawn binds a space with its world's access, each thread's
+  task record keeps it, and every switch writes `CR4.TSD` for the arriving thread when it differs,
   reading `CR4` rather than keeping a per-processor shadow. A raw world's page stays in normal mode
   with no conversion: the conversion comes with its first reader.
 - **D-506** `Random` serves each world from a `Local` of its own, keyed from the kernel `Base` on
@@ -541,9 +541,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   precision; unaligned origins or a precision such as 3 ms beside 2 ms would resolve finer. The
   descriptor stays version 2, since its layout is unchanged and only the accepted values narrow.
   World time from ring 3 becomes host time only through `WorldClock::to_host_ns`, which rounds up,
-  so a `ChannelCall` deadline lands on the grid like a `Timer` one. A queue names its world by
-  node and generation and resolves the clock at each use, so no queue holds a registry entry's
-  address.
+  so a `ChannelCall` deadline lands on the grid like a `Timer` one. A queue and a thread name
+  their world by node and generation and resolve the clock at each use, so neither holds a registry
+  entry's address. Since the raw time right is fixed at creation, the thread's task record copies
+  its counter access when the thread is bound, and the switch reads no world state.
 - **D-508** The generator's ChaCha20 and BLAKE2s arithmetic runs in place on the wiped secret byte
   state, one little-endian word at a time, so no named local, array or iterator holds key-derived
   words, and `mix_sample` and `add_seed_word` build their working bytes in a wiped `Secret`. This

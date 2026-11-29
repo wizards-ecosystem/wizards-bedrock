@@ -190,21 +190,22 @@ bad bootloader mapping becomes a reported fault. The first sets `CR0.NE`, `CR4.M
 clears `CR0.EM` and `CR4.DE`, `PGE`, `PCE` and `FSGSBASE`, writes zero to `IA32_TSC_AUX` where
 `RDTSCP` or `RDPID` exists, and resets `RFLAGS`; bits the kernel does not own stay as the bootloader
 set them. With `PGE` clear no global translation survives a `CR3` load, so a shootdown's reload
-flushes everything the bootloader's tables left.
-With `CR4.TSD` set, `RDTSC`, `RDTSCP`, `TPAUSE` and `UMWAIT` raise #GP in ring 3 before they retire,
-and the fault path retires the program; the kernel never emulates them. Each task slot carries the
-counter access of the space bound to it (`cpu::CounterAccess`, set by `Binding::with_counter`), and
-every switch writes `CR4.TSD` for the arriving slot when it differs, so the bit is clear in ring 3
-exactly while a thread of a world with the raw time right runs. `RDPID` cannot be trapped
-and reads the zeroed `IA32_TSC_AUX`. The second sets `CR0.WP` and `EFER.NXE` and enables SMEP, SMAP
-and UMIP where CPUID reports them, arming the entry path's `clac` with SMAP. Ring 3 requires NX;
-missing SMEP, SMAP or UMIP is logged and tolerated.
+flushes everything the bootloader's tables left. With `CR4.TSD` set, `RDTSC`, `RDTSCP`, `TPAUSE` and
+`UMWAIT` raise #GP in ring 3 before they retire, and the fault path retires the program; the kernel
+never emulates them. Each task record carries the counter access of the space bound to it
+(`cpu::CounterAccess`, set by `Binding::with_counter` and copied when the thread is bound, since a
+world's right is fixed at creation), and every switch writes `CR4.TSD` for the arriving thread when
+it differs, reading no world state, so the bit is clear in ring 3 exactly while a thread of a world
+with the raw time right runs. `RDPID` cannot be trapped and reads the zeroed `IA32_TSC_AUX`. The
+second sets `CR0.WP` and `EFER.NXE` and enables SMEP, SMAP and UMIP where CPUID reports them, arming
+the entry path's `clac` with SMAP. Ring 3 requires NX; missing SMEP, SMAP or UMIP is logged and
+tolerated.
 
-Extended state is saved eagerly on every switch into a per-slot area sized from `CPUID.0DH`, with
-`XSAVEC` where present and `XSAVE` otherwise (`wost/src/arch/x86_64/xstate.rs`). `XCR0` enables
-the x87, SSE and AVX components the processor has, and a fresh slot starts from the architectural
-zero image. Each switch also reloads the data selectors and the `FS` base.
-Without extended state ring 3 stays closed. The kernel itself is built `+soft-float`.
+Extended state is saved eagerly on every switch into an area of the thread's task record sized from
+`CPUID.0DH`, with `XSAVEC` where present and `XSAVE` otherwise (`wost/src/arch/x86_64/xstate.rs`).
+`XCR0` enables the x87, SSE and AVX components the processor has, and a fresh thread starts from the
+architectural zero image. Each switch also reloads the data selectors and the `FS` base. Without
+extended state ring 3 stays closed. The kernel itself is built `+soft-float`.
 
 `libs/x86-cpuid` decodes `IA32_ARCH_CAPABILITIES` and decides the speculation posture; an absent
 capability word never counts as immunity. Boot enables enhanced IBRS where it is offered. The
@@ -295,14 +296,14 @@ before its lock and releases what it did not use. It keeps one empty page; any o
 empties closes, and its ordinal keeps the least generation above every one the page issued, so a
 reused ordinal never repeats a generation and an exhausted one retires.
 
-The world registry (`kernel/src/world/registry.rs`) has one entry per arena node: the generation,
-a word with the world's state (Free, Live, Dying, Closed) and pin count, the record pool that
-holds the world's record in its own arena, and the world's clock (section 6), which threads and
-queues of the world name for as long as they live. A `NodeRef` is the node index and its arena
-generation. After the generator is seeded, `world::start_root` draws the root world's key from it,
-reserves the root arena with a margin of 1/32 of each colour and publishes the root world. Preparing
-any world starts its clock on a time page from its own arena, and the record leaving the registry
-stops it.
+The world registry (`kernel/src/world/registry.rs`) has one entry per arena node: the generation, a
+word with the world's state (Free, Live, Dying, Closed) and pin count, the record pool that holds
+the world's record in its own arena, and the world's clock (section 6), which threads and queues of
+the world resolve by node and generation without holding the record. A `NodeRef` is the node index
+and its arena generation. After the generator is seeded, `world::start_root` draws the root world's
+key from it, reserves the root arena with a margin of 1/32 of each colour and publishes the root
+world. Preparing any world starts its clock on a time page from its own arena, and the record
+leaving the registry stops it.
 
 A world record holds its key, its stream, its counter access (`Raw` only for the root and for a
 child whose creator holds it and grants it), its path of at most 16 ancestors, its colour mask, its limits
@@ -462,29 +463,28 @@ stack another still stands on. Every switch passes through `task::prepare`, whic
 `RSP0`, the address-space root, extended state and `FS_BASE` for the next thread.
 
 `kernel/src/thread.rs` is the policy. A thread is an object in its world's thread pool (kernel
-threads in the root world), named by world, index and generation, with its name, entry, owner,
-world clock, a `libs/wake-state` wake word and its scheduling links. Each processor has its own
-run queue and idle thread behind a run-queue lock; the queue links ready threads both ways
-through their records, with the arithmetic in `libs/eevdf` and a 3 ms slice timed from the end of
-the decision that hands a thread the processor, so the decision's own cost is never its bill. The
-queue keeps its weighted average vruntime as running sums updated on push and removal, and its
-sleepers in deadline order. Every queue link, sleeper link and the running and idle threads are
-holds of the thread's record and world, so a decision reaches each thread without the registry
-and its locks; a thread holds its world only while it is queued, asleep or running, which is never
-past the point teardown already waits for, an empty thread pool. If the policy ever returns nobody
-while every thread is a candidate, the kernel takes the first candidate. The idle thread sits
-outside the policy, runs only when nothing else can and halts. Every processor that schedules has
-one, so a thread that blocks or exits always has a thread to switch to. It takes no thread lock, since one
-it held could wait forever, so it wakes the service worker to log what calls and switches left
-behind. The other kernel threads are the keyboard poller and the service worker. A ring 0 frame is
-preempted at trap exit, after end-of-interrupt, and only when it had interrupts enabled. Every
-spin lock clears that flag, so critical sections need no preempt count. A ring 3 thread is
-preempted in its handoff, as a thread. Every lock is dropped before a switch. A new or woken thread
-goes to its last processor if that one idles, else to an idle one, else to its last, and any
-other processor it lands on gets the reschedule vector. An idle processor steals the first ready
-thread off every processor from the queue with the most, holding one run-queue lock at a time and
-interrupts off from the take to the place, so a runnable thread is on no queue and no processor only
-inside that one move.
+threads in the root world), named by world, index and generation, with its name, entry, owner, a
+`libs/wake-state` wake word and its scheduling links. Each processor has its own run queue and idle
+thread behind a run-queue lock; the queue links ready threads both ways through their records, with
+the arithmetic in `libs/eevdf` and a 3 ms slice timed from the end of the decision that hands a
+thread the processor, so the decision's own cost is never its bill. The queue keeps its weighted
+average vruntime as running sums updated on push and removal, and its sleepers in deadline order.
+Every queue link, sleeper link and the running and idle threads are holds of the thread's record and
+world, so a decision reaches each thread without the registry and its locks; a thread holds its
+world only while it is queued, asleep or running, which is never past the point teardown already
+waits for, an empty thread pool. If the policy ever returns nobody while every thread is a
+candidate, the kernel takes the first candidate. The idle thread sits outside the policy, runs only
+when nothing else can and halts. Every processor that schedules has one, so a thread that blocks or
+exits always has a thread to switch to. It takes no thread lock, since one it held could wait
+forever, so it wakes the service worker to log what calls and switches left behind. The other kernel
+threads are the keyboard poller and the service worker. A ring 0 frame is preempted at trap exit,
+after end-of-interrupt, and only when it had interrupts enabled. Every spin lock clears that flag,
+so critical sections need no preempt count. A ring 3 thread is preempted in its handoff, as a
+thread. Every lock is dropped before a switch. A new or woken thread goes to its last processor if
+that one idles, else to an idle one, else to its last, and any other processor it lands on gets the
+reschedule vector. An idle processor steals the first ready thread off every processor from the
+queue with the most, holding one run-queue lock at a time and interrupts off from the take to the
+place, so a runnable thread is on no queue and no processor only inside that one move.
 
 A `WaitQueue` (`kernel/src/wait.rs`) is a list of threads linked through their records under the
 queue's own lock, so a wake from a handler allocates nothing. A waiter checks its condition, links
@@ -856,18 +856,19 @@ precision, so it starts at 0 and never reveals host uptime. A world's precision 
 made: 1 ms for the root, and for a child its parent's or a coarser one its creator asks for. Every
 precision is the root's times a power of two (`timepage::is_ladder_precision`); `world::create`
 refuses any other value, or a finer one, with `LIMIT` before it changes anything. Since every origin
-is a multiple of its precision, all grids share host time 0 and of any two one refines the other,
-so worlds that compare readings resolve nothing finer than the finest precision among them. A
-served value is world time rounded down to the precision and raised by an atomic maximum, so it
-never goes back; the page word is raised by a compare-and-swap loop in `wost`. `Uptime` serves the
-same value. World time from ring 3 reaches the host clock only through `WorldClock::to_host_ns`,
-which rounds up to the precision and keeps `u64::MAX`, so every `Timer` and `ChannelCall` deadline
-lands on the world's grid. A queue names its world by node and generation and resolves the clock
-through `registry::clock` at each use. The page is refreshed before every return to ring
-3, and while a thread of the world runs the scheduler arms its alarm at least every max(precision,
-1 ms), so a program spinning in ring 3 sees time advance. The cost is one timer interrupt per
-millisecond on a processor running such a thread, and none while no world thread runs. Spawn takes
-the target world's clock (`registry::clock`) and maps that world's page.
+is a multiple of its precision, all grids share host time 0 and of any two one refines the other, so
+worlds that compare readings resolve nothing finer than the finest precision among them. A served
+value is world time rounded down to the precision and raised by an atomic maximum, so it never goes
+back; the page word is raised by a compare-and-swap loop in `wost`. `Uptime` serves the same value.
+World time from ring 3 reaches the host clock only through `WorldClock::to_host_ns`, which rounds up
+to the precision and keeps `u64::MAX`, so every `Timer` and `ChannelCall` deadline lands on the
+world's grid. A queue and a thread name their world by node and generation and resolve the clock
+through `registry::clock` at each use, which reads the registry entry and takes no lock. The page is
+refreshed before every return to ring 3, and while a program's thread runs the scheduler arms its
+alarm at least every max(precision, 1 ms), so a program spinning in ring 3 sees time advance. The
+cost is one timer interrupt per millisecond on a processor running such a thread, and none while no
+world thread runs. Spawn takes the target world's clock (`registry::clock`) and maps that world's
+page.
 
 ## 7. Processes and the loader
 
