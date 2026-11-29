@@ -1,4 +1,4 @@
-use boot_record::{Memory, Processors, Record, Verdict};
+use boot_record::{Memory, Processors, Ran, Record, Verdict};
 
 use super::serial::{SELFTEST_PASSED, SELFTEST_REQUIRED, Selftest};
 
@@ -11,11 +11,12 @@ fn a_valid_serial_pass_must_match_debug_exit() {
     });
     let colours = Record::Memory(Memory { colours: 32 });
     let online = Record::Processors(Processors { online: 2 });
+    let ran = Record::Ran(Ran { processors: 2 });
     let passing = || {
         let mut selftest = Selftest::new(2);
         for record in SELFTEST_REQUIRED
             .iter()
-            .chain([&colours, &online, &verdict])
+            .chain([&colours, &online, &ran, &verdict])
         {
             selftest.observe(&format!("[info ] {record}")).unwrap();
         }
