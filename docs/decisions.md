@@ -825,7 +825,7 @@ number and is added here, as one entry or as an amending id on the entry it chan
   side's re-home has finished, its own repoint and move named the new home, and no record copies the
   old name afterwards; a close's later re-home finds the closed endpoint in its repoint. A new home
   the move finds frozen or forwarded was installed, so its own finished re-home moved the names. So
-  a teardown's walk costs at most a few visits and two waits on a freeze per record it holds,
+  a teardown's walk costs at most a few visits and three waits on a freeze per record it holds,
   whatever other worlds do, which keeps the Kill statement; an unbounded follow let a bounced end in
   two other worlds stretch it.
 - **D-481** The ring 3 witness is a cargo-built static `ET_EXEC` linked at `0x400000`, and the

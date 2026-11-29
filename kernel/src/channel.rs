@@ -789,7 +789,7 @@ fn repoint(world: &World, first: Peer, home: Peer, copied: Link<Peer>) {
         drop(there);
         match step {
             Repoint::Frozen => core::hint::spin_loop(),
-            // A peer's re-home that finished meanwhile already linked both ends.
+            // The home's link already moved; the unname after this repoint covers the other side.
             Repoint::Follow(_) if held(world, home.endpoint).state.lock_leaf().link != copied => {
                 return;
             }
