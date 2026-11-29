@@ -57,8 +57,9 @@ pub(super) fn a_faulting_program_dies_alone(context: &mut ThreadContext) -> bool
     let fault = trap::last_user_fault();
 
     // `rax` still holds the FAULT argument (1), which survives the dispatch to the `ud2`.
-    let this_child =
-        fault.count > before.count && fault.thread == spawned.thread && fault.rax == behaviour::FAULT;
+    let this_child = fault.count > before.count
+        && fault.thread == spawned.thread
+        && fault.rax == behaviour::FAULT;
     let it_was_the_ud2 = fault.vector == u64::from(exception::INVALID_OPCODE);
     let in_user_memory = fault.stack_pointer < usercopy::USER_END;
     let observed = observed_once(&spawned, Status::Faulted(exception::INVALID_OPCODE));
@@ -150,7 +151,8 @@ pub(super) fn a_program_cannot_aim_at_the_copy_window(context: &mut ThreadContex
     let fault = trap::last_user_fault();
     let (start, end) = usercopy::fault_window();
 
-    let this_child = fault.count > before.count && fault.thread == spawned.thread && fault.rax == start;
+    let this_child =
+        fault.count > before.count && fault.thread == spawned.thread && fault.rax == start;
     let page_fault = fault.vector == u64::from(exception::PAGE_FAULT);
     let not_recovered = trap::user_copy_recoveries() == recoveries_before;
     let real_window = start < end;
