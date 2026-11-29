@@ -612,14 +612,18 @@ world is live, the kernel freezes the old record, copies its inbox and frame int
 the reader's world, and forwards the old record to the new one. A write that meets a frozen record
 waits the freeze out holding nothing and then follows the forward, and a peer's close during the
 freeze is passed to the new endpoint. The kernel then points the peer's current record at the new
-endpoint and the new endpoint at it, waiting out a peer frozen by its own re-home, reads the peer's
-record back so a close in between is not lost, and releases the old record, whose frame returns to
-the sender's world. A forward is followed even in a dying world; a peer that closed, or that was
-never forwarded and is gone or in a dying world, leaves the new endpoint `PEER_CLOSED`. A forwarded
-record outlives every link that names it: before a dying world closes to pins, its teardown points
-each record that still names one of its forwarded records at the forward, only if that record
-still names the old one, and destroying a forwarded record does the same first. Since the moved
-reference was the endpoint's only one, no handle names the old record afterwards: only a peer's
+endpoint and the new endpoint at it, waiting out a peer frozen by its own re-home, and in the same
+step, under the pin of the peer's world, reads the peer's record back so a close in between is not
+lost. It then points any record of the other side still naming the old record at the new one, and
+releases the old record, whose frame returns to the sender's world. A forward is followed even in a
+dying world; a peer that closed, or that was never forwarded and is gone or in a dying world,
+leaves the new endpoint `PEER_CLOSED`. A forwarded record outlives every link that names it: the
+re-home moves those names before its release, the only point where a live world's forwarded record
+can lose its last reference, and before a dying world closes to pins, its teardown moves them for
+each of its forwarded records. Each move sets a record only if it still names the old one, follows
+at most one forward and starts again at most once, so a teardown's walk is bounded whatever other
+worlds do: past that point the other side's re-home has finished and moved the name itself. Since
+the moved reference was the endpoint's only one, no handle names the old record afterwards: only a peer's
 write that raced the repoint meets the forwarded record, and it follows it. An object whose world is no longer live installs as a
 dead entry: every use answers `DEAD` and `Close` frees it. Each handle a re-homed inbox carries
 meets the rule of a direct write into the reader's world; one that may not enter, such as a memory
@@ -628,7 +632,8 @@ destroys it.
 
 An endpoint goes with its last strong reference. Its inbox's messages are destroyed with every
 handle they carry, each other world's count released under a pin of that world, its peer turns
-`PeerClosed` (following the peer's re-homes), and both endpoints' armed readers are woken. An
+`PeerClosed` (following one re-home of the peer, since the repoint of any later one finds the
+endpoint closed or gone), and both endpoints' armed readers are woken. An
 endpoint that loses its last reference inside another's destruction joins a chain instead of
 recursing, so nesting depth costs no stack. Only the endpoint's own world destroys it: a last
 reference released under a pin puts it on its world's condemned chain, which the reaper destroys,

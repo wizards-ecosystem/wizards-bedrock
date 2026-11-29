@@ -802,18 +802,32 @@ number and is added here, as one entry or as an amending id on the entry it chan
   can be left out of it, and a pass that finds no reader or an empty inbox does nothing.
 - **D-722** A forwarded record outlives every link that names it. The steps that follow links (a
   write, a repoint, a close) reach a dying world's endpoints under a teardown pin, and a dying
-  world's `DestroyObjects` step, while other worlds can still pin it, points the other side's
-  record that still names one of its forwarded records at the forward, setting it only if it
-  still names the old record, so a later relink is never undone; destroying a forwarded record
-  does the same first. A re-home starts only while its world is live, checked under the old
+  world's `DestroyObjects` step, while other worlds can still pin it, points the other side's record
+  that still names one of its forwarded records at the forward, setting it only if it still names
+  the old record, so a later relink is never undone. The re-home itself does the same after its
+  repoint and before it releases the old record, since that release is the only point where a live
+  world's forwarded record can lose its last reference; destroying a forwarded record then has
+  nothing left to move. A re-home starts only while its world is live, checked under the old
   record's lock, so that step sees every forward. A repoint then closes its new home only when the
   peer closed, or was never forwarded and is gone or in a dying world. A teardown that waited for
   each re-home in flight instead would let a reference into another world hold that world's
   teardown. Amends D-557.
 - **D-723** A repoint names the peer's record in the new home only after relinking that record,
-  then reads the record back and closes the home if it is gone or links elsewhere without a
-  forward. The peer's close reads the home after it takes its own link, so one of the two always
-  sees the other, without holding two endpoint locks.
+  then reads the record back and closes the home if it links elsewhere without a forward. The
+  relink, the home's settle and the read-back are one step under the pin of the peer's world with
+  interrupts off, taking the two endpoint locks one after the other, so that world cannot close
+  inside the window and a peer forwarded meanwhile reads back as forwarded. The peer's close reads
+  the home after it takes its own link, so one of the two always sees the other, without holding
+  two endpoint locks.
+- **D-724** The walks that move a forwarded record's names, and a close toward the peer, follow at
+  most one forward of the other side, and a move starts again at most once, when the record it
+  started from became unreachable and the new home's link changed. Past one forward, the other
+  side's re-home has finished, its own repoint and move named the new home, and no record copies the
+  old name afterwards; a close's later re-home finds the closed endpoint in its repoint. A new home
+  the move finds frozen or forwarded was installed, so its own finished re-home moved the names. So
+  a teardown's walk costs at most a few visits and two waits on a freeze per record it holds,
+  whatever other worlds do, which keeps the Kill statement; an unbounded follow let a bounced end in
+  two other worlds stretch it.
 - **D-481** The ring 3 witness is a cargo-built static `ET_EXEC` linked at `0x400000`, and the
   loader maps each segment at its `p_vaddr` with no per-program shift, because a position-dependent
   image holds absolute addresses that a shift breaks and the in-kernel loader takes no `ET_DYN`;

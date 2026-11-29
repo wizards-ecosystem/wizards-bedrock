@@ -485,10 +485,13 @@ impl<const N: usize> Slots<N> {
     // A teardown that must visit or empty the page finds what is still live by this.
     pub fn live_from(&self, from: u16) -> (r: Option<Issued>)
         ensures
-            r matches Some(issued) ==> self.resolves_to(issued.slot as int, issued.generation),
+            r matches Some(issued) ==> from <= issued.slot
+                && self.resolves_to(issued.slot as int, issued.generation),
     {
         let mut slot: u16 = from;
         while usize::from(slot) < N && slot < u16::MAX
+            invariant
+                from <= slot,
             decreases u16::MAX - slot,
         {
             let generation = self.generation[usize::from(slot)];

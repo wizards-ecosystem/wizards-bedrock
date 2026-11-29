@@ -297,14 +297,10 @@ fn reach_record(here: &World, record: Peer) -> Option<Reach<'_>> {
     Some(there)
 }
 
-// One locked step on a record of any world, told whether that world is still live; `None` once
-// the record can no longer be reached.
-fn visit<R>(here: &World, record: Peer, step: impl FnOnce(&mut State, bool) -> R) -> Option<R> {
+// One locked step on a record of any world; `None` once the record can no longer be reached.
+fn visit<R>(here: &World, record: Peer, step: impl FnOnce(&mut State) -> R) -> Option<R> {
     let there = reach_record(here, record)?;
-    let done = step(
-        &mut held(&there, record.endpoint).state.lock_leaf(),
-        there.live(),
-    );
+    let done = step(&mut held(&there, record.endpoint).state.lock_leaf());
     there.let_go(record.endpoint);
     Some(done)
 }
@@ -706,7 +702,12 @@ pub(crate) fn rehome(earmark: &mut Earmark, world: &World, from: Peer) -> Option
         Link::Open(_) if closed => {
             settle_home(world, moved, link, Link::PeerClosed);
         }
-        Link::Open(peer) => repoint(world, peer, me, link),
+        // The release below is the only point where a live world's forwarded record can lose its
+        // last count, so the other side is told of the forward first.
+        Link::Open(peer) => {
+            repoint(world, peer, me, link);
+            unname(world, from, me);
+        }
         Link::PeerClosed | Link::Forwarded(_) => {}
     }
     if let Some(source) = registry::pin(from.world, Admission::Live) {
@@ -764,26 +765,37 @@ enum Repoint {
 fn repoint(world: &World, first: Peer, home: Peer, copied: Link<Peer>) {
     let mut peer = first;
     loop {
-        let step = visit(world, peer, |state, live| match state.link {
-            _ if state.frozen => Repoint::Frozen,
-            Link::Forwarded(to) => Repoint::Follow(to),
-            Link::Open(_) if live => {
-                state.link = Link::Open(home);
-                Repoint::Done
+        let Some(there) = reach_record(world, peer) else {
+            settle_home(world, home.endpoint, copied, Link::PeerClosed);
+            return;
+        };
+        let step = {
+            let hold = held(&there, peer.endpoint);
+            let mut state = hold.state.lock_leaf();
+            match state.link {
+                _ if state.frozen => Repoint::Frozen,
+                Link::Forwarded(to) => Repoint::Follow(to),
+                Link::Open(_) if there.live() => {
+                    state.link = Link::Open(home);
+                    Repoint::Done
+                }
+                Link::Open(_) | Link::PeerClosed => Repoint::Closed,
             }
-            Link::Open(_) | Link::PeerClosed => Repoint::Closed,
-        });
+        };
+        if let Repoint::Done = step {
+            settle(world, &there, home, copied, peer);
+        }
+        there.let_go(peer.endpoint);
+        drop(there);
         match step {
-            Some(Repoint::Frozen) => core::hint::spin_loop(),
+            Repoint::Frozen => core::hint::spin_loop(),
             // A peer's re-home that finished meanwhile already linked both ends.
-            Some(Repoint::Follow(_))
-                if held(world, home.endpoint).state.lock_leaf().link != copied =>
-            {
+            Repoint::Follow(_) if held(world, home.endpoint).state.lock_leaf().link != copied => {
                 return;
             }
-            Some(Repoint::Follow(to)) => peer = to,
-            Some(Repoint::Done) => return settle(world, home, copied, peer),
-            Some(Repoint::Closed) | None => {
+            Repoint::Follow(to) => peer = to,
+            Repoint::Done => return,
+            Repoint::Closed => {
                 settle_home(world, home.endpoint, copied, Link::PeerClosed);
                 return;
             }
@@ -791,56 +803,50 @@ fn repoint(world: &World, first: Peer, home: Peer, copied: Link<Peer>) {
     }
 }
 
-// The home names the peer first and then reads the peer back, so a close of the peer between the
-// relink and this step either finds the home naming it or is seen here.
-fn settle(world: &World, home: Peer, copied: Link<Peer>, peer: Peer) {
+// In the relink's pinned step, so the peer's world cannot close before the read-back: the home
+// names the peer, then reads it back, and a close of the peer in between is seen here.
+fn settle(world: &World, there: &World, home: Peer, copied: Link<Peer>, peer: Peer) {
     if !settle_home(world, home.endpoint, copied, Link::Open(peer)) {
         return;
     }
-    let linked = visit(world, peer, |state, _| {
-        state.link == Link::Open(home) || matches!(state.link, Link::Forwarded(_))
-    });
-    if linked != Some(true) {
+    let link = held(there, peer.endpoint).state.lock_leaf().link;
+    if link != Link::Open(home) && !matches!(link, Link::Forwarded(_)) {
         settle_home(world, home.endpoint, Link::Open(peer), Link::PeerClosed);
     }
 }
 
-// The part of a re-home a forwarded record's own world finishes before the record goes: the other
-// side's record that still names `old` names its forward instead. It relinks only from `old`, so a
-// later relink is never undone, and it starts again from the forward's link when that moved.
+// The other side's record that still names `old` names its forward `new` instead, set only from
+// `old` so a later relink is never undone. One forward and one restart bound it: past them, or once
+// `new` is installed, a re-home that finished has already moved every name.
 fn unname(world: &World, old: Peer, new: Peer) {
-    let mut tried = None;
-    while let Some(first) = far_end(world, new) {
-        if tried == Some(first) {
+    let mut start = None;
+    for _ in 0..2 {
+        let Some(Some(Link::Open(far))) =
+            visit(world, new, |state| (!state.frozen).then_some(state.link))
+        else {
+            return;
+        };
+        if start == Some(far) {
             return;
         }
-        tried = Some(first);
-        let mut peer = first;
-        while let Some(step) = visit(world, peer, |state, _| match state.link {
-            _ if state.frozen => Repoint::Frozen,
-            Link::Forwarded(to) => Repoint::Follow(to),
-            Link::Open(at) if at == old => {
-                state.link = Link::Open(new);
-                Repoint::Done
-            }
-            Link::Open(_) | Link::PeerClosed => Repoint::Closed,
-        }) {
+        start = Some(far);
+        let mut peer = far;
+        loop {
+            let step = visit(world, peer, |state| match state.link {
+                _ if state.frozen => Repoint::Frozen,
+                Link::Forwarded(to) => Repoint::Follow(to),
+                Link::Open(at) if at == old => {
+                    state.link = Link::Open(new);
+                    Repoint::Done
+                }
+                Link::Open(_) | Link::PeerClosed => Repoint::Closed,
+            });
             match step {
-                Repoint::Frozen => core::hint::spin_loop(),
-                Repoint::Follow(to) => peer = to,
-                Repoint::Done | Repoint::Closed => return,
+                None if peer == far => break,
+                Some(Repoint::Frozen) if peer == far => core::hint::spin_loop(),
+                Some(Repoint::Follow(to)) if peer == far => peer = to,
+                _ => return,
             }
-        }
-    }
-}
-
-// The record of the other side that `record`, or the record it was last forwarded to, links to.
-fn far_end(world: &World, mut record: Peer) -> Option<Peer> {
-    loop {
-        match visit(world, record, |state, _| state.link)? {
-            Link::Forwarded(to) => record = to,
-            Link::Open(peer) => return Some(peer),
-            Link::PeerClosed => return None,
         }
     }
 }
@@ -857,9 +863,7 @@ pub(crate) fn unname_forwarded(world: &World) {
             endpoint,
         };
         loop {
-            match visit(world, record, |state, _| {
-                (!state.frozen).then_some(state.link)
-            }) {
+            match visit(world, record, |state| (!state.frozen).then_some(state.link)) {
                 Some(None) => core::hint::spin_loop(),
                 Some(Some(Link::Forwarded(to))) => {
                     unname(world, record, to);
@@ -1018,22 +1022,19 @@ fn destroy(world: &World, first: Local<Endpoint>) {
             }
             let mut state = held.state.lock_leaf();
             let armed = core::mem::replace(&mut state.armed, [None; ARMED]);
-            // A forwarded record keeps its forward until no record names it.
-            let link = state.link;
-            if let Link::Open(_) = link {
-                state.link = Link::PeerClosed;
-            }
-            (link, armed)
+            (core::mem::replace(&mut state.link, Link::PeerClosed), armed)
         };
         wake(armed);
-        let me = Peer {
-            world: here,
-            endpoint,
-        };
-        match link {
-            Link::Open(peer) => close_toward(world, peer, me, &mut doomed),
-            Link::Forwarded(to) => unname(world, me, to),
-            Link::PeerClosed => {}
+        if let Link::Open(peer) = link {
+            close_toward(
+                world,
+                peer,
+                Peer {
+                    world: here,
+                    endpoint,
+                },
+                &mut doomed,
+            );
         }
         match world.endpoints.remove(endpoint) {
             Ok(_) | Err(Removal::Refused(Refusal::Stale)) => {}
@@ -1052,9 +1053,10 @@ fn discard(world: &World, object: ObjectRef, doomed: &mut Option<Local<Endpoint>
     }
 }
 
-// Closes the peer toward the closed endpoint, following the peer's re-homes.
+// Closes the peer toward the closed endpoint, following one re-home of the peer: a re-home past
+// that one finished after this link was taken, and its repoint finds this endpoint closed or gone.
 fn close_toward(world: &World, mut peer: Peer, closed: Peer, doomed: &mut Option<Local<Endpoint>>) {
-    loop {
+    for _ in 0..2 {
         let Some(there) = reach_record(world, peer) else {
             return;
         };
