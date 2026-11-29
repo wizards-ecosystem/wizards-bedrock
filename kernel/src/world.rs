@@ -45,6 +45,38 @@ impl Drop for WorldKey {
     }
 }
 
+// Written into the record's slot through a hold before publish, so the built value holds no key.
+struct SlotKey([AtomicU64; 4]);
+
+impl SlotKey {
+    const ZERO: Self = Self([const { AtomicU64::new(0) }; 4]);
+
+    fn set(&self, key: &WorldKey) {
+        for (word, bytes) in self.0.iter().zip(key.0.chunks_exact(8)) {
+            let mut le = [0; 8];
+            le.copy_from_slice(bytes);
+            word.store(u64::from_le_bytes(le), Ordering::Relaxed);
+            mm::wipe(&mut le);
+        }
+    }
+
+    fn get(&self) -> WorldKey {
+        let mut key = WorldKey([0; 32]);
+        for (word, bytes) in self.0.iter().zip(key.0.chunks_exact_mut(8)) {
+            bytes.copy_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
+        }
+        key
+    }
+}
+
+impl Drop for SlotKey {
+    fn drop(&mut self) {
+        for word in &self.0 {
+            word.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 // A `WorldKill` call that completes once the world's frames are credited to its heir.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Killer {
@@ -71,7 +103,7 @@ struct Life {
 
 pub(crate) struct World {
     arena: ArenaId,
-    key: WorldKey,
+    key: SlotKey,
     // Keyed from the kernel generator, never from `key`, so the stored key reveals no output.
     stream: SpinLock<rank::Object, Local>,
     counter: CounterAccess,
@@ -102,7 +134,6 @@ pub(crate) type MemoryPool = Pool<MemoryObject, 16>;
 impl World {
     fn new(
         arena: ArenaId,
-        key: &WorldKey,
         counter: CounterAccess,
         path: Path,
         mask: ColourMask,
@@ -110,7 +141,7 @@ impl World {
     ) -> Self {
         Self {
             arena,
-            key: WorldKey(key.0),
+            key: SlotKey::ZERO,
             stream: SpinLock::new(Local::new(mm::wipe)),
             counter,
             path,
@@ -182,14 +213,14 @@ impl World {
     pub(crate) fn mixer(&self) -> Mixer {
         let ordinal = self.ordinals.fetch_add(1, Ordering::Relaxed);
         let [a, b, c, d, e, f, g, h, ..] =
-            entropy::derive(&self.key.0, b"handle", ordinal, mm::wipe);
+            entropy::derive(&self.key.get().0, b"handle", ordinal, mm::wipe);
         Mixer::from_derived([a, b, c, d, e, f, g, h])
     }
 
     // Derived once per address space from the world key and the space's ordinal, then stored.
     pub(crate) fn placement_seed(&self) -> [u8; 32] {
         let ordinal = self.spaces.fetch_add(1, Ordering::Relaxed);
-        entropy::derive(&self.key.0, b"space", ordinal, mm::wipe)
+        entropy::derive(&self.key.get().0, b"space", ordinal, mm::wipe)
     }
 }
 

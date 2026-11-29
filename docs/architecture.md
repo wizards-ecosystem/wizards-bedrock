@@ -310,7 +310,9 @@ without a pin while it is Live or Dying.
 
 `world::create` (`kernel/src/world/create.rs`) runs the `libs/world-tree` creation protocol: debit
 the parent's budgets and donate the child an arena of the requested frames per colour in a mask
-within the parent's; build the record with a key drawn from the generator, never from the parent;
+within the parent's; build the record in its slot with a zero key, then write a key drawn from the
+generator, never from the parent, into the slot through a hold (nothing reads the key before the
+publish, so the zero is never seen);
 enter the child into each ancestor's set, nearest first; then publish it Live under its own life
 lock, refused unless every ancestor is Live. A dying world's teardown reads each member under
 that member's life lock after the world turned Dying and leaves one it finds unpublished, whose

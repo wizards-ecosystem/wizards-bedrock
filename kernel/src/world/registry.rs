@@ -139,8 +139,14 @@ pub(super) fn prepare(
         .start(time.precision_ns, frame, home)
         .map_err(|_| Refused::NoMemory)?;
     let record = entry.records.insert(&mut earmark, || {
-        World::new(arena, key, time.counter, path, mask, limits)
+        World::new(arena, time.counter, path, mask, limits)
     });
+    // Nothing reads the key before `publish`, so the zero key it replaces is never observed.
+    let Some(world) = entry.records.hold(record) else {
+        panic!("arena node {} lost the record it just built", arena.index());
+    };
+    world.key.set(key);
+    drop(world);
     entry.record.store(record.to_bits(), Ordering::Relaxed);
     *entry.remains.lock_leaf() = Some(Remains {
         path,
