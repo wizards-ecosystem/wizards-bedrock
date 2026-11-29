@@ -159,7 +159,10 @@ pub(super) fn prepare(
 #[must_use = "a refused publish leaves the child for its creation to unwind"]
 pub(crate) fn publish(node: NodeRef) -> bool {
     let Some(entry) = entry(node).filter(|entry| entry.is(node)) else {
-        panic!("world {} was published after its node was reused", node.node);
+        panic!(
+            "world {} was published after its node was reused",
+            node.node
+        );
     };
     let Some(world) = entry.records.hold(entry.record()) else {
         panic!("unpublished world {} lost its record", node.node);

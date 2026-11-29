@@ -74,7 +74,8 @@ impl WorldClock {
         let now = time::now_ns();
         self.precision_ns.store(precision_ns, Ordering::Release);
         self.served_ns.store(0, Ordering::Release);
-        self.origin_ns.store(now - now % precision_ns, Ordering::Release);
+        self.origin_ns
+            .store(now - now % precision_ns, Ordering::Release);
         *self.page.lock_leaf() = Some(page);
         Ok(())
     }

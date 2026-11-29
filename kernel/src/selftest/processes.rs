@@ -393,7 +393,13 @@ fn foreign_read(context: &mut ThreadContext, sender: NodeRef, reader: NodeRef) -
     let frames = Endpoint::frames_for(u32::from(foreign))?;
     let mut earmark = pool::earmark(context, into.arena(), frames).ok()?;
     let mut received = NONE_RECEIVED;
-    channel::take(&into, inbox, (0, foreign, foreign, false), &mut [], &mut received)?;
+    channel::take(
+        &into,
+        inbox,
+        (0, foreign, foreign, false),
+        &mut [],
+        &mut received,
+    )?;
     let arrived = received
         .into_iter()
         .flatten()

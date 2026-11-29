@@ -288,7 +288,10 @@ fn create_root(context: &mut ThreadContext) -> Result<NodeRef, RootRefusal> {
     )
     .map_err(RootRefusal::Arena)?;
     let published = registry::publish(root);
-    assert!(published, "the root world has no ancestor to refuse its publication");
+    assert!(
+        published,
+        "the root world has no ancestor to refuse its publication"
+    );
     *ROOT.lock_leaf() = Some(root);
     Ok(root)
 }

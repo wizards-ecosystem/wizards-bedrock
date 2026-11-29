@@ -614,7 +614,10 @@ pub(crate) fn rehome(earmark: &mut Earmark, world: &World, from: Peer) -> Option
     let (inbox, link) = {
         let hold = held(&source, from.endpoint);
         let mut state = hold.state.lock_leaf();
-        assert!(!state.frozen, "an endpoint in transit was re-homed twice at once");
+        assert!(
+            !state.frozen,
+            "an endpoint in transit was re-homed twice at once"
+        );
         state.frozen = true;
         copy_frame(&state.bytes, &mut bytes);
         (state.inbox.clone(), state.link)
