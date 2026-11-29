@@ -329,7 +329,7 @@ down by itself; wakes its threads, each of which retires at its next return to r
 until they are off the processor, every process's own teardown has released it and no spawn into
 it is in flight; repoints every record that still names one of its forwarded endpoints, while
 other worlds can still pin it; closes the pin word and waits for the counted pins to drain; once no hold borrows the record,
-holds it alone (every later hold reads the state under the record pool's lock and refuses Closed),
+holds it alone (`hold` and `unpublished` read the state under the record pool's lock and refuse Closed, a pin is counted before Closed and drained by `ClosePins`, and the creator's holds touch only Free worlds),
 leaves every ancestor's set and
 only then credits the nearest ancestor still holding a set with its own slot and unspent budgets,
 releases every object page, drops the record in its slot and bumps the node's generation; and then dissolves the arena,

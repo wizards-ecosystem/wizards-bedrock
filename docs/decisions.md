@@ -689,10 +689,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   teardown pins that `Quiesce` must not wait on.
 - **D-734** A world record is built in its slot with a zero key and dropped in its slot, never moved
   out, so its key and stream are wiped where they lie and no copy of the record reaches a kernel
-  stack. The key is drawn into a buffer wiped on drop and written into the slot as atomic words
-  through a hold before the publish, the only time before which nothing reads it. The teardown holds the record alone once no
-  hold borrows it, and every hold of a world's record reads the state under the record pool's lock,
-  so none can join before the drop. Closing the record pool with the record still in it would also
+  stack. The key is drawn into a buffer wiped on drop and copied into the slot under the record
+  pool's lock before the publish, the only time before which nothing reads it. The teardown holds
+  the record alone once no hold borrows it; `hold` and `unpublished` read the state under the record
+  pool's lock and refuse Closed, a pin is counted before Closed and drained by `ClosePins`, and the
+  creator's holds touch only Free worlds, so none can join before the drop. Closing the record pool with the record still in it would also
   keep it off the stack, but it forgets the record instead of dropping it.
 - **D-740** Each arena keeps its surrendered frames on a list linked through their frame records
   (amends D-525's scan): `surrender` turns the record from `Arena` to `Surrendered`, which keeps the

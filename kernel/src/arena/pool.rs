@@ -155,6 +155,17 @@ impl<T, const N: usize> Pool<T, N> {
             Err(Removal::Borrowed)
         }
     }
+
+    // Runs `with` on the object under the pool lock, only while nothing else holds it.
+    pub(crate) fn with_alone(&self, local: Local<T>, with: impl FnOnce(&mut T)) -> Option<()> {
+        let mut state = self.state.lock_leaf();
+        let page = state.directory.get_mut(local.index().page())?;
+        with(
+            page.page
+                .get_mut(local.index().slot(), local.generation())?,
+        );
+        Some(())
+    }
 }
 
 impl<T, const N: usize> Pool<T, N> {
@@ -167,8 +178,8 @@ impl<T, const N: usize> Pool<T, N> {
         }
     }
 
-    // As `destroy`, but the object drops in its slot under the pool lock, so its drop takes no
-    // lock and releases no frame; `true` once it is gone.
+    // As `destroy`, but the object drops in its slot under the pool lock; the caller must have
+    // emptied whatever its drop would lock or release; `true` once it is gone.
     pub(crate) fn destroy_in_place(&self, local: Local<T>) -> Result<bool, Removal> {
         match self.release(local) {
             Ok(Released::Held) => Ok(false),

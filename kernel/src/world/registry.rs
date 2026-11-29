@@ -142,11 +142,12 @@ pub(super) fn prepare(
         World::new(arena, time.counter, path, mask, limits)
     });
     // Nothing reads the key before `publish`, so the zero key it replaces is never observed.
-    let Some(world) = entry.records.hold(record) else {
+    let Some(()) = entry
+        .records
+        .with_alone(record, |world| world.key.0.copy_from_slice(&key.0))
+    else {
         panic!("arena node {} lost the record it just built", arena.index());
     };
-    world.key.set(key);
-    drop(world);
     entry.record.store(record.to_bits(), Ordering::Relaxed);
     *entry.remains.lock_leaf() = Some(Remains {
         path,
@@ -278,7 +279,8 @@ pub(super) fn close(node: NodeRef) -> u64 {
 }
 
 // `leave` reads a closed world's record held alone, then it drops in its slot; `false` while
-// borrowed. A later hold reads Closed under the record pool's lock and refuses, so none borrows it.
+// borrowed. `hold` and `unpublished` read Closed under the record pool's lock and refuse; a pin is
+// counted before Closed and drained by `ClosePins`; the creator's holds touch only Free worlds.
 pub(super) fn retire(node: NodeRef, leave: impl FnOnce(&World)) -> bool {
     let Some(entry) =
         entry(node).filter(|entry| entry.is(node) && entry.state() == WorldState::Closed)
