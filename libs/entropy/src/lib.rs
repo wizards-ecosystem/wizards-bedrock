@@ -35,6 +35,16 @@ impl<const N: usize> Secret<N> {
     }
 }
 
+impl Secret<8> {
+    fn of(word: u64, wipe: Wipe) -> Self {
+        let mut secret = Self::zero(wipe);
+        for (at, byte) in secret.bytes.iter_mut().enumerate() {
+            *byte = (word >> (at * 8)) as u8;
+        }
+        secret
+    }
+}
+
 impl<const N: usize> Drop for Secret<N> {
     fn drop(&mut self) {
         (self.wipe)(&mut self.bytes);
@@ -49,6 +59,14 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 
 fn set_word(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn xor_word(bytes: &mut [u8], at: usize, value: u32) {
+    set_word(bytes, at, word(bytes, at) ^ value);
+}
+
+fn xor_from(bytes: &mut [u8], at: usize, source: &[u8], from: usize) {
+    set_word(bytes, at, word(bytes, at) ^ word(source, from));
 }
 
 struct Pool {
@@ -114,8 +132,7 @@ impl Base {
 
     #[must_use]
     pub fn add_seed_word(&mut self, word: u64) -> bool {
-        let mut bytes = Secret::<8>::zero(self.recent.wipe);
-        bytes.bytes = word.to_le_bytes();
+        let bytes = Secret::<8>::of(word, self.recent.wipe);
         let repeated = self
             .recent
             .bytes
@@ -132,7 +149,8 @@ impl Base {
     }
 
     pub fn mix_sample(&mut self, sample: u64) {
-        self.pool.absorb(&sample.to_le_bytes(), 0);
+        let bytes = Secret::<8>::of(sample, self.recent.wipe);
+        self.pool.absorb(&bytes.bytes, 0);
     }
 
     #[must_use]

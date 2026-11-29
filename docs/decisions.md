@@ -471,6 +471,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
   so a `ChannelCall` deadline lands on the grid like a `Timer` one. A queue names its world by
   node and generation and resolves the clock at each use, so no queue holds a registry entry's
   address.
+- **D-508** The generator's ChaCha20 and BLAKE2s arithmetic runs in place on the wiped secret byte
+  state, one little-endian word at a time, so no named local, array or iterator holds key-derived
+  words, and `mix_sample` and `add_seed_word` build their working bytes in a wiped `Secret`. This
+  narrows what a stale copy can hold and claims no more: register contents, compiler spills and the
+  `u64` a caller passes are outside what safe Rust can erase. `RDPRU` reads a free-running counter
+  and AMD documents it as faulting with #UD, not #GP, when `CR4.TSD` is set. The Trap statement's
+  fault covers it, retiring the thread, but that behaviour is unverified on AMD hardware here.
 - **D-590** The generator's periodic reseed runs on the keyboard poller, the one kernel thread that
   already wakes every 10 ms, rather than on a thread of its own or in the timer interrupt, which
   may not read seed words for long. The call costs a clock read and a leaf lock until the

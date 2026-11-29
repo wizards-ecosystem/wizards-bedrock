@@ -5,7 +5,8 @@ fn hex<const N: usize>(text: &str) -> [u8; N] {
     assert_eq!(digits.len(), N * 2, "hex length");
     let mut out = [0u8; N];
     for (byte, pair) in out.iter_mut().zip(digits.chunks_exact(2)) {
-        *byte = u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap();
+        *byte = u8::from_str_radix(core::str::from_utf8(pair).expect("ascii hex"), 16)
+            .expect("hex digit");
     }
     out
 }
@@ -123,8 +124,12 @@ fn no_output_before_256_credited_bits_and_no_captured_state_reveals_an_earlier_o
     first.update(&[0; 32]);
     first.update(&base.pool.hash.buffer[..32]);
     let first_key = digest(first);
-    let local_key: [u8; 32] = block(&first_key, 0, &ZERO_NONCE)[32..].try_into().unwrap();
-    let one_shot: [u8; 32] = block(&local_key, 0, &ZERO_NONCE)[32..].try_into().unwrap();
+    let local_key: [u8; 32] = block(&first_key, 0, &ZERO_NONCE)[32..]
+        .try_into()
+        .expect("32 bytes");
+    let one_shot: [u8; 32] = block(&local_key, 0, &ZERO_NONCE)[32..]
+        .try_into()
+        .expect("32 bytes");
     let mut recomputed = [0u8; 80];
     chacha::keystream(&one_shot, &mut recomputed, clear);
     assert_ne!(

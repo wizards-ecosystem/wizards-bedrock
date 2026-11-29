@@ -2,19 +2,27 @@ use crate::{Secret, Wipe, set_word, word};
 
 const SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
-fn quarter_round(state: &mut [u8; 64], a: usize, b: usize, c: usize, d: usize) {
-    let [mut va, mut vb, mut vc, mut vd] = [a, b, c, d].map(|at| word(state, at));
-    va = va.wrapping_add(vb);
-    vd = (vd ^ va).rotate_left(16);
-    vc = vc.wrapping_add(vd);
-    vb = (vb ^ vc).rotate_left(12);
-    va = va.wrapping_add(vb);
-    vd = (vd ^ va).rotate_left(8);
-    vc = vc.wrapping_add(vd);
-    vb = (vb ^ vc).rotate_left(7);
-    for (at, value) in [(a, va), (b, vb), (c, vc), (d, vd)] {
-        set_word(state, at, value);
-    }
+fn add(state: &mut [u8], at: usize, with: usize) {
+    set_word(state, at, word(state, at).wrapping_add(word(state, with)));
+}
+
+fn xor_rotate_left(state: &mut [u8], at: usize, with: usize, bits: u32) {
+    set_word(
+        state,
+        at,
+        (word(state, at) ^ word(state, with)).rotate_left(bits),
+    );
+}
+
+fn quarter_round(state: &mut [u8], a: usize, b: usize, c: usize, d: usize) {
+    add(state, a, b);
+    xor_rotate_left(state, d, a, 16);
+    add(state, c, d);
+    xor_rotate_left(state, b, c, 12);
+    add(state, a, b);
+    xor_rotate_left(state, d, a, 8);
+    add(state, c, d);
+    xor_rotate_left(state, b, c, 7);
 }
 
 fn input(key: &[u8; 32], counter: u32, nonce: &[u8; 12], at: usize) -> u32 {
@@ -41,9 +49,16 @@ pub(crate) fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], out: &mut [u
         quarter_round(out, 2, 7, 8, 13);
         quarter_round(out, 3, 4, 9, 14);
     }
+    add_input(out, key, counter, nonce);
+}
+
+fn add_input(state: &mut [u8], key: &[u8; 32], counter: u32, nonce: &[u8; 12]) {
     for at in 0..16 {
-        let mixed = word(out, at).wrapping_add(input(key, counter, nonce, at));
-        set_word(out, at, mixed);
+        set_word(
+            state,
+            at,
+            word(state, at).wrapping_add(input(key, counter, nonce, at)),
+        );
     }
 }
 

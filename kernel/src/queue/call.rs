@@ -166,11 +166,7 @@ pub(super) fn call(
     let Some((handles, earmark)) = prepay(&mut process, room.handles) else {
         return Some(refuse(token, status::NO_MEMORY));
     };
-    let deadline_ns = if submission.argument == NEVER {
-        NEVER
-    } else {
-        queue.clock().to_host_ns(submission.argument)
-    };
+    let deadline_ns = queue.clock().to_host_ns(submission.argument);
     let kind = PendingKind::ChannelCall {
         deadline_ns,
         ready: false,
