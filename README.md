@@ -77,8 +77,8 @@ lint flags after `--` instead.
 Outside the gate, because each needs a tool or a person: `model-check` (TLC over `models/`, needs
 Java; run it when a model changes), `verify` (Verus over the proven `libs/` crates, needs the build
 `tools/verus/VERSION` pins; run it when a proven crate changes), `vmware` and `qualify-vmware` (a
-VMware boot, then a check of its serial transcript), and `debug`. The hosted workflow in `.github/workflows/` runs a subset of
-the gate and boots nothing.
+VMware boot, then a check of its serial transcript), and `debug`. The hosted workflow in
+`.github/workflows/` runs a subset of the gate and boots nothing.
 
 ## Layout
 

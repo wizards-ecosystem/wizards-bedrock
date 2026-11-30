@@ -28,9 +28,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
   (D-266).
 - **D-480** The ring 3 runtime `witness/rt` is the second crate that may write `unsafe`, beside
   `wost` and not a `wost` feature, because ring 3 needs `_start`, the `int 0x80` gate, the ring view
-  and probe instructions but none of the kernel's statics, Limine glue or locks. Each export is sound
-  for any caller: a probe is the instruction that ends the program, the ring view is handed out
-  once, and a jump is taken only into the kernel half. Its `entry!` expands `allow(unsafe_code)`
+  and probe instructions but none of the kernel's statics, Limine glue or locks. Each export is
+  sound for any caller: a probe is the instruction that ends the program, the ring view is handed
+  out once, and a jump is taken only into the kernel half. Its `entry!` expands `allow(unsafe_code)`
   glue into the witness, which therefore carries `deny`, not `forbid` (amends D-13).
 - **D-593** `witness/rt` sets a user-half thread base only to a `&'static u64`, and its `call`
   faults on any other user-half `ThreadBase`, rather than making `thread_word` unsafe, so the
@@ -209,11 +209,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-578** The local APIC's lifecycle and EOI claim are per processor. A parked processor
   configures its own APIC with the boot vectors, timer masked, and halts with interrupts on, so it
   answers kernel-half shootdowns; it never loads a user root.
-- **D-580** A thread is an object of its world: its kernel record sits in the world's thread pool and
-  its switch record and kernel stack are nine of that world's arena frames, so the arena
+- **D-580** A thread is an object of its world: its kernel record sits in the world's thread pool
+  and its switch record and kernel stack are nine of that world's arena frames, so the arena
   reservation is the only thread limit (amends D-532). The stack window's page tables are built at
-  boot for as many slots as managed memory could fill, so mapping a stack takes no kernel frame.
-  The boot thread keeps a static record, because it runs before any arena.
+  boot for as many slots as managed memory could fill, so mapping a stack takes no kernel frame. The
+  boot thread keeps a static record, because it runs before any arena.
 - **D-581** Every lock is dropped before a switch. An `on_cpu` flag in the switch record, set by
   the claim that picks a thread and cleared by the next thread on that processor after the
   switch, guards the record and the stack: no claim, binding, retirement or release succeeds while
@@ -730,10 +730,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   tables it unlinked through their first entry, which a stale walk reads as not present; a shared
   frame keeps its holder count and token in an object frame of its world, one more frame per
   shared page in the earmark; the entry enclave is checked by walking again instead of by lists.
-- **D-545** A world's descendant set is a fixed array of 63 entries inside its record, and the root's
-  descendants limit is 63, rather than a run of arena frames sized by the descriptor: the record
-  then stays one object page with no second structure to build or unwind, at the cost of at most
-  64 live worlds until the set needs to grow.
+- **D-545** A world's descendant set is a fixed array of 63 entries inside its record, and the
+  root's descendants limit is 63, rather than a run of arena frames sized by the descriptor: the
+  record then stays one object page with no second structure to build or unwind, at the cost of at
+  most 64 live worlds until the set needs to grow.
 - **D-546** A dying world's node generation is bumped and its registry entry freed before its arena
   dissolves, not after: the frames lane frees the arena node only when the last chunk dissolves,
   and a creation may take that node at once, so the entry must already be Free. A stale reference
@@ -767,8 +767,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
   pool's lock before the publish, the only time before which nothing reads it. The teardown holds
   the record alone once no hold borrows it; `hold` and `unpublished` read the state under the record
   pool's lock and refuse Closed, a pin is counted before Closed and drained by `ClosePins`, and the
-  creator's holds touch only Free worlds, so none can join before the drop. Closing the record pool with the record still in it would also
-  keep it off the stack, but it forgets the record instead of dropping it.
+  creator's holds touch only Free worlds, so none can join before the drop. Closing the record pool
+  with the record still in it would also keep it off the stack, but it forgets the record instead of
+  dropping it.
 - **D-740** Each arena keeps its surrendered frames on a list linked through their frame records
   (amends D-525's scan): `surrender` turns the record from `Arena` to `Surrendered`, which keeps the
   arena and kind and adds a 26-bit link to the previous head, under the frame lock it already
@@ -808,8 +809,8 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-556** A re-home copies the old endpoint's inbox and frame into a spare frame under its lock,
   installs them in the new endpoint under the new one's lock, and forwards the old one only if its
   inbox and link are unchanged, else copies again, because no two endpoint locks are held together
-  and a peer may commit meanwhile. Each retry follows a commit into a bounded inbox or a link change,
-  and the spare frame, paid by the reader, returns once the copy is in place.
+  and a peer may commit meanwhile. Each retry follows a commit into a bounded inbox or a link
+  change, and the spare frame, paid by the reader, returns once the copy is in place.
 - **D-557** A world's endpoints are destroyed at `Detach`, after `ClosePins`, not at
   `DestroyObjects`, because steps of other worlds pinned while it was live can reach them until the
   pins drain. A step that cannot pin a world because it is no longer live treats its endpoint as

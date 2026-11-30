@@ -235,18 +235,18 @@ Phase 9:
   revoke that cannot be refused.
 - NVMe runs one command at a time with no reset path, maps each buffer per command with a global
   invalidation and holds the IOMMU lock across the wait (`kernel/src/nvme.rs`,
-  `kernel/src/nvme/io.rs`). It maps the buffer before checking that a command may start and
-  ignores a failed unmap on that path. A fenced driver needs per-core queues, long-lived mappings and a
+  `kernel/src/nvme/io.rs`). It maps the buffer before checking that a command may start and ignores
+  a failed unmap on that path. A fenced driver needs per-core queues, long-lived mappings and a
   bring-up a reset can rerun.
 
 Phase 10:
 - The NVMe path is read-only: no Identify Controller, PRP lists, Write, Flush, shutdown
   notification, status decoding or 4096-byte blocks (`libs/nvme`, `kernel/src/nvme/io.rs`).
 - The kernel parses FAT32 one sector per command at a fixed sector 2048 with no partition table, and
-  walks a file's chain from its first cluster on every read (`libs/fat32`, `kernel/src/fs.rs`), so
-  a program that picks a large `Read` offset holds the one worker for three device reads a cluster. The
-  object store needs a partition table, a bounded block-range capability and extents over buffers
-  mapped once.
+  walks a file's chain from its first cluster on every read (`libs/fat32`, `kernel/src/fs.rs`), so a
+  program that picks a large `Read` offset holds the one worker for three device reads a cluster.
+  The object store needs a partition table, a bounded block-range capability and extents over
+  buffers mapped once.
 - The VFS, tmpfs, devfs and file worker run in the kernel (`kernel/src/vfs.rs`,
   `kernel/src/queue/work.rs`). They are replaced, not extended.
 - One global eight-slot file-work queue serves every program, so one program can fill it and

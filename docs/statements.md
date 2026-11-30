@@ -142,7 +142,9 @@ against them. A statement changes only together with the code it governs.
   table is destroyed with it. A write refuses a handle that may not enter the peer's world; one that
   reaches that world in a re-homed inbox arrives dead and is released with the old record in its
   own world.
-- **Single holder.** An endpoint is named by exactly one handle or one committed inbox entry at a time. Its handle cannot be duplicated, so a move always carries the only reference a program holds.
+- **Single holder.** An endpoint is named by exactly one handle or one committed inbox entry at a
+  time. Its handle cannot be duplicated, so a move always carries the only reference a program
+  holds.
 - **Order.** Each committed message is read once, in the order its endpoint committed it, or is
   destroyed with the endpoint. Calls and messages share that order.
 - **Call.** Each call has exactly one outcome: a reply, abandoned, peer closed, cancelled or timed

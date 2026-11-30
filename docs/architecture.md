@@ -16,8 +16,8 @@ The repository is one Cargo workspace with five kinds of crate.
 | `xtask/` | host | `#![forbid(unsafe_code)]` | build, image, QEMU and VMware runners, the gate |
 | `witness/` | `x86_64-unknown-none`, ring 3 | allowed in `witness/rt` only | the ring 3 witness and its runtime |
 
-`wost` is the only kernel crate that writes `unsafe`. Its exports are safe functions and types, and each
-one must leave no way for any safe caller, including a wrong one, to reach undefined behaviour.
+`wost` is the only kernel crate that writes `unsafe`. Its exports are safe functions and types, and
+each one must leave no way for any safe caller, including a wrong one, to reach undefined behaviour.
 Where a safety argument needs arithmetic, the arithmetic lives in a `libs/` crate and `wost` keeps
 only the lock and the instruction: `libs/port-space` decides which ports a claim covers, and
 `wost/src/arch/x86_64/port.rs` holds the registry and executes `in` and `out`.
@@ -64,9 +64,10 @@ is treated like a reserved one: never allocated and never direct-mapped.
 1. `iommu::secure_handoff` clears Bus Master Enable on every PCI function and checks the platform
    DMA contract (section 8). The serial log and the framebuffer console come up, and only then
    does a refused handoff panic, so the reason is visible.
-2. `segment::init` and `trap::init` install the boot processor's static GDT and TSS and the IDT; `cpu::establish_control_state`
-   sets the control registers and flags the kernel owns; `cpu::enable_protections` turns on the
-   supervisor protections; `xstate::init` enables extended state.
+2. `segment::init` and `trap::init` install the boot processor's static GDT and TSS and the IDT;
+   `cpu::establish_control_state` sets the control registers and flags the kernel owns;
+   `cpu::enable_protections` turns on the supervisor protections; `xstate::init` enables extended
+   state.
 3. `mem::init` starts the frame allocator. `mem::init_paging` reads the ACPI interrupt tables,
    builds the kernel's tables, prepares the tables of the task stack window, rewrites PAT entry 1,
    activates the tables and moves the boot processor onto its entry area (section 3).
@@ -78,17 +79,17 @@ is treated like a reserved one: never allocated and never direct-mapped.
 6. `interrupts::start` silences the 8259 PICs, applies the speculation controls and chooses user
    isolation, starts the local APIC, calibrates the clock, checks that
    every interrupt source is masked or remapped, and only then sets the interrupt flag.
-7. `random::seed` seeds the kernel's random generator (section 5), and `processors::bring_up`
-   starts the other processors, which wait for their idle threads (section 3). The boot thread
-   becomes a thread of the root world with the boot processor's idle thread, and boot stops if that
-   idle thread cannot be made. The keyboard comes up polled,
-   the I/O APIC mappings are released with every line still masked, its poller and the service
-   worker start, the other processors' idle threads start, and `user::run` spawns `witness.elf`. The boot thread
-   then blocks reading keys and draws each one.
+7. `random::seed` seeds the kernel's random generator (section 5), and `processors::bring_up` starts
+   the other processors, which wait for their idle threads (section 3). The boot thread becomes a
+   thread of the root world with the boot processor's idle thread, and boot stops if that idle
+   thread cannot be made. The keyboard comes up polled, the I/O APIC mappings are released with
+   every line still masked, its poller and the service worker start, the other processors' idle
+   threads start, and `user::run` spawns `witness.elf`. The boot thread then blocks reading keys and
+   draws each one.
 
-Storage comes up before the clock is calibrated, so its bring-up waits use bounded spin counts.
-A failed stage logs a typed reason and the boot continues with less: no paging keeps the
-bootloader's tables, no guarded stack, clock or seeded generator keeps ring 3 closed, and no local APIC keeps
+Storage comes up before the clock is calibrated, so its bring-up waits use bounded spin counts. A
+failed stage logs a typed reason and the boot continues with less: no paging keeps the bootloader's
+tables, no guarded stack, clock or seeded generator keeps ring 3 closed, and no local APIC keeps
 interrupts off.
 
 ## 3. CPU, traps and the syscall gate
@@ -191,15 +192,15 @@ clears `CR0.EM` and `CR4.DE`, `PGE`, `PCE` and `FSGSBASE`, writes zero to `IA32_
 `RDTSCP` or `RDPID` exists, and resets `RFLAGS`; bits the kernel does not own stay as the bootloader
 set them. With `PGE` clear no global translation survives a `CR3` load, so a shootdown's reload
 flushes everything the bootloader's tables left. With `CR4.TSD` set, `RDTSC`, `RDTSCP`, `TPAUSE` and
-`UMWAIT` raise #GP in ring 3 before they retire, and `RDPRU` raises #UD (AMD's documented behaviour, unverified
-on AMD hardware here); the fault path retires the program and the kernel never emulates them. Each task record carries the counter access of the space bound to it
-(`cpu::CounterAccess`, set by `Binding::with_counter` and copied when the thread is bound, since a
-world's right is fixed at creation), and every switch writes `CR4.TSD` for the arriving thread when
-it differs, reading no world state, so the bit is clear in ring 3 exactly while a thread of a world
-with the raw time right runs. `RDPID` cannot be trapped and reads the zeroed `IA32_TSC_AUX`. The
-second sets `CR0.WP` and `EFER.NXE` and enables SMEP, SMAP and UMIP where CPUID reports them, arming
-the entry path's `clac` with SMAP. Ring 3 requires NX; missing SMEP, SMAP or UMIP is logged and
-tolerated.
+`UMWAIT` raise #GP in ring 3 before they retire, and `RDPRU` raises #UD (AMD's documented behaviour,
+unverified on AMD hardware here); the fault path retires the program and the kernel never emulates
+them. Each task record carries the counter access of the space bound to it (`cpu::CounterAccess`,
+set by `Binding::with_counter` and copied when the thread is bound, since a world's right is fixed
+at creation), and every switch writes `CR4.TSD` for the arriving thread when it differs, reading no
+world state, so the bit is clear in ring 3 exactly while a thread of a world with the raw time right
+runs. `RDPID` cannot be trapped and reads the zeroed `IA32_TSC_AUX`. The second sets `CR0.WP` and
+`EFER.NXE` and enables SMEP, SMAP and UMIP where CPUID reports them, arming the entry path's `clac`
+with SMAP. Ring 3 requires NX; missing SMEP, SMAP or UMIP is logged and tolerated.
 
 Extended state is saved eagerly on every switch into an area of the thread's task record sized from
 `CPUID.0DH`, with `XSAVEC` where present and `XSAVE` otherwise (`wost/src/arch/x86_64/xstate.rs`).
@@ -262,36 +263,36 @@ the arena nodes, so the counts always agree.
 Arenas (`wost/src/mm/pool.rs`) hold per-colour reservations, not frames. `pool::reserve_root`
 reserves all but a margin of each colour once, `pool::donate` moves reservation from a live parent
 to a new child whose mask lies within the parent's and never takes what the parent's earmarks
-promised, and a refusal changes nothing. For each colour
-the unused reservations never exceed the free frames, so the kernel's own allocations take only
-unreserved frames and a reserved frame can always be taken. An operation calls `pool::earmark`
-first and then takes `ArenaFrame`s that cannot fail; each arrives zeroed and is zeroed when released.
-`pool::dissolve` pops the arena's surrendered list in bounded steps, zeroing and freeing each
-frame, and then returns the reservation to the heir with its `used` counts at zero. There are 256 nodes; a node's generation is in every
-`ArenaId`, and a node whose generation reaches the maximum is retired. Each node counts its
-outstanding `ArenaFrame` and `SealedFrame` tokens, and dissolve refuses with no change while that
-count or an earmark is not zero, so no safe handle reaches a frame it frees. A holder ends a token
-either by releasing it (zeroed and credited at once) or by `surrender`, which costs constant time
-and leaves the frame charged. A surrendered frame's record turns `Surrendered`, still naming the
-arena, and links the frame surrendered before it; the head sits in the arena's node. The frame's
-own bytes stay untouched, since a processor may still walk a surrendered table. With no token
-left, those frames are all the arena still holds, so dissolve never reads the frame table.
+promised, and a refusal changes nothing. For each colour the unused reservations never exceed the
+free frames, so the kernel's own allocations take only unreserved frames and a reserved frame can
+always be taken. An operation calls `pool::earmark` first and then takes `ArenaFrame`s that cannot
+fail; each arrives zeroed and is zeroed when released. `pool::dissolve` pops the arena's surrendered
+list in bounded steps, zeroing and freeing each frame, and then returns the reservation to the heir
+with its `used` counts at zero. There are 256 nodes; a node's generation is in every `ArenaId`, and
+a node whose generation reaches the maximum is retired. Each node counts its outstanding
+`ArenaFrame` and `SealedFrame` tokens, and dissolve refuses with no change while that count or an
+earmark is not zero, so no safe handle reaches a frame it frees. A holder ends a token either by
+releasing it (zeroed and credited at once) or by `surrender`, which costs constant time and leaves
+the frame charged. A surrendered frame's record turns `Surrendered`, still naming the arena, and
+links the frame surrendered before it; the head sits in the arena's node. The frame's own bytes stay
+untouched, since a processor may still walk a surrendered table. With no token left, those frames
+are all the arena still holds, so dissolve never reads the frame table.
 
-Kernel objects made for a world live in object pages (`wost/src/mm/slab.rs`). An `ObjectPage`
-owns one arena object frame and holds `libs/object-pool`'s slot state,
-one borrow count per slot and the objects. Slot state and objects change only through `&mut`; a
-`Hold` is a counted shared borrow of one object, and a borrowed object can be neither removed nor
-reached mutably, and its page cannot close or surrender. A closing page forgets its live objects
-and zeroes the frame; a surrendered page forgets them and leaves the frame to dissolve. An object
-is built in its slot, so no large value crosses a kernel stack: `insert_with` writes the value its
-closure returns straight into the slot, and `insert_blank` copies a `Blank` constant there (a
-directory node, a handle block, a memory block, a space's records). `drop_in_place` ends an
-unborrowed object's life in the slot state and drops it where it lies, so an object whose drop
-wipes a secret, as a world record does, never leaves a copy on a stack. A kernel `Pool` (`kernel/src/arena/pool.rs`) keeps one object type of one arena behind a
-leaf lock: its pages sit in a `Directory` (`kernel/src/arena/directory.rs`), a radix of 64-way
-nodes that are themselves object pages and whose depth grows with the highest ordinal, up to four
-levels. A `Local` names an object by page ordinal (22 bits), slot (10 bits) and generation. A pool
-earmarks one page and a full directory path for each object it may create, takes those frames
+Kernel objects made for a world live in object pages (`wost/src/mm/slab.rs`). An `ObjectPage` owns
+one arena object frame and holds `libs/object-pool`'s slot state, one borrow count per slot and the
+objects. Slot state and objects change only through `&mut`; a `Hold` is a counted shared borrow of
+one object, and a borrowed object can be neither removed nor reached mutably, and its page cannot
+close or surrender. A closing page forgets its live objects and zeroes the frame; a surrendered page
+forgets them and leaves the frame to dissolve. An object is built in its slot, so no large value
+crosses a kernel stack: `insert_with` writes the value its closure returns straight into the slot,
+and `insert_blank` copies a `Blank` constant there (a directory node, a handle block, a memory
+block, a space's records). `drop_in_place` ends an unborrowed object's life in the slot state and
+drops it where it lies, so an object whose drop wipes a secret, as a world record does, never leaves
+a copy on a stack. A kernel `Pool` (`kernel/src/arena/pool.rs`) keeps one object type of one arena
+behind a leaf lock: its pages sit in a `Directory` (`kernel/src/arena/directory.rs`), a radix of
+64-way nodes that are themselves object pages and whose depth grows with the highest ordinal, up to
+four levels. A `Local` names an object by page ordinal (22 bits), slot (10 bits) and generation. A
+pool earmarks one page and a full directory path for each object it may create, takes those frames
 before its lock and releases what it did not use. It keeps one empty page; any other page that
 empties closes, and its ordinal keeps the least generation above every one the page issued, so a
 reused ordinal never repeats a generation and an exhausted one retires.
@@ -306,13 +307,13 @@ world. Preparing any world starts its clock on a time page from its own arena, a
 leaving the registry stops it.
 
 A world record holds its key, its stream, its counter access (`Raw` only for the root and for a
-child whose creator holds it and grants it), its path of at most 16 ancestors, its colour mask, its limits
-(descendants, threads, handles per table) and, under its life lock (rank `Object`), its remaining
-budgets and the flat set of its descendants, at most 63, so at most 64 worlds live at once. Another
-world is reached only under a pin (rank `Pin`, below every object lock): interrupts off, the
-registry word counted from an admitted state with the generation checked before and after, for one
-bounded step; a pin that fails answers `DEAD`. A world's own threads and the reaper hold its record
-without a pin while it is Live or Dying.
+child whose creator holds it and grants it), its path of at most 16 ancestors, its colour mask, its
+limits (descendants, threads, handles per table) and, under its life lock (rank `Object`), its
+remaining budgets and the flat set of its descendants, at most 63, so at most 64 worlds live at
+once. Another world is reached only under a pin (rank `Pin`, below every object lock): interrupts
+off, the registry word counted from an admitted state with the generation checked before and after,
+for one bounded step; a pin that fails answers `DEAD`. A world's own threads and the reaper hold its
+record without a pin while it is Live or Dying.
 
 `world::create` (`kernel/src/world/create.rs`) runs the `libs/world-tree` creation protocol: debit
 the parent's budgets and donate the child an arena of the requested frames per colour in a mask
@@ -359,45 +360,42 @@ it cannot clear, so ring 3 sees only zeros and the bytes the kernel writes after
 `DmaSegment::zeroed` is likewise the only way to make memory a device reaches, so a device-read
 mapping exposes only zeros and what the kernel wrote since.
 
-`wost/src/arch/x86_64/paging.rs` owns every table write, over the encoding in `libs/x86-paging`.
-No mapping call takes a bare physical address: `map_owned` consumes allocator frames and refuses
-to map them executable, `map_boot`
-takes a `BootRegion` the boot map covers, only before activation and, for allocatable memory, only
-at its direct-map address, `map_device` takes an admitted device range and
-`map_user` takes a `USegment`, which it refuses to map executable. Executable user bytes come
+`wost/src/arch/x86_64/paging.rs` owns every table write, over the encoding in `libs/x86-paging`. No
+mapping call takes a bare physical address: `map_owned` consumes allocator frames and refuses to map
+them executable, `map_boot` takes a `BootRegion` the boot map covers, only before activation and,
+for allocatable memory, only at its direct-map address, `map_device` takes an admitted device range
+and `map_user` takes a `USegment`, which it refuses to map executable. Executable user bytes come
 only as a `SealedSegment` through `map_user_sealed`, which refuses `WRITABLE`, or as a sealed arena
 frame through `map_frame` (`paging/user.rs`), which maps one arena data frame by reference: a
 writable one never executable and a sealed one never writable, counted in the frame's token until
-`clear_frame` removes that leaf. Programs load only through `map_frame`. A program's space is
-made by `for_user` or `for_user_isolated` from an earmark of its world, and `map_frame` takes every
-table it links from an earmark too: each is an arena frame of kind `Table`, held by the space and
-returned zeroed to that arena when `reclaim` empties it, so a shortage is a refusal of the earmark
-before anything changes. An `Unmap`, and a refused fill's undo, end with `prune`: every table under
-the range that no entry uses any more is unlinked in the same flush as the leaves, and the
-`Pruned` token returns those frames to the arena only after that flush is waited for (a token
-dropped unwaited surrenders them), so mapping and unmapping at fresh addresses never grows a
-space's tables. `user_root_tables` and `x86_paging::tables_for` bound what each needs. A
-space dropped unreclaimed surrenders its table tokens, and their frames stay charged until the arena
-dissolves. Every path ends in
-`map_range`, which refuses a writable and executable flag set and preflights the whole range,
-refusing it before any write unless every target is absent. It then links every table the range
-needs before it writes any leaf, so a refusal for want of a table leaves only empty tables, which
-stay with the space until reclaim, and no translation another processor could hold. `map_user` also refuses a range outside the user half in
-every space. RAM mappings keep the direct map's
+`clear_frame` removes that leaf. Programs load only through `map_frame`. A program's space is made
+by `for_user` or `for_user_isolated` from an earmark of its world, and `map_frame` takes every table
+it links from an earmark too: each is an arena frame of kind `Table`, held by the space and returned
+zeroed to that arena when `reclaim` empties it, so a shortage is a refusal of the earmark before
+anything changes. An `Unmap`, and a refused fill's undo, end with `prune`: every table under the
+range that no entry uses any more is unlinked in the same flush as the leaves, and the `Pruned`
+token returns those frames to the arena only after that flush is waited for (a token dropped
+unwaited surrenders them), so mapping and unmapping at fresh addresses never grows a space's tables.
+`user_root_tables` and `x86_paging::tables_for` bound what each needs. A space dropped unreclaimed
+surrenders its table tokens, and their frames stay charged until the arena dissolves. Every path
+ends in `map_range`, which refuses a writable and executable flag set and preflights the whole
+range, refusing it before any write unless every target is absent. It then links every table the
+range needs before it writes any leaf, so a refusal for want of a table leaves only empty tables,
+which stay with the space until reclaim, and no translation another processor could hold. `map_user`
+also refuses a range outside the user half in every space. RAM mappings keep the direct map's
 write-back type.
 
 `unmap` returns a token that owns the frames until the TLB is flushed everywhere. Ownership of a
 mapped frame is page-table software bit 9 (`Flags::OWNED`), and large pages are never split. Every
-entry is read and written as one atomic word, so a walk on one processor, the hardware walker and
-an update on another never tear. A clear executes `invlpg` when a walk of the current `CR3` reaches
+entry is read and written as one atomic word, so a walk on one processor, the hardware walker and an
+update on another never tear. A clear executes `invlpg` when a walk of the current `CR3` reaches
 that slot, and then asks the other processors that may hold the translation through a shootdown
-(below). `activate` walks the candidate
-tables for its own code, stack, direct map and every framebuffer and firmware byte handed out at
-boot before writing `CR3`, and refuses while NX is off or a higher-half top-level entry is
-user-accessible. The kernel space is private to
+(below). `activate` walks the candidate tables for its own code, stack, direct map and every
+framebuffer and firmware byte handed out at boot before writing `CR3`, and refuses while NX is off
+or a higher-half top-level entry is user-accessible. The kernel space is private to
 `kernel/src/mem.rs`, which exports operations on it and never the `AddressSpace`. Activation
-reserves the top-level entries of the device window and the entry window, and no higher-half top-level table is made
-afterwards, so every user root shares one kernel topology.
+reserves the top-level entries of the device window and the entry window, and no higher-half
+top-level table is made afterwards, so every user root shares one kernel topology.
 
 The image is mapped by linker-symbol class, the entry enclave included. The direct map, at the
 bootloader's offset, covers usable memory, bootloader and module memory, and the framebuffer and
@@ -411,10 +409,11 @@ handle, marks its record sealed and rewrites its direct-map leaf read-only, the 
 that ever changes in place (`paging/direct.rs`). A sealed frame becomes writable again only when it
 is released: the record goes free first, then the leaf turns writable, then the frame is zeroed.
 Each change returns a `paging::Flush`. A downgrade to read-only reaches every other online
-processor, and a seal hands back an `mm::Sealing` that can be read but yields its `SealedSegment`
-or `SealedFrame` only once its flush has completed; a caller that seals many frames under a lock
-merges their flushes, waits once after the lock and then finishes each. A release back to writable needs none: a write through a stale read-only entry faults,
-and `paging::stale_kernel_write` finds the live leaf writable and resumes.
+processor, and a seal hands back an `mm::Sealing` that can be read but yields its `SealedSegment` or
+`SealedFrame` only once its flush has completed; a caller that seals many frames under a lock merges
+their flushes, waits once after the lock and then finishes each. A release back to writable needs
+none: a write through a stale read-only entry faults, and `paging::stale_kernel_write` finds the
+live leaf writable and resumes.
 
 A shootdown (`paging/flush.rs`) takes the next generation of one counter and sends the shootdown
 vector to its targets by APIC ID. A kernel-half change targets every other online processor. A
@@ -423,12 +422,12 @@ publishes its root with a sequentially consistent store before the `CR3` load, a
 before it reads the roots, so a processor that loads after the read walks the cleared entry. The
 handler in `wost` reloads `CR3`, a whole flush with PCID off, and records the newest generation
 through `libs/tlb-generation`'s `catch_up`. A `Flush` is complete once each target has recorded its
-generation. `Flush::wait` and the drop of an `Unmapped` wait only with interrupts on and no spin lock
-held; anywhere else they refuse by panic rather than release a frame or table early. The kernel
+generation. `Flush::wait` and the drop of an `Unmapped` wait only with interrupts on and no spin
+lock held; anywhere else they refuse by panic rather than release a frame or table early. The kernel
 space's lock is a spin lock, so nothing under it waits: a stack is checked for its guard before it
 is mapped, and `unmap_device` returns a `RetiringDevice` whose range the ledger keeps until the
-caller has waited for its flush after the lock and handed it to `release_device`. With PCID off,
-a processor that loaded another root holds none of the space's translations, so leaving the space
+caller has waited for its flush after the lock and handed it to `release_device`. With PCID off, a
+processor that loaded another root holds none of the space's translations, so leaving the space
 needs no record. Parked processors never load a user root, so they are never a user-half target;
 they take every kernel-half shootdown.
 
@@ -444,9 +443,9 @@ they take every kernel-half shootdown.
 Kernel stacks are 32 KiB above an unmapped 4 KiB guard, laid out by `libs/stack-layout`: the boot
 thread's at the base of the stack arena, every other thread's in a slot of the task stack window
 (section 5). A stack inside the bootloader's 2 MiB direct map cannot be guarded, which is why the
-boot thread leaves the bootloader's stack. Each `TSS` or switch write of a stack top re-walks that stack's leaves in
-the loaded `CR3`. Every map and unmap call refuses the entry window, so the guard pages under the
-entry and fault stacks stay absent.
+boot thread leaves the bootloader's stack. Each `TSS` or switch write of a stack top re-walks that
+stack's leaves in the loaded `CR3`. Every map and unmap call refuses the entry window, so the guard
+pages under the entry and fault stacks stay absent.
 
 ## 5. Threads, scheduling, locks and time
 
@@ -503,39 +502,38 @@ word dead and joins the reaper's list, linked through its record; the reaper fre
 unmaps the stack only once the word is dead and `on_cpu` clear, after its process's teardown, and
 returns the frames when the stack's shootdown completes.
 
-`wost/src/sync.rs` has two lock kinds, and every lock names its rank as its first type
-parameter: a `libs/lock-order` level, declared once per crate, whose number orders it. `wost`
-declares only `Leaf`, the highest rank; `kernel/src/rank.rs` declares the storage, IOMMU, console
-and serial thread locks, then a world pin, the per-object lock (a handle table, a memory object's
-frames, a world's life), the kernel address space, the reaper's list or a world's thread list,
-wait lists and run queues, as one chain whose ranks a constant assertion keeps ascending.
-`SpinLock` clears the interrupt flag while held and restores
-the flag it found; setting the flag or switching threads while one is held panics.
-`SpinLock::lock` borrows a `Held<M>` token mutably for the guard's life and compiles only when the
-lock's level is declared after `M`. The thread's own token is `ThreadContext`, which is
-`Held<Unlocked>`, so no blocking call compiles under the guard. `lock_leaf` takes no token and is
-for take, mutate and return with no call-out. `lock_ranked` takes the rank alone with no token,
-for the scheduler's locks that trap code takes and leaf locks nest under. Each processor's per-CPU block holds a word of the
-ranks it holds: a spin lock is taken only when its rank is above every one held, and a leaf guard
-also holds `Leaf`, so nothing at all is taken under it. A violation panics before the lock is
-waited on, and a user copy under a leaf guard panics too. `ThreadLock` is for long work such as
-console output: it leaves interrupts on and refuses trap context and any held `SpinLock`. Its
-holder can be preempted, so thread-lock ranks are kept in a word in the thread's task record, or
-in the processor's block on a processor that runs no thread, and they rank
-below every spin lock. `ThreadContext` is a zero-sized, non-`Send`, non-`Sync` token, and every call
-that may block takes one. `wost` mints it in two places only: `boot::enter`, which hands it to the
-kernel's entry function, and `task::thread_start`, which begins every thread on its own stack and
-passes `&mut ThreadContext` and one `usize` argument to the thread's entry. The boot thread's move
-to its guarded stack consumes its token and restarts through `thread_start`, so trap code can
-reach no token. `thread::spawn` takes the entry and its argument.
+`wost/src/sync.rs` has two lock kinds, and every lock names its rank as its first type parameter: a
+`libs/lock-order` level, declared once per crate, whose number orders it. `wost` declares only
+`Leaf`, the highest rank; `kernel/src/rank.rs` declares the storage, IOMMU, console and serial
+thread locks, then a world pin, the per-object lock (a handle table, a memory object's frames, a
+world's life), the kernel address space, the reaper's list or a world's thread list, wait lists and
+run queues, as one chain whose ranks a constant assertion keeps ascending. `SpinLock` clears the
+interrupt flag while held and restores the flag it found; setting the flag or switching threads
+while one is held panics. `SpinLock::lock` borrows a `Held<M>` token mutably for the guard's life
+and compiles only when the lock's level is declared after `M`. The thread's own token is
+`ThreadContext`, which is `Held<Unlocked>`, so no blocking call compiles under the guard.
+`lock_leaf` takes no token and is for take, mutate and return with no call-out. `lock_ranked` takes
+the rank alone with no token, for the scheduler's locks that trap code takes and leaf locks nest
+under. Each processor's per-CPU block holds a word of the ranks it holds: a spin lock is taken only
+when its rank is above every one held, and a leaf guard also holds `Leaf`, so nothing at all is
+taken under it. A violation panics before the lock is waited on, and a user copy under a leaf guard
+panics too. `ThreadLock` is for long work such as console output: it leaves interrupts on and
+refuses trap context and any held `SpinLock`. Its holder can be preempted, so thread-lock ranks are
+kept in a word in the thread's task record, or in the processor's block on a processor that runs no
+thread, and they rank below every spin lock. `ThreadContext` is a zero-sized, non-`Send`, non-`Sync`
+token, and every call that may block takes one. `wost` mints it in two places only: `boot::enter`,
+which hands it to the kernel's entry function, and `task::thread_start`, which begins every thread
+on its own stack and passes `&mut ThreadContext` and one `usize` argument to the thread's entry. The
+boot thread's move to its guarded stack consumes its token and restarts through `thread_start`, so
+trap code can reach no token. `thread::spawn` takes the entry and its argument.
 
 There is no unwinding: every profile uses `panic = "abort"`. `wost::panic::terminate` disables
 interrupts for good and refuses re-entry. It sends an NMI to every other online processor by APIC
 ID, and each sets its stopped flag and halts for good. Only when every one has answered within a
 bounded poll does `terminate` force-release every `wost` lock through each module's `force_unlock`
-and clear the held-rank words; otherwise no lock is forced. Then it calls the kernel reporter. The reporter (`kernel/src/panic.rs`) uses
-`try_lock` only, writes a framed record (`libs/panic-record`) to serial and a panic screen to the
-console, and halts the machine.
+and clear the held-rank words; otherwise no lock is forced. Then it calls the kernel reporter. The
+reporter (`kernel/src/panic.rs`) uses `try_lock` only, writes a framed record (`libs/panic-record`)
+to serial and a panic screen to the console, and halts the machine.
 
 The TSC is the clock and the local APIC timer is a one-shot alarm (`kernel/src/time.rs`). The alarm
 is armed only for the next slice end, sleeper deadline or world clock refresh, so an idle kernel
@@ -617,22 +615,24 @@ releases it, so the object goes with its last reference. An entry is free, live,
 while a channel write holds it (`libs/handle-space`): a moving entry resolves for nothing, and the
 write either restores it with its value and rights or erases it.
 
-A new program's table holds exactly one entry at birth, an endpoint with `TRANSFER READ WRITE`: either one whose peer is closed, or one end of a channel the kernel's spawn was given. Every later handle arrives through a ring operation that a held
-handle authorizes or a channel read, and `Close` ends one.
+A new program's table holds exactly one entry at birth, an endpoint with `TRANSFER READ WRITE`:
+either one whose peer is closed, or one end of a channel the kernel's spawn was given. Every later
+handle arrives through a ring operation that a held handle authorizes or a channel read, and `Close`
+ends one.
 
 ### Channels
 
 `ChannelCreate` makes two endpoints in the caller's world, each naming the other, and returns a
 handle to each with `TRANSFER READ WRITE` (`kernel/src/channel.rs`, `kernel/src/queue/channel.rs`).
 An endpoint handle never carries `DUPLICATE`, so `Duplicate` of one answers `DENIED`: an endpoint is
-named by one handle or one inbox entry at a time, and every move carries its only reference. An endpoint is an object
-in its world's endpoint pool with its inbox: 16 message descriptors and 8 armed readers in the
-record, and one arena data frame of its own holding the 2304-byte byte ring, 32 moved-handle
-slots, each an object reference with its rights and the world whose count it holds as 40 plain
-bytes, and the caller of each descriptor that holds a call (`libs/channel-state`). Its holder's
-world pays for all of it when the endpoint is made, so a
-write allocates nothing. An endpoint names its peer by world and place, and the peer may live in
-another world: a write reaches it under a pin of that world for one step.
+named by one handle or one inbox entry at a time, and every move carries its only reference. An
+endpoint is an object in its world's endpoint pool with its inbox: 16 message descriptors and 8
+armed readers in the record, and one arena data frame of its own holding the 2304-byte byte ring, 32
+moved-handle slots, each an object reference with its rights and the world whose count it holds as
+40 plain bytes, and the caller of each descriptor that holds a call (`libs/channel-state`). Its
+holder's world pays for all of it when the endpoint is made, so a write allocates nothing. An
+endpoint names its peer by world and place, and the peer may live in another world: a write reaches
+it under a pin of that world for one step.
 
 `ChannelWrite` reads a message descriptor from buffer 0 (`native_abi::message`: at most 2048 bytes
 and 16 handles, `native_abi::limits`). It takes every named handle out of the writer's table in one
@@ -648,11 +648,12 @@ of its own, so the peer cannot go mid-write.
 
 `ChannelRead` reads the head message into the descriptor at its buffer offset when it fits the
 declared room, reserving a table slot for each moved handle first; a message too large answers
-`TOO_SMALL` with its size and stays queued. An empty inbox with an open peer arms the read: a pending
-entry in the reader's queue and a place in the endpoint's 8 armed readers. A write pops the oldest
-armed reader and marks its entry ready, and the reader's next `RingWait` performs the read in its
-own context. A woken read that ends without taking the head message, whatever it answers, or one
-cancelled after its wake, wakes the next armed reader, so no read waits while a message is queued. Once the inbox is empty and the peer is gone, a read answers `PEER_CLOSED`.
+`TOO_SMALL` with its size and stays queued. An empty inbox with an open peer arms the read: a
+pending entry in the reader's queue and a place in the endpoint's 8 armed readers. A write pops the
+oldest armed reader and marks its entry ready, and the reader's next `RingWait` performs the read in
+its own context. A woken read that ends without taking the head message, whatever it answers, or one
+cancelled after its wake, wakes the next armed reader, so no read waits while a message is queued.
+Once the inbox is empty and the peer is gone, a read answers `PEER_CLOSED`.
 
 A moved object stays in its sender's world while in transit. A read that takes an endpoint of
 another world re-homes it: the reader's world first earmarks, for each such endpoint, a data frame
@@ -667,19 +668,19 @@ endpoint and the new endpoint at it, waiting out a peer frozen by its own re-hom
 step, under the pin of the peer's world, reads the peer's record back so a close in between is not
 lost. It then points any record of the other side still naming the old record at the new one, and
 releases the old record, whose frame returns to the sender's world. A forward is followed even in a
-dying world; a peer that closed, or that was never forwarded and is gone or in a dying world,
-leaves the new endpoint `PEER_CLOSED`. A forwarded record outlives every link that names it: the
-re-home moves those names before its release, the only point where a live world's forwarded record
-can lose its last reference, and before a dying world closes to pins, its teardown moves them for
-each of its forwarded records. Each move sets a record only if it still names the old one, follows
-at most one forward and starts again at most once, so a teardown's walk is bounded whatever other
-worlds do: past that point the other side's re-home has finished and moved the name itself. Since
-the moved reference was the endpoint's only one, no handle names the old record afterwards: only a peer's
-write that raced the repoint meets the forwarded record, and it follows it. An object whose world is no longer live installs as a
-dead entry: every use answers `DEAD` and `Close` frees it. Each handle a re-homed inbox carries
-meets the rule of a direct write into the reader's world; one that may not enter, such as a memory
-object, arrives dead, and its reference stays in the old record until that record's own world
-destroys it.
+dying world; a peer that closed, or that was never forwarded and is gone or in a dying world, leaves
+the new endpoint `PEER_CLOSED`. A forwarded record outlives every link that names it: the re-home
+moves those names before its release, the only point where a live world's forwarded record can lose
+its last reference, and before a dying world closes to pins, its teardown moves them for each of its
+forwarded records. Each move sets a record only if it still names the old one, follows at most one
+forward and starts again at most once, so a teardown's walk is bounded whatever other worlds do:
+past that point the other side's re-home has finished and moved the name itself. Since the moved
+reference was the endpoint's only one, no handle names the old record afterwards: only a peer's
+write that raced the repoint meets the forwarded record, and it follows it. An object whose world is
+no longer live installs as a dead entry: every use answers `DEAD` and `Close` frees it. Each handle
+a re-homed inbox carries meets the rule of a direct write into the reader's world; one that may not
+enter, such as a memory object, arrives dead, and its reference stays in the old record until that
+record's own world destroys it.
 
 An endpoint goes with its last strong reference. Its inbox's messages are destroyed with every
 handle they carry, each other world's count released under a pin of that world, its peer turns
@@ -695,13 +696,13 @@ since that inbox holds only bytes.
 
 `ChannelCall` (opcode 27) sends the message at its descriptor like a write, and the reply lands in
 the same descriptor (`kernel/src/queue/call.rs`). Each of the queue's 8 pending slots has a call
-cell (`libs/channel-state`: state and generation in one word) and a staging record. At admission
-the caller's world prepays everything a reply can need: a table slot per declared reply handle, a
+cell (`libs/channel-state`: state and generation in one word) and a staging record. At admission the
+caller's world prepays everything a reply can need: a table slot per declared reply handle, a
 staging frame for the reply's handles, and the frames to re-home each of them. The call's entry
 joins the endpoint's inbox in the one order with messages, and its cell turns `Queued` under the
 inbox lock, so no reader finds an entry whose call is not yet queued. `argument` is a deadline in
-world nanoseconds, rounded up to the precision, `u64::MAX` for none; the ring's expiry ends a call still `Queued` or
-`Delivered` with `TIMED_OUT` (21).
+world nanoseconds, rounded up to the precision, `u64::MAX` for none; the ring's expiry ends a call
+still `Queued` or `Delivered` with `TIMED_OUT` (21).
 
 A `ChannelRead` that takes a call moves its cell to `Delivered` and installs a reply right
 (`TRANSFER WRITE`, never `DUPLICATE`) in a slot reserved with the message's, returning it in the
@@ -786,8 +787,8 @@ in its slot until its completion is posted, and ring pages are reclaimed only on
 quiet. Cancellation is advisory.
 
 `OpenAt`, `Read` and `Random` move data through buffer 0, so the kernel validates no user pointer
-for them. A file opened from a directory gets `READ` plus the directory's universal rights. No program
-can hold a directory handle today, because spawn installs only the birth endpoint.
+for them. A file opened from a directory gets `READ` plus the directory's universal rights. No
+program can hold a directory handle today, because spawn installs only the birth endpoint.
 
 ### Calls
 
@@ -818,18 +819,18 @@ is sampled up to eight times from the seed and a stored counter above 4 GiB and 
 end, then placed first fit, with no overlap; the stack keeps one unmapped page below it. No fixed
 user address remains in the ABI.
 
-Each placement and each `Map` is a mapping record of the space, at most 64 (`limits::SPACE_RECORDS`),
-and every user leaf the kernel writes for a memory object is the image of one. A leaf names its
-arena data frame by reference: the frame's token counts its readable and writable leaves, refuses
-to seal while a writable one remains and to be freed while any remains, and once mapped waits for
-every other processor to pass the newest shootdown before it seals or frees. The loader writes
-each segment of the image into its own sealable object, seals it read-only or executable against
-the world's code quota (65536 pages for the root), then maps it by record; the stack is a writable
-object. A refused spawn and a process teardown clear the records, wait for that flush, release
-each record's references and then reclaim the tables. The ring, buffer 0 and time page are
-arena data frames the kernel also reads through a shared view (`mm::SharedRing`,
-`mm::SharedBytes`). Each has a shared record, and `Space::share` maps it by `map_frame` and keeps
-a `SharedFrame` reference to it, so the frame outlives every leaf naming it whatever order the queue
+Each placement and each `Map` is a mapping record of the space, at most 64
+(`limits::SPACE_RECORDS`), and every user leaf the kernel writes for a memory object is the image of
+one. A leaf names its arena data frame by reference: the frame's token counts its readable and
+writable leaves, refuses to seal while a writable one remains and to be freed while any remains, and
+once mapped waits for every other processor to pass the newest shootdown before it seals or frees.
+The loader writes each segment of the image into its own sealable object, seals it read-only or
+executable against the world's code quota (65536 pages for the root), then maps it by record; the
+stack is a writable object. A refused spawn and a process teardown clear the records, wait for that
+flush, release each record's references and then reclaim the tables. The ring, buffer 0 and time
+page are arena data frames the kernel also reads through a shared view (`mm::SharedRing`,
+`mm::SharedBytes`). Each has a shared record, and `Space::share` maps it by `map_frame` and keeps a
+`SharedFrame` reference to it, so the frame outlives every leaf naming it whatever order the queue
 and the space go in; `clear` drops those references only after its flush. The holder count and the
 frame's token live in an arena object frame of the same world, so sharing takes nothing from the
 kernel heap. Each world's time page is a frame of that world, made when the world is prepared.
@@ -842,13 +843,13 @@ unlinked tables through their first entry (never present), and returns them afte
 entry enclave is checked by walking the tables again, not by building lists, so building a user
 space takes no kernel heap either.
 
-The time page is mapped read-only at its placed address (`kernel/src/timepage.rs`, layout and
-field widths in `native_abi::timepage`, whose `Constants::encode` writes the constants). Version 2 holds constants written
-before any mapping exists: version (`u32` at 0, value `2`), page size (`u32` at 4), mode (`u32` at
-8: `0` none, `1` normal), precision in nanoseconds (`u64` at 16) and generation (`u64` at 24, never
-0). One aligned `u64` at 64 holds world time in nanoseconds. Only a world with the raw time right
-can execute `rdtsc`, so the page carries a value, not a conversion, and needs no sequence lock. A
-raw world's page is the same.
+The time page is mapped read-only at its placed address (`kernel/src/timepage.rs`, layout and field
+widths in `native_abi::timepage`, whose `Constants::encode` writes the constants). Version 2 holds
+constants written before any mapping exists: version (`u32` at 0, value `2`), page size (`u32` at
+4), mode (`u32` at 8: `0` none, `1` normal), precision in nanoseconds (`u64` at 16) and generation
+(`u64` at 24, never 0). One aligned `u64` at 64 holds world time in nanoseconds. Only a world with
+the raw time right can execute `rdtsc`, so the page carries a value, not a conversion, and needs no
+sequence lock. A raw world's page is the same.
 
 World time belongs to a world's clock, a `timepage::WorldClock` in the world's registry entry: host
 time minus the world's origin, the host time at which the world started rounded down to its
@@ -867,33 +868,32 @@ through `registry::clock` at each use, which reads the registry entry and takes 
 refreshed before every return to ring 3, and while a program's thread runs the scheduler arms its
 alarm at least every max(precision, 1 ms), so a program spinning in ring 3 sees time advance. The
 cost is one timer interrupt per millisecond on a processor running such a thread, and none while no
-program's thread runs. Spawn takes the target world's clock (`registry::clock`) and maps that world's
-page.
+program's thread runs. Spawn takes the target world's clock (`registry::clock`) and maps that
+world's page.
 
 ## 7. Processes and the loader
 
 `user::spawn` (`kernel/src/user/construction.rs`) refuses unless every ring 3 precondition holds, in
-this order: interrupts admitted, the boot thread on a guarded stack, NX on, `CR4.TSD` set on the boot
-processor before any thread ran (recorded once, never the spawning thread's live `CR4`), extended
-state isolated, the clock calibrated, the random generator seeded, the service worker running, and a
-shared or paired isolation mode. It then builds the address space, loads the image, maps a one-page
-user stack at `0x0000300000000000`, maps the time page, the ring and buffer 0, creates the handle
-table with its birth handle, binds the space with its world's counter access and publishes a
-thread. The shipped boot spawns into
-the root world; `user::spawn_in` names a target world and optionally a birth endpoint the caller
-holds, which it consumes, re-homing it into the target when it lives elsewhere. Every object of the
-process but its observation is built in and charged to the target world's arena, and its handle
-mixer and placements derive from that world's key. Before it builds anything it earmarks, in that arena, every frame its
-queue, table and birth endpoint can need, so a full arena refuses the spawn with nothing changed in
-any world but the given endpoint released. A spawn counts itself into the target world under its
-life lock, only while the world is Live, so a dying world refuses it with `NoWorld` and the
-teardown's `Quiesce` waits until a spawn in flight has finished or unwound. That wait covers at
-most the spawns in flight, and a spawn's build reads its image from memory and waits only on TLB
-flushes, so it is bounded. Before it binds the
-space the spawn reads the world again and unwinds if it is no longer Live, and the one refusal
-after the binding, a thread that cannot start, releases it. Killing the world
-tears the process down through the world teardown. `ProcessConstruction` owns the space and
-every mapped range until the thread is published, so any refusal rolls back through one owner.
+this order: interrupts admitted, the boot thread on a guarded stack, NX on, `CR4.TSD` set on the
+boot processor before any thread ran (recorded once, never the spawning thread's live `CR4`),
+extended state isolated, the clock calibrated, the random generator seeded, the service worker
+running, and a shared or paired isolation mode. It then builds the address space, loads the image,
+maps a one-page user stack at `0x0000300000000000`, maps the time page, the ring and buffer 0,
+creates the handle table with its birth handle, binds the space with its world's counter access and
+publishes a thread. The shipped boot spawns into the root world; `user::spawn_in` names a target
+world and optionally a birth endpoint the caller holds, which it consumes, re-homing it into the
+target when it lives elsewhere. Every object of the process but its observation is built in and
+charged to the target world's arena, and its handle mixer and placements derive from that world's
+key. Before it builds anything it earmarks, in that arena, every frame its queue, table and birth
+endpoint can need, so a full arena refuses the spawn with nothing changed in any world but the given
+endpoint released. A spawn counts itself into the target world under its life lock, only while the
+world is Live, so a dying world refuses it with `NoWorld` and the teardown's `Quiesce` waits until a
+spawn in flight has finished or unwound. That wait covers at most the spawns in flight, and a
+spawn's build reads its image from memory and waits only on TLB flushes, so it is bounded. Before it
+binds the space the spawn reads the world again and unwinds if it is no longer Live, and the one
+refusal after the binding, a thread that cannot start, releases it. Killing the world tears the
+process down through the world teardown. `ProcessConstruction` owns the space and every mapped range
+until the thread is published, so any refusal rolls back through one owner.
 
 A process is an object in its world's process pool (`kernel/src/process.rs`). It holds its
 launch values, its table and ring (`TableRef`, `QueueRef`), its address space once its thread is
@@ -903,13 +903,13 @@ process when its thread retires: `Exit` stores its status, and a fault stores th
 code, `CR2` (for a page fault, read before interrupts reopen; zero otherwise) and `RIP`. The
 process state machine (`libs/world-tree`) takes Running to Exited once, then to Released.
 
-The observation (`kernel/src/process/observation.rs`) is an object in the spawner's world, the
-root for a kernel spawn, paid from the spawner's arena. The spawner holds it strongly and the
-process names it only weakly, so the spawned world can die while the spawner still reads it. The teardown takes a strong reference
-of its own for each write, so whichever of it and the spawner lets go last removes the
-observation. The status lands there once: an exit
-becomes `Exited(status)`, a fault `Faulted(vector)`, and an end with no recorded reason `Killed`.
-A second write is refused. Nothing yet reads it back into ring 3.
+The observation (`kernel/src/process/observation.rs`) is an object in the spawner's world, the root
+for a kernel spawn, paid from the spawner's arena. The spawner holds it strongly and the process
+names it only weakly, so the spawned world can die while the spawner still reads it. The teardown
+takes a strong reference of its own for each write, so whichever of it and the spawner lets go last
+removes the observation. The status lands there once: an exit becomes `Exited(status)`, a fault
+`Faulted(vector)`, and an end with no recorded reason `Killed`. A second write is refused. Nothing
+yet reads it back into ring 3.
 
 The loader (`kernel/src/user/load.rs`, over `libs/elf64`) maps the Limine module. It refuses a
 segment that is writable and executable, runs past the file, overlaps another, is misaligned or
@@ -953,12 +953,12 @@ Every exiting thread joins the reaper's list (`kernel/src/reaper.rs`), which the
 serves in order with the world teardowns, so no path running on that stack frees or reuses it. The
 reaper waits until the thread is dead and `on_cpu` is clear, then runs its process's teardown steps
 of `kernel/src/process/teardown.rs` in order: P0 fixes the status and writes it to the observation;
-P1 confirms the thread is off its processor; P2 ends every queued operation with `CANCELLED` and waits for a running one; P3 returns
-the table and ring to the world's pools, the table releasing every object its entries held; P4
-clears and reclaims the address space; P5 releases the process and writes the ending as an
-`exit` or `fault` boot record, once. Then the reaper frees the thread's record and stack, as it
-does at once for a kernel thread. A step that must wait leaves the thread at the tail and the
-reaper moves to the next one, so one stuck teardown never delays another.
+P1 confirms the thread is off its processor; P2 ends every queued operation with `CANCELLED` and
+waits for a running one; P3 returns the table and ring to the world's pools, the table releasing
+every object its entries held; P4 clears and reclaims the address space; P5 releases the process and
+writes the ending as an `exit` or `fault` boot record, once. Then the reaper frees the thread's
+record and stack, as it does at once for a kernel thread. A step that must wait leaves the thread at
+the tail and the reaper moves to the next one, so one stuck teardown never delays another.
 
 ## 8. DMA isolation and PCI
 
@@ -967,10 +967,10 @@ the CPU-identified QEMU TCG or VMware platform, because a device can rewrite RAM
 the hypervisor CPUID leaf. It requires a checksummed `WZDH` ACPI table, which `xtask` supplies to
 both machines, attesting CF8/CFC reach, static requesters and quiescence until this point. It then
 clears and reads back Bus Master Enable on every function of segment 0; the walk owns the
-configuration ports for its length instead of holding their lock, so no claim starts during it. VMware's 440BX host
-bridge, whose BME bit is read-only, is kept as a qualified non-requester, and its PIIX4 ISA bridge
-is fenced by masking both 8237 controllers. Any other refusal panics, so a machine without
-CF8/CFC configuration access does not boot.
+configuration ports for its length instead of holding their lock, so no claim starts during it.
+VMware's 440BX host bridge, whose BME bit is read-only, is kept as a qualified non-requester, and
+its PIIX4 ISA bridge is fenced by masking both 8237 controllers. Any other refusal panics, so a
+machine without CF8/CFC configuration access does not boot.
 
 `iommu::discover` validates the DMAR. Before the first topology read, `survey_the_bus` takes over
 the sole segment-zero VT-d unit with an empty root and an empty interrupt-remapping table, so every
