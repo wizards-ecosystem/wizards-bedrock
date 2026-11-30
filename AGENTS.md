@@ -50,9 +50,12 @@ cargo xtask help               every task
 - `cargo build --workspace` does not work: the kernel crates build only for `x86_64-unknown-none`.
   Bare `cargo check`, `clippy` and `test` cover the host crates; `cargo kcheck`, `kclippy` and
   `kbuild` reach the kernel.
+- The owner chooses when tests run. An agent never runs `cargo xtask ci`, `test`, `test-boot`,
+  `boot-check`, `degraded-check`, `verify` or `model-check`, before a push or after one, unless the
+  owner asks for that run. Compiling with `build`, `check`, `clippy` or `cargo kcheck` stays open.
 - `model-check`, `verify`, `vmware`, `qualify-vmware` and `debug` are outside `ci` because each
-  needs a tool or a person. Run `model-check` when a file in `models/` changes, and `verify` when a
-  proven crate changes and at every milestone.
+  needs a tool or a person. The owner runs `model-check` when a file in `models/` has changed, and
+  `verify` when a proven crate has changed and at every milestone.
 - Hardware behaviour is verified by booting, not by tests. QEMU is the loop; a VMware boot of the
   self-test and shipped machines closes a phase.
 - A release is `cargo xtask ci` green on the exact commit, a VMware boot of both generated machines
@@ -62,8 +65,8 @@ cargo xtask help               every task
 
 - Work on `main` and push as you commit. Create a branch only when the owner asks. Outside
   contributors use forks and pull requests (`CONTRIBUTING.md`).
-- Commit at each working checkpoint. `cargo xtask ci` runs once on the tip of each push, not on
-  every commit; when it fails, bisect the push.
+- Commit at each working checkpoint and push without running tests. When the owner's run of
+  `cargo xtask ci` fails, bisect from the last commit it passed.
 - The subject is one short declarative line that says what changed and what it bought.
   `git log --oneline` shows the voice.
 - No AI co-author trailers or attribution.

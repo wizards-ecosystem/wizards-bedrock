@@ -59,7 +59,8 @@ lint flags after `--` instead.
 
 ## The gate
 
-`cargo xtask ci` is the gate, and it must pass on every push to `main`.
+`cargo xtask ci` is the gate. The owner runs it when they choose, and a release needs it green
+on the exact commit.
 
 | Step | Task | What it requires |
 |---:|---|---|
@@ -74,10 +75,10 @@ lint flags after `--` instead.
 | 9 | `degraded-check --release` | a machine without x2APIC and one without an IOMMU each refuse what they must |
 
 Outside the gate, because each needs a tool or a person: `model-check` (TLC over `models/`, needs
-Java; run it when a model changes), `verify` (Verus over the proven `libs/` crates, needs the build
-`tools/verus/VERSION` pins; run it when a proven crate changes), `vmware` and `qualify-vmware` (a
-VMware boot, then a check of its serial transcript), and `debug`. The hosted workflow in
-`.github/workflows/` runs a subset of the gate and boots nothing.
+Java), `verify` (Verus over the proven `libs/` crates, needs the build `tools/verus/VERSION`
+pins), `vmware` and `qualify-vmware` (a VMware boot, then a check of its serial transcript), and
+`debug`. The hosted workflow in `.github/workflows/` runs a subset of the gate only when started
+by hand from the Actions tab, and boots nothing.
 
 ## Layout
 
