@@ -52,6 +52,17 @@ number and is added here, as one entry or as an amending id on the entry it chan
   services, shell, desktop, launch policy and product images; Ink owns the language, compiler and
   runtime. Each project builds from its own committed inputs, and crate names, `wizard-platform-v1`,
   `x86_64-unknown-wizard` and wire identifiers change only by an ABI decision.
+- **D-741** Bedrock is Rust end to end: the kernel, `wost`, drivers and every ring 3 program Bedrock
+  ships, witnesses included, are Rust, and no Bedrock build, test or plan needs a Wizzy toolchain.
+  The roadmap plans no Wizzy software, and ring 3 witnesses stay Rust rather than giving way to
+  another language (amends D-183's second sentence).
+- **D-742** Bedrock owns everything needed to boot, run Linux in a world and be tested: the kernel,
+  `wost`, drivers, the kernel ABI, its Rust ring 3 base, the machinery that boots and clones a stock
+  Linux in a world, a small tool that manages worlds, and a reference image. Hardware Bedrock does
+  not drive natively reaches that Linux by passthrough. Realm is a separate Linux distribution that
+  neither manages nor depends on Bedrock, and Bedrock runs it as it runs any Linux; Bedrock's docs
+  name neither Realm nor Ink as an owner of anything. ABI identifiers still change only by an ABI
+  decision (amends D-366).
 
 ## Boot
 
