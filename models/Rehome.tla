@@ -3,10 +3,11 @@
 \* and B made in world 1. A re-home freezes the end's record, copies its inbox and link, places the
 \* new home with the copy, unfreezes and forwards the old record, then walks to the peer: it waits
 \* out a frozen record, follows a forward while its home still holds the copied link, relinks the
-\* first open record it meets, and settles its home only from the copied link. Writes, closes,
-\* reads and world deaths race it, and both ends may move at once and again once installed.
-\* A forwarded record outlives every link that names it, a dead world's teardown relinks every name
-\* of its forwarded records before destroying them, and a write waits out a freeze.
+\* first open record it meets, settles its home only from the copied link and reads the peer back.
+\* Writes, closes, reads and world deaths race it, and both ends may move at once and again once
+\* installed. A forwarded record outlives every link that names it, a dying world's teardown
+\* renames every link to its forwarded records before the world dissolves, and a write waits out a
+\* freeze.
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
@@ -53,6 +54,7 @@ VARIABLES
     status,     \* none, present or gone (removed from its pool).
     held,       \* The record's standing reference: its table handle or its transit slot.
     everFwd,    \* Records that were ever forwarded.
+    unnamed,    \* Forwarded records a dying world's teardown has unnamed.
     dpc,        \* A record's destroy: idle, or walking `close_toward`.
     dcur,       \* The record `close_toward` is at.
     dead,       \* The end is closed, lost in transit, or its world dissolved.
@@ -77,7 +79,7 @@ VARIABLES
     read,       \* Entries read out.
     destroyed   \* Entries destroyed with their record.
 
-recV == << home, link, frozen, inbox, status, held, everFwd >>
+recV == << home, link, frozen, inbox, status, held, everFwd, unnamed >>
 destroyV == << dpc, dcur >>
 endV == << dead, cur, moves >>
 moverV == << mpc, src, dst, copied, snap, cursor, settleTo, waited, follows >>
@@ -96,6 +98,7 @@ Init ==
     /\ status = [r \in Rec |-> IF r[2] = 0 THEN "present" ELSE "none"]
     /\ held = [r \in Rec |-> r[2] = 0]
     /\ everFwd = {}
+    /\ unnamed = {}
     /\ dpc = [r \in Rec |-> "idle"]
     /\ dcur = [r \in Rec |-> NoRec]
     /\ dead = [e \in Ends |-> FALSE]
@@ -129,13 +132,18 @@ Reachable(r) ==
     /\ worldState[home[r]] = "Live"
     /\ held[r] \/ (ForwardedOutlives /\ IsFwd(link[r]))
 
-\* What the walk does at record r. A forwarded record is read even in a dying world, and one that is
-\* gone was unnamed or torn down, so its walk's home no longer holds the copied link.
+\* `reach_record` pins the record's world until its teardown closes the pins, then takes a count.
+Reaches(r) ==
+    /\ Present(r)
+    /\ worldState[home[r]] # "Dead"
+    /\ held[r] \/ (ForwardedOutlives /\ IsFwd(link[r]))
+
+\* What the walk does at record r. `reach_record` still reaches a record in a dying world until its
+\* teardown closes the pins, so a frozen or forwarded record there is waited out or followed.
 Meets(r) ==
     IF ForwardedOutlives
-    THEN CASE Present(r) /\ frozen[r] -> "wait"
-           [] Present(r) /\ IsFwd(link[r]) -> "follow"
-           [] r \in everFwd -> "stop"
+    THEN CASE Reaches(r) /\ frozen[r] -> "wait"
+           [] Reaches(r) /\ IsFwd(link[r]) -> "follow"
            [] ~Reachable(r) -> "close"
            [] IsOpen(link[r]) -> "done"
            [] OTHER -> "close"
@@ -163,8 +171,8 @@ Begin(e, w) ==
     /\ moves' = [moves EXCEPT ![e] = @ + 1]
     /\ waited' = [waited EXCEPT ![e] = {}]
     /\ follows' = [follows EXCEPT ![e] = 0]
-    /\ UNCHANGED << worldState, home, link, inbox, status, held, everFwd, destroyV, dead, cur,
-                    cursor, settleTo, writerV, entryV >>
+    /\ UNCHANGED << worldState, home, link, inbox, status, held, everFwd, unnamed, destroyV, dead,
+                    cur, cursor, settleTo, writerV, entryV >>
 
 \* The old world is no longer live: `arrive` makes a dead entry, and the record waits for teardown.
 Lost(e, w) ==
@@ -193,6 +201,7 @@ Forward(e) ==
     /\ status' = [status EXCEPT ![m] = "present"]
     /\ held' = [held EXCEPT ![m] = TRUE]
     /\ everFwd' = IF forwards THEN everFwd \cup {s} ELSE everFwd
+    /\ UNCHANGED unnamed
     /\ cur' = [cur EXCEPT ![e] = m]
     /\ \/ /\ IsOpen(copied[e]) /\ closedMeanwhile
           /\ mpc' = [mpc EXCEPT ![e] = "settle"]
@@ -208,8 +217,8 @@ Forward(e) ==
     /\ UNCHANGED << worldState, destroyV, dead, moves, src, dst, copied, snap, waited, follows,
                     writerV, entryV >>
 
-WalkFixed == UNCHANGED << worldState, home, frozen, inbox, status, held, everFwd, destroyV, endV,
-                          src, dst, copied, snap, writerV, entryV >>
+WalkFixed == UNCHANGED << worldState, home, frozen, inbox, status, held, everFwd, unnamed, destroyV,
+                          endV, src, dst, copied, snap, writerV, entryV >>
 
 \* `repoint`: each step reaches one record under its lock and lets it go.
 WalkWait(e) ==
@@ -231,8 +240,7 @@ WalkFollow(e) ==
 \* A peer's re-home that finished meanwhile already linked both ends.
 WalkStop(e) ==
     /\ mpc[e] = "walk"
-    /\ \/ Meets(cursor[e]) = "stop"
-       \/ Meets(cursor[e]) = "follow" /\ Recheck /\ link[cur[e]] # copied[e]
+    /\ Meets(cursor[e]) = "follow" /\ Recheck /\ link[cur[e]] # copied[e]
     /\ mpc' = [mpc EXCEPT ![e] = "release"]
     /\ UNCHANGED << link, cursor, settleTo, waited, follows >>
     /\ WalkFixed
@@ -256,23 +264,37 @@ WalkClose(e) ==
 
 Walk(e) == WalkWait(e) \/ WalkFollow(e) \/ WalkStop(e) \/ WalkDone(e) \/ WalkClose(e)
 
-\* `settle_home`: a separate lock section after the walk let the peer go.
+\* `settle_home`: the home's own lock section. After a relink it runs inside the pinned step
+\* that still holds the peer, and a home that took the peer's name reads that peer back.
 Settle(e) ==
+    LET settles == link[cur[e]] = copied[e] IN
     /\ mpc[e] = "settle"
-    /\ link' = IF link[cur[e]] = copied[e]
-               THEN [link EXCEPT ![cur[e]] = settleTo[e]]
+    /\ link' = IF settles THEN [link EXCEPT ![cur[e]] = settleTo[e]] ELSE link
+    /\ mpc' = [mpc EXCEPT ![e] = IF settles /\ IsOpen(settleTo[e]) THEN "readback" ELSE "release"]
+    /\ UNCHANGED << worldState, home, frozen, inbox, status, held, everFwd, unnamed, destroyV, endV,
+                    src, dst, copied, snap, cursor, settleTo, waited, follows, writerV, entryV >>
+
+\* `settle`'s read-back under the peer's lock: a peer that no longer names the home and is not
+\* forwarded was closed after the relink, so the home moves on to peer closed from that name.
+ReadBack(e) ==
+    LET p == cursor[e]
+        me == cur[e]
+    IN
+    /\ mpc[e] = "readback"
+    /\ link' = IF link[p] # Open(me) /\ ~IsFwd(link[p]) /\ link[me] = Open(p)
+               THEN [link EXCEPT ![me] = Closed]
                ELSE link
     /\ mpc' = [mpc EXCEPT ![e] = "release"]
-    /\ UNCHANGED << worldState, home, frozen, inbox, status, held, everFwd, destroyV, endV, src,
-                    dst, copied, snap, cursor, settleTo, waited, follows, writerV, entryV >>
+    /\ UNCHANGED << worldState, home, frozen, inbox, status, held, everFwd, unnamed, destroyV, endV,
+                    src, dst, copied, snap, cursor, settleTo, waited, follows, writerV, entryV >>
 
 \* The transit reference goes back to the old world; the new home is then in a table.
 Release(e) ==
     /\ mpc[e] = "release"
     /\ held' = [held EXCEPT ![src[e]] = FALSE]
     /\ mpc' = [mpc EXCEPT ![e] = "idle"]
-    /\ UNCHANGED << worldState, home, link, frozen, inbox, status, everFwd, destroyV, endV, src,
-                    dst, copied, snap, cursor, settleTo, waited, follows, writerV, entryV >>
+    /\ UNCHANGED << worldState, home, link, frozen, inbox, status, everFwd, unnamed, destroyV, endV,
+                    src, dst, copied, snap, cursor, settleTo, waited, follows, writerV, entryV >>
 
 \* `write` reads its own link; a refusal there changes nothing.
 WBegin(e, x) ==
@@ -289,8 +311,8 @@ WBegin(e, x) ==
     /\ wwaited' = [wwaited EXCEPT ![e] = FALSE]
     /\ UNCHANGED << worldState, recV, destroyV, endV, moverV, entryV >>
 
-WFixed == UNCHANGED << worldState, home, link, frozen, status, held, everFwd, destroyV, endV,
-                       moverV, read, destroyed >>
+WFixed == UNCHANGED << worldState, home, link, frozen, status, held, everFwd, unnamed, destroyV,
+                       endV, moverV, read, destroyed >>
 
 WaitsHere(e) == frozen[wtarget[e]] /\ WriteWaitsFreeze
 
@@ -363,8 +385,8 @@ Read(e, x) ==
     /\ x \in inbox[cur[e]]
     /\ inbox' = [inbox EXCEPT ![cur[e]] = @ \ {x}]
     /\ read' = read \cup {x}
-    /\ UNCHANGED << worldState, home, link, frozen, status, held, everFwd, destroyV, endV, moverV,
-                    writerV, committed, destroyed >>
+    /\ UNCHANGED << worldState, home, link, frozen, status, held, everFwd, unnamed, destroyV, endV,
+                    moverV, writerV, committed, destroyed >>
 
 \* Closing the handle drops the last standing reference.
 Close(e) ==
@@ -372,8 +394,8 @@ Close(e) ==
     /\ worldState[home[cur[e]]] = "Live"
     /\ dead' = [dead EXCEPT ![e] = TRUE]
     /\ held' = [held EXCEPT ![cur[e]] = FALSE]
-    /\ UNCHANGED << worldState, home, link, frozen, inbox, status, everFwd, destroyV, cur, moves,
-                    moverV, writerV, entryV >>
+    /\ UNCHANGED << worldState, home, link, frozen, inbox, status, everFwd, unnamed, destroyV, cur,
+                    moves, moverV, writerV, entryV >>
 
 Kill(w) ==
     /\ worldState[w] = "Live"
@@ -388,11 +410,13 @@ Dissolve(w) ==
          /\ ~(mpc[e] = "frozen" /\ home[src[e]] = w)
          /\ ~(mpc[e] # "idle" /\ dst[e] = w)
          /\ ~(wpc[e] # "idle" /\ home[cur[e]] = w)
+    /\ ForwardedOutlives =>
+         \A r \in Rec: Present(r) /\ home[r] = w /\ IsFwd(link[r]) => r \in unnamed
     /\ worldState' = [worldState EXCEPT ![w] = "Dead"]
     /\ dead' = [e \in Ends |-> dead[e] \/ home[cur[e]] = w]
     /\ held' = [r \in Rec |-> held[r] /\ home[r] # w]
-    /\ UNCHANGED << home, link, frozen, inbox, status, everFwd, destroyV, cur, moves, moverV,
-                    writerV, entryV >>
+    /\ UNCHANGED << home, link, frozen, inbox, status, everFwd, unnamed, destroyV, cur, moves,
+                    moverV, writerV, entryV >>
 
 \* `destroy`: drain the inbox, take the link, and close toward the peer it named.
 Destroy(r) ==
@@ -407,8 +431,8 @@ Destroy(r) ==
             /\ UNCHANGED status
        ELSE /\ status' = [status EXCEPT ![r] = "gone"]
             /\ UNCHANGED destroyV
-    /\ UNCHANGED << worldState, home, frozen, held, everFwd, endV, moverV, writerV, committed,
-                    read >>
+    /\ UNCHANGED << worldState, home, frozen, held, everFwd, unnamed, endV, moverV, writerV,
+                    committed, read >>
 
 \* `close_toward`, one record per step, following forwards.
 Toward(r) ==
@@ -423,14 +447,14 @@ Toward(r) ==
             /\ dpc' = [dpc EXCEPT ![r] = "idle"]
             /\ status' = [status EXCEPT ![r] = "gone"]
             /\ UNCHANGED dcur
-    /\ UNCHANGED << worldState, home, frozen, inbox, held, everFwd, endV, moverV, writerV,
+    /\ UNCHANGED << worldState, home, frozen, inbox, held, everFwd, unnamed, endV, moverV, writerV,
                     entryV >>
 
 \* A link, or a walk, close or write that follows one, names the record.
 Named(r) ==
     \/ \E x \in Rec: Present(x) /\ link[x] \in {Open(r), Fwd(r)}
     \/ \E x \in Rec: dpc[x] = "toward" /\ dcur[x] = r
-    \/ \E e \in Ends: mpc[e] = "walk" /\ cursor[e] = r
+    \/ \E e \in Ends: mpc[e] \in {"walk", "settle", "readback"} /\ cursor[e] = r
     \/ \E e \in Ends: wpc[e] = "write" /\ wtarget[e] = r
 
 \* A forwarded record in a live world goes once nothing names it.
@@ -442,41 +466,58 @@ Retire(r) ==
     /\ status' = [status EXCEPT ![r] = "gone"]
     /\ destroyed' = destroyed \cup inbox[r]
     /\ inbox' = [inbox EXCEPT ![r] = {}]
-    /\ UNCHANGED << worldState, home, link, frozen, held, everFwd, destroyV, endV, moverV,
+    /\ UNCHANGED << worldState, home, link, frozen, held, everFwd, unnamed, destroyV, endV, moverV,
                     writerV, committed, read >>
 
-\* A dead world's teardown completes the repoint of each forwarded record: every name of it
-\* becomes a name of its forward, once no frozen record holds such a name.
+\* `unname_forwarded`, while the dying world can still be pinned: for each forwarded record, once
+\* no freeze holds it, `unname` reads its forward's link and relinks the record on the other side
+\* that still names it, following one forward there. A frozen far record is waited out.
 Teardown(r) ==
-    LET t == Target(link[r]) IN
+    LET t == Target(link[r])
+        f == Target(link[t])
+        g == Target(link[f])
+        far == Reaches(t) /\ ~frozen[t] /\ IsOpen(link[t]) /\ Reaches(f)
+    IN
     /\ ForwardedOutlives
-    /\ Present(r) /\ ~held[r] /\ IsFwd(link[r])
+    /\ Present(r) /\ IsFwd(link[r]) /\ ~frozen[r] /\ r \notin unnamed
+    /\ worldState[home[r]] = "Dying"
+    /\ ~(far /\ frozen[f])
+    /\ link' = CASE far /\ link[f] = Open(r) -> [link EXCEPT ![f] = Open(t)]
+                  [] far /\ IsFwd(link[f]) /\ Reaches(g) /\ ~frozen[g] /\ link[g] = Open(r)
+                         -> [link EXCEPT ![g] = Open(t)]
+                  [] OTHER -> link
+    /\ unnamed' = unnamed \cup {r}
+    /\ UNCHANGED << worldState, home, frozen, inbox, status, held, everFwd, destroyV, endV, moverV,
+                    writerV, entryV >>
+
+\* `dissolve` destroys a dead world's forwarded records, whose names its teardown moved.
+Drop(r) ==
+    /\ ForwardedOutlives
+    /\ Present(r) /\ IsFwd(link[r])
     /\ worldState[home[r]] = "Dead"
-    /\ \A x \in Rec: frozen[x] => link[x] \notin {Open(r), Fwd(r)}
-    /\ link' = [x \in Rec |-> CASE link[x] = Open(r) -> Open(t)
-                                [] link[x] = Fwd(r) -> Fwd(t)
-                                [] OTHER -> link[x]]
     /\ status' = [status EXCEPT ![r] = "gone"]
     /\ destroyed' = destroyed \cup inbox[r]
     /\ inbox' = [inbox EXCEPT ![r] = {}]
-    /\ UNCHANGED << worldState, home, frozen, held, everFwd, destroyV, endV, moverV, writerV,
-                    committed, read >>
+    /\ UNCHANGED << worldState, home, link, frozen, held, everFwd, unnamed, destroyV, endV, moverV,
+                    writerV, committed, read >>
 
 Next ==
     \/ \E e \in Ends, w \in Worlds: Begin(e, w) \/ Lost(e, w)
-    \/ \E e \in Ends: Forward(e) \/ Walk(e) \/ Settle(e) \/ Release(e) \/ WStep(e) \/ Close(e)
+    \/ \E e \in Ends:
+         Forward(e) \/ Walk(e) \/ Settle(e) \/ ReadBack(e) \/ Release(e) \/ WStep(e) \/ Close(e)
     \/ \E e \in Ends, x \in Entries: WBegin(e, x) \/ Read(e, x)
     \/ \E w \in Worlds: Kill(w) \/ Dissolve(w)
-    \/ \E r \in Rec: Destroy(r) \/ Toward(r) \/ Retire(r) \/ Teardown(r)
+    \/ \E r \in Rec: Destroy(r) \/ Toward(r) \/ Retire(r) \/ Teardown(r) \/ Drop(r)
 
 \* The adversary starts re-homes, writes, reads, closes and kills; every started step finishes.
 Fairness ==
     /\ \A e \in Ends:
          /\ WF_vars(Forward(e)) /\ WF_vars(Walk(e)) /\ WF_vars(Settle(e))
-         /\ WF_vars(Release(e)) /\ WF_vars(WStep(e))
+         /\ WF_vars(ReadBack(e)) /\ WF_vars(Release(e)) /\ WF_vars(WStep(e))
     /\ \A w \in Worlds: WF_vars(Dissolve(w))
     /\ \A r \in Rec:
-         WF_vars(Destroy(r)) /\ WF_vars(Toward(r)) /\ WF_vars(Retire(r)) /\ WF_vars(Teardown(r))
+         WF_vars(Destroy(r)) /\ WF_vars(Toward(r)) /\ WF_vars(Retire(r))
+         /\ WF_vars(Teardown(r)) /\ WF_vars(Drop(r))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -530,7 +571,7 @@ TypeOK ==
     /\ inbox \in [Rec -> SUBSET Entries]
     /\ status \in [Rec -> {"none", "present", "gone"}]
     /\ dpc \in [Rec -> {"idle", "toward"}]
-    /\ mpc \in [Ends -> {"idle", "frozen", "walk", "settle", "release"}]
+    /\ mpc \in [Ends -> {"idle", "frozen", "walk", "settle", "readback", "release"}]
     /\ wpc \in [Ends -> {"idle", "write"}]
     /\ \A e \in Ends: cur[e] \in Rec /\ moves[e] \in 0..Moves(e)
     /\ committed \subseteq Entries /\ read \subseteq Entries /\ destroyed \subseteq Entries

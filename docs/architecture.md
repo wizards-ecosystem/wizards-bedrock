@@ -1115,9 +1115,16 @@ counted pin on a world node: no pinned world's frames are reused, and no pin is 
 pin word closes. `models/Call.tla` checks the `libs/channel-state` call cell over two calls on one
 cell, racing reply, close of the reply right, cancel, timeout and the death of either side: each
 call has exactly one outcome, a reply right succeeds at most once and only on the call it names, a
-received call is never peer closed, and each moved handle is in exactly one place. Each `*.cfg`
-named after a mutation must violate its named invariant.
-`cargo xtask model-check` runs them with the digest-pinned `tools/tla/tla2tools.jar`.
+received call is never peer closed, and each moved handle is in exactly one place.
+`models/Rehome.tla` checks the endpoint re-home over one channel whose ends both move, bounce and
+lose the world they left, racing writes, closes and world deaths: at rest each live end names its
+peer's current record or reports peer closed with its peer dead, each entry is in exactly one
+place, no two re-homes wait on each other, each walk is bounded, and every re-home and write ends.
+Each `*.cfg` named after a mutation must violate its named invariant.
+`cargo xtask model-check` runs them with the digest-pinned `tools/tla/tla2tools.jar`, except
+`Rehome.tla`: its full configurations explore tens of millions of states, so it is run by hand from
+`models/` with `java -XX:+UseParallelGC -cp ../tools/tla/tla2tools.jar tlc2.TLC -config
+Rehome.cfg Rehome.tla`, once per `Rehome.*.cfg`.
 
 ## 13. What the kernel trusts
 
