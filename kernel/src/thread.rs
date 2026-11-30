@@ -267,7 +267,17 @@ impl RunQueue {
         idle: None,
     };
 
+    #[track_caller]
     fn push(&mut self, thread: ThreadRef) {
+        let mut cursor = self.first;
+        let mut steps = 0;
+        while let Some(at) = cursor {
+            assert!(at != thread, "DIAG run queue push of a queued thread {} from {}", resolved(thread).name, core::panic::Location::caller());
+            steps += 1;
+            assert!(steps < 100000, "DIAG run queue cycle at push from {}", core::panic::Location::caller());
+            cursor = sched_of(at, |sched| sched.next);
+        }
+        assert!(Some(thread) != self.idle, "DIAG idle pushed from {}", core::panic::Location::caller());
         sched_of(thread, |sched| sched.next = None);
         match self.last {
             Some(last) => sched_of(last, |sched| sched.next = Some(thread)),
@@ -362,7 +372,9 @@ impl RunQueue {
     }
 
     // The arriving thread's processor is this one, and it may not yet be off its last one.
+    #[track_caller]
     fn place(&mut self, thread: ThreadRef, held: &Thread) {
+        assert!(Some(thread) != self.current, "DIAG place of the current thread {} from {}", held.name, core::panic::Location::caller());
         let average = self.average(true);
         sched(held, |sched| {
             let average = average.unwrap_or(sched.entity.vruntime());
@@ -561,6 +573,7 @@ impl WaitLinks {
     }
 
     fn push(&mut self, thread: ThreadRef) {
+        assert!(!sched_of(thread, |sched| sched.listed), "DIAG wait push of a listed thread {}", resolved(thread).name);
         sched_of(thread, |sched| {
             sched.wait_next = None;
             sched.listed = true;
@@ -1099,6 +1112,7 @@ fn block(
     sched(&held, |sched| {
         sched.lag = sched.entity.lag(average.unwrap_or(0));
         if until.is_some() {
+            assert!(sched.sleeping_on.is_none(), "DIAG sleeper linked twice");
             sched.sleeper_next = sleepers;
             sched.sleeping_on = Some(cpu);
         }
