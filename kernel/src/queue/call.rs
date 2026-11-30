@@ -8,7 +8,9 @@ use world_tree::NodeRef;
 use wost::mm::pool::{self, ArenaFrame, Earmark, FrameKind};
 use wost::sync::{Leaf, SpinLock};
 
-use super::channel::{Room, describe, endpoint, header, install, message, room, send};
+use super::channel::{
+    Message, Room, describe, endpoint, header, install, read_message, room, send,
+};
 use super::{Pending, PendingKind, Process, Queue, QueueRef, answer, refuse, unresolved};
 use crate::arena::Local;
 use crate::channel::{self, Endpoint, Moved, NONE_MOVED, NONE_RECEIVED};
@@ -146,14 +148,13 @@ pub(super) fn call(
     if submission.argument != NEVER && !crate::time::is_calibrated() {
         return Some(refuse(token, status::UNAVAILABLE));
     }
-    let parsed = header(queue, &submission).and_then(|header| {
-        Ok((
-            room(&header, submission.at)?,
-            message(queue, &header, submission.at)?,
-        ))
-    });
-    let (room, message) = match parsed {
-        Ok(parsed) => parsed,
+    let mut message = Message::EMPTY;
+    let room = match header(queue, &submission).and_then(|header| {
+        let room = room(&header, submission.at)?;
+        read_message(queue, &header, submission.at, &mut message)?;
+        Ok(room)
+    }) {
+        Ok(room) => room,
         Err(code) => return Some(refuse(token, code)),
     };
     let to = match endpoint(&mut process, submission.handle, Rights::WRITE) {
@@ -220,12 +221,12 @@ fn prepay(
 // The right is spent by a reply and by a refused claim; a refusal of the reply itself keeps it.
 pub(super) fn reply(queue: &Queue, process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
-    let message = match header(queue, &submission)
-        .and_then(|header| message(queue, &header, submission.at))
+    let mut message = Message::EMPTY;
+    if let Err(code) = header(queue, &submission)
+        .and_then(|header| read_message(queue, &header, submission.at, &mut message))
     {
-        Ok(message) => message,
-        Err(code) => return refuse(token, code),
-    };
+        return refuse(token, code);
+    }
     let caller = match process.table.resolve(process.context, submission.handle) {
         Ok((ObjectRef::Reply(caller), rights)) if rights.contains(Rights::WRITE) => caller,
         Ok(_) => return refuse(token, status::DENIED),

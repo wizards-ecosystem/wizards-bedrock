@@ -106,6 +106,13 @@ pub(super) struct Message {
 }
 
 impl Message {
+    pub(super) const EMPTY: Self = Self {
+        bytes: [0; MESSAGE_BYTES as usize],
+        length: 0,
+        named: [(0, Rights::NONE); MESSAGE_HANDLES as usize],
+        count: 0,
+    };
+
     pub(super) fn bytes(&self) -> &[u8] {
         &self.bytes[..self.length]
     }
@@ -115,17 +122,19 @@ impl Message {
     }
 }
 
-pub(super) fn message(queue: &Queue, header: &[u8; HEADER], at: u64) -> Result<Message, u32> {
+// Read into the caller's message, so a debug build keeps one copy of it on the stack.
+pub(super) fn read_message(
+    queue: &Queue,
+    header: &[u8; HEADER],
+    at: u64,
+    message: &mut Message,
+) -> Result<(), u32> {
     let (length, count) = (word(header, BYTES), word(header, HANDLES));
     if length > MESSAGE_BYTES || count > MESSAGE_HANDLES {
         return Err(status::LIMIT);
     }
-    let mut message = Message {
-        bytes: [0; MESSAGE_BYTES as usize],
-        length: length as usize,
-        named: [(0, Rights::NONE); MESSAGE_HANDLES as usize],
-        count: count as usize,
-    };
+    message.length = length as usize;
+    message.count = count as usize;
     let mut entries = [0; MESSAGE_HANDLES as usize * ENTRY_BYTES];
     let entries = &mut entries[..message.count * ENTRY_BYTES];
     if !read_bytes(queue, at + HEADER as u64, entries)
@@ -150,7 +159,7 @@ pub(super) fn message(queue: &Queue, header: &[u8; HEADER], at: u64) -> Result<M
         };
         *slot = (u64::from_le_bytes(handle), rights);
     }
-    Ok(message)
+    Ok(())
 }
 
 pub(super) fn write(
@@ -159,12 +168,12 @@ pub(super) fn write(
     submission: Submission,
 ) -> Completion {
     let token = submission.token;
-    let message = match header(queue, &submission)
-        .and_then(|header| message(queue, &header, submission.at))
+    let mut message = Message::EMPTY;
+    if let Err(code) = header(queue, &submission)
+        .and_then(|header| read_message(queue, &header, submission.at, &mut message))
     {
-        Ok(message) => message,
-        Err(code) => return refuse(token, code),
-    };
+        return refuse(token, code);
+    }
     let from = match endpoint(&mut process, submission.handle, Rights::WRITE) {
         Ok(endpoint) => endpoint,
         Err(code) => return refuse(token, code),
