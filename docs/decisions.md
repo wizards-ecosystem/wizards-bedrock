@@ -63,6 +63,28 @@ number and is added here, as one entry or as an amending id on the entry it chan
   neither manages nor depends on Bedrock, and Bedrock runs it as it runs any Linux; Bedrock's docs
   name neither Realm nor Ink as an owner of anything. ABI identifiers still change only by an ABI
   decision (amends D-366).
+- **D-743** Only Bedrock's world manager creates, starts, stops, clones and kills worlds. It is a
+  Rust program in the root world, outside every Linux world, and its authority is the world handles
+  it holds; no Linux world is handed one. Whoever holds a world's handle can freeze, copy or kill
+  it, so that power stays off a guest kernel the proofs do not cover, as Qubes' dom0, Xen's control
+  domain and Genode's parent keep it off their guests.
+- **D-744** The first target is a screenless server. The world manager starts and stops worlds on
+  demand at the order of one control system fixed at install, which proves itself with a key, and
+  takes orders from nothing else, so no other machine on the network can start or stop a world. Who
+  draws the screen and owns input is decided when the laptop comes up.
+- **D-745** A tenant's world reaches only its own network. It holds no channel to the world manager
+  or to another world, and its Linux sees only the virtual devices Bedrock serves it, because a
+  channel out would make that guest a second manager.
+- **D-746** The reference image of D-742 is a small Linux that runs standard container images,
+  because boot time and snapshot size set how fast a world starts and how many fit on a machine.
+- **D-747** A tenant's world starts as a copy-on-write copy of a booted, frozen box rather than a
+  fresh boot, so a start costs a clone and a world pays only for the memory it changes. Each copy
+  gets fresh randomness, and its Linux is told through a virtual machine generation identifier to
+  reseed, so no two copies share secrets. Copies for different owners share only the untouched
+  frozen image, read-only.
+- **D-748** Storage reused from another world reads as zeros to its new owner until the owner writes
+  it, whatever the store keeps underneath, as memory frames already do (D-497), because a block
+  handed on unzeroed leaks the last tenant's data.
 
 ## Boot
 
