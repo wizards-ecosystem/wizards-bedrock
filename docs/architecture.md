@@ -68,8 +68,8 @@ is treated like a reserved one: never allocated and never direct-mapped.
    sets the control registers and flags the kernel owns; `cpu::enable_protections` turns on the
    supervisor protections; `xstate::init` enables extended state.
 3. `mem::init` starts the frame allocator. `mem::init_paging` reads the ACPI interrupt tables,
-   builds the kernel's tables, maps the thread stack arena, rewrites PAT entry 1, activates the
-   tables, moves the boot processor onto its entry area (section 3) and starts the thread table.
+   builds the kernel's tables, prepares the tables of the task stack window, rewrites PAT entry 1,
+   activates the tables and moves the boot processor onto its entry area (section 3).
 4. `iommu::discover` validates the DMAR, and the boot thread moves to a guarded stack through
    `task::continue_on_stack`.
 5. `boot_continue` attaches the console's RAM shadow, masks every I/O APIC
@@ -438,7 +438,7 @@ they take every kernel-half shootdown.
 | bootloader's offset | direct map of physical memory |
 | `0xffffff0000000000` to `0xffffff0100000000` | device window: MMIO, uncached and never executable |
 | `0xfffffe8000000000` | entry window: one 128 KiB entry area per processor (section 3) |
-| `0xfffffe0000000000` | kernel thread stack arena |
+| `0xfffffe0000000000` | stack arena: the boot thread's stack, then the task stack window 1 GiB up |
 | below `0x0000800000000000` (`USER_END`) | user half; mappings end one page lower (`USER_MAPPING_END`) |
 
 Kernel stacks are 32 KiB above an unmapped 4 KiB guard, laid out by `libs/stack-layout`: the boot

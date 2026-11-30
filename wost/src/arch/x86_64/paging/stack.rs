@@ -9,7 +9,7 @@ use super::{
     clear_mapping_slot, current_mapping_root, entry_slot, is_user_address, leaf_in, percpu,
     translate_in, walk,
 };
-use crate::mm::pool::ArenaFrame;
+use crate::mm::pool::{ArenaFrame, FrameKind};
 use crate::mm::{self, PhysicalAddress};
 use crate::sync::ThreadContext;
 
@@ -183,6 +183,13 @@ impl AddressSpace {
         argument: usize,
         interruptible: bool,
     ) -> Result<Task, MapError> {
+        for frame in core::iter::once(&record).chain(&stack) {
+            assert!(
+                frame.kind() == FrameKind::ArenaObject,
+                "a task mapped over a {:?} frame",
+                frame.kind()
+            );
+        }
         let roots = self.roots();
         let (index, slot) = {
             let mut window = TASK_WINDOW.lock_leaf();
