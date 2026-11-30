@@ -180,6 +180,7 @@ impl World {
         self.processes.close();
         self.observations.close();
         self.memories.close();
+        self.threads.close();
     }
 
     // Derived once per process from the world key and the process's ordinal, then stored.
