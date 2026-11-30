@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "acpi-tables"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "address"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "x86-paging",
 ]
@@ -39,7 +39,7 @@ checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 
 [[package]]
 name = "boot-record"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "byteorder"
@@ -55,7 +55,7 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "channel-state"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "vstd",
 ]
@@ -68,15 +68,15 @@ checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
 
 [[package]]
 name = "eevdf"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "elf64"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "entropy"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "equivalent"
@@ -86,7 +86,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "fat32"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "fatfs"
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "frame-space"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "vstd",
 ]
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "handle-space"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "vstd",
 ]
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "lock-order"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "vstd",
 ]
@@ -180,22 +180,22 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "memory-map"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "memory-object"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "vstd",
 ]
 
 [[package]]
 name = "mmio-range"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "native-abi"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "noto-sans-mono-bitmap"
@@ -214,25 +214,25 @@ dependencies = [
 
 [[package]]
 name = "nvme"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "timebase",
 ]
 
 [[package]]
 name = "object-pool"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "vstd",
 ]
 
 [[package]]
 name = "panic-record"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "path-walk"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "getrandom",
  "native-abi",
@@ -241,18 +241,18 @@ dependencies = [
 
 [[package]]
 name = "pci-config"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "register-bits",
 ]
 
 [[package]]
 name = "pixel"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "port-space"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "ppv-lite86"
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-keys"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "quote"
@@ -346,11 +346,11 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "register-bits"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "ring-proto"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "getrandom",
  "proptest",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "ring3-witness"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "native-abi",
  "witness-rt",
@@ -366,14 +366,14 @@ dependencies = [
 
 [[package]]
 name = "slab-layout"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "vstd",
 ]
 
 [[package]]
 name = "stack-layout"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "syn"
@@ -399,18 +399,18 @@ dependencies = [
 
 [[package]]
 name = "timebase"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "tlb-generation"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "vstd",
 ]
 
 [[package]]
 name = "trap-cause"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "x86-tables",
 ]
@@ -494,11 +494,11 @@ dependencies = [
 
 [[package]]
 name = "vtd"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "wake-state"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "vstd",
 ]
@@ -587,14 +587,14 @@ dependencies = [
 
 [[package]]
 name = "witness-rt"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "native-abi",
 ]
 
 [[package]]
 name = "wizard-kernel"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "acpi-tables",
  "boot-record",
@@ -628,14 +628,14 @@ dependencies = [
 
 [[package]]
 name = "world-tree"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "vstd",
 ]
 
 [[package]]
 name = "wost"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "address",
  "frame-space",
@@ -663,18 +663,18 @@ dependencies = [
 
 [[package]]
 name = "x86-apic"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "register-bits",
 ]
 
 [[package]]
 name = "x86-cpuid"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "x86-paging"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "native-abi",
  "x86-cpuid",
@@ -682,15 +682,15 @@ dependencies = [
 
 [[package]]
 name = "x86-pit"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "x86-tables"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "xtask"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "acpi-tables",
  "anyhow",
