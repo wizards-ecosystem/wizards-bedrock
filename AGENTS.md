@@ -1,7 +1,8 @@
 # Working in this repository
 
-The Wizard's Bedrock is a Rust kernel for x86_64 and UEFI. This repository is the kernel only:
-hardware, memory, scheduling, storage and the native capability ABI.
+The Wizard's Bedrock is a Rust kernel for x86_64 and UEFI. This repository holds everything it
+needs to boot, run Linux in a world and be tested: the kernel, its drivers, the native capability
+ABI and its Rust ring 3 programs.
 
 ## Read first
 

@@ -11,9 +11,8 @@ installs its own descriptor and page tables, turns on the CPU's supervisor prote
 threads, fences PCI DMA behind VT-d, reads an NVMe disk and runs a ring 3 program whose only
 authority is a handle table. The workspace version is in `Cargo.toml`.
 
-This repository is the kernel: hardware, memory, scheduling, storage and the native capability
-ABI. The operating environment, shell and desktop belong to Realm, which runs on Bedrock; the Wizzy
-language and compiler belong to Ink.
+This repository holds everything Bedrock needs to boot, run Linux in a world and be tested: the
+kernel, its drivers, the native capability ABI and its Rust ring 3 programs.
 
 ## Quick start
 

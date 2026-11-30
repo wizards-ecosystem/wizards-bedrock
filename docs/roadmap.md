@@ -1,13 +1,10 @@
 # Roadmap
 
-This document orders Bedrock's kernel work and fixes the design choices the order rests on.
-Ownership follows D-366: Bedrock owns kernel mechanisms, the native ABI, drivers and
-qualification; Realm owns the operating environment; Ink owns Wizzy. Each phase below ships with
-its own witness programs, written in Rust and retired when Realm's Wizzy programs replace them;
-they are checks, not a userland, so D-183's rule that first-party product software is Wizzy
-stands. Every ABI change is versioned, so a witness never freezes an interface. A kernel
-mechanism does not wait for a Wizzy caller. Section 7 records what exists in the code today
-against this plan.
+This document orders Bedrock's work and fixes the design choices the order rests on. Bedrock is
+Rust end to end (D-741) and owns everything needed to boot, run Linux in a world and be tested
+(D-742). Each phase below ships with its own witness programs, written in Rust; they are checks,
+not a userland. Every ABI change is versioned, so a witness never freezes an interface. Section 7
+records what exists in the code today against this plan.
 
 ## 1. Position
 
@@ -37,13 +34,11 @@ Five rules hold from the first phase:
 
 Bedrock is the small, provably isolating base under servers. A tenant is a
 world, made cheap enough that thousands fit on one machine. Bedrock runs on
-x86_64 hardware. Realm runs on Bedrock as the world manager and the
-operating environment; on servers it runs headless behind an API. Linux and
-other software run inside worlds: Linux is hosted, never imitated. Bedrock
-takes the place of the hypervisor under Linux and also runs native worlds
-directly. Wizzy is the policy and extension language and the control plane.
-The laptop is the owner's showcase; nothing here claims a general-purpose
-consumer desktop.
+x86_64 hardware. Linux and other software run inside worlds: Linux is
+hosted, never imitated. Bedrock takes the place of the hypervisor under
+Linux and also runs native worlds directly; hardware Bedrock does not drive
+natively reaches that Linux by passthrough. The laptop is the owner's
+showcase; nothing here claims a general-purpose consumer desktop.
 
 The design aims past the current state of the art at each layer:
 
@@ -57,7 +52,6 @@ The design aims past the current state of the art at each layer:
 | Extensions | A proven checker for kernel extensions in place of a symbolic verifier |
 | Durability | A world that survives the loss of its machine, unmodified, with replies held only until a standby has its inputs |
 | Networking | A durable world carries its network state in its own memory, so freezing or moving it keeps its connections |
-| Wizzy | A neutral ABI that Wizzy's types express exactly |
 
 ## 2. Design choices fixed here
 
@@ -72,8 +66,8 @@ The design aims past the current state of the art at each layer:
 | Multi-core | Application processors start right after the process and IPC basics, with fine-grained locking from the first bring-up. This replaces the earlier plan of a late multi-core phase that started from one big kernel lock |
 | Drivers | Native drivers exist only where speed is the product: NVMe, the server NICs and the virtual devices of clouds and VMs. A native driver is safe Rust that reaches hardware only through tokens `wost` issues (D-13), sharded per core with one queue pair, one vector and one single-producer ring per core and no shared mutable state on the data path. It runs as a fenced process with its own address space, IOMMU domain and budget; small latency-sensitive drivers may run inside a budgeted kernel executor from the same source. Rings and buffers belong to the client, so a restarted driver is reconnected, not repaired. The intent log of submitted-but-incomplete operations is part of the ring contract, so storage restart is reset and resubmit. All other hardware is passed to a driver world: a Linux guest whose own drivers run the device behind the IOMMU and restart without touching the kernel |
 | Network stack | A program on top of the kernel, never inside it. The kernel hands out device queues; a stack service holds the protocol core, which stays a platform-independent crate so a world can carry its own stack over its own queue with no interface change. Programs see one socket interface whatever the home. Queues between driver, stack and program are batched shared memory, which is what sets the per-packet cost. There is no in-kernel network stack, and the driver order stays virtio-net, then e1000 |
-| Kernel extensions | Wizzy programs run in kernel hook points (driver ingress, ring filters, every rights derivation, world lifecycle, scheduling, tracepoints). The kernel holds only a type, effect and linearity checker for a small typed intermediate form and a tested emitter; no symbolic verifier and no compiler. Running time is bounded in the form's types. eBPF bytecode is accepted through a second front end that lifts into the same form and fails closed |
-| Wizzy | Wizzy is the policy and extension language and the control plane. The native ABI stays language neutral, and no ABI feature is accepted unless Wizzy's types express it exactly. Bedrock and Wizzy stay independent and meet at a published core contract that neither owns and each implements; Rust uses the ABI through safe wrappers |
+| Kernel extensions | Programs in the typed intermediate form run in kernel hook points (driver ingress, ring filters, every rights derivation, world lifecycle, scheduling, tracepoints). The kernel holds only a type, effect and linearity checker for a small typed intermediate form and a tested emitter; no symbolic verifier and no compiler. Running time is bounded in the form's types. eBPF bytecode is accepted through a second front end that lifts into the same form and fails closed |
+| Native ABI | The native ABI stays language neutral; Rust uses it through safe wrappers |
 | Tenancy | A cheap world per tenant is the product; nesting lets a tenant spawn sub-tenants with fewer rights. Worlds of one owner may share a process as a research track (section 6) |
 | Code loading | Write, seal, execute: seal consumes the handle and returns a new one, there is no unseal and no dual mapping, code generation is a transferable quota object, executable placement is randomized, and seal refuses while any live write reference exists |
 | Storage | A content-addressed object store on raw NVMe comes first and holds world snapshots, disks and images. WizFS (D-08) is built on it later |
@@ -101,7 +95,7 @@ The design aims past the current state of the art at each layer:
      milestone 4: networking, the checker, replay, the commit rule, locking
  17  Schedulers and the runtime contract   witness: tail latency
  18  Operability                           witness: crash log read offline
- 19  The laptop showcase                   witness: Realm on the HP ENVY
+ 19  The laptop showcase                   witness: Linux on the HP ENVY
  20  WizFS                                 witness: crash injection, repair
      milestone 5: everything since milestone 4
 Research tracks run beside 9 onward (section 6).
@@ -127,12 +121,12 @@ the next phase starts. A new check needs no mutation run (D-454).
 | 11 | World snapshot to a handle; clone; freeze; resume; ring quiescence; kernel-reset clone identity and fresh randomness; a working-set record in each snapshot for prefetch on resume | A four-process world with open rings is snapshotted and cloned sixteen times concurrently; each clone under a millisecond, resume from the store under ten; a reused slot never reads its predecessor's pages |
 | 12 | A virtual processor as a thread attribute and extended page tables as an address-space variant; virtio backends on Phase 9's fenced drivers; boot once and clone; one box per trust group; device passthrough for driver worlds | An unmodified Linux guest boots on QEMU and VMware with virtio network and block; a booted box is cloned sixteen times and each clone runs without booting; clone time is recorded against a microVM snapshot restore on the same machine |
 | 13 | NIC queues as capabilities; the stack service over the fenced e1000e with one socket interface; tenant fairness; MSI-X through remapping (D-372); user interrupts for completions where present, ring wake otherwise; vmxnet3 and cloud NICs behind named deployments | Echo through the stack service on QEMU and VMware; the handoff witness repeats with a listening socket; two hostile tenants share one NIC and neither reads the other's frames; kernel entries and copies per packet are counted and recorded |
-| 14 | The typed intermediate form with bounded running time, its checker and emitter; hook points; eBPF front end | A packet filter and a rights policy in Wizzy beside their eBPF twins; the checker's typing rules written for the milestone proof |
+| 14 | The typed intermediate form with bounded running time, its checker and emitter; hook points; eBPF front end | A packet filter and a rights policy in the typed form beside their eBPF twins; the checker's typing rules written for the milestone proof |
 | 15 | Recorded mode; the completion log in a format that a standby can consume; served time and randomness on the log | Record once, replay a hundred times, equal state digests; a test that fails at random on a plain guest gives one answer on every replay |
-| 16 | The world's snapshot and live input log go to a standby; a commit mark on every outgoing ring so a reply leaves only after the standby holds its inputs; on loss of the primary the standby takes over at the exact point the log reached; snapshots ship to the store in increments; a dead primary is fenced so it cannot return; warm standby by default, hot standby optional. Placement and rerouting belong to Realm. Single-processor worlds first | Power off one host mid-stream: the world resumes on the other, the client sees no reset, state digests match and no acknowledged write is lost; the delay the commit mark adds to a reply is measured |
+| 16 | The world's snapshot and live input log go to a standby; a commit mark on every outgoing ring so a reply leaves only after the standby holds its inputs; on loss of the primary the standby takes over at the exact point the log reached; snapshots ship to the store in increments; a dead primary is fenced so it cannot return; warm standby by default, hot standby optional. Placement and rerouting belong to Bedrock's ring 3 base. Single-processor worlds first | Power off one host mid-stream: the world resumes on the other, the client sees no reset, state digests match and no acknowledged write is lost; the delay the commit mark adds to a reply is measured |
 | 17 | Per-world schedulers under enforced budgets; a core grant that carries topology, with ring notices before cores are added or revoked; a per-thread shared page with extend, preempt-requested and blocked bits; timers through user interrupts with a ring wake fallback | A world scheduler beside the default on a tail-latency workload |
 | 18 | Panic log to a reserved region; trace ring with a user-space exporter; per-world metrics; A/B boot; kernel-to-kernel boot | A crash log is read offline; an upgrade rolls back on a failed boot |
-| 19 | ACPI through a user-space interpreter; driver worlds for USB, input, display, audio, Wi-Fi and Bluetooth over passthrough; hibernate | Realm boots on the owner's HP ENVY x360 (i7-10510U) with touchpad, display, storage, audio and networking through driver worlds |
+| 19 | ACPI through a user-space interpreter; driver worlds for USB, input, display, audio, Wi-Fi and Bluetooth over passthrough; hibernate | A stock Linux desktop boots in a world on the owner's HP ENVY x360 (i7-10510U), with touchpad, display, storage, audio and networking passed through to driver worlds |
 | 20 | WizFS: copy-on-write B-tree, checksums, snapshots, on the object store | Crash injection and a repair tool (D-08) |
 
 ## 5. Hardware the design assumes
@@ -280,6 +274,7 @@ Later phases:
 | Ring version 2: unsolicited records for signals and scheduler notices (D-80, D-181) | At Phase 17 | Coalescing and overflow rules |
 | A bounded runner for static Linux binaries, at most about eighty system calls, with fork, control groups, ptrace and io_uring never offered | Late, after the planned phases | Phase 12's clone measurements: whether a cloned box is too heavy for small static servers |
 | Hardware for the user-interrupt and protection-key checks | When a phase needs them | Cost at that time |
+| The directory name of the ring 3 base that `witness/` grows into | When the base gains its first program that is not a witness | What the base holds by then |
 
 ## 9. What stays out
 
