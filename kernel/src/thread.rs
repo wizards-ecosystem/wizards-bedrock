@@ -1359,14 +1359,14 @@ pub(crate) fn current_name() -> &'static str {
 }
 
 // A cleared interrupted flag prevents only the switch; a ring 3 frame switches in its handoff.
-pub(crate) fn reschedule(frame: &TrapFrame) {
+pub(crate) fn reschedule(frame: &TrapFrame) -> interrupt::TrapExit {
     let now = time::scheduler_now_ns();
     let switchable = frame.was_interruptible() && !frame.is_from_user();
     let cpu = this_processor();
     let (next, event) = {
         let mut queue = QUEUES[cpu].lock_ranked();
         let Some(current) = queue.current.clone() else {
-            return;
+            return interrupt::TrapExit::resume();
         };
         charge(&current, now);
         queue.wake_due(now);
@@ -1384,10 +1384,10 @@ pub(crate) fn reschedule(frame: &TrapFrame) {
     };
 
     reschedule_timer(event);
-    if let Some(next) = next
-        && let Err(reason) = task::switch_from_trap(next, frame)
-    {
-        panic!("a preemption was refused: {reason}");
+    match next {
+        Some(next) => interrupt::TrapExit::switch(next, frame)
+            .unwrap_or_else(|reason| panic!("a preemption was refused: {reason}")),
+        None => interrupt::TrapExit::resume(),
     }
 }
 

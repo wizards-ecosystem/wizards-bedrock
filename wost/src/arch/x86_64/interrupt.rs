@@ -15,6 +15,7 @@ use super::percpu::{self, entry_field};
 use super::pic;
 use super::segment;
 use super::table::TablePointer;
+use super::task::{self, Claimed, ExitSwitch, TaskError};
 use crate::cell::HardwareCell;
 use crate::sync::{Once, ThreadContext};
 
@@ -46,7 +47,7 @@ fn ledger(owner: usize) -> &'static ExclusionLedger {
         owner == active_context(),
         "an interrupt exclusion is used off the task context that took it"
     );
-    super::task::owner_ledger(owner)
+    task::owner_ledger(owner)
 }
 
 pub(crate) const FLAGS_INTERRUPT: u64 = 1 << 9;
@@ -229,7 +230,38 @@ impl UserRegisters<'_> {
 }
 
 // Fault handlers must redirect or stop: the saved instruction pointer names the faulting one.
-pub type Handler = fn(&TrapFrame);
+pub type Handler = fn(&TrapFrame) -> TrapExit;
+
+// A ring 0 trap's outcome: resume its frame, or switch once trap code has left the interrupt stack.
+#[must_use = "a dropped switch lets the claimed thread go and resumes the frame"]
+#[derive(Debug)]
+pub struct TrapExit {
+    switch: Option<(Claimed, *mut RawTrapFrame)>,
+}
+
+impl TrapExit {
+    pub const fn resume() -> Self {
+        Self { switch: None }
+    }
+
+    pub fn switch(next: Claimed, frame: &TrapFrame) -> Result<Self, TaskError> {
+        if !in_trap() {
+            return Err(TaskError::NotInTrap);
+        }
+        if !is_live_frame(frame) {
+            return Err(TaskError::ForeignFrame);
+        }
+        if frame.is_from_user() {
+            return Err(TaskError::UserFrame);
+        }
+        if !frame.was_interruptible() {
+            return Err(TaskError::Uninterruptible);
+        }
+        Ok(Self {
+            switch: Some((next, frame.origin)),
+        })
+    }
+}
 
 pub type UserEntryHandler = fn(&mut ThreadContext, &mut UserRegisters<'_>, UserEntry);
 
@@ -286,28 +318,6 @@ pub(super) fn resume_usercopy(frame: &TrapFrame, target: super::usercopy::Recove
     // in-crate fixup label, so `iretq` cannot be redirected by another caller.
     unsafe { core::ptr::write(slot, target.address()) };
     true
-}
-
-pub(crate) fn suspend_trap() -> TrapSuspension {
-    let here = percpu::current();
-    TrapSuspension {
-        depth: here.trap_depth.swap(0, Ordering::Relaxed),
-        frame: here
-            .live_frame
-            .swap(core::ptr::null_mut(), Ordering::Relaxed),
-    }
-}
-
-pub(crate) fn resume_trap(suspended: TrapSuspension) {
-    let here = percpu::current();
-    here.trap_depth.store(suspended.depth, Ordering::Relaxed);
-    here.live_frame.store(suspended.frame, Ordering::Relaxed);
-}
-
-#[derive(Debug)]
-pub(crate) struct TrapSuspension {
-    depth: usize,
-    frame: *mut RawTrapFrame,
 }
 
 pub fn init(handlers: &'static Handlers, user_gate: Option<InterruptVector>) {
@@ -673,63 +683,120 @@ fn flags() -> u64 {
     value
 }
 
-extern "C" fn dispatch(raw: *mut RawTrapFrame) {
+fn handlers() -> &'static Handlers {
     let registered = HANDLERS.load(Ordering::Acquire);
     if registered.is_null() {
         cpu::halt_forever();
     }
-
     // SAFETY: `init` stores only a statically lived `Handlers` reference before loading the IDT,
     // and never changes it afterwards.
-    let handlers = unsafe { &*registered };
+    unsafe { &*registered }
+}
 
+// Runs on the thread's own stack and copies no frame there, so that stack holds little of a trap.
+extern "C" fn dispatch(raw: *mut RawTrapFrame) {
+    let handlers = handlers();
     // SAFETY: entry passes an aligned, fully initialised block with the exact `RawTrapFrame`
-    // layout, and copying it leaves the assembly-owned frame untouched for `iretq`.
-    let saved = unsafe { core::ptr::read(raw) };
+    // layout; these reads end before anything else touches it.
+    let pushed = unsafe { &*raw };
+    let vector = pushed.vector;
+    let error_code = pushed.error_code;
+    let interrupted = pushed.stack_pointer;
+    let from_user = pushed.code_selector & PRIVILEGE_MASK == USER_PRIVILEGE;
     // A panicking processor's stop request; any other NMI takes the trap path and panics.
-    if saved.vector == u64::from(exception::NON_MASKABLE) && crate::panic::is_panicking() {
+    if vector == u64::from(exception::NON_MASKABLE) && crate::panic::is_panicking() {
         percpu::acknowledge_stop();
     }
-    let frame = TrapFrame {
-        raw: saved,
-        origin: raw,
-        stays_here: PhantomData,
-    };
-
-    if !frame.is_from_user() {
-        trap(handlers, &frame);
+    if !from_user {
+        trap(raw, vector, interrupted);
         return;
     }
-    let entry = user_entry(&frame).unwrap_or_else(|| {
-        trap(handlers, &frame);
+    let entry = user_entry(vector, error_code).unwrap_or_else(|| {
+        trap(raw, vector, interrupted);
         UserEntry::Interrupted
     });
     hand_off(handlers, raw, entry);
 }
 
-fn trap(handlers: &Handlers, frame: &TrapFrame) {
+const fn is_paranoid(vector: u64) -> bool {
+    vector == exception::NON_MASKABLE as u64
+        || vector == exception::DOUBLE_FAULT as u64
+        || vector == exception::MACHINE_CHECK as u64
+}
+
+// The depth turns non-zero before the stack does, so a trap nested anywhere in between stays put.
+fn trap(raw: *mut RawTrapFrame, vector: u64, interrupted: u64) {
+    let here = percpu::current();
+    let outer = here.trap_depth.fetch_add(1, Ordering::Relaxed);
+    let top = here.interrupt_stack_top.load(Ordering::Relaxed);
+    let exit = if outer == 0 && top != 0 && !is_paranoid(vector) {
+        // SAFETY: `load_area` checked the stack below `top` mapped, writable and guarded for this
+        // processor alone, and the depth this call raised from zero proves no trap code is on it.
+        unsafe { call_on_interrupt_stack(raw, top) }
+    } else {
+        trap_phase(raw)
+    };
+    here.trap_depth.fetch_sub(1, Ordering::Relaxed);
+    task::switch_at_trap_exit(exit, interrupted);
+}
+
+extern "C" fn trap_phase(raw: *mut RawTrapFrame) -> ExitSwitch {
+    // SAFETY: entry passes an aligned, fully initialised block with the exact `RawTrapFrame`
+    // layout, and copying it leaves the assembly-owned frame untouched for `iretq`.
+    let saved = unsafe { core::ptr::read(raw) };
+    let frame = TrapFrame {
+        raw: saved,
+        origin: raw,
+        stays_here: PhantomData,
+    };
     if super::apic::is_shootdown(frame.vector()) {
         super::paging::answer_shootdown();
         super::apic::end_shootdown();
-        return;
+        return ExitSwitch::NONE;
     }
     let here = percpu::current();
-    here.trap_depth.fetch_add(1, Ordering::Relaxed);
     // Swapped so a nested trap restores its outer frame on the way out.
-    let outer = here.live_frame.swap(frame.origin, Ordering::Relaxed);
-    (handlers.on_trap)(frame);
-    // The handler may have switched away and resumed this thread on another processor.
-    let here = percpu::current();
+    let outer = here.live_frame.swap(raw, Ordering::Relaxed);
+    let exit = (handlers().on_trap)(&frame);
     here.live_frame.store(outer, Ordering::Relaxed);
-    here.trap_depth.fetch_sub(1, Ordering::Relaxed);
+    let Some((next, origin)) = exit.switch else {
+        return ExitSwitch::NONE;
+    };
+    assert!(
+        core::ptr::eq(origin, raw),
+        "a trap exit was made for another frame"
+    );
+    assert!(
+        here.trap_depth.load(Ordering::Relaxed) == 1 && !is_paranoid(saved.vector),
+        "only an outermost maskable trap switches threads"
+    );
+    ExitSwitch::prepare(next)
+}
+
+/// # Safety
+///
+/// `top` must be the sixteen-byte-aligned top of this processor's interrupt stack, mapped writable
+/// with no frame on it, and `raw` the frame entry passed to `dispatch`.
+#[unsafe(naked)]
+unsafe extern "C" fn call_on_interrupt_stack(raw: *mut RawTrapFrame, top: u64) -> ExitSwitch {
+    ::core::arch::naked_asm!(
+        // The interrupted stack pointer is the new stack's first word, so `pop rsp` goes back.
+        "mov [rsi - 16], rsp",
+        "lea rsp, [rsi - 16]",
+        "call {phase}",
+        "pop rsp",
+        "ret",
+        phase = sym trap_phase,
+    )
 }
 
 // `None` is an interrupt, or a fault no program survives: both take the trap path first.
-fn user_entry(frame: &TrapFrame) -> Option<UserEntry> {
-    if u16::from(frame.vector()) == USER_GATE.load(Ordering::Acquire) {
+fn user_entry(vector: u64, error_code: u64) -> Option<UserEntry> {
+    if vector == u64::from(USER_GATE.load(Ordering::Acquire)) {
         return Some(UserEntry::Call);
     }
-    match TrapCause::decode(frame.vector(), frame.error_code()) {
+    // Lossless: the stub generator pushes only IDT indices, asserted to fit a byte.
+    match TrapCause::decode(vector as u8, error_code) {
         TrapCause::Fault(Fault::DoubleFault | Fault::MachineCheck | Fault::NonMaskable)
         | TrapCause::Interrupt(_)
         | TrapCause::Reserved(_) => None,

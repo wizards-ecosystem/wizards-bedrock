@@ -6,7 +6,7 @@ use boot_record::Fault;
 use trap_cause::TrapCause;
 use wost::arch::current::apic;
 use wost::arch::current::cpu;
-use wost::arch::current::interrupt::{self, TrapFrame, UserEntry, UserRegisters};
+use wost::arch::current::interrupt::{self, TrapExit, TrapFrame, UserEntry, UserRegisters};
 use wost::arch::current::paging;
 use wost::arch::current::usercopy;
 
@@ -71,27 +71,27 @@ fn refuse_invalid_user_return(
 }
 
 // Nothing here logs: a fault may arrive under a held lock, and the console lock could deadlock.
-fn on_trap(frame: &TrapFrame) {
+fn on_trap(frame: &TrapFrame) -> TrapExit {
     let cause = TrapCause::decode(frame.vector(), frame.error_code());
     match cause {
-        TrapCause::Fault(trap_cause::Fault::Breakpoint) => {}
+        TrapCause::Fault(trap_cause::Fault::Breakpoint) => TrapExit::resume(),
 
         TrapCause::Interrupt(raw) if raw == vector::TIMER.get() => {
             // Dismissed before any switch, or the APIC would hold the timer's class until EOI.
             let eoi = claim_eoi(frame, vector::TIMER);
             crate::time::on_expiry();
             dismiss(eoi);
-            thread::reschedule(frame);
+            thread::reschedule(frame)
         }
 
         TrapCause::Interrupt(raw) if raw == vector::RESCHEDULE.get() => {
             let eoi = claim_eoi(frame, vector::RESCHEDULE);
             dismiss(eoi);
-            thread::reschedule(frame);
+            thread::reschedule(frame)
         }
 
         // A spurious interrupt sets no in-service bit, so an EOI would retire a real one beneath.
-        TrapCause::Interrupt(raw) if raw == vector::SPURIOUS.get() => {}
+        TrapCause::Interrupt(raw) if raw == vector::SPURIOUS.get() => TrapExit::resume(),
 
         TrapCause::Interrupt(raw) if raw == vector::ERROR.get() => panic!(
             "local apic error {:#x} at {:#018x}",
@@ -99,13 +99,16 @@ fn on_trap(frame: &TrapFrame) {
             frame.instruction_pointer()
         ),
 
-        TrapCause::Fault(trap_cause::Fault::PageFault(_)) if paging::stale_kernel_write(frame) => {}
+        TrapCause::Fault(trap_cause::Fault::PageFault(_)) if paging::stale_kernel_write(frame) => {
+            TrapExit::resume()
+        }
 
         TrapCause::Fault(trap_cause::Fault::PageFault(fault))
             if usercopy::recover(frame, fault) =>
         {
             #[cfg(feature = "selftest")]
             USER_COPY_RECOVERIES.fetch_add(1, Ordering::Relaxed);
+            TrapExit::resume()
         }
 
         _ => panic!("{}", Report { frame, cause }),

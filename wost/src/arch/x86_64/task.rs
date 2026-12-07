@@ -1,3 +1,4 @@
+use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::marker::PhantomData;
@@ -7,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use x86_paging::{CanonicalAddress, Flags, PAGE_SIZE};
 
 use super::cpu;
-use super::interrupt::{self, ExclusionLedger, InterruptState, TrapFrame};
+use super::interrupt::{self, ExclusionLedger, InterruptState};
 use super::kpti;
 use super::msr;
 use super::paging::{self, AddressSpaceRoots, Binding, MappedStack, TaskStack};
@@ -387,30 +388,72 @@ pub fn switch_to(next: Claimed) -> Result<(), TaskError> {
     Ok(())
 }
 
-pub fn switch_from_trap(next: Claimed, frame: &TrapFrame) -> Result<(), TaskError> {
-    if !interrupt::in_trap() {
-        return Err(TaskError::NotInTrap);
-    }
-    if !interrupt::is_live_frame(frame) {
-        return Err(TaskError::ForeignFrame);
-    }
-    if frame.is_from_user() {
-        return Err(TaskError::UserFrame);
-    }
-    if !frame.was_interruptible() {
-        return Err(TaskError::Uninterruptible);
-    }
+// The pushed frame, the debug frames of `dispatch`, `trap` and this exit, and `switch`, rounded up.
+const EXIT_SWITCH_BOUND: u64 = 1024;
 
-    let saved = interrupt::disable();
-    let suspended = interrupt::suspend_trap();
-    let (save, load) = prepare(next, STARTED);
-    // SAFETY: as in `switch_to`; the handler's frame lies below the saved pointer, and only this
-    // thread will unwind it.
-    unsafe { switch(save, load) };
+#[cfg(feature = "selftest")]
+static EXIT_SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "selftest")]
+pub fn exit_switches() -> u64 {
+    EXIT_SWITCHES.load(Ordering::Relaxed)
+}
+
+// The words `prepare` chose on the interrupt stack, returned in two registers to the trap exit.
+#[derive(Debug)]
+#[repr(C)]
+pub(super) struct ExitSwitch {
+    save: *mut u64,
+    load: u64,
+}
+
+impl ExitSwitch {
+    pub(super) const NONE: Self = Self {
+        save: core::ptr::null_mut(),
+        load: 0,
+    };
+
+    pub(super) fn prepare(next: Claimed) -> Self {
+        let (save, load) = prepare(next, STARTED);
+        Self { save, load }
+    }
+}
+
+// On the interrupted thread's own stack, below only the frame and `dispatch`, interrupts still off.
+pub(super) fn switch_at_trap_exit(exit: ExitSwitch, interrupted: u64) {
+    if exit.save.is_null() {
+        return;
+    }
+    assert!(
+        !interrupt::in_trap(),
+        "a thread switch ran inside trap code"
+    );
+    let used = interrupted
+        .wrapping_sub(stack_pointer())
+        .saturating_add(FRAME_BYTES);
+    assert!(
+        used <= EXIT_SWITCH_BOUND,
+        "a ring 0 interrupt held {used} bytes of its thread's stack at its switch"
+    );
+    #[cfg(feature = "selftest")]
+    EXIT_SWITCHES.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `prepare` took `save` from the record it left and `load` from the one it claimed,
+    // and IF has stayed clear since, so only trap code that has returned ran in between.
+    unsafe { switch(exit.save, exit.load) };
     finish_switch();
-    interrupt::resume_trap(suspended);
-    saved.restore();
-    Ok(())
+}
+
+fn stack_pointer() -> u64 {
+    let pointer: u64;
+    // SAFETY: copying `rsp` into a register reads no memory and changes no flag.
+    unsafe {
+        asm!(
+            "mov {pointer}, rsp",
+            pointer = out(reg) pointer,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    pointer
 }
 
 pub fn exit_to(next: Claimed) -> TaskError {

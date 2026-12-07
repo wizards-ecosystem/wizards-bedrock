@@ -236,6 +236,7 @@ pub(super) fn a_spinner_cannot_starve_another(context: &mut ThreadContext) -> bo
 
     STOP_SPINNING.store(0, Ordering::Release);
     LIGHT_SPINS.store(0, Ordering::Release);
+    let switches = task::exit_switches();
     let free = thread::live();
     if thread::spawn(context, "spinner", light_spinner, 0).is_err() {
         return false;
@@ -245,5 +246,5 @@ pub(super) fn a_spinner_cannot_starve_another(context: &mut ThreadContext) -> bo
     STOP_SPINNING.store(1, Ordering::Release);
     let exited = yields_until(context, || thread::live() == free);
 
-    progressed && exited
+    progressed && exited && task::exit_switches() > switches
 }
