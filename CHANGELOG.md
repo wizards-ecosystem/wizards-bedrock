@@ -61,8 +61,7 @@ release.
   in a world for the hardware it does not drive.
 - Only a world manager in the root world runs worlds, on keyed orders from one control system. A
   tenant's world reaches only its own network, starts as a reseeded copy of a frozen box and reads
-  reused storage as zeros (D-743 to D-748). `docs/handoffs/world-management.md` lists what is
-  still open.
+  reused storage as zeros (D-743 to D-748). `docs/roadmap.md` section 8 lists what is still open.
 
 ### Working rules
 

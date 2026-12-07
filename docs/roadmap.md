@@ -271,11 +271,19 @@ Later phases:
 |---|---|---|
 | When worlds carry their own stack over their own queue | After Phase 13's counts | Per-packet entries and copies against the stack service; a durable world needs its connection state in its own memory |
 | GPU device for Phase 19 | Before display work | VMware's SVGA and a driver world against the laptop's Gen 9.5 |
+| Who draws the screen: a small Bedrock compositor showing one world at a time, or the GPU passed to one Linux world that is then trusted with every pixel | Before Phase 19's display work | The laptop's display path and what a passed-through GPU can show of other worlds |
+| Who owns input, and whether one key always reaches Bedrock whatever a world does | Before Phase 19's input work | The laptop's I2C-HID and i8042 paths |
+| Whether a first world manager with a local order source lands beside Phase 7's supervisor, before Phase 12's | At Phase 7's close | What the supervisor witness already needs from world control |
+| The control system's protocol: wire format, versioning, key type, how the key is installed and rotated, and what a refused order answers (D-744) | Before the world manager takes remote orders | Phase 13's stack service and the key types `wost` can check |
+| Which queue the world manager holds on the stack service to hear the control system, and how its listener is limited | At Phase 13 | The stack service's socket interface |
+| How reused storage reads as zeros (D-748): zeroing a block on reuse, or recording which ranges an owner wrote and answering zeros for the rest; the store's deduplication must never let one owner learn another's data | At Phase 10 | NVMe deallocate and write-zeroes behaviour on the laptop's SM2263 and in QEMU |
+| The reseed signal: which virtual device tells a copy's Linux to reseed, and how Bedrock checks the guest did (D-747) | At Phase 12 | Linux's VM generation ID and vsock paths |
+| The reference image (D-746): which small Linux, which container runtime inside it, and how a standard container image reaches the world | At Phase 12 | Image size and boot-then-clone time |
 | Cloud NICs (virtio-net, ENA, gVNIC) | At a named deployment | That deployment |
 | Ring version 2: unsolicited records for signals and scheduler notices (D-80, D-181) | At Phase 17 | Coalescing and overflow rules |
 | A bounded runner for static Linux binaries, at most about eighty system calls, with fork, control groups, ptrace and io_uring never offered | Late, after the planned phases | Phase 12's clone measurements: whether a cloned box is too heavy for small static servers |
 | Hardware for the user-interrupt and protection-key checks | When a phase needs them | Cost at that time |
-| The directory name of the ring 3 base that `witness/` grows into | When the base gains its first program that is not a witness | What the base holds by then |
+| The directory name of the ring 3 base that `witness/` grows into, and the world manager's crate name (D-743) | When the base gains its first program that is not a witness | What the base holds by then |
 
 ## 9. What stays out
 
