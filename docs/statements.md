@@ -56,8 +56,21 @@ against them. A statement changes only together with the code it governs.
   Ring 3 resumes exactly the frame the return check accepted, with interrupts off from the check to
   the return.
 - **Preemption.** A handler for a ring 3 entry starts with no lock held and may be switched out at
-  any interrupt it takes outside a spin lock. Trap code never blocks and never switches except at
-  the exit of a ring 0 interrupt.
+  any interrupt it takes outside a spin lock. Trap code never blocks and never switches; a ring 0
+  interrupt switches only at its exit, as Exit switch states.
+- **Interrupt stack.** In ring 0, the trap phase of every vector except NMI, double fault and
+  machine check runs on this processor's interrupt stack, from the moment the processor's entry
+  area is loaded. That stack sits above an unmapped guard page and is mapped in no stripped root.
+  A trap taken while the trap depth is non-zero stays on the stack it arrived on.
+- **Thread stack bound.** A ring 0 interrupt holds at most `EXIT_SWITCH_BOUND` bytes (1 KiB) of the
+  interrupted thread's kernel stack: the pushed frame, `dispatch`, `trap`, the exit switch and the
+  switch's own words. This is checked at every exit switch.
+- **Exit switch.** The scheduling decision for an interrupt is made by trap code with interrupts
+  off. The thread switch it chose runs only after trap code has returned to the interrupted
+  thread's stack and the trap depth is zero again, so no switch saves a stack pointer into the
+  interrupt stack or an IST stack.
+- **Depth.** The trap depth is non-zero exactly while trap code runs, and zero at every thread
+  switch.
 - **Barrier.** On a processor that offers IBPB, one executes between the last ring 3 instruction
   under one user address space and the next ring 3 instruction under a different one.
 

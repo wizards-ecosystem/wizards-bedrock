@@ -503,6 +503,18 @@ number and is added here, as one entry or as an amending id on the entry it chan
   Ring 3 is preempted in that handoff, so `switch_from_trap` serves only ring 0 frames, and the
   frame is validated with interrupts off until `iretq`. Wait queues are slot lists linked under the
   scheduler lock instead of an intrusive `wost` list, which keeps them free of `unsafe`.
+- **D-750** Every ring 0 trap phase except NMI, double fault and machine check runs on a guarded
+  32 KiB per-processor interrupt stack in the entry area, mapped in the full root only. The handler
+  returns a `TrapExit`: the scheduling decision and `prepare` run on the interrupt stack, and the
+  naked switch runs afterwards on the interrupted thread's stack at trap depth zero, asserted
+  within `EXIT_SWITCH_BOUND`. A thread's stack then holds its deepest kernel path plus a checked
+  constant rather than that path plus the deepest handler, two paths that grow independently; a
+  larger stack or a shallower handler only moves that limit (D-549). Linux's deferred decision on
+  the thread stack was rejected because the decision path is the deep part. Ring 3 trap phases
+  switch stacks too, so one rule covers every trap. Amends D-54 (preemption still happens at trap
+  exit, now after trap code has left the interrupt stack), D-55 (the trap depth no longer follows a
+  thread: it is zero at every switch, and `suspend_trap`, `resume_trap` and `switch_from_trap` are
+  gone) and D-474 (`TrapExit::switch` serves only ring 0 frames, in place of `switch_from_trap`).
 - **D-466** `wost` mints `ThreadContext` only at boot entry and at thread start, and there is no
   runtime claim (amends D-62). A claim that checked the trap depth let any helper mint a token, so a
   blocking call's safety rested on where it was called from rather than on what it was given.

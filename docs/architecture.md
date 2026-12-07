@@ -99,9 +99,14 @@ processor (`wost/src/arch/x86_64/percpu.rs`). Page 0 is the entry page: its own 
 processor's block, its table page and its paired-root route (state, full root, stripped root, task
 stack top and transition stack top), all the entry assembly reads before it switches roots. Page 1
 holds the GDT and TSS. Above them, each over an unmapped guard page, sit the 16 KiB transition stack
-and the double-fault, NMI and machine-check stacks, which the TSS names as IST1 to IST3. The block
-holds the trap depth, the live frame, the current task, the owner of the live interrupt exclusion,
-the held-rank word and the last user root.
+and the double-fault, NMI and machine-check stacks, which the TSS names as IST1 to IST3. Page 22 is
+the guard of the 32 KiB interrupt stack in pages 23 to 30. The entry page, the tables and the four
+stacks below form the entry enclave a stripped root copies; the interrupt stack is mapped in the
+full root only, so no stripped root maps it, which the stripped root's leaf count proves. The block
+holds the trap depth, the interrupt stack top, the live frame, the current task, the owner of the
+live interrupt exclusion, the held-rank word and the last user root. Loading an area walks the live
+tables for the interrupt stack's unmapped guard and its writable, non-executable pages before it
+publishes the top; until then the top is zero.
 
 The boot processor runs on a static entry page, static tables and one shared fault stack from the
 first instruction of `boot::enter` until paging is active. `percpu::bring_up_boot_processor` then
@@ -146,11 +151,17 @@ Every IDT gate is an interrupt gate, so a handler starts with interrupts off. Ge
 stubs push a zero error code where the CPU pushes none, so every frame has one shape, and join
 one common entry in `wost/src/arch/x86_64/interrupt.rs`. It executes `cld`, executes `clac` when
 SMAP is on, loads `KERNEL_DATA` into `SS`, saves every general register and calls `dispatch` in
-Rust. `dispatch` splits by the pushed `CS`.
+Rust. `dispatch` reads the pushed vector, `CS` and `RSP` in place, copies nothing onto the thread's
+stack and splits by the pushed `CS`.
 
-A frame from ring 0 is trap context. `dispatch` raises the trap depth, records the live frame and
-calls `on_trap` in `kernel/src/arch/x86_64/trap.rs`, which matches on a `TrapCause` decoded by
-`libs/trap-cause`:
+A frame from ring 0 is trap context. `trap` raises the trap depth. When the depth was zero, the
+vector is not NMI, double fault or machine check and this processor's interrupt stack top is set,
+a naked trampoline stores the thread's stack pointer at the top of the interrupt stack, moves there
+and calls the trap phase, and `pop rsp` returns to the thread's stack. Otherwise the phase runs
+where the trap landed: a fault nested in trap code stays on the interrupt stack, and the three
+paranoid vectors stay on their IST stacks. The phase copies the frame, records it as the live frame
+and calls `on_trap` in `kernel/src/arch/x86_64/trap.rs`, which returns a `TrapExit` and matches on
+a `TrapCause` decoded by `libs/trap-cause`:
 
 - A breakpoint resumes.
 - A page fault inside the user-copy routine resumes at its fixup (section 7).
@@ -162,7 +173,17 @@ calls `on_trap` in `kernel/src/arch/x86_64/trap.rs`, which matches on a `TrapCau
   panics, so a leaked legacy line cannot pass for something else.
 
 A trap handler never logs, because the interrupted code may hold the console lock, and never
-blocks. Only `task::switch_from_trap` switches from a trap, and it refuses a ring 3 frame.
+blocks or switches. The timer and reschedule vectors return `TrapExit::switch` when the scheduler
+chose another thread; it refuses outside a trap, a frame that is not the live one, a ring 3 frame
+and a frame with interrupts off, and every other outcome is `TrapExit::resume`. For a switch, the
+phase runs `task::prepare` on the interrupt stack (route, `RSP0`, `CR3`, IBPB, extended state, `FS`
+base and the exclusion owner) and returns the two switch words through the trampoline. Back on the
+thread's stack, with the trap depth zero and interrupts still off, `task::switch_at_trap_exit`
+checks that the interrupt holds at most `EXIT_SWITCH_BOUND` (1 KiB) of that stack, measured from
+the pushed `RSP`, and runs the naked switch; the thread resumes there later and returns through
+the assembly tail. The trap depth is therefore zero at every switch and belongs to the processor,
+not the thread. An overflow of the interrupt stack hits its guard, and the fault becomes a double
+fault on IST1.
 
 A frame from ring 3 is handed to the thread it interrupted. An interrupt first runs `on_trap` as
 above for its acknowledgement and clock work. Then the trap depth is zero again, and `dispatch`
