@@ -9,8 +9,8 @@ use limine::mp::Cpu;
 
 use lock_order::HeldRanks;
 
-use x86_paging::PAGE_SIZE;
 use x86_paging::kpti::EnclavePermission::{ReadOnly, Writable};
+use x86_paging::{Flags, PAGE_SIZE};
 
 use super::apic;
 use super::cpu;
@@ -53,12 +53,18 @@ pub(super) const ENTRY_STACKS_START: u64 = TRANSITION_TOP - STACK_BYTES;
 
 pub(super) const ENTRY_STACKS_END: u64 = FAULT_TOPS[2];
 
+// Mapped in the full root only, so it never enters the enclave a stripped root copies.
+const INTERRUPT_STACK_BYTES: u64 = 32 * 1024;
+
+const INTERRUPT_STACK_TOP: u64 = 31 * PAGE_SIZE;
+
 const _: () = assert!(
     ENTRY_STACKS_START == TABLES + 2 * PAGE_SIZE
         && FAULT_TOPS[0] - STACK_BYTES == TRANSITION_TOP + PAGE_SIZE
         && FAULT_TOPS[1] - STACK_BYTES == FAULT_TOPS[0] + PAGE_SIZE
         && FAULT_TOPS[2] - STACK_BYTES == FAULT_TOPS[1] + PAGE_SIZE
-        && ENTRY_STACKS_END <= STRIDE
+        && INTERRUPT_STACK_TOP - INTERRUPT_STACK_BYTES == ENTRY_STACKS_END + PAGE_SIZE
+        && INTERRUPT_STACK_TOP <= STRIDE
         && WINDOW.is_multiple_of(WINDOW_BYTES),
     "every entry stack sits above its own guard page inside one stride"
 );
@@ -141,6 +147,8 @@ pub(crate) struct PerCpu {
     held_ranks: AtomicU64,
     last_user_root: AtomicU64,
     pub(super) trap_depth: AtomicUsize,
+    // Zero until `load_area` has checked the stack, so traps before then stay where they land.
+    pub(super) interrupt_stack_top: AtomicU64,
     pub(super) live_frame: AtomicPtr<RawTrapFrame>,
     pub(super) current_task: AtomicUsize,
     // The task this processor just left, let go by the next one once its switch completes.
@@ -166,6 +174,7 @@ impl PerCpu {
             held_ranks: AtomicU64::new(0),
             last_user_root: AtomicU64::new(UNKNOWN_ROOT),
             trap_depth: AtomicUsize::new(0),
+            interrupt_stack_top: AtomicU64::new(0),
             live_frame: AtomicPtr::new(core::ptr::null_mut()),
             current_task: AtomicUsize::new(NO_THREAD),
             previous_task: AtomicUsize::new(NO_THREAD),
@@ -350,6 +359,13 @@ pub(super) fn area_guards(index: usize) -> [Section; 4] {
     })
 }
 
+fn interrupt_stack(base: u64) -> Section {
+    Section {
+        start: base + INTERRUPT_STACK_TOP - INTERRUPT_STACK_BYTES,
+        end: base + INTERRUPT_STACK_TOP,
+    }
+}
+
 // A claimed area whose mapping failed fails closed: no stripped root can be built without it.
 fn map_area(
     space: &mut AddressSpace,
@@ -367,6 +383,7 @@ fn map_area(
     for mapping in area_mappings(index) {
         space.map_entry_area(mapping.section(), mapping.full_access())?;
     }
+    space.map_entry_area(interrupt_stack(base), Writable)?;
     // SAFETY: `map_entry_area` just mapped this page zeroed and writable in every root that shares
     // the kernel half, never to be unmapped, and all-zero is a valid `EntryPage`.
     let page = unsafe { &*(base as usize as *const EntryPage) };
@@ -393,6 +410,24 @@ fn load_area(base: u64) {
     // processor has loaded it, as each area is claimed once and loaded only here.
     unsafe { segment::install(page.tables(), fault_stacks) };
     load_base(base);
+    let stack = interrupt_stack(base);
+    assert!(
+        paging::translate(stack.start - PAGE_SIZE).is_none(),
+        "the interrupt stack's guard page is mapped"
+    );
+    assert!(
+        (stack.start..stack.end)
+            .step_by(PAGE_SIZE as usize)
+            .all(|page| paging::translate(page).is_some_and(|(_, flags)| {
+                flags.contains(Flags::WRITABLE)
+                    && flags.contains(Flags::NO_EXECUTE)
+                    && !flags.contains(Flags::USER)
+            })),
+        "the interrupt stack is not mapped writable and non-executable for ring 0 alone"
+    );
+    current()
+        .interrupt_stack_top
+        .store(stack.end, Ordering::Relaxed);
 }
 
 pub fn bring_up_boot_processor(space: &mut AddressSpace) -> Result<u64, MapError> {
