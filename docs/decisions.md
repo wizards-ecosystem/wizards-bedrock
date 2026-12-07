@@ -965,6 +965,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   is published, so any refusal in spawn rolls back through one owner, and `load_image` checks that
   the entry lies in an executable segment before taking a frame.
 
+- **D-780** A registered buffer stays registered until its process ends, and registering an index
+  already taken answers `BUSY`. A reply copies into its caller's buffer under a pin of the caller's
+  world, where no reference may be released, so the buffer must outlive every call admitted against
+  it without the copy taking a reference of its own. Replacing or dropping a registration would
+  need that per-copy reference, released only after the pin. Amends D-716.
+
 ## Storage
 
 - **D-08** WizFS is copy-on-write, checksummed and snapshotting, designed once behind the VFS with

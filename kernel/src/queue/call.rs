@@ -131,6 +131,7 @@ impl CallSlot {
 // What a caller prepaid at admission, and what its reply staged there.
 #[derive(Debug)]
 struct Stage {
+    buffer: u32,
     at: u64,
     room: Room,
     replied: (u16, u16),
@@ -149,11 +150,15 @@ pub(super) fn call(
         return Some(refuse(token, status::UNAVAILABLE));
     }
     let mut message = Message::EMPTY;
-    let room = match header(queue, &submission).and_then(|header| {
-        let room = room(&header, submission.at)?;
-        read_message(queue, &header, submission.at, &mut message)?;
-        Ok(room)
-    }) {
+    let room = match queue
+        .buffer(submission.buffer)
+        .ok_or(status::BAD_BUFFER)
+        .and_then(|buffer| {
+            let header = header(&buffer, submission.at)?;
+            let room = room(&header, submission.at, &buffer)?;
+            read_message(&buffer, &header, submission.at, &mut message)?;
+            Ok(room)
+        }) {
         Ok(room) => room,
         Err(code) => return Some(refuse(token, code)),
     };
@@ -183,6 +188,7 @@ pub(super) fn call(
     );
     let caller = Caller::new(process.here, index, cell.generation());
     *call.stage.lock_leaf() = Some(Stage {
+        buffer: submission.buffer,
         at: submission.at,
         room,
         replied: (0, 0),
@@ -191,7 +197,10 @@ pub(super) fn call(
         slots,
     });
     match send(&mut process, to, &message, Some((caller, &call.cell))) {
-        Ok(()) => {
+        Ok(reader) => {
+            if let Some(reader) = reader {
+                reader.wake();
+            }
             queue.unclaim(index, entry);
             None
         }
@@ -222,8 +231,13 @@ fn prepay(
 pub(super) fn reply(queue: &Queue, process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
     let mut message = Message::EMPTY;
-    if let Err(code) = header(queue, &submission)
-        .and_then(|header| read_message(queue, &header, submission.at, &mut message))
+    if let Err(code) = queue
+        .buffer(submission.buffer)
+        .ok_or(status::BAD_BUFFER)
+        .and_then(|buffer| {
+            let header = header(&buffer, submission.at)?;
+            read_message(&buffer, &header, submission.at, &mut message)
+        })
     {
         return refuse(token, code);
     }
@@ -300,11 +314,11 @@ fn claim(
     if call.cell.load().generation() != caller.generation() {
         return Err(Unanswered::Gone);
     }
-    let (at, room) = call
+    let (buffer, at, room) = call
         .stage
         .lock_leaf()
         .as_ref()
-        .map(|stage| (stage.at, stage.room))
+        .map(|stage| (stage.buffer, stage.at, stage.room))
         .ok_or(Unanswered::Gone)?;
     if bytes.len() > usize::from(room.bytes) || count > usize::from(room.handles) {
         return Err(Unanswered::TooSmall(room));
@@ -312,8 +326,11 @@ fn claim(
     call.cell
         .step(CallEvent::Claim, caller.generation())
         .map_err(|_| Unanswered::Gone)?;
+    // Registered for the process's life, and the call holds the process up while it is Replying.
     let copied = bytes.is_empty()
-        || usize::try_from(at).is_ok_and(|at| queue.write_data(at + BYTES_AT, bytes));
+        || queue.buffer(buffer).is_some_and(|buffer| {
+            usize::try_from(at).is_ok_and(|at| buffer.write(at + BYTES_AT, bytes))
+        });
     assert!(copied, "a reply left the room its caller declared");
     {
         let mut stage = call.stage.lock_leaf();
@@ -399,8 +416,9 @@ pub(super) fn end(
     } else {
         0
     };
-    let flagged = usize::try_from(stage.at)
-        .is_ok_and(|at| queue.write_data(at + FLAGS_AT, &flags.to_le_bytes()));
+    let flagged = queue.buffer(stage.buffer).is_some_and(|buffer| {
+        usize::try_from(stage.at).is_ok_and(|at| buffer.write(at + FLAGS_AT, &flags.to_le_bytes()))
+    });
     assert!(flagged, "a call's descriptor left its buffer");
     drop(stage);
     let code = if event == CallEvent::Timeout {
@@ -445,7 +463,10 @@ pub(super) fn serve(
         stage.earmark.as_mut(),
     );
     let installed = &installed[..usize::from(handles)];
-    if !describe(queue, stage.at, usize::from(bytes), installed, 0) {
+    let described = queue
+        .buffer(stage.buffer)
+        .is_some_and(|buffer| describe(&buffer, stage.at, usize::from(bytes), installed, 0));
+    if !described {
         return refuse(entry.token, status::BAD_BUFFER);
     }
     Completion {

@@ -24,7 +24,7 @@ pub(crate) fn step(here: ProcessRef, context: &mut ThreadContext) -> Progress {
         ProcessStep::Exit => exit(&process),
         ProcessStep::Quiesce => quiesce(&process),
         ProcessStep::AbandonQueue => abandon(&process),
-        ProcessStep::DrainTable => drain(&process),
+        ProcessStep::DrainTable => drain(&world, &process),
         ProcessStep::ClearSpace => clear(context, &world, &process),
         ProcessStep::ReleaseRecords => release(&process),
         ProcessStep::Released => Progress::Done,
@@ -93,10 +93,13 @@ fn abandon(process: &Process) -> Progress {
     }
 }
 
-// P3: the table and every reference its entries hold go back.
-fn drain(process: &Process) -> Progress {
+// P3: the registered buffers, the table and every reference its entries hold go back.
+fn drain(world: &World, process: &Process) -> Progress {
     #[cfg(feature = "selftest")]
     keep_rites(process);
+    if let Some(queue) = process.objects.ring.hold() {
+        queue.unregister(world);
+    }
     if process.objects.destroy() {
         Progress::Done
     } else {

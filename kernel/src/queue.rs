@@ -5,8 +5,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use channel_state::CallEvent;
 use native_abi::Rights;
+use native_abi::limits::BUFFERS;
 use native_abi::ring::{
-    COMPLETIONS, Completion, Opcode, SUBMISSIONS, Submission, flags, header, status,
+    COMPLETIONS, Completion, DATA_BYTES, Opcode, SUBMISSIONS, Submission, flags, header, status,
 };
 use ring_proto::{Capacity, Queues, SharedLayout};
 use world_tree::NodeRef;
@@ -18,6 +19,8 @@ use wost::sync::{Leaf, SpinLock};
 use crate::arena::Local;
 use crate::channel::Endpoint;
 use crate::handle::{HandleError, Table, TableRef};
+use crate::memory::MemoryObject;
+use crate::object::ObjectRef;
 use crate::thread::ThreadContext;
 use crate::timepage::WorldClock;
 use crate::wait::WaitQueue;
@@ -72,6 +75,7 @@ enum PendingKind {
     // Armed on its endpoint until a write readies it; served at the next ring wait.
     ChannelRead {
         handle: u64,
+        buffer: u32,
         at: u64,
         endpoint: Local<Endpoint>,
         ready: bool,
@@ -181,6 +185,40 @@ pub(crate) struct Queue {
     world: NodeRef,
     // One call cell and its prepaid staging per pending slot.
     calls: [call::CallSlot; SUBMISSIONS as usize],
+    // Buffers 1 to 15: shareable objects of this world, each held with a writer until the process
+    // ends, so a buffer a call was admitted against is still there when its reply lands.
+    buffers: SpinLock<Leaf, [Option<Local<MemoryObject>>; REGISTERED]>,
+}
+
+const REGISTERED: usize = BUFFERS as usize - 1;
+
+// Where a descriptor lives: buffer 0, the data page, or an object registered at 1 to 15.
+pub(super) enum Buffer<'queue> {
+    Data(&'queue Queue),
+    Object(Hold<MemoryObject>),
+}
+
+impl Buffer<'_> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Data(_) => DATA_BYTES,
+            Self::Object(object) => usize::try_from(object.bytes()).unwrap_or(usize::MAX),
+        }
+    }
+
+    pub(super) fn read(&self, at: usize, into: &mut [u8]) -> bool {
+        match self {
+            Self::Data(queue) => queue.ring.lock_leaf().data.read_at(at, into),
+            Self::Object(object) => object.read(at as u64, into),
+        }
+    }
+
+    pub(super) fn write(&self, at: usize, bytes: &[u8]) -> bool {
+        match self {
+            Self::Data(queue) => queue.write_data(at, bytes),
+            Self::Object(object) => object.write(at as u64, bytes),
+        }
+    }
 }
 
 // The largest `Random` draw held on the stack at once.
@@ -295,6 +333,49 @@ impl Queue {
             readied: AtomicUsize::new(0),
             world,
             calls: core::array::from_fn(|_| call::CallSlot::new()),
+            buffers: SpinLock::new([None; REGISTERED]),
+        }
+    }
+
+    pub(super) fn buffer(&self, index: u32) -> Option<Buffer<'_>> {
+        if index == 0 {
+            return Some(Buffer::Data(self));
+        }
+        let slot = usize::try_from(index).ok()?.checked_sub(1)?;
+        let local = (*self.buffers.lock_leaf().get(slot)?)?;
+        registry::hold(self.world)?
+            .memories
+            .hold(local)
+            .map(Buffer::Object)
+    }
+
+    // `false` when the index is out of range or already registered.
+    fn register(&self, index: u64, local: Local<MemoryObject>) -> bool {
+        let Some(slot) = usize::try_from(index)
+            .ok()
+            .and_then(|index| index.checked_sub(1))
+        else {
+            return false;
+        };
+        match self.buffers.lock_leaf().get_mut(slot) {
+            Some(free @ None) => {
+                *free = Some(local);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // The process's teardown, once nothing can copy into a buffer any more.
+    pub(crate) fn unregister(&self, world: &World) {
+        for slot in 0..REGISTERED {
+            let Some(local) = self.buffers.lock_leaf()[slot].take() else {
+                continue;
+            };
+            if let Some(object) = world.memories.hold(local) {
+                object.release_writer();
+            }
+            ObjectRef::Memory(local).release(world);
         }
     }
 
@@ -356,6 +437,7 @@ impl Queue {
             Opcode::Uptime => answer(token, self.clock().now_ns()),
             Opcode::Duplicate => Self::duplicate(process, submission),
             Opcode::Close => Self::close(process, submission),
+            Opcode::BufferRegister => memory::register(self, process, submission),
             Opcode::Timer => {
                 if !crate::time::is_calibrated() {
                     return Some(refuse(token, status::UNAVAILABLE));
@@ -723,7 +805,7 @@ impl Fields {
                 ..none
             },
             Opcode::Uptime | Opcode::ChannelCreate => none,
-            Opcode::Duplicate => Self {
+            Opcode::Duplicate | Opcode::BufferRegister => Self {
                 handle: true,
                 argument: true,
                 ..none

@@ -168,7 +168,7 @@ impl Plan<'_> {
             .get(placement.from..placement.from + placement.len)
             .ok_or(LoadError::Truncated(at))?;
         let object = MemoryObject::new(earmark, Kind::Sealable, placement.pages);
-        let written = object.acquire_writer().is_ok() && object.write(context, 0, contents);
+        let written = object.acquire_writer().is_ok() && object.write(0, contents);
         assert!(written, "a fresh segment object refused its contents");
         let sealed = match placement.access {
             UserAccess::Write => Ok(()),

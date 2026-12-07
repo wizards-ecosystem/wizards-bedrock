@@ -4,11 +4,11 @@ use native_abi::message::{
     BYTE_CAPACITY, BYTES, BYTES_AT, ENTRIES_AT, ENTRY_BYTES, FLAGS_AT, HANDLE_CAPACITY, HANDLES,
     REPLY, VERSION, VERSION_AT,
 };
-use native_abi::ring::{Completion, DATA_BYTES, Submission, status};
+use native_abi::ring::{Completion, Submission, status};
 use wost::mm::pool;
 
 use super::call::{self, CallCell, Caller};
-use super::{Pending, PendingKind, Process, Queue, QueueRef, answer, refuse, unresolved};
+use super::{Buffer, Pending, PendingKind, Process, Queue, QueueRef, answer, refuse, unresolved};
 use crate::arena::Local;
 use crate::channel::{
     self, ArmRefusal, Endpoint, Head, NONE_MOVED, NONE_RECEIVED, RIGHTS, Reader, Received,
@@ -58,25 +58,17 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
     }
 }
 
-fn read_bytes(queue: &Queue, at: u64, into: &mut [u8]) -> bool {
-    let Ok(length) = u32::try_from(into.len()) else {
-        return false;
-    };
-    let bounds = Submission::about(native_abi::ring::Opcode::Echo, 0, 0, 0).bytes(0, at, length);
-    into.is_empty() || queue.read_data(&bounds, into) == Some(into.len())
+fn read_bytes(buffer: &Buffer<'_>, at: u64, into: &mut [u8]) -> bool {
+    into.is_empty() || usize::try_from(at).is_ok_and(|at| buffer.read(at, into))
 }
 
 fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
-// Only buffer 0 exists until buffers can be registered.
-pub(super) fn header(queue: &Queue, submission: &Submission) -> Result<[u8; HEADER], u32> {
+pub(super) fn header(buffer: &Buffer<'_>, at: u64) -> Result<[u8; HEADER], u32> {
     let mut header = [0; HEADER];
-    if submission.buffer != 0
-        || !submission.at.is_multiple_of(8)
-        || !read_bytes(queue, submission.at, &mut header)
-    {
+    if !at.is_multiple_of(8) || !read_bytes(buffer, at, &mut header) {
         return Err(status::BAD_BUFFER);
     }
     if word(&header, VERSION_AT) != VERSION || word(&header, FLAGS_AT) != 0 {
@@ -124,7 +116,7 @@ impl Message {
 
 // Read into the caller's message, so a debug build keeps one copy of it on the stack.
 pub(super) fn read_message(
-    queue: &Queue,
+    buffer: &Buffer<'_>,
     header: &[u8; HEADER],
     at: u64,
     message: &mut Message,
@@ -137,9 +129,9 @@ pub(super) fn read_message(
     message.count = count as usize;
     let mut entries = [0; MESSAGE_HANDLES as usize * ENTRY_BYTES];
     let entries = &mut entries[..message.count * ENTRY_BYTES];
-    if !read_bytes(queue, at + HEADER as u64, entries)
+    if !read_bytes(buffer, at + HEADER as u64, entries)
         || !read_bytes(
-            queue,
+            buffer,
             at + BYTES_AT as u64,
             &mut message.bytes[..message.length],
         )
@@ -169,8 +161,13 @@ pub(super) fn write(
 ) -> Completion {
     let token = submission.token;
     let mut message = Message::EMPTY;
-    if let Err(code) = header(queue, &submission)
-        .and_then(|header| read_message(queue, &header, submission.at, &mut message))
+    if let Err(code) = queue
+        .buffer(submission.buffer)
+        .ok_or(status::BAD_BUFFER)
+        .and_then(|buffer| {
+            let header = header(&buffer, submission.at)?;
+            read_message(&buffer, &header, submission.at, &mut message)
+        })
     {
         return refuse(token, code);
     }
@@ -179,19 +176,24 @@ pub(super) fn write(
         Err(code) => return refuse(token, code),
     };
     match send(&mut process, from, &message, None) {
-        Ok(()) => answer(token, 0),
+        Ok(reader) => {
+            if let Some(reader) = reader {
+                reader.wake();
+            }
+            answer(token, 0)
+        }
         Err(code) => refuse(token, code),
     }
 }
 
-// Commits the message with the handles it names and wakes its reader; a refusal leaves every
-// handle in the table with its value and rights.
+// Commits the message with the handles it names and hands back the reader to wake; a refusal
+// leaves every handle in the table with its value and rights.
 pub(super) fn send(
     process: &mut Process<'_, '_>,
     from: Local<Endpoint>,
     message: &Message,
     call: Option<(Caller, &CallCell)>,
-) -> Result<(), u32> {
+) -> Result<Option<Reader>, u32> {
     let named = message.named();
     let mut moved = NONE_MOVED;
     if process
@@ -211,10 +213,7 @@ pub(super) fn send(
     ) {
         Ok(reader) => {
             process.table.erase(process.context, named);
-            if let Some(reader) = reader {
-                reader.queue.ready(reader);
-            }
-            Ok(())
+            Ok(reader)
         }
         Err(refusal) => {
             process.table.restore(process.context, named);
@@ -234,13 +233,13 @@ pub(super) struct Room {
     pub(super) handles: u16,
 }
 
-pub(super) fn room(header: &[u8; HEADER], at: u64) -> Result<Room, u32> {
+pub(super) fn room(header: &[u8; HEADER], at: u64, buffer: &Buffer<'_>) -> Result<Room, u32> {
     let bytes = word(header, BYTE_CAPACITY).min(MESSAGE_BYTES);
     let handles = word(header, HANDLE_CAPACITY).min(MESSAGE_HANDLES);
     let end = usize::try_from(at)
         .ok()
         .and_then(|at| at.checked_add(BYTES_AT + bytes as usize));
-    if end.is_none_or(|end| end > DATA_BYTES) {
+    if end.is_none_or(|end| end > buffer.len()) {
         return Err(status::BAD_BUFFER);
     }
     Ok(Room {
@@ -269,6 +268,7 @@ pub(super) fn read(
     };
     let kind = PendingKind::ChannelRead {
         handle: submission.handle,
+        buffer: submission.buffer,
         at: submission.at,
         endpoint,
         ready: false,
@@ -303,6 +303,7 @@ pub(super) fn serve_ready(
 fn settle(queue: &Queue, mut process: Process<'_, '_>, index: usize, entry: Pending) -> Outcome {
     let PendingKind::ChannelRead {
         handle,
+        buffer,
         at,
         endpoint,
         ..
@@ -311,6 +312,7 @@ fn settle(queue: &Queue, mut process: Process<'_, '_>, index: usize, entry: Pend
         panic!("a channel read settled another operation");
     };
     let submission = Submission {
+        buffer,
         at,
         ..Submission::about(
             native_abi::ring::Opcode::ChannelRead,
@@ -323,7 +325,7 @@ fn settle(queue: &Queue, mut process: Process<'_, '_>, index: usize, entry: Pend
         if let Some(completion) = attempt(queue, &mut process, entry.token, &submission) {
             break completion;
         }
-        let reader = Reader {
+        let reader = Reader::Ring {
             queue: process.here,
             slot: index,
             id: entry.id,
@@ -353,7 +355,10 @@ fn attempt(
     submission: &Submission,
 ) -> Option<Completion> {
     let at = submission.at;
-    let room = match header(queue, submission).and_then(|header| room(&header, at)) {
+    let Some(buffer) = queue.buffer(submission.buffer) else {
+        return Some(refuse(token, status::BAD_BUFFER));
+    };
+    let room = match header(&buffer, at).and_then(|header| room(&header, at, &buffer)) {
         Ok(room) => room,
         Err(code) => return Some(refuse(token, code)),
     };
@@ -415,7 +420,7 @@ fn attempt(
         let installed = install(process, &mut slots, &mut received, earmark.as_mut());
         let reply = caller.map_or(0, |caller| mint(process, &mut slots, caller));
         if !deliver(
-            queue,
+            &buffer,
             at,
             &payload[..usize::from(bytes)],
             &installed[..usize::from(handles)],
@@ -472,16 +477,22 @@ pub(super) fn install(
     installed
 }
 
-fn deliver(queue: &Queue, at: u64, payload: &[u8], handles: &[(u64, Rights)], reply: u64) -> bool {
+fn deliver(
+    buffer: &Buffer<'_>,
+    at: u64,
+    payload: &[u8],
+    handles: &[(u64, Rights)],
+    reply: u64,
+) -> bool {
     usize::try_from(at).is_ok_and(|start| {
-        describe(queue, at, payload.len(), handles, reply)
-            && queue.write_data(start + BYTES_AT, payload)
+        describe(buffer, at, payload.len(), handles, reply)
+            && buffer.write(start + BYTES_AT, payload)
     })
 }
 
 // The counts, the reply right and each installed handle, around bytes already in place.
 pub(super) fn describe(
-    queue: &Queue,
+    buffer: &Buffer<'_>,
     at: u64,
     bytes: usize,
     handles: &[(u64, Rights)],
@@ -493,20 +504,20 @@ pub(super) fn describe(
     let mut header = [0u8; HEADER];
     header[BYTES..BYTES + 4].copy_from_slice(&(bytes as u32).to_le_bytes());
     header[HANDLES..HANDLES + 4].copy_from_slice(&(handles.len() as u32).to_le_bytes());
-    let mut written = queue.write_data(at + BYTES, &header[BYTES..HANDLES + 4])
-        && queue.write_data(at + REPLY, &reply.to_le_bytes());
+    let mut written = buffer.write(at + BYTES, &header[BYTES..HANDLES + 4])
+        && buffer.write(at + REPLY, &reply.to_le_bytes());
     for (index, (handle, rights)) in handles.iter().enumerate() {
         let mut entry = [0u8; ENTRY_BYTES];
         entry[..8].copy_from_slice(&handle.to_le_bytes());
         entry[8..12].copy_from_slice(&rights.bits().to_le_bytes());
-        written &= queue.write_data(at + ENTRIES_AT + index * ENTRY_BYTES, &entry);
+        written &= buffer.write(at + ENTRIES_AT + index * ENTRY_BYTES, &entry);
     }
     written
 }
 
 impl QueueRef {
     // A write made this reader's endpoint readable; the reader reads at its next ring wait.
-    pub(crate) fn ready(self, reader: Reader) {
+    pub(crate) fn ready(self, slot: usize, reader: u64) {
         let Some(queue) = self.hold() else {
             return;
         };
@@ -516,11 +527,11 @@ impl QueueRef {
                 id,
                 kind: PendingKind::ChannelRead { ready, .. },
                 ..
-            })) = pending.slots.get_mut(reader.slot)
+            })) = pending.slots.get_mut(slot)
             else {
                 return;
             };
-            if *id != reader.id {
+            if *id != reader {
                 return;
             }
             *ready = true;
@@ -584,7 +595,7 @@ impl Queue {
             return;
         };
         if let Some(world) = crate::world::registry::hold(here.world) {
-            let reader = Reader {
+            let reader = Reader::Ring {
                 queue: here,
                 slot: index,
                 id: entry.id,

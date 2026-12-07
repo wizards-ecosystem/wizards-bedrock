@@ -53,12 +53,23 @@ pub(crate) const NONE_RECEIVED: Received = [None; MESSAGE_HANDLES as usize];
 // A condemned chain with no endpoint on it.
 pub(crate) const NO_ENDPOINT: u64 = u64::MAX;
 
-// A ring read, named by its queue, slot and never-reused id.
+// A read waiting on an endpoint.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Reader {
-    pub(crate) queue: QueueRef,
-    pub(crate) slot: usize,
-    pub(crate) id: u64,
+pub(crate) enum Reader {
+    // A ring read, named by its queue, slot and never-reused id.
+    Ring {
+        queue: QueueRef,
+        slot: usize,
+        id: u64,
+    },
+}
+
+impl Reader {
+    pub(crate) fn wake(self) {
+        match self {
+            Self::Ring { queue, slot, id } => queue.ready(slot, id),
+        }
+    }
 }
 
 // The inbox is paid for by its holder's world when the endpoint is made: the record, and one
@@ -920,7 +931,7 @@ pub(crate) fn disarm(world: &World, endpoint: Local<Endpoint>, reader: Reader) {
     };
     release(world, endpoint);
     if let Some(next) = next {
-        next.queue.ready(next);
+        next.wake();
     }
 }
 
@@ -933,7 +944,7 @@ pub(crate) fn pass(world: &World, endpoint: Local<Endpoint>) {
     let next = next_reader(&mut held(world, endpoint).state.lock_leaf());
     release(world, endpoint);
     if let Some(next) = next {
-        next.queue.ready(next);
+        next.wake();
     }
 }
 
@@ -1087,7 +1098,7 @@ fn close_toward(world: &World, mut peer: Peer, closed: Peer, doomed: &mut Option
 
 fn wake(armed: [Option<Reader>; ARMED]) {
     for reader in armed.into_iter().flatten() {
-        reader.queue.ready(reader);
+        reader.wake();
     }
 }
 

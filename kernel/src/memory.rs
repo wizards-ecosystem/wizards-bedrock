@@ -164,11 +164,11 @@ impl MemoryObject {
     }
 
     // `false` when the range runs past the object.
-    pub(crate) fn read(&self, context: &mut ThreadContext, at: u64, into: &mut [u8]) -> bool {
+    pub(crate) fn read(&self, at: u64, into: &mut [u8]) -> bool {
         if !self.covers(at, into.len()) {
             return false;
         }
-        let mut blocks = self.frames.lock(context);
+        let mut blocks = self.frames.lock_leaf();
         let mut done = 0;
         while done < into.len() {
             let (page, offset, len) = span(at, done, into.len());
@@ -185,12 +185,13 @@ impl MemoryObject {
         true
     }
 
-    // The caller holds a writer, so no seal can turn a frame sealed under it.
-    pub(crate) fn write(&self, context: &mut ThreadContext, at: u64, bytes: &[u8]) -> bool {
+    // The caller holds a writer, so no seal can turn a frame sealed under it. A leaf guard, so a
+    // reply copies into a caller's registered buffer under a pin of the caller's world.
+    pub(crate) fn write(&self, at: u64, bytes: &[u8]) -> bool {
         if !self.covers(at, bytes.len()) {
             return false;
         }
-        let mut blocks = self.frames.lock(context);
+        let mut blocks = self.frames.lock_leaf();
         let mut done = 0;
         while done < bytes.len() {
             let (page, offset, len) = span(at, done, bytes.len());

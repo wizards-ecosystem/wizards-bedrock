@@ -655,8 +655,9 @@ holder's world pays for all of it when the endpoint is made, so a write allocate
 endpoint names its peer by world and place, and the peer may live in another world: a write reaches
 it under a pin of that world for one step.
 
-`ChannelWrite` reads a message descriptor from buffer 0 (`native_abi::message`: at most 2048 bytes
-and 16 handles, `native_abi::limits`). It takes every named handle out of the writer's table in one
+`ChannelWrite` reads a message descriptor from the registered buffer its submission names, at an
+8-byte aligned offset (`native_abi::message`: at most 2048 bytes and 16 handles,
+`native_abi::limits`). It takes every named handle out of the writer's table in one
 step under the table lock, each needing `TRANSFER` and keeping the rights the descriptor names
 within those it holds, then commits the message into the peer's inbox under the peer's lock. A full
 inbox answers `FULL`, a closed peer `PEER_CLOSED`, and moving the receiving endpoint into its own
@@ -731,8 +732,8 @@ descriptor's reply field. A call whose cell had already ended is discarded with 
 carried, and the read takes the next entry. The right names the caller's queue, slot and cell
 generation, so a right for an earlier call meets a newer generation and fails. `Reply` (opcode 28)
 resolves the right, takes the reply's handles, then under at most one pin of the caller's world
-claims the cell, copies the bytes into the caller's buffer 0, stages the handles and completes the
-cell, all in one call. It answers `OK`, or `PEER_CLOSED` when the call already ended, and the right
+claims the cell, copies the bytes into the buffer the caller named, stages the handles and
+completes the cell, all in one call. It answers `OK`, or `PEER_CLOSED` when the call already ended, and the right
 is spent either way; a reply larger than the caller's room answers `TOO_SMALL` with that room and
 keeps the right. A spent right answers `BAD_HANDLE`.
 
@@ -764,7 +765,13 @@ A submission is opcode (`u32` at 0), token (`u32` at 4), handle (`u64` at 8), se
 16), offset (`u64` at 24), argument (`u64` at 32), length (`u32` at 40), buffer (`u32` at 44), at
 (`u64` at 48) and flags (`u64` at 56). A completion is token (`u32` at 0), status (`u32` at 4),
 value (`u64` at 8), extra (`u64` at 16) and a reserved zero `u64`. A byte range names a registered
-buffer by index and a byte offset in it; only buffer 0 exists until programs register more. An
+buffer by index and a byte offset in it. Buffer 0 is the data page; `BufferRegister` makes a
+shareable memory object of the caller's world buffer 1 to 15. The queue holds each registration
+with a strong reference and a writer until the process ends, and an index already registered
+answers `BUSY`, so a buffer a call was admitted against is still there, at the same size, when its
+reply is copied in under a pin of the caller's world. The channel opcodes and replies read and
+write descriptors through any registered buffer; `OpenAt`, `Read`, `Random` and `WorldCreate`
+use buffer 0 alone. An
 opcode reads only its own fields: a nonzero field it does not use, or a flag bit it does not
 define, is refused with `DENIED`. Each direction has one producer and one consumer: the
 producer writes the entry and then release-stores the index, and the consumer acquire-loads the
@@ -787,6 +794,7 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 7 | `Read` | reads file `handle` from file offset `offset` into `buffer` at `at`, up to `length` bytes |
 | 8 | `Random` | fills `length` bytes of `buffer` from `at` with output of the caller's world stream; completes with the byte count, or `UNAVAILABLE` before the generator is seeded |
 | 9 | `Close` | ends `handle`; its object goes once no handle or kernel reference holds it |
+| 10 | `BufferRegister` | makes the shareable memory object `handle` (`READ WRITE`) buffer `argument`, 1 to 15 (`BAD_BUFFER` otherwise); a sealable object answers `DENIED`, a registered index `BUSY` |
 | 11 | `MemoryCreate` | makes an object of `argument` zeroed pages in the caller's world; flag bit 0 makes it shareable. Completes with a handle: sealable `TRANSFER READ WRITE MAP`, shareable adds `DUPLICATE` |
 | 12 | `MemoryCopy` | copies `length` bytes from object `second` at byte `argument` into object `handle` at byte `offset`; needs `READ` and `WRITE`, and both ranges inside their objects (`BAD_BUFFER` otherwise) |
 | 13 | `MemorySeal` | with flag bit 0, seals the sealable object `handle` read-only; needs `WRITE` and no writer (`BUSY`), and a writable mapping is a writer. Completes with the new handle `DUPLICATE TRANSFER READ MAP`; the old value is gone |

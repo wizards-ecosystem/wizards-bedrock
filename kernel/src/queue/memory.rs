@@ -8,7 +8,7 @@ use wost::mm::pool;
 use wost::mm::slab::Hold;
 use x86_paging::PAGE_SIZE;
 
-use super::{Process, answer, refuse, unresolved};
+use super::{Process, Queue, answer, refuse, unresolved};
 use crate::arena::Local;
 use crate::memory::{Kind, MemoryObject, SEALED_RIGHTS, SealRefusal};
 use crate::object::ObjectRef;
@@ -95,13 +95,54 @@ pub(super) fn copy(mut process: Process<'_, '_>, submission: Submission) -> Comp
         let run = &mut chunk[..COPY_CHUNK.min(len - done)];
         let offset = done as u64;
         assert!(
-            source.read(process.context, from + offset, run)
-                && target.write(process.context, into + offset, run),
+            source.read(from + offset, run) && target.write(into + offset, run),
             "a copy inside both objects' bounds was refused"
         );
         done += run.len();
     }
     target.release_writer();
+    answer(token, 0)
+}
+
+// A shareable object of the caller's world becomes buffer `argument`, holding a strong reference
+// and a writer until the process ends; an index already registered answers `BUSY`.
+pub(super) fn register(
+    queue: &Queue,
+    mut process: Process<'_, '_>,
+    submission: Submission,
+) -> Completion {
+    let token = submission.token;
+    if !(1..u64::from(native_abi::limits::BUFFERS)).contains(&submission.argument) {
+        return refuse(token, status::BAD_BUFFER);
+    }
+    let local = match resolve(
+        &mut process,
+        submission.handle,
+        Rights::READ.union(Rights::WRITE),
+    ) {
+        Ok(local) => local,
+        Err(status) => return refuse(token, status),
+    };
+    let Some(object) = Held::take(process.world, local) else {
+        return refuse(token, status::BAD_HANDLE);
+    };
+    if object.kind() != Kind::Shareable {
+        return refuse(token, status::DENIED);
+    }
+    match object.acquire_writer() {
+        Ok(()) => {}
+        Err(StateRefusal::Saturated) => return refuse(token, status::BUSY),
+        Err(_) => return refuse(token, status::DENIED),
+    }
+    if !ObjectRef::Memory(local).acquire(process.world) {
+        object.release_writer();
+        return refuse(token, status::BAD_HANDLE);
+    }
+    if !queue.register(submission.argument, local) {
+        object.release_writer();
+        ObjectRef::Memory(local).release(process.world);
+        return refuse(token, status::BUSY);
+    }
     answer(token, 0)
 }
 
