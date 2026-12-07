@@ -8,9 +8,10 @@ use crate::world::{self, Request, Time, registry};
 
 const PER_COLOUR: u32 = 8;
 
+// Enough threads for a program and the threads it starts.
 const LIMITS: Limits = Limits {
     descendants: 0,
-    threads: 0,
+    threads: 4,
     handles: 16,
 };
 
@@ -125,6 +126,7 @@ fn tree_child(
         mask: 1,
         limits: Limits {
             descendants,
+            threads: 0,
             ..LIMITS
         },
         time: INHERITED,
