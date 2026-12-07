@@ -189,8 +189,9 @@ Phase 7:
 - The kernel parses ELF and loads one borrowed Limine module (`kernel/src/user/load.rs`,
   `wost/src/boot/limine_glue.rs`). The user-space loader replaces it and needs every module as owned
   frames; the kernel keeps its mapper checks.
-- One `Binding` serves one thread (`wost/src/arch/x86_64/paging.rs`). Processes need many threads
-  per root.
+- A process runs many threads, each holding a binding its space counts
+  (`wost/src/arch/x86_64/paging.rs`, `kernel/src/process.rs`), and one space operation runs at a
+  time: a second answers `BUSY`.
 - Each process has one fixed ring and timers expire only on kernel entry (`kernel/src/queue.rs`).
   Each world has its own clock page, precision, raw time right and random stream
   (`kernel/src/timepage.rs`, `kernel/src/world.rs`). Time still needs the recorded mode, which

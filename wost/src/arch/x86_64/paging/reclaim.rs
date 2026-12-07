@@ -63,6 +63,7 @@ impl AddressSpace {
         }
 
         let returned = self.table_frames();
+        self.bindings = 0;
         for table in self.tables.drain(..) {
             // SAFETY: `take_owned_table` allocated and forgot each for this space, so this rebuilds
             // its one handle as the space empties for good; the refusals prove nothing walks it.
@@ -103,24 +104,20 @@ impl AddressSpace {
         if devices != 0 {
             return Some(ReclaimError::Devices(devices));
         }
-        if !self.bound
-            && let Some(evidence) = released
-        {
-            return Some(ReclaimError::UnexpectedRelease(
-                evidence.roots().full_root(),
-            ));
-        }
-        if self.bound {
-            match released {
-                None => return Some(ReclaimError::StillBound(root)),
-                Some(evidence) if evidence.roots() != roots => {
-                    return Some(ReclaimError::WrongRelease {
-                        expected: root,
-                        found: evidence.roots().full_root(),
-                    });
-                }
-                Some(_) => {}
+        match (self.bindings, released) {
+            (0, Some(evidence)) => {
+                return Some(ReclaimError::UnexpectedRelease(
+                    evidence.roots().full_root(),
+                ));
             }
+            (1, Some(evidence)) if evidence.roots() != roots => {
+                return Some(ReclaimError::WrongRelease {
+                    expected: root,
+                    found: evidence.roots().full_root(),
+                });
+            }
+            (0, None) | (1, Some(_)) => {}
+            _ => return Some(ReclaimError::StillBound(root)),
         }
         if Self::roots_are_active(roots, cpu::page_table_base()) {
             return Some(ReclaimError::Active(cpu::page_table_base()));

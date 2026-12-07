@@ -803,6 +803,7 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 18 | `WorldCreate` | makes a child of the caller's world from the 40-byte world descriptor in buffer 0 at `at` (8-byte aligned): version 2, frames per colour, colour mask (0 for the parent's), descendants, threads and handles per table, flags (bit 0 grants the raw time right) and precision in nanoseconds (`u64` at 32, 0 for the parent's). Completes with a world handle `DUPLICATE TRANSFER INSPECT SPAWN KILL`; `NO_MEMORY` when the parent cannot donate the frames, `LIMIT` past a budget, the depth, the parent's mask, or a precision finer than the parent's or not the root's times a power of two, `DENIED` for an unknown flag or a raw grant from a world without the right, `DEAD` when an ancestor is dying |
 | 19 | `WorldKill` | needs `KILL`; completes once the world is gone and its frames are its heir's, while its descendants end on their own; `DEAD` for a world already dying, `DENIED` for the root, `NO_ROOM` past 8 waiting kills of one world. A cancel ends the wait, not the kill |
 | 20 | `WorldInspect` | `handle` names a world (`INSPECT`) or is 0 for the caller's; completes with the frames the world reserves, and `extra` with the frames it uses |
+| 23 | `ThreadCreate` | starts a thread of the calling process at `argument` with its stack top in `offset` and `second` in `rdi`, and no entry block. The entry must lie in an executable record of a sealed executable object and the top, 16-byte aligned, just above a writable object record, in the caller's space (`DENIED` otherwise); `LIMIT` past the world's threads limit, `BUSY` while another thread's operation has the space, `DEAD` once the process is ending |
 
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
 (4), `CANCELLED` (5), `NOT_FOUND` (6, a cancel that named nothing in flight), `NO_ROOM` (7),
@@ -825,10 +826,11 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 
 | `rax` | Call | Effect |
 |---:|---|---|
-| 0 | `Exit` | ends the thread with the status in `rdi`; the only call that does not return |
+| 0 | `Exit` | ends the process with the status in `rdi`; every other thread of the process retires on its way back to ring 3, and a waiting one is woken to do so. It does not return |
 | 1 | `RingEnter` | reaps up to the completion head, expires due timers, serves submissions; returns how many completions it posted |
 | 2 | `ThreadBase` | sets `FS_BASE` to `rdi`; `-EINVAL` outside user space |
 | 3 | `RingWait` | returns at once when nothing is in flight, else sleeps until an operation is due and serves it |
+| 4 | `ThreadExit` | ends the calling thread; when it is the process's last, the process ends with the status in `rdi`. It does not return |
 
 An unknown number answers `-ENOSYS` (`-38`) and is counted for the service worker to report. Calls
 run in the calling thread's context with interrupts on. `RingWait` blocks on the ring's wait queue
@@ -925,12 +927,23 @@ process down through the world teardown. `ProcessConstruction` owns the space an
 until the thread is published, so any refusal rolls back through one owner.
 
 A process is an object in its world's process pool (`kernel/src/process.rs`). It holds its
-launch values, its table and ring (`TableRef`, `QueueRef`), its address space once its thread is
-bound, and the weak name of its observation. Its one thread names it as its owner. There is no
-parent and no fork; the kernel spawns one program at boot. How a program ended is kept in the
-process when its thread retires: `Exit` stores its status, and a fault stores the vector, error
-code, `CR2` (for a page fault, read before interrupts reopen; zero otherwise) and `RIP`. The
-process state machine (`libs/world-tree`) takes Running to Exited once, then to Released.
+launch values, its table and ring (`TableRef`, `QueueRef`), its address space once its first thread
+is bound, the weak name of its observation and a count of its threads. Each thread names it as its
+owner. There is no parent and no fork; the kernel spawns one program at boot. How a program ended is
+kept in the process when the thread that ended it retires: `Exit` stores its status, and a fault
+stores the vector, error code, `CR2` (for a page fault, read before interrupts reopen; zero
+otherwise) and `RIP`. Either one wakes the process's waiting threads, and each thread of an ending
+process retires on its way back to ring 3. The process state machine (`libs/world-tree`) takes
+Running to Exited once, then to Released.
+
+`ThreadCreate` starts another thread of the calling process (`Process::spawn_thread`). The
+thread's record and kernel stack are charged to the world's arena, and the thread to the threads
+limit the world kept after its children's shares: every thread record debits it when made and
+credits it when released, kernel threads in the root world included. Each thread holds its own
+binding of the process's space in its record, and the space counts the bindings it handed out
+(`AddressSpace::bind` and `unbind` in `wost`); it reclaims its tables only once every one came back.
+The space leaves the process for one operation at a time (`Process::with_space`), so a `Map`,
+`Unmap` or `ThreadCreate` while another thread's operation has it answers `BUSY`.
 
 The observation (`kernel/src/process/observation.rs`) is an object in the spawner's world, the root
 for a kernel spawn, paid from the spawner's arena. The spawner holds it strongly and the process
@@ -980,13 +993,16 @@ linker fixup that only the trap adapter writes.
 
 Every exiting thread joins the reaper's list (`kernel/src/reaper.rs`), which the service worker
 serves in order with the world teardowns, so no path running on that stack frees or reuses it. The
-reaper waits until the thread is dead and `on_cpu` is clear, then runs its process's teardown steps
-of `kernel/src/process/teardown.rs` in order: P0 fixes the status and writes it to the observation;
-P1 confirms the thread is off its processor; P2 ends every queued operation with `CANCELLED` and
-waits for a running one; P3 returns the table and ring to the world's pools, the table releasing
-every object its entries held; P4 clears and reclaims the address space; P5 releases the process and
-writes the ending as an `exit` or `fault` boot record, once. Then the reaper frees the thread's
-record and stack, as it does at once for a kernel thread. A step that must wait leaves the thread at
+reaper waits until the thread is dead and `on_cpu` is clear, then gives the thread's binding back
+to its process's space and counts the thread out (`ProcessRef::depart`). For the process's last
+thread, if nothing ended the process before, its own `ThreadExit` status becomes the process's
+ending, and the reaper runs the teardown steps of `kernel/src/process/teardown.rs` in order: P0
+fixes the status and writes it to the observation; P1 confirms every thread is counted out; P2 ends
+every queued operation with `CANCELLED` and waits for a running one; P3 releases the registered
+buffers and returns the table and ring to the world's pools, the table releasing every object its
+entries held; P4 clears and reclaims the address space; P5 releases the process and writes the
+ending as an `exit` or `fault` boot record, once. Then the reaper frees the thread's record and
+stack, as it does at once for a kernel thread. A step that must wait leaves the thread at
 the tail and the reaper moves to the next one, so one stuck teardown never delays another.
 
 ## 8. DMA isolation and PCI

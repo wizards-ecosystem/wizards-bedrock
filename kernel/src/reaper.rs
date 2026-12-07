@@ -2,7 +2,6 @@ use world_tree::{NodeRef, Progress, WorldStep};
 use wost::mm::pool;
 use wost::sync::SpinLock;
 
-use crate::process;
 use crate::rank;
 use crate::thread::{self, ThreadContext, ThreadRef};
 use crate::world;
@@ -146,19 +145,15 @@ pub(crate) fn run(context: &mut ThreadContext) -> bool {
     pending.threads + pending.len > 0
 }
 
-// Off its processor first, then its process's teardown, then its own record and stack.
+// Off its processor first, then its departure from its process, then its own record and stack.
 fn reap(context: &mut ThreadContext, exited: ThreadRef) -> bool {
     if !thread::is_off_cpu(exited) {
         return false;
     }
-    if let Some(owner) = thread::owner(exited) {
-        loop {
-            match process::step(owner, context) {
-                Progress::Done if owner.hold().is_none() => break,
-                Progress::Done => {}
-                Progress::Pending => return false,
-            }
-        }
+    if let Some(owner) = thread::owner(exited)
+        && !owner.depart(context, exited)
+    {
+        return false;
     }
     thread::release(context, exited)
 }

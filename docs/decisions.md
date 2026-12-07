@@ -970,6 +970,22 @@ number and is added here, as one entry or as an amending id on the entry it chan
   world, where no reference may be released, so the buffer must outlive every call admitted against
   it without the copy taking a reference of its own. Replacing or dropping a registration would
   need that per-copy reference, released only after the pin. Amends D-716.
+- **D-781** Each thread of a process holds its own binding of the process's space, and the space
+  counts the bindings it hands out and reclaims its tables only once every one came back released.
+  The reaper gives each exited thread's binding back before it frees the record. One binding shared
+  through a count in the process would free the tables on the first thread's exit, or need a
+  binding that outlives the task record it names.
+- **D-782** A space operation (`Map`, `Unmap`, `ThreadCreate`) while another thread of the process
+  has the space answers `BUSY` instead of waiting. The space leaves the process for one operation,
+  which may wait on a flush; a thread lock around it would add a rank and a blocking path for a
+  case a program can retry.
+- **D-783** A process ends with the status of its last thread's `ThreadExit`, decided when the
+  reaper counts that thread out, unless `Exit`, a fault or a kill ended it first. Deciding at the
+  call would race two threads that exit together, each seeing the other still alive.
+- **D-784** Every thread record debits its world's threads budget when it is made and credits it
+  when it is released, kernel threads in the root world included, so a world's threads limit
+  bounds its threads and its children's shares together. Thread records hold two to an object page,
+  since each now carries its binding and start.
 
 ## Storage
 

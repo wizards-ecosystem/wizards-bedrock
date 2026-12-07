@@ -21,7 +21,8 @@ use crate::channel::Endpoint;
 use crate::handle::{HandleError, Table, TableRef};
 use crate::memory::MemoryObject;
 use crate::object::ObjectRef;
-use crate::thread::ThreadContext;
+use crate::process::ThreadRefusal;
+use crate::thread::{self, Start, ThreadContext};
 use crate::timepage::WorldClock;
 use crate::wait::WaitQueue;
 use crate::world::{QueuePool, World, registry};
@@ -459,6 +460,7 @@ impl Queue {
             Opcode::WorldCreate => world::create(self, process, submission),
             Opcode::WorldKill => return world::kill(self, process, submission),
             Opcode::WorldInspect => world::inspect(process, submission),
+            Opcode::ThreadCreate => Self::create_thread(process, submission),
             Opcode::ChannelCreate => channel::create(process, submission),
             Opcode::ChannelWrite => channel::write(self, process, submission),
             Opcode::ChannelRead => return channel::read(self, process, submission),
@@ -499,6 +501,27 @@ impl Queue {
                 object.release(process.world);
                 refuse(token, status::DENIED)
             }
+        }
+    }
+
+    // Entry in `argument`, stack top in `offset` and the thread's argument in `second`.
+    fn create_thread(process: Process<'_, '_>, submission: Submission) -> Completion {
+        let token = submission.token;
+        let Some(owner) = thread::current_process() else {
+            return refuse(token, status::DEAD);
+        };
+        let start = Start {
+            entry: submission.argument,
+            stack: submission.offset,
+            argument: submission.second,
+        };
+        match owner.spawn_thread(process.context, start) {
+            Ok(()) => answer(token, 0),
+            Err(ThreadRefusal::Denied) => refuse(token, status::DENIED),
+            Err(ThreadRefusal::Busy) => refuse(token, status::BUSY),
+            Err(ThreadRefusal::Limit) => refuse(token, status::LIMIT),
+            Err(ThreadRefusal::NoMemory) => refuse(token, status::NO_MEMORY),
+            Err(ThreadRefusal::Ended) => refuse(token, status::DEAD),
         }
     }
 
@@ -868,6 +891,12 @@ impl Fields {
             },
             Opcode::WorldCreate => Self {
                 buffer: true,
+                ..none
+            },
+            Opcode::ThreadCreate => Self {
+                second: true,
+                offset: true,
+                argument: true,
                 ..none
             },
             Opcode::ChannelWrite | Opcode::ChannelRead | Opcode::Reply => Self {

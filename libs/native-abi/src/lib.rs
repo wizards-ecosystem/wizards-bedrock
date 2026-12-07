@@ -160,6 +160,7 @@ pub enum Call {
     RingEnter,
     RingWait,
     ThreadBase,
+    ThreadExit,
     Unknown(u64),
 }
 
@@ -170,6 +171,7 @@ impl Call {
             1 => Self::RingEnter,
             2 => Self::ThreadBase,
             3 => Self::RingWait,
+            4 => Self::ThreadExit,
             other => Self::Unknown(other),
         }
     }
@@ -180,6 +182,7 @@ impl Call {
             Self::RingEnter => 1,
             Self::ThreadBase => 2,
             Self::RingWait => 3,
+            Self::ThreadExit => 4,
             Self::Unknown(other) => other,
         }
     }

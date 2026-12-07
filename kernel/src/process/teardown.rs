@@ -1,18 +1,10 @@
 use world_tree::{ProcessStep, Progress};
-use wost::arch::current::paging::ReclaimError;
-use wost::arch::current::task;
 
 use super::observation::observe;
-use super::{Authority, Process, ProcessRef, Space, status_of};
+use super::{Process, ProcessRef, status_of};
 use crate::thread::ThreadContext;
 use crate::world::World;
-use crate::{info, thread, warn};
-
-#[derive(Debug)]
-enum ReclaimRefusal {
-    TaskRelease,
-    Tables(ReclaimError),
-}
+use crate::{info, warn};
 
 // One step of the process teardown; `Pending` leaves the process for the reaper's next round.
 pub(crate) fn step(here: ProcessRef, context: &mut ThreadContext) -> Progress {
@@ -69,10 +61,10 @@ fn exit(process: &Process) -> Progress {
     Progress::Done
 }
 
-// P1: the thread is dead and off its processor, so nothing runs on its space or stack.
+// P1: every thread is dead, off its processor and unbound, so nothing runs on the space or a
+// stack.
 fn quiesce(process: &Process) -> Progress {
-    let thread = process.life.lock_leaf().thread;
-    if thread.is_none_or(thread::is_off_cpu) {
+    if process.life.lock_leaf().threads == 0 {
         Progress::Done
     } else {
         Progress::Pending
@@ -130,61 +122,24 @@ fn keep_rites(process: &Process) {
     });
 }
 
-// P4: the space is taken out of the process, cleared by record and reclaimed; a refusal puts it
-// back.
+// P4: the space is taken out of the process, cleared by record and reclaimed, every thread's
+// binding already given back; a refusal puts it back.
 fn clear(context: &mut ThreadContext, world: &World, process: &Process) -> Progress {
     let Some(mut space) = process.space.lock_leaf().take() else {
         return Progress::Done;
     };
-    match reclaim(context, world, &mut space) {
-        Ok(()) => {
-            drop(space);
-            Progress::Done
-        }
-        Err(refusal) => {
-            match refusal {
-                ReclaimRefusal::TaskRelease => warn!("process: task release refused; retrying"),
-                ReclaimRefusal::Tables(reason) => {
-                    warn!("process: table cleanup refused: {reason}; retrying");
-                }
-            }
+    space.clear(context, world);
+    match space.address().reclaim(None) {
+        Ok(_) => Progress::Done,
+        Err(failure) => {
+            warn!(
+                "process: table cleanup refused: {}; retrying",
+                failure.reason
+            );
             *process.space.lock_leaf() = Some(space);
             Progress::Pending
         }
     }
-}
-
-fn reclaim(
-    context: &mut ThreadContext,
-    world: &World,
-    space: &mut Space,
-) -> Result<(), ReclaimRefusal> {
-    let Some(authority) = space.authority.take() else {
-        panic!("a committed process always owns address-space authority");
-    };
-    space.authority = match authority {
-        Authority::Released(released) => Some(Authority::Released(released)),
-        Authority::Bound(bound) => match task::release_address_space(bound) {
-            Ok(released) => Some(Authority::Released(released)),
-            Err(bound) => {
-                space.authority = Some(Authority::Bound(bound));
-                return Err(ReclaimRefusal::TaskRelease);
-            }
-        },
-    };
-    space.space.clear(context, world);
-    let Some(Authority::Released(released)) = space.authority.take() else {
-        panic!("task release was established above");
-    };
-    if let Err(failure) = space.space.address().reclaim(Some(released)) {
-        let reason = failure.reason;
-        let Some(released) = failure.released else {
-            panic!("process cleanup lost its retry authority: {reason}");
-        };
-        space.authority = Some(Authority::Released(released));
-        return Err(ReclaimRefusal::Tables(reason));
-    }
-    Ok(())
 }
 
 // P5: the process is released and its ending becomes a boot record, once; the reaper then frees
@@ -195,7 +150,6 @@ fn release(process: &Process) -> Progress {
         if let Ok(released) = life.state.release() {
             life.state = released;
         }
-        life.thread = None;
         life.ending
     };
     if let Some(ending) = ending {

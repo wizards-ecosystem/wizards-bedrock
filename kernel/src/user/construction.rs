@@ -14,7 +14,7 @@ use crate::channel::{self, Endpoint, Peer};
 use crate::handle::{HandleError, Table, TableRef};
 use crate::memory::{Kind, MemoryObject};
 use crate::object::ObjectRef;
-use crate::process::{Authority, Objects, ObservationRef, ProcessRef, Space};
+use crate::process::{Objects, ObservationRef, ProcessRef};
 use crate::queue::{self, QueueRef, SharedQueue};
 use crate::space::{self, Mapping, Page, Target};
 use crate::thread;
@@ -321,24 +321,18 @@ fn build(
         objects,
     );
     // The process takes the space only once its thread is bound to it.
-    let arrange = |thread, bound| {
+    let arrange = || {
         let Some(space) = construction.space.take() else {
-            return Err(bound);
+            return false;
         };
         let Some((_, held)) = process.hold() else {
             construction.space = Some(space);
-            return Err(bound);
+            return false;
         };
-        held.commit(
-            thread,
-            Space {
-                space,
-                authority: Some(Authority::Bound(bound)),
-            },
-        );
-        Ok(())
+        held.commit(space);
+        true
     };
-    let spawned = thread::spawn_in_space(context, name, cross, binding, process, arrange);
+    let spawned = thread::spawn_in_space(context, name, cross, binding, (process, None), arrange);
     let thread = match spawned {
         Ok(thread) => thread.id(),
         Err(failure) => {

@@ -3,7 +3,7 @@ use native_abi::witness::behaviour;
 use wost::mm::PhysicalAddress;
 use x86_paging::PAGE_SIZE;
 
-use crate::process::{ObservationRef, ProcessRef};
+use crate::process::ObservationRef;
 use crate::thread;
 
 mod call;
@@ -14,7 +14,7 @@ mod selftest;
 
 #[cfg(feature = "selftest")]
 pub(crate) use call::refusals;
-pub(crate) use call::{call, report, reports_pending};
+pub(crate) use call::{begin, call, report, reports_pending};
 #[cfg(feature = "selftest")]
 pub(crate) use construction::spawn_in;
 pub(crate) use construction::{SpawnError, spawn};
@@ -69,11 +69,16 @@ pub(crate) struct Spawned {
     pub(crate) birth: crate::arena::Local<crate::channel::Endpoint>,
 }
 
-// Kept by the program's process for its teardown to turn into the status, once.
+// Kept by the program's process for its teardown to turn into the status, once; the process's
+// other threads retire on their way back to ring 3.
 pub(crate) fn record_ending(ending: Record) {
-    if let Some((_, process)) = thread::current_process().and_then(ProcessRef::hold) {
+    let Some(here) = thread::current_process() else {
+        return;
+    };
+    if let Some((_, process)) = here.hold() {
         process.record_ending(ending);
     }
+    thread::stop_process(here);
 }
 
 pub(crate) fn run(context: &mut thread::ThreadContext) -> Result<Spawned, SpawnError> {

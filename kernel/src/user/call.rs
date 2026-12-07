@@ -60,6 +60,10 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
             }));
             thread::retire(context)
         }
+        Call::ThreadExit => {
+            thread::note_exit(registers.rdi());
+            thread::retire(context)
+        }
         Call::RingEnter => registers.set_return(serve_ring(context)),
         Call::RingWait => registers.set_return(wait_ring(context)),
         Call::ThreadBase => {
@@ -114,6 +118,26 @@ fn wait_ring(context: &mut thread::ThreadContext) -> u64 {
     };
 
     ring.wait(context, here, table) as u64
+}
+
+// A thread a program created starts with its argument in `rdi` and no entry block.
+pub(crate) fn begin(context: &mut thread::ThreadContext, _: usize) {
+    let (Some(start), Some(root)) = (
+        thread::current_start(),
+        thread::current_process()
+            .and_then(ProcessRef::hold)
+            .map(|(_, process)| process.launch().root),
+    ) else {
+        thread::retire(context);
+    };
+    // Checked, not assumed: a missed switch would run the thread on another program's tables.
+    if cpu::page_table_base() != root || !crate::interrupts::maskable_interrupts_are_ready() {
+        thread::retire(context);
+    }
+    thread::refresh_clock();
+    let refused = task::enter_user(context, start.entry, start.stack, start.argument);
+    warn!("user: a created thread was refused entry to ring 3: {refused}");
+    thread::retire(context);
 }
 
 // The switch that scheduled this thread already set `RSP0` and installed its tables.

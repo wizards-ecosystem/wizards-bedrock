@@ -60,6 +60,7 @@ pub(crate) const fn task_window() -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SpawnError {
     Unavailable,
+    Limit,
     Memory(Refused),
     Stack(MapError),
     Task(TaskError),
@@ -70,6 +71,7 @@ impl fmt::Display for SpawnError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Unavailable => formatter.write_str("threads are unavailable"),
+            Self::Limit => formatter.write_str("the world's thread limit is reached"),
             Self::Memory(reason) => write!(formatter, "no frames for a thread: {reason}"),
             Self::Stack(reason) => write!(formatter, "no kernel stack: {reason}"),
             Self::Task(reason) => write!(formatter, "{reason}"),
@@ -92,6 +94,39 @@ pub(crate) struct SpaceSpawnError {
 pub(crate) enum SpaceAuthority {
     None,
     Released(Released),
+}
+
+// A program thread's hold on its process's address space, given back once it is off every
+// processor.
+#[derive(Debug)]
+enum Authority {
+    Bound(Bound),
+    Released(Released),
+}
+
+// Where a thread a program created starts in ring 3: no entry block, its argument in `rdi`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Start {
+    pub(crate) entry: u64,
+    pub(crate) stack: u64,
+    pub(crate) argument: u64,
+}
+
+// What a program thread carries for its process: its binding, its start when it is not the
+// first, and the status of its own `ThreadExit`.
+#[derive(Debug)]
+struct Program {
+    authority: Option<Authority>,
+    start: Option<Start>,
+    status: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Unbinding {
+    Done,
+    Already,
+    // The space is out for another thread's operation; the reaper comes back.
+    Waiting,
 }
 
 pub(crate) type Entry = fn(&mut ThreadContext, usize);
@@ -221,6 +256,7 @@ pub(crate) struct Thread {
     owner: Option<ProcessRef>,
     wake: AtomicU64,
     sched: SpinLock<Leaf, Sched>,
+    program: SpinLock<Leaf, Program>,
 }
 
 fn sched<R>(thread: &Thread, change: impl FnOnce(&mut Sched) -> R) -> R {
@@ -728,12 +764,21 @@ fn leave(world: &World, thread: Local<Thread>) -> bool {
 // Wakes each waiting thread of the world, which retires at its next return to ring 3, and
 // answers whether every one of them is released. Interrupts are on between batches.
 pub(crate) fn stop_world(node: NodeRef) -> bool {
+    stop(node, None)
+}
+
+// Wakes each waiting thread of an ending process, which then retires on its way to ring 3.
+pub(crate) fn stop_process(process: ProcessRef) {
+    stop(process.world(), Some(process));
+}
+
+fn stop(node: NodeRef, only: Option<ProcessRef>) -> bool {
     let Some(world) = registry::hold(node) else {
         return true;
     };
     let mut cursor = world.members.lock_ranked().first;
     while let Some(start) = cursor {
-        let (next, woken) = stop_batch(&world, node, start);
+        let (next, woken) = stop_batch(&world, (node, only), start);
         if woken {
             reschedule_timer(Some(time::scheduler_now_ns()));
         }
@@ -745,7 +790,7 @@ pub(crate) fn stop_world(node: NodeRef) -> bool {
 // A pass ends early if `start` left the list meanwhile; the teardown's next round walks it again.
 fn stop_batch(
     world: &Hold<World>,
-    node: NodeRef,
+    (node, only): (NodeRef, Option<ProcessRef>),
     start: Local<Thread>,
 ) -> (Option<Local<Thread>>, bool) {
     let members = world.members.lock_ranked();
@@ -769,7 +814,9 @@ fn stop_batch(
             _world: world.clone(),
         };
         let (wait, next) = sched(&held, |sched| (sched.wait, sched.member_next));
-        if let Some(wait) = wait {
+        if let Some(wait) = wait
+            && only.is_none_or(|process| held.owner == Some(process))
+        {
             woken |= wake(&held, wait.sequence) == Some(Wake::Waking);
         }
         cursor = next;
@@ -798,6 +845,15 @@ struct Prepared {
     name: &'static str,
     entry: (Entry, usize),
     owner: Option<ProcessRef>,
+    start: Option<Start>,
+}
+
+const fn program(start: Option<Start>) -> Program {
+    Program {
+        authority: None,
+        start,
+        status: None,
+    }
 }
 
 fn take(earmark: &mut Earmark) -> ArenaFrame {
@@ -806,7 +862,8 @@ fn take(earmark: &mut Earmark) -> ArenaFrame {
         .unwrap_or_else(|| panic!("a thread outran the frames it earmarked"))
 }
 
-// Every frame the thread needs is earmarked first, so nothing after can run out.
+// Every frame the thread needs is earmarked first, so nothing after can run out. The world's
+// thread budget is debited here and credited when the record is released.
 fn create(
     context: &mut ThreadContext,
     world_ref: NodeRef,
@@ -815,14 +872,27 @@ fn create(
     let world = registry::hold(world_ref).ok_or(SpawnError::Unavailable)?;
     let records = ThreadPool::frames_for(1).ok_or(SpawnError::Memory(Refused::NoMemory))?;
     let wanted = records + 1 + STACK_FRAMES as u32;
-    let mut earmark =
-        frames::earmark(context, world.arena(), wanted).map_err(SpawnError::Memory)?;
-    let record = take(&mut earmark);
-    let stack = core::array::from_fn(|_| take(&mut earmark));
-    // Before the space lock, which clears the flag: the creator's own flag is wanted.
-    let interruptible = interrupt::are_enabled();
-    let task =
-        mem::map_task(context, record, stack, start, interruptible).map_err(SpawnError::Stack)?;
+    if !world.debit_thread() {
+        return Err(SpawnError::Limit);
+    }
+    let built = frames::earmark(context, world.arena(), wanted)
+        .map_err(SpawnError::Memory)
+        .and_then(|mut earmark| {
+            let record = take(&mut earmark);
+            let stack = core::array::from_fn(|_| take(&mut earmark));
+            // Before the space lock, which clears the flag: the creator's own flag is wanted.
+            let interruptible = interrupt::are_enabled();
+            mem::map_task(context, record, stack, start, interruptible)
+                .map(|task| (task, earmark))
+                .map_err(SpawnError::Stack)
+        });
+    let (task, mut earmark) = match built {
+        Ok(built) => built,
+        Err(reason) => {
+            world.credit_thread();
+            return Err(reason);
+        }
+    };
     let thread = world.threads.insert(&mut earmark, || Thread {
         task,
         name: prepared.name,
@@ -830,6 +900,7 @@ fn create(
         owner: prepared.owner,
         wake: AtomicU64::new(Word::default().bits()),
         sched: SpinLock::new(Sched::new(this_processor())),
+        program: SpinLock::new(program(prepared.start)),
     });
     join(&world, thread);
     let thread = ThreadRef {
@@ -871,6 +942,7 @@ pub(crate) fn adopt_boot(context: &mut ThreadContext) {
         owner: None,
         wake: AtomicU64::new(Word::default().bits()),
         sched: SpinLock::new(first),
+        program: SpinLock::new(program(None)),
     });
     join(&world, thread);
     drop(world);
@@ -895,6 +967,7 @@ fn make_idle(context: &mut ThreadContext, root: NodeRef, cpu: usize) -> Result<(
         name: "idle",
         entry: (idle_loop, 0),
         owner: None,
+        start: None,
     };
     let idle = resolved(create(context, root, prepared)?);
     QUEUES[cpu].lock(context).idle = Some(idle);
@@ -1000,20 +1073,22 @@ pub(crate) fn spawn(
             name,
             entry: (entry, argument),
             owner: None,
+            start: None,
         },
     )?;
     mark_runnable(thread);
     Ok(thread)
 }
 
-// `arrange` must store the bound token with the process state before the thread can run.
+// The thread keeps its binding in its record; `arrange` admits it to its process before it can
+// run, and a refusal there undoes the thread.
 pub(crate) fn spawn_in_space(
     context: &mut ThreadContext,
     name: &'static str,
     entry: Entry,
     binding: Binding,
-    owner: ProcessRef,
-    arrange: impl FnOnce(ThreadRef, Bound) -> Result<(), Bound>,
+    (owner, start): (ProcessRef, Option<Start>),
+    arrange: impl FnOnce() -> bool,
 ) -> Result<ThreadRef, SpaceSpawnError> {
     let refused = |reason, binding| SpaceSpawnError {
         reason,
@@ -1026,21 +1101,28 @@ pub(crate) fn spawn_in_space(
         name,
         entry: (entry, 0),
         owner: Some(owner),
+        start,
     };
     let thread = match create(context, owner.world(), prepared) {
         Ok(thread) => thread,
         Err(reason) => return Err(refused(reason, binding)),
     };
-    let bound = task::bind_address_space(&resolved(thread).task, binding);
-    let bound = match bound {
+    let held = resolved(thread);
+    let bound = match task::bind_address_space(&held.task, binding) {
         Ok(bound) => bound,
         Err((reason, binding)) => {
+            drop(held);
             discard(context, thread);
             return Err(refused(SpawnError::Task(reason), binding));
         }
     };
-    if let Err(bound) = arrange(thread, bound) {
+    held.program.lock_leaf().authority = Some(Authority::Bound(bound));
+    if !arrange() {
         retire_unstarted(thread);
+        let Some(Authority::Bound(bound)) = held.program.lock_leaf().authority.take() else {
+            panic!("an unstarted thread lost its binding");
+        };
+        drop(held);
         let Ok(released) = task::release_address_space(bound) else {
             panic!("a retired task kept its address-space binding");
         };
@@ -1050,8 +1132,54 @@ pub(crate) fn spawn_in_space(
             authority: SpaceAuthority::Released(released),
         });
     }
+    drop(held);
     mark_runnable(thread);
     Ok(thread)
+}
+
+pub(crate) fn current_start() -> Option<Start> {
+    current()?.hold()?.program.lock_leaf().start
+}
+
+// Kept for the reaper: the status is the process's only if this thread turns out to be its last.
+pub(crate) fn note_exit(status: u64) {
+    if let Some(held) = current().and_then(ThreadRef::hold) {
+        held.program.lock_leaf().status = Some(status);
+    }
+}
+
+pub(crate) fn exit_status(thread: ThreadRef) -> Option<u64> {
+    thread.hold()?.program.lock_leaf().status
+}
+
+// The reaper's: a dead thread off every processor gives its binding back through `give`, once.
+pub(crate) fn unbind(
+    thread: ThreadRef,
+    give: impl FnOnce(Released) -> Result<(), Released>,
+) -> Unbinding {
+    let Some(held) = thread.hold() else {
+        return Unbinding::Already;
+    };
+    let Some(authority) = held.program.lock_leaf().authority.take() else {
+        return Unbinding::Already;
+    };
+    let released = match authority {
+        Authority::Released(released) => released,
+        Authority::Bound(bound) => match task::release_address_space(bound) {
+            Ok(released) => released,
+            Err(bound) => {
+                held.program.lock_leaf().authority = Some(Authority::Bound(bound));
+                return Unbinding::Waiting;
+            }
+        },
+    };
+    match give(released) {
+        Ok(()) => Unbinding::Done,
+        Err(released) => {
+            held.program.lock_leaf().authority = Some(Authority::Released(released));
+            Unbinding::Waiting
+        }
+    }
 }
 
 // Every refusal `task::retire` can give repeats on a retry, so the first one is terminal.
@@ -1488,6 +1616,7 @@ pub(crate) fn release(context: &mut ThreadContext, thread: ThreadRef) -> bool {
         Err(Removal::Refused(Refusal::Stale)) => return true,
         Err(Removal::Refused(reason)) => panic!("a thread record refused its removal: {reason}"),
     };
+    world.credit_thread();
     drop(world);
     let Thread { task, .. } = removed;
     mem::unmap_task(context, task).release(context);

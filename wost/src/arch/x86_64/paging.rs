@@ -57,7 +57,8 @@ pub struct AddressSpace {
     arena: Option<ArenaId>,
     arena_tables: usize,
     reach: Reach,
-    bound: bool,
+    // Bindings handed out and not yet given back, one per thread that may run on these roots.
+    bindings: u32,
     entry_enclave_ready: bool,
     owned_pages: usize,
     referenced_pages: usize,
@@ -167,7 +168,7 @@ impl AddressSpace {
             tables: Vec::new(),
             arena: None,
             arena_tables: 0,
-            bound: false,
+            bindings: 0,
             entry_enclave_ready: true,
             reach: Reach::Everywhere,
             owned_pages: 0,
@@ -271,15 +272,25 @@ impl AddressSpace {
             arena: Some(tables.arena()),
             arena_tables,
             reach: Reach::UserHalfOnly,
-            bound: false,
+            bindings: 0,
             entry_enclave_ready: kind == UserRootKind::Shared,
             owned_pages: 0,
             referenced_pages: 0,
         })
     }
 
+    // A binding given back once its thread is dead and off every processor; the last one goes to
+    // `reclaim` or here.
+    pub fn unbind(&mut self, released: Released) -> Result<(), Released> {
+        if self.bindings == 0 || self.roots != Some(released.roots()) {
+            return Err(released);
+        }
+        self.bindings -= 1;
+        Ok(())
+    }
+
     pub fn bind(&mut self) -> Result<Binding, ActivateError> {
-        if !is_active() || self.bound {
+        if !is_active() || self.bindings == u32::MAX {
             return Err(ActivateError::AlreadyActive);
         }
         // A reclaimed space's root would read as frame zero and then be installed.
@@ -316,7 +327,7 @@ impl AddressSpace {
                 return Err(ActivateError::KernelHalfDiffers(index));
             }
         }
-        self.bound = true;
+        self.bindings += 1;
         Ok(Binding {
             roots,
             counter: cpu::CounterAccess::Trapped,
@@ -344,7 +355,8 @@ pub(crate) fn force_unlock(panic: &crate::panic::PanicToken) {
     TASK_WINDOW.force_unlock(panic);
 }
 
-// Not `Clone`: two slots naming one space would let one thread's exit take its tables.
+// Not `Clone`: the space counts each one it hands out, and reclaims its tables only once every one
+// came back released.
 #[derive(Debug)]
 pub struct Binding {
     roots: AddressSpaceRoots,

@@ -265,7 +265,16 @@ pub(super) fn map(mut process: Process<'_, '_>, submission: Submission) -> Compl
         Some(Err(MapRefusal::Full)) => refuse(token, status::LIMIT),
         Some(Err(MapRefusal::Frames(MapError::OutOfMemory))) => refuse(token, status::NO_MEMORY),
         Some(Err(MapRefusal::Taken | MapRefusal::Frames(_))) => refuse(token, status::NO_ADDRESS),
-        None => panic!("a running process's thread found its space gone"),
+        // Another thread's operation has the space; the closure never took the references.
+        None => {
+            if access == UserAccess::Write
+                && let Some(object) = world.memories.hold(local)
+            {
+                object.release_writer();
+            }
+            ObjectRef::Memory(local).release(world);
+            refuse(token, status::BUSY)
+        }
     }
 }
 
@@ -287,7 +296,7 @@ pub(super) fn unmap(process: Process<'_, '_>, submission: Submission) -> Complet
         Some(Ok(())) => answer(token, 0),
         Some(Err(UnmapRefusal::NotFound)) => refuse(token, status::NOT_FOUND),
         Some(Err(UnmapRefusal::NotAnObject)) => refuse(token, status::DENIED),
-        None => panic!("a running process's thread found its space gone"),
+        None => refuse(token, status::BUSY),
     }
 }
 

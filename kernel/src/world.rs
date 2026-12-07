@@ -98,7 +98,7 @@ pub(crate) type TablePool = Pool<Table, 16>;
 pub(crate) type QueuePool = Pool<Queue, 2>;
 pub(crate) type EndpointPool = Pool<Endpoint, 4>;
 pub(crate) type ProcessPool = Pool<Process, 4>;
-pub(crate) type ThreadPool = Pool<Thread, 4>;
+pub(crate) type ThreadPool = Pool<Thread, 2>;
 pub(crate) type ObservationPool = Pool<Observation, 16>;
 pub(crate) type MemoryPool = Pool<MemoryObject, 16>;
 
@@ -160,6 +160,26 @@ impl World {
 
     pub(crate) const fn counter(&self) -> CounterAccess {
         self.counter
+    }
+
+    // One thread against what the world kept of its threads limit; `false` past it.
+    pub(crate) fn debit_thread(&self) -> bool {
+        let mut life = self.life.lock_leaf();
+        match life.budgets.debit_threads(1) {
+            Ok(budgets) => {
+                life.budgets = budgets;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) fn credit_thread(&self) {
+        let mut life = self.life.lock_leaf();
+        match life.budgets.credit_threads(1) {
+            Ok(budgets) => life.budgets = budgets,
+            Err(refusal) => panic!("a released thread was never debited: {refusal}"),
+        }
     }
 
     // The key that made each output is replaced before the output returns.
@@ -236,10 +256,12 @@ pub(crate) fn root() -> Option<NodeRef> {
     *ROOT.lock_leaf()
 }
 
-// A thread of a dying world never returns to ring 3, so its process ends killed.
+// A thread of a dying world never returns to ring 3, so its process ends killed; nor does a
+// thread of a process another of its threads ended.
 pub(crate) fn current_is_dying() -> bool {
-    thread::current_process()
-        .is_some_and(|process| registry::state(process.world()) != Some(WorldState::Live))
+    thread::current_process().is_some_and(|process| {
+        registry::state(process.world()) != Some(WorldState::Live) || process.is_ending()
+    })
 }
 
 // The key never reaches a log.

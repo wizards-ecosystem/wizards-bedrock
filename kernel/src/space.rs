@@ -1,4 +1,6 @@
-use memory_object::{Extent, PLACEMENT_SAMPLES, Record, RecordRefusal, Records, place};
+use memory_object::{
+    Extent, ObjectState, PLACEMENT_SAMPLES, Record, RecordRefusal, Records, place,
+};
 use native_abi::limits::{PLACEMENT_START, USER_MAPPING_END};
 use wost::arch::current::paging::{AddressSpace, Flush, MapError, UserAccess};
 use wost::mm::SharedFrame;
@@ -338,6 +340,26 @@ impl Space {
             panic!("a recorded mapping refused to clear: {reason}");
         }
         flush
+    }
+
+    // A thread starts only inside an executable record of a sealed executable object, on a
+    // 16-byte aligned stack top whose first push lands in a writable object record.
+    pub(crate) fn admits_thread(&mut self, world: &World, entry: u64, stack: u64) -> bool {
+        let executable = self
+            .object_record(entry)
+            .is_some_and(|(_, access, memory, _)| {
+                access == UserAccess::Execute
+                    && world
+                        .memories
+                        .hold(memory)
+                        .is_some_and(|object| object.state() == ObjectState::SealedExec)
+            });
+        let writable = stack.is_multiple_of(16)
+            && stack
+                .checked_sub(8)
+                .and_then(|first_push| self.object_record(first_push))
+                .is_some_and(|(_, access, ..)| access == UserAccess::Write);
+        executable && writable
     }
 
     fn object_record(&mut self, at: u64) -> Option<(Extent, UserAccess, Local<MemoryObject>, u32)> {
