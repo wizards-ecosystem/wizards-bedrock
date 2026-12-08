@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.5.0
+
+Programs run many threads, call each other synchronously, share memory across worlds and spawn
+programs of their own, and every ring 0 interrupt runs on its own stack. Phase 7 is still open, so
+no milestone closes with this release.
+
+### Interrupts
+
+- Every ring 0 trap phase except NMI, double fault and machine check runs on a guarded 32 KiB
+  interrupt stack per processor. The scheduling decision is made there, and the thread switch runs
+  afterwards on the interrupted thread's stack within a checked bound of 1 KiB (D-749).
+
+### Threads and calls
+
+- A program starts threads of its own, each charged to its world's threads limit, and a process ends
+  with its last thread.
+- Threads call, receive and reply synchronously: a caller hands its processor to a waiting server
+  and pays for the server's time while the call is served, and every call still ends once under
+  deadlines and kills (D-750 to D-758).
+- A program registers shareable objects as buffers 1 to 15, so messages and replies land outside the
+  data page.
+- A ring's waker in another world wakes one waiter, which wakes the rest in its own context, so one
+  world never pays for another's thread count (D-766).
+
+### Channels
+
+- A write follows every move of its peer and answers BUSY after five records, so a live peer is
+  never refused as closed and a peer bounced between worlds cannot stretch one write (D-759).
+
+### Memory
+
+- A shareable memory object moves to another world as a weak name and maps there through a mapper
+  slot its creator prepaid. Its owner takes every such mapping down before its frames go, and a
+  world's kill waits for at most the mapper's current operation (D-760 to D-765).
+
+### Spawn
+
+- Programs build address spaces (`SpaceCreate`, `Reserve`, executable `Map` against a code quota),
+  spawn processes into their own world or a descendant with `ProcessSpawn`, and observe them with
+  `Wait` (D-767 to D-775). The kernel still starts its programs with its own ELF loader; the ring 3
+  loader that replaces it comes next.
+
+### Libraries
+
+- `libs/order-tree`: an intrusive augmented AVL tree written for Verus, for the ordered run queue and
+  sleepers that come next. Its proof and its test have not been run yet.
+
 ## 0.4.0
 
 Bedrock runs programs in worlds it can hold whole, on every processor it admits, and states and
