@@ -4,7 +4,7 @@ mod teardown;
 
 use core::fmt;
 use core::ops::Deref;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use entropy::{Local, NotReady};
 use handle_space::Mixer;
@@ -85,6 +85,8 @@ pub(crate) struct World {
     pub(crate) condemned: AtomicU64,
     // Memory objects whose last reference went while another world mapped or held them.
     pub(crate) doomed_memories: AtomicU64,
+    // A reaper collection of that chain is queued and has not started.
+    pub(crate) memories_queued: AtomicBool,
     pub(crate) code: CodeQuota,
     pub(crate) tables: TablePool,
     pub(crate) queues: QueuePool,
@@ -129,6 +131,7 @@ impl World {
             spaces: AtomicU64::new(0),
             condemned: AtomicU64::new(crate::channel::NO_ENDPOINT),
             doomed_memories: AtomicU64::new(crate::memory::NO_OBJECT),
+            memories_queued: AtomicBool::new(false),
             code: CodeQuota::new(CODE_PAGES),
             tables: Pool::new(),
             queues: Pool::new(),

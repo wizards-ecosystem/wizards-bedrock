@@ -315,7 +315,7 @@ fn map_own(
         .ok_or(status::BAD_HANDLE)
         .and_then(|(_, caller)| {
             caller
-                .with_space(|space| {
+                .with_space(context, |context, space| {
                     space.map(
                         context,
                         &object,
@@ -340,14 +340,15 @@ fn map_own(
 }
 
 // Under the caller's space: a slot of the owner's is claimed, the pages mapped, then the slot
-// committed. An owner that revoked the slot meanwhile finds the record gone once the space is back.
+// committed. An owner that revokes the slot meanwhile leaves it to this operation, which takes the
+// record down before the space goes back.
 fn map_foreign(
     process: &mut Process<'_, '_>,
     foreign: Foreign,
     placement: Placement,
 ) -> Result<(), u32> {
     let object = foreign
-        .reach()
+        .reach_referenced()
         .filter(|_| registry::state(foreign.world) == Some(WorldState::Live))
         .ok_or(status::DEAD)?;
     let (first, mut tables) = prepare(process, &object, placement)?;
@@ -357,14 +358,11 @@ fn map_foreign(
         .ok_or(status::BAD_HANDLE)
         .and_then(|(mapper, caller)| {
             caller
-                .with_space(|space| {
-                    let claim =
-                        object
-                            .claim(mapper, placement.at)
-                            .map_err(|refusal| match refusal {
-                                ClaimRefusal::Closed => status::DEAD,
-                                ClaimRefusal::Full => status::LIMIT,
-                            })?;
+                .with_space(context, |context, space| {
+                    let claim = object.claim(mapper).map_err(|refusal| match refusal {
+                        ClaimRefusal::Closed => status::DEAD,
+                        ClaimRefusal::Full => status::LIMIT,
+                    })?;
                     let mapping = Mapping {
                         access: placement.access,
                         target: Target::Foreign {
@@ -388,6 +386,7 @@ fn map_foreign(
                         withdrawn.is_some(),
                         "a mapping vanished under its own space"
                     );
+                    object.vacate(claim);
                     Err(status::DEAD)
                 })
                 .ok_or(status::BUSY)?
@@ -412,7 +411,9 @@ pub(super) fn unmap(process: Process<'_, '_>, submission: Submission) -> Complet
         return refuse(token, status::BAD_HANDLE);
     };
     let (context, world) = (process.context, process.world);
-    match caller.with_space(|space| space.unmap(context, world, at, pages)) {
+    match caller.with_space(context, |context, space| {
+        space.unmap(context, world, at, pages)
+    }) {
         Some(Ok(())) => answer(token, 0),
         Some(Err(UnmapRefusal::NotFound)) => refuse(token, status::NOT_FOUND),
         Some(Err(UnmapRefusal::NotAnObject)) => refuse(token, status::DENIED),

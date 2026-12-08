@@ -1033,9 +1033,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
   being lent.
 - **D-761** A map of another world's object claims its mapper slot, maps and commits while the
   mapping process has its space out for the operation, holding the owner world's record rather
-  than pinning it; the owner revokes by taking that space for one operation. Claiming before the
-  space was taken would let a revoking owner find no record, free the slot and release frames the
-  claim then maps, and a pin cannot span the flush a fill may wait for.
+  than pinning it, and only while the object keeps a strong reference. Claiming before the space
+  was taken would let a revoking owner find no record, free the slot and release frames the claim
+  then maps, and a pin cannot span the flush a fill may wait for.
 - **D-762** A memory object's last release ends it at once when no slot is claimed and no other
   world holds it; otherwise, and always under a pin, it joins its world's chain of doomed objects,
   which the reaper revokes and ends. Ending every object through the reaper would delay each close
@@ -1049,6 +1049,17 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-764** `MemoryCreate` reads `second` as the mapper slot count, at most `limits::MAPPERS` (64),
   and refuses slots on a sealable object, without a new ring version: a program built for the
   earlier kernel passes 0 and gets the same answers.
+- **D-765** An owner revokes a mapping by taking the mapping process's space when it is in the
+  process, and otherwise marks the process under the lock that holds the space; the operation that
+  has the space out, or the teardown clearing it, takes down every record whose slot is being
+  revoked, waits for its flush and frees its slot before it puts the space back, and a mapper that
+  takes its own mapping down frees a revoked slot itself. A revocation then waits at most for one
+  operation of the mapping process and at most 64 records taken down, however busy that process
+  keeps its space. Retrying until the space is in let a process that maps and unmaps from several
+  threads keep it out forever and hold off the owner's kill. A list of posted revocations repeats
+  what the space's records already name and outgrows the process's record. A lock over the space
+  would hold a spin lock across fills and flush waits, and a sleeping lock would make every map
+  and unmap of the process queue behind a dying owner.
 
 ## Storage
 

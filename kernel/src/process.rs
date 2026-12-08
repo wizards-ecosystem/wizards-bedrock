@@ -11,6 +11,7 @@ use wost::sync::{Leaf, SpinLock};
 use crate::arena::Local;
 use crate::handle::TableRef;
 use crate::queue::QueueRef;
+use crate::space::Space;
 use crate::thread::{self, SpaceAuthority, SpawnError, Start, ThreadContext, ThreadRef, Unbinding};
 use crate::user::Launch;
 use crate::world::{World, registry};
@@ -68,7 +69,16 @@ pub(crate) struct Process {
     objects: Objects,
     life: SpinLock<Leaf, Life>,
     // The address space and everything mapped in it, until the teardown clears it.
-    space: SpinLock<Leaf, Option<crate::space::Space>>,
+    space: SpinLock<Leaf, Seat>,
+}
+
+#[derive(Debug)]
+struct Seat {
+    space: Option<Space>,
+    // An operation has the space and withdraws every revoked record before it puts it back.
+    out: bool,
+    // An owner revoked a mapping while the space was out.
+    revoked: bool,
 }
 
 impl Process {
@@ -85,7 +95,11 @@ impl Process {
                 #[cfg(feature = "selftest")]
                 rites: None,
             }),
-            space: SpinLock::new(None),
+            space: SpinLock::new(Seat {
+                space: None,
+                out: false,
+                revoked: false,
+            }),
         }
     }
 
@@ -98,11 +112,14 @@ impl Process {
     }
 
     // The first thread is bound and its space installed: from here the teardown owns both.
-    pub(crate) fn commit(&self, space: crate::space::Space) {
+    pub(crate) fn commit(&self, space: Space) {
         self.life.lock_leaf().threads = 1;
-        let mut held = self.space.lock_leaf();
-        assert!(held.is_none(), "a process was given a second address space");
-        *held = Some(space);
+        let mut seat = self.space.lock_leaf();
+        assert!(
+            seat.space.is_none() && !seat.out,
+            "a process was given a second address space"
+        );
+        seat.space = Some(space);
     }
 
     // Another thread joins, unless the process is ending.
@@ -116,22 +133,62 @@ impl Process {
     }
 
     // The space leaves the process for one operation, so no lock is held while it maps or waits;
-    // `None` while another thread's operation has it.
+    // `None` while another operation has it.
     pub(crate) fn with_space<R>(
         &self,
-        operate: impl FnOnce(&mut crate::space::Space) -> R,
+        context: &mut ThreadContext,
+        operate: impl FnOnce(&mut ThreadContext, &mut Space) -> R,
     ) -> Option<R> {
-        let mut space = self.space.lock_leaf().take()?;
-        let result = operate(&mut space);
-        let mut held = self.space.lock_leaf();
-        assert!(held.is_none(), "a process was given a second address space");
-        *held = Some(space);
+        let mut space = self.take_space()?;
+        let result = operate(context, &mut space);
+        self.settle(context, Some(space));
         Some(result)
+    }
+
+    fn take_space(&self) -> Option<Space> {
+        let mut seat = self.space.lock_leaf();
+        let space = seat.space.take()?;
+        seat.out = true;
+        Some(space)
+    }
+
+    // Every record revoked while the space was out comes down before it goes back, or before the
+    // process is left with none, so the space never returns while a revocation waits.
+    fn settle(&self, context: &mut ThreadContext, mut space: Option<Space>) {
+        loop {
+            {
+                let mut seat = self.space.lock_leaf();
+                if !seat.revoked {
+                    seat.space = space;
+                    seat.out = false;
+                    return;
+                }
+                seat.revoked = false;
+            }
+            if let Some(space) = space.as_mut() {
+                space.withdraw_revoked(context);
+            }
+        }
+    }
+
+    // The owner's side of a revocation: left for whichever operation has the space out, or done
+    // here with the space.
+    pub(crate) fn revoke(&self, context: &mut ThreadContext) {
+        let space = {
+            let mut seat = self.space.lock_leaf();
+            seat.revoked = true;
+            if seat.out {
+                return;
+            }
+            seat.out = true;
+            seat.space.take()
+        };
+        self.settle(context, space);
     }
 
     // A thread's binding goes back to the space; refused while the space is out.
     pub(crate) fn give_back(&self, released: Released) -> Result<(), Released> {
-        match self.space.lock_leaf().as_mut() {
+        match self.space.lock_leaf().space.as_mut() {
             Some(space) => space.address().unbind(released),
             None => Err(released),
         }
@@ -189,7 +246,7 @@ impl ProcessRef {
     ) -> Result<(), ThreadRefusal> {
         let (world, process) = self.hold().ok_or(ThreadRefusal::Ended)?;
         let binding = process
-            .with_space(|space| {
+            .with_space(context, |_, space| {
                 if !space.admits_thread(&world, start.entry, start.stack) {
                     return Err(ThreadRefusal::Denied);
                 }

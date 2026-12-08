@@ -133,6 +133,24 @@ impl<T, const N: usize> Pool<T, N> {
         page.page.hold(local.index().slot(), local.generation())
     }
 
+    // A hold refused under the pool lock once no strong reference remains.
+    pub(crate) fn hold_referenced(&self, local: Local<T>) -> Option<Hold<T>>
+    where
+        T: Sync,
+    {
+        let mut state = self.state.lock_leaf();
+        let page = &mut state.directory.get_mut(local.index().page())?.page;
+        let (slot, generation) = (local.index().slot(), local.generation());
+        page.acquire(slot, generation).ok()?;
+        let hold = page.hold(slot, generation);
+        let released = page.release(slot, generation);
+        assert!(
+            matches!(released, Ok(Released::Held)),
+            "a reference taken under the pool lock was the last"
+        );
+        hold
+    }
+
     // A hold that no other hold shared when it was taken.
     pub(crate) fn hold_alone(&self, local: Local<T>) -> Result<Hold<T>, Removal>
     where

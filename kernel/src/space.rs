@@ -10,7 +10,6 @@ use x86_paging::PAGE_SIZE;
 
 use crate::arena::{Local, Pages};
 use crate::memory::{self, Claim, Foreign, MemoryObject};
-use crate::process::ProcessRef;
 use crate::thread::ThreadContext;
 use crate::world::World;
 
@@ -398,6 +397,31 @@ impl Space {
         Some(record.value.access)
     }
 
+    // Every record whose slot its owner is revoking comes down, flushed, and the slot goes back.
+    pub(crate) fn withdraw_revoked(&mut self, context: &mut ThreadContext) {
+        let mut position = 0;
+        while let Some(record) = self.records().get(position) {
+            let Target::Foreign {
+                object: mapped,
+                claim,
+                ..
+            } = record.value.target
+            else {
+                position += 1;
+                continue;
+            };
+            let Some(object) = mapped.reach().filter(|object| object.revoking(claim)) else {
+                position += 1;
+                continue;
+            };
+            let at = record.extent.first() * PAGE_SIZE;
+            if self.withdraw(context, &object, mapped, claim, at) == Some(UserAccess::Write) {
+                object.release_writer();
+            }
+            object.finish(claim);
+        }
+    }
+
     // A thread starts only inside an executable record of a sealed executable object, on a
     // 16-byte aligned stack top whose first push lands in a writable object record.
     pub(crate) fn admits_thread(&mut self, world: &World, entry: u64, stack: u64) -> bool {
@@ -427,27 +451,6 @@ impl Space {
             Target::Foreign { .. } | Target::Shared(_) | Target::Guard => None,
         }
     }
-}
-
-// The owner's side of a revocation; `false` while the mapping process has its space out.
-pub(crate) fn revoke(
-    context: &mut ThreadContext,
-    process: ProcessRef,
-    object: &MemoryObject,
-    mapped: Foreign,
-    claim: Claim,
-    at: u64,
-) -> bool {
-    let Some((_, mapper)) = process.hold() else {
-        return true;
-    };
-    let withdrawn = mapper.with_space(|space| space.withdraw(context, object, mapped, claim, at));
-    match withdrawn {
-        Some(Some(UserAccess::Write)) => object.release_writer(),
-        Some(_) => {}
-        None => return false,
-    }
-    true
 }
 
 fn release(world: &World, mapping: Mapping) {

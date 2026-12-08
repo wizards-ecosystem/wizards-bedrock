@@ -353,7 +353,8 @@ back, so nothing changes.
 `world::kill` turns a Live world Dying under its life lock, so no child joins it after, stops its
 arena from earmarking or donating, and hands it to the reaper. The teardown
 (`kernel/src/world/teardown.rs`) kills every descendant in its frozen set, each of which tears
-down by itself; takes every mapping of its memory objects out of other worlds' spaces; wakes its
+down by itself; takes every mapping of its memory objects out of other worlds' spaces, waiting at
+most for the operation that has such a space out and the records it then takes down; wakes its
 threads through the list that links them in their records, each of which retires at its next
 return to ring 3, and waits until the reaper has released every one, record and stack, every
 process's own teardown has released it and no spawn into it is in flight; repoints every record
@@ -888,19 +889,24 @@ one. A leaf names its arena data frame by reference: the frame's token counts it
 writable leaves, refuses to seal while a writable one remains and to be freed while any remains, and
 once mapped waits for every other processor to pass the newest shootdown before it seals or frees.
 A mapping of another world's shareable object holds no reference to it. Under the space, `Map`
-claims one of the object's mapper slots for the mapping process and address, maps the pages from
-the caller's own table earmark, then commits the slot; `Unmap` and a process teardown clear the
-leaves, wait for the flush and free the slot. The object's owner revokes: when the object's last
-reference goes while a slot is claimed, or while another world holds the object for an operation,
-the object joins its world's chain of doomed objects, and the reaper closes it to new claims, takes
-each mapping out of the mapping process's space (once no operation there has the space out),
-waits for the flush and frees the slot, and only then releases its frames. A mapper that finds its
-slot revoked while it maps takes its own mapping down and answers `DEAD`, and the owner frees the
-slot once the record is gone. A dying world revokes every mapping of its objects in other worlds
-before it stops its threads, so they are gone before its endpoints close toward their peers, and
-once no other world can take a reference it ends every object it still has, those in transit
-included (`kernel/src/memory.rs`, `kernel/src/space.rs`). Registered buffers, `MemoryCopy` and
-`MemorySeal` take only objects of the caller's world.
+claims one of the object's mapper slots for the mapping process and address, maps the pages from the
+caller's own table earmark, then commits the slot; `Unmap` and a process teardown clear the leaves,
+wait for the flush and free the slot. A `Map` holds the object only while its last reference
+remains, so a mapper never keeps a condemned object from ending. The object's owner revokes: when
+the object's last reference goes while a slot is claimed, or while another world holds the object
+for an operation, the object joins its world's chain of doomed objects, and the reaper, with at most
+one collection of each world's chain queued, closes it to new claims and revokes each slot. A
+revocation takes the mapping process's space when it is in the process and withdraws the mapping
+itself; when an operation has the space out it marks the process, under the same lock as the space,
+and that operation, or the process teardown clearing the space, takes down every record whose slot
+is being revoked, waits for each flush and frees each slot before it puts the space back. A mapper
+that takes its own mapping down, by `Unmap`, its teardown or a map that finds its slot revoked and
+answers `DEAD`, frees a revoked slot too. The owner releases the frames only once every slot is free
+again. A dying world revokes every mapping of its objects in other worlds before it stops its
+threads, so they are gone before its endpoints close toward their peers; once no other world can
+take a reference it ends every object it still has, those in transit included
+(`kernel/src/memory.rs`, `kernel/src/space.rs`, `kernel/src/process.rs`). Registered buffers,
+`MemoryCopy` and `MemorySeal` take only objects of the caller's world.
 
 The loader writes each segment of the image into its own sealable object, seals it read-only or
 executable against the world's code quota (65536 pages for the root), then maps it by record; the
@@ -991,7 +997,8 @@ credits it when released, kernel threads in the root world included. Each thread
 binding of the process's space in its record, and the space counts the bindings it handed out
 (`AddressSpace::bind` and `unbind` in `wost`); it reclaims its tables only once every one came back.
 The space leaves the process for one operation at a time (`Process::with_space`), so a `Map`,
-`Unmap` or `ThreadCreate` while another thread's operation has it answers `BUSY`.
+`Unmap` or `ThreadCreate` while another operation has it answers `BUSY`. An operation takes down
+every mapping revoked while it had the space before it puts the space back.
 
 The observation (`kernel/src/process/observation.rs`) is an object in the spawner's world, the root
 for a kernel spawn, paid from the spawner's arena. The spawner holds it strongly and the process

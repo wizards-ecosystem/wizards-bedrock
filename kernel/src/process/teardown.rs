@@ -123,20 +123,28 @@ fn keep_rites(process: &Process) {
 }
 
 // P4: the space is taken out of the process, cleared by record and reclaimed, every thread's
-// binding already given back; a refusal puts it back.
+// binding already given back; a refusal puts it back. An owner's revocation can have it out for a
+// moment.
 fn clear(context: &mut ThreadContext, world: &World, process: &Process) -> Progress {
-    let Some(mut space) = process.space.lock_leaf().take() else {
-        return Progress::Done;
+    let Some(mut space) = process.take_space() else {
+        return if process.space.lock_leaf().out {
+            Progress::Pending
+        } else {
+            Progress::Done
+        };
     };
     space.clear(context, world);
     match space.address().reclaim(None) {
-        Ok(_) => Progress::Done,
+        Ok(_) => {
+            process.settle(context, None);
+            Progress::Done
+        }
         Err(failure) => {
             warn!(
                 "process: table cleanup refused: {}; retrying",
                 failure.reason
             );
-            *process.space.lock_leaf() = Some(space);
+            process.settle(context, Some(space));
             Progress::Pending
         }
     }
