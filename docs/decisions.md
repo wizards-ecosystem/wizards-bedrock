@@ -1010,7 +1010,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   world's threads once and starts a pass again from the head when the pass's first thread left the
   list. A wait registered after the walk passed its thread is then never left blocked. Repeating the
   stop until the threads are gone, as a world's teardown repeats its stop each round, needs a driver
-  that runs while a thread stays blocked, and a process's ending has none.
+  that runs while a thread stays blocked, and a process's ending has none. Only threads of the
+  same world leaving can restart a pass, so a world that churns its threads delays only its own
+  process's ending; a cap that finished with one walk of the whole list was rejected, because that
+  walk holds interrupts off for as many threads as the world has and so lets one world stretch
+  another's timer latency.
 
 ## Storage
 
