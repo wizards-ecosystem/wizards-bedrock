@@ -965,38 +965,38 @@ number and is added here, as one entry or as an amending id on the entry it chan
   is published, so any refusal in spawn rolls back through one owner, and `load_image` checks that
   the entry lies in an executable segment before taking a frame.
 
-- **D-780** A registered buffer stays registered until its process ends, and registering an index
+- **D-750** A registered buffer stays registered until its process ends, and registering an index
   already taken answers `BUSY`. A reply copies into its caller's buffer under a pin of the caller's
   world, where no reference may be released, so the buffer must outlive every call admitted against
   it without the copy taking a reference of its own. Replacing or dropping a registration would
   need that per-copy reference, released only after the pin. Amends D-716.
-- **D-781** Each thread of a process holds its own binding of the process's space, and the space
+- **D-751** Each thread of a process holds its own binding of the process's space, and the space
   counts the bindings it hands out and reclaims its tables only once every one came back released.
   The reaper gives each exited thread's binding back before it frees the record. One binding shared
   through a count in the process would free the tables on the first thread's exit, or need a
   binding that outlives the task record it names.
-- **D-782** A space operation (`Map`, `Unmap`, `ThreadCreate`) while another thread of the process
+- **D-752** A space operation (`Map`, `Unmap`, `ThreadCreate`) while another thread of the process
   has the space answers `BUSY` instead of waiting. The space leaves the process for one operation,
   which may wait on a flush; a thread lock around it would add a rank and a blocking path for a
   case a program can retry.
-- **D-783** A process ends with the status of its last thread's `ThreadExit`, decided when the
+- **D-753** A process ends with the status of its last thread's `ThreadExit`, decided when the
   reaper counts that thread out, unless `Exit`, a fault or a kill ended it first. Deciding at the
   call would race two threads that exit together, each seeing the other still alive.
-- **D-784** Every thread record debits its world's threads budget when it is made and credits it
+- **D-754** Every thread record debits its world's threads budget when it is made and credits it
   when it is released, kernel threads in the root world included, so a world's threads limit
   bounds its threads and its children's shares together. Thread records hold two to an object page,
-  since each now carries its binding and start.
-- **D-785** A synchronous caller's cell and staging lie in its thread record, and a reply right
+  since each now carries its binding, start and call cell.
+- **D-755** A synchronous caller's cell and staging lie in its thread record, and a reply right
   names the thread: a tag bit in the call word tells a thread cell from a pending slot. A cell per
   queue slot beyond the eight would bound a process's blocked callers by a fixed array; a thread
   record already lives as long as the wait, and its teardown waits for the call's outcome as a ring
   caller's does.
-- **D-786** On a hand-off the server takes the caller's entity and names the caller at the root of
+- **D-756** On a hand-off the server takes the caller's entity and names the caller at the root of
   the chain as `charge_to`; each charge of the server also debits that caller's lag. Charging only
   the caller's entity would leave the server's own vruntime still, so a server that never answers
   would win every pick on its processor; the debit makes the caller pay within the lag clamp of one
   slice. The donation ends when the server blocks or answers.
-- **D-787** A synchronous caller killed or past its deadline takes the `Cancel` or `Timeout`
+- **D-757** A synchronous caller killed or past its deadline takes the `Cancel` or `Timeout`
   transition itself; when that is refused because the peer decided the call or is copying a reply
   in, it waits without a deadline for that outcome, which one pinned step completes. A woken
   `Receive` passes the wake on when it does not take the head message, as a ring read does, and a
