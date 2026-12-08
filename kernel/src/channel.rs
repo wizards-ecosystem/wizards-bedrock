@@ -1,7 +1,7 @@
 use core::ops::Deref;
 use core::sync::atomic::Ordering;
 
-use channel_state::{BYTES, DESCRIPTORS, HANDLES, Hop, Inbox, Link, Route, Span, route};
+use channel_state::{BYTES, DESCRIPTORS, HANDLES, Inbox, Link, Span};
 use native_abi::Rights;
 use native_abi::limits::{MESSAGE_BYTES, MESSAGE_HANDLES};
 use world_tree::{Admission, NodeRef, WorldState};
@@ -27,6 +27,9 @@ pub(crate) const RIGHTS: Rights = Rights::TRANSFER.union(Rights::READ).union(Rig
 
 // Reads waiting on one endpoint; a write wakes the oldest.
 const ARMED: usize = 8;
+
+// Records one write moves on to, by a forward or by its own link changing, before it answers busy.
+const HOPS: u32 = 4;
 
 pub(crate) type Moved = [Option<(ObjectRef, Rights)>; MESSAGE_HANDLES as usize];
 
@@ -269,6 +272,8 @@ pub(crate) enum WriteRefusal {
     Full,
     // An endpoint written into its own inbox, or an object that may not enter the peer's world.
     Denied,
+    // The peer kept moving between worlds while the write followed it.
+    Busy,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -436,12 +441,14 @@ enum Commit {
     Done(Option<Reader>),
     Follow(Peer),
     Frozen,
+    // The record names another endpoint of this side, so the writer's own link decides.
+    Elsewhere,
 }
 
-// Commits one message into the peer's inbox, following one re-home and waiting out a freeze, and
-// hands back the oldest armed reader to wake. On a refusal the moved objects are still the
-// caller's. A call's cell leaves Idle under the inbox lock, so no reader finds its entry before the
-// call is queued.
+// Commits one message into the peer's inbox, following the peer's re-homes for at most `HOPS`
+// records and waiting out a freeze, and hands back the oldest armed reader to wake. On a refusal
+// the moved objects are still the caller's. A call's cell leaves Idle under the inbox lock, so no
+// reader finds its entry before the call is queued.
 pub(crate) fn write(
     world: &World,
     from: Local<Endpoint>,
@@ -468,38 +475,62 @@ fn write_from(
         world: world.node(),
         endpoint: from,
     };
-    'resend: loop {
-        let link = held(world, from).state.lock_leaf().link;
-        let Link::Open(first) = link else {
-            return Err(WriteRefusal::PeerClosed);
-        };
-        let (mut to, mut hop) = (first, Hop::First);
-        loop {
-            // The peer is reached only under a reference of its own, so it cannot go mid-write.
-            let Some(there) = reach_record(world, to) else {
-                if hop == Hop::First && held(world, from).state.lock_leaf().link != link {
-                    continue 'resend;
-                }
-                return Err(WriteRefusal::PeerClosed);
-            };
-            let live = there.live();
-            let committed = admit(&there, me.world, to, moved).and_then(|()| {
-                let to = held(&there, to.endpoint);
-                commit(&to, me, hop, live, (bytes, moved, count), call)
-            });
-            there.let_go(to.endpoint);
-            drop(there);
-            match committed? {
-                Commit::Done(reader) => return Ok(reader),
-                Commit::Follow(next) => (to, hop) = (next, Hop::Forwarded),
-                // The freeze is one pinned step on another processor, so it ends; the forward it
-                // leaves is then followed.
-                Commit::Frozen => {
-                    core::hint::spin_loop();
-                    hop = Hop::First;
-                }
+    let mut start = linked(world, from)?;
+    let mut to = start;
+    let mut hops = 0;
+    loop {
+        // The peer is reached only under a reference of its own, so it cannot go mid-write.
+        let committed = match reach_record(world, to) {
+            Some(there) => {
+                let live = there.live();
+                let committed = admit(&there, me.world, to, moved).and_then(|()| {
+                    let to = held(&there, to.endpoint);
+                    commit(&to, me, live, (bytes, moved, count), call)
+                });
+                there.let_go(to.endpoint);
+                Some(committed?)
             }
+            None => None,
+        };
+        to = match committed {
+            Some(Commit::Done(reader)) => return Ok(reader),
+            // The freeze is one pinned step on another processor, so it ends; the forward it
+            // leaves is then followed.
+            Some(Commit::Frozen) => {
+                core::hint::spin_loop();
+                continue;
+            }
+            Some(Commit::Follow(next)) => next,
+            // A re-home moves this link before it lets the old record go, so a link that still
+            // names a record gone means the peer closed.
+            None => {
+                let now = linked(world, from)?;
+                if now == start {
+                    return Err(WriteRefusal::PeerClosed);
+                }
+                start = now;
+                now
+            }
+            Some(Commit::Elsewhere) => {
+                start = linked(world, from)?;
+                start
+            }
+        };
+        hops += 1;
+        if hops > HOPS {
+            return Err(WriteRefusal::Busy);
         }
+    }
+}
+
+// The record the writer's own link names; an endpoint that left its table writes nothing.
+fn linked(world: &World, from: Local<Endpoint>) -> Result<Peer, WriteRefusal> {
+    let hold = held(world, from);
+    let state = hold.state.lock_leaf();
+    match state.link {
+        _ if state.leaving() => Err(WriteRefusal::Gone),
+        Link::Open(peer) => Ok(peer),
+        Link::PeerClosed | Link::Forwarded(_) => Err(WriteRefusal::PeerClosed),
     }
 }
 
@@ -540,7 +571,6 @@ fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
 fn commit(
     to: &Endpoint,
     from: Peer,
-    hop: Hop,
     live: bool,
     (bytes, moved, count): (&[u8], &mut Moved, usize),
     call: Option<(Caller, &CallCell)>,
@@ -549,11 +579,12 @@ fn commit(
     if state.frozen {
         return Ok(Commit::Frozen);
     }
-    match route(from, state.link, hop) {
-        Route::Deliver if !live => return Err(WriteRefusal::PeerClosed),
-        Route::Deliver => {}
-        Route::Follow(next) => return Ok(Commit::Follow(next)),
-        Route::PeerClosed => return Err(WriteRefusal::PeerClosed),
+    match state.link {
+        Link::Open(peer) if peer != from => return Ok(Commit::Elsewhere),
+        Link::Open(_) if !live => return Err(WriteRefusal::PeerClosed),
+        Link::Open(_) => {}
+        Link::Forwarded(next) => return Ok(Commit::Follow(next)),
+        Link::PeerClosed => return Err(WriteRefusal::PeerClosed),
     }
     let (Ok(length), Ok(handles)) = (u16::try_from(bytes.len()), u16::try_from(count)) else {
         return Err(WriteRefusal::Full);

@@ -222,6 +222,7 @@ pub(super) fn send(
                 WriteRefusal::PeerClosed => status::PEER_CLOSED,
                 WriteRefusal::Full => status::FULL,
                 WriteRefusal::Denied => status::DENIED,
+                WriteRefusal::Busy => status::BUSY,
             })
         }
     }
