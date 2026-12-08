@@ -1091,8 +1091,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
   undone, and prepaying threads, which is the scheduler rewrite Phase 8 owns.
 - **D-769** `ProcessSpawn` takes the space and bootstrap handles out of the caller's table as one
   move, so a sibling's close or move refuses the spawn or waits for it, and restores both on a
-  refusal. The space handle needs `TRANSFER` beside `MAP`. The new table gets the endpoint as its
-  first entry with exactly the rights the caller held, so a spawn never widens them.
+  refusal. The space handle needs `TRANSFER` beside `MAP`, and the endpoint needs `TRANSFER`. The
+  new table gets the endpoint as its first entry with exactly the rights the caller held, so a spawn
+  never widens them.
 - **D-770** A spawn into a descendant copies each object its staged space maps once, keeping the
   object's kind and the state the spawn's plan saw, so a seal after the plan leaves the copy
   writable and undebited, and debits every sealed executable copy to the quota its original was

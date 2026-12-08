@@ -190,10 +190,17 @@ pub(super) fn wait(
         pending,
         id: entry.id,
     };
-    let watched = world
-        .observations
-        .hold(observation)
-        .map(|held| held.watch(waiter));
+    // A cancel that claimed the entry before the waiter was registered found nothing to take back.
+    let watched = world.observations.hold(observation).map(|held| {
+        let watched = held.watch(waiter);
+        let unclaimed = queue.pending.lock_leaf().slots[pending]
+            .as_ref()
+            .is_some_and(|current| current.id == entry.id && !current.settling);
+        if matches!(watched, Watched::Waiting) && !unclaimed {
+            held.unwatch(process.here, entry.id);
+        }
+        watched
+    });
     process::release(world, observation);
     if let Some(Watched::Waiting) = watched {
         return None;
