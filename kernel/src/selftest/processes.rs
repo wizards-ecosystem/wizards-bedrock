@@ -330,6 +330,46 @@ pub(super) fn calls_end_once(context: &mut ThreadContext) -> bool {
         )
 }
 
+// An echo server and its client in sibling worlds, born connected: the server's first thread
+// answers through the ring from buffer 1 and a thread it starts answers through `ReplyReceive`;
+// the client sees both echo its bytes and moved handle, a spent right refused and a dropped right
+// abandon its call, and agrees. The server keeps waiting until its world is killed.
+pub(super) fn calls_echo_on_both_paths(context: &mut ThreadContext) -> bool {
+    let Some(root) = world::root() else {
+        return false;
+    };
+    let (Some(server_world), Some(client_world)) = (
+        worlds::child(context, root, WORLD_FRAMES),
+        worlds::child(context, root, WORLD_FRAMES),
+    ) else {
+        return false;
+    };
+    let (Some((before, _)), Some((server_reserved, _)), Some((client_reserved, _))) = (
+        world::inspect(root),
+        world::inspect(server_world),
+        world::inspect(client_world),
+    ) else {
+        return false;
+    };
+    let Some((server_birth, client_birth)) = root_channel(context, root) else {
+        return false;
+    };
+    let Ok(_server) = user::spawn_echoing_calls(context, server_world, server_birth, SERVER) else {
+        return false;
+    };
+    let Ok(client) = user::spawn_echoing_calls(context, client_world, client_birth, CLIENT) else {
+        return false;
+    };
+    agreed(&last_rites_for(&client))
+        && worlds::killed(context, server_world, root, before + server_reserved)
+        && worlds::killed(
+            context,
+            client_world,
+            root,
+            before + server_reserved + client_reserved,
+        )
+}
+
 // Records on 64 full pages, so the next one opens ordinal 64 and a directory level above it.
 const BEFORE_THE_PAGE: usize = 256;
 

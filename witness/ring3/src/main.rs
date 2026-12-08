@@ -3,10 +3,13 @@
 // Denied, since `forbid` would refuse the `#[allow(unsafe_code)]` glue `witness_rt::entry!` expands.
 #![deny(unsafe_code)]
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use native_abi::ring::{Completion, Opcode, Submission, flags, status};
 use native_abi::witness::behaviour::{
-    BACKDOOR, CALLS, CHANNELS, DUPLICATE, ECHO, FAULT, INVALID_RETURN_FLAGS, INVALID_RETURN_STACK,
-    MEMORY, PROBE, READ_COUNTER, READ_KERNEL, RING_WAIT, SERVED, SYSCALL, THREAD_BASE,
+    BACKDOOR, CALL_ECHO, CALLS, CHANNELS, DUPLICATE, ECHO, FAULT, INVALID_RETURN_FLAGS,
+    INVALID_RETURN_STACK, MEMORY, PROBE, READ_COUNTER, READ_KERNEL, RING_WAIT, SERVED, SYSCALL,
+    THREAD_BASE,
 };
 use native_abi::witness::calls::SERVER;
 use native_abi::witness::channels::READER;
@@ -15,6 +18,8 @@ use native_abi::{Call, Rights, error, limits, message, timepage};
 use witness_rt::{Data, Entry, Ring, fault_with};
 
 witness_rt::entry!(behave);
+
+witness_rt::thread_entry!(serve_synchronously);
 
 const UNSERVED: Call = Call::Unknown(witness::UNSERVED_CALL);
 
@@ -71,6 +76,8 @@ enum Failure {
     NotDrawn = 36,
     EndpointDuplicated = 37,
     NotTimedOut = 38,
+    SyncEchoLost = 39,
+    ThreadRefused = 40,
 }
 
 fn behave(entry: &Entry) -> u64 {
@@ -104,6 +111,7 @@ fn run(entry: &Entry) -> Result<(), Failure> {
         BACKDOOR => witness_rt::probe_backdoor(),
         CHANNELS => channels(entry),
         CALLS => calls(entry),
+        CALL_ECHO => call_echo(entry),
         SERVED => served(entry),
         _ => Err(Failure::UnknownBehaviour),
     }
@@ -524,6 +532,180 @@ fn call_across(ring: &mut Session, data: &mut Data, birth: u64) -> Result<(), Fa
         return Err(Failure::ChannelAnswer);
     }
     Ok(())
+}
+
+// The endpoint and buffer 0 of the echo server's synchronous thread, set before it starts.
+static SYNC_ENDPOINT: AtomicU64 = AtomicU64::new(0);
+static SYNC_DATA: AtomicU64 = AtomicU64::new(0);
+
+// Below the kernel's placements: the server's buffer 1, then its second thread's stack page.
+const SHARED_AT: u64 = MAPPED_AT;
+const STACK_AT: u64 = MAPPED_AT + (1 << 20);
+const STACK_TOP: u64 = STACK_AT + 4096;
+
+const RING_BUFFER: u32 = 1;
+
+const OFFERED: u64 = 0x0FFE_4ED0;
+
+// Endpoint rights, so the client can call through the endpoint it is given.
+const ENDPOINT: Rights = Rights::TRANSFER.union(Rights::READ).union(Rights::WRITE);
+
+// An echo server in one world and its client in another, born connected: the server's first
+// thread answers on the ring from buffer 1, a thread it starts answers through `ReplyReceive`, and
+// the client sees both echo its bytes and moved handle, and a dropped right abandon its call.
+fn call_echo(entry: &Entry) -> Result<(), Failure> {
+    let mut ring = Session::open(entry)?;
+    if entry.operand() == SERVER {
+        return echo_server(&mut ring, entry);
+    }
+    echo_client(&mut ring, entry)
+}
+
+fn echo_server(ring: &mut Session, entry: &Entry) -> Result<(), Failure> {
+    let birth = entry.bootstrap_handle();
+    let shared = ring.expect(create(flags::SHAREABLE), status::OK)?.value;
+    ring.expect(map_at(shared, SHARED_AT), status::OK)?;
+    ring.expect(
+        Submission::about(
+            Opcode::BufferRegister,
+            TOKEN,
+            shared,
+            u64::from(RING_BUFFER),
+        ),
+        status::OK,
+    )?;
+    let mut data = Data::mapped(SHARED_AT);
+    let stack = ring.expect(create(0), status::OK)?.value;
+    ring.expect(map_at(stack, STACK_AT), status::OK)?;
+    SYNC_ENDPOINT.store(birth, Ordering::Release);
+    SYNC_DATA.store(entry.buffer(), Ordering::Release);
+    let start = Submission {
+        offset: STACK_TOP,
+        ..Submission::about(Opcode::ThreadCreate, TOKEN, 0, thread_entry())
+    };
+    ring.expect(start, status::OK)
+        .map_err(|_| Failure::ThreadRefused)?;
+    let (served, offered) = pair(ring)?;
+    offer(&mut data, offered);
+    ring.expect(on_ring(Opcode::ChannelWrite, birth, WRITE_AT), status::OK)?;
+    ask_room(&mut data);
+    let first = awaited(ring, on_ring(Opcode::ChannelRead, served, READ_AT))?;
+    if first.status != status::OK || first.extra != 1 {
+        return Err(Failure::ChannelAnswer);
+    }
+    let right = reply_right(&data);
+    ring.expect(on_ring(Opcode::Reply, right, READ_AT), status::OK)?;
+    ring.expect(on_ring(Opcode::Reply, right, READ_AT), status::BAD_HANDLE)
+        .map_err(|_| Failure::SpentReplyAccepted)?;
+    ask_room(&mut data);
+    let second = awaited(ring, on_ring(Opcode::ChannelRead, served, READ_AT))?;
+    let dropped = reply_right(&data);
+    if second.status != status::OK || dropped == 0 {
+        return Err(Failure::ChannelAnswer);
+    }
+    ring.expect(close(dropped), status::OK)?;
+    // Nothing writes to `idle`, so this read sleeps until the world is killed.
+    let (idle, _) = pair(ring)?;
+    awaited(ring, channel(Opcode::ChannelRead, idle, READ_AT))?;
+    Err(Failure::NotKilled)
+}
+
+// The second thread: each call it receives is answered with its own descriptor, which echoes its
+// bytes and moves its handle back. A wrong answer ends the whole process, so the client sees it.
+fn serve_synchronously(_: u64) -> u64 {
+    let endpoint = SYNC_ENDPOINT.load(Ordering::Acquire);
+    let mut data = Data::mapped(SYNC_DATA.load(Ordering::Acquire));
+    ask_room(&mut data);
+    let at = READ_AT as u64;
+    let mut answer = witness_rt::call_with(Call::Receive, [endpoint, 0, at, u64::MAX, 0]);
+    loop {
+        if answer != u64::from(status::OK) {
+            witness_rt::exit(Failure::ChannelAnswer as u64);
+        }
+        let right = reply_right(&data);
+        answer = witness_rt::call_with(Call::ReplyReceive, [right, endpoint, 0, at, u64::MAX]);
+    }
+}
+
+fn echo_client(ring: &mut Session, entry: &Entry) -> Result<(), Failure> {
+    let birth = entry.bootstrap_handle();
+    let mut data = Data::take(entry).ok_or(Failure::DataTaken)?;
+    ask_room(&mut data);
+    let offer = awaited(ring, channel(Opcode::ChannelRead, birth, READ_AT))?;
+    let (served, rights) = received(&data);
+    if offer.status != status::OK || payload(&data) != OFFERED || rights != ENDPOINT.bits() {
+        return Err(Failure::ChannelAnswer);
+    }
+    let at = READ_AT as u64;
+    echoed(ring, &mut data, Failure::SyncEchoLost, |_| {
+        witness_rt::call_with(Call::Call, [birth, 0, at, u64::MAX, 0]) as u32
+    })?;
+    echoed(ring, &mut data, Failure::EchoLost, |ring| {
+        awaited(ring, calling(served)).map_or(status::NO_ROOM, |answer| answer.status)
+    })?;
+    request(&mut data, None);
+    if awaited(ring, calling(served))?.status != status::ABANDONED {
+        return Err(Failure::NotAbandoned);
+    }
+    Ok(())
+}
+
+// One call through `through` echoes its bytes and returns the handle it moved, which still names
+// the channel the client kept the other end of.
+fn echoed(
+    ring: &mut Session,
+    data: &mut Data,
+    lost: Failure,
+    through: impl FnOnce(&mut Session) -> u32,
+) -> Result<(), Failure> {
+    let (kept, moved) = pair(ring)?;
+    request(data, Some(moved));
+    if through(ring) != status::OK || payload(data) != ECHOED {
+        return Err(lost);
+    }
+    let (returned, rights) = received(data);
+    if rights != MOVED.bits() {
+        return Err(Failure::MovedHandleLost);
+    }
+    note(data, QUEUED);
+    ring.expect(channel(Opcode::ChannelWrite, kept, WRITE_AT), status::OK)?;
+    ask_room(data);
+    ring.expect(channel(Opcode::ChannelRead, returned, READ_AT), status::OK)?;
+    if payload(data) != QUEUED {
+        return Err(Failure::CopyLost);
+    }
+    for handle in [kept, returned] {
+        ring.expect(close(handle), status::OK)?;
+    }
+    Ok(())
+}
+
+// The message that hands the client the ring path's endpoint.
+fn offer(data: &mut Data, endpoint: u64) {
+    note(data, OFFERED);
+    let mut header = [0u8; 4];
+    header.copy_from_slice(&1u32.to_le_bytes());
+    data.write(WRITE_AT + message::HANDLES, &header);
+    let mut entry = [0u8; message::ENTRY_BYTES];
+    entry[..8].copy_from_slice(&endpoint.to_le_bytes());
+    entry[8..12].copy_from_slice(&ENDPOINT.bits().to_le_bytes());
+    data.write(WRITE_AT + message::ENTRIES_AT, &entry);
+}
+
+const fn on_ring(opcode: Opcode, handle: u64, at: usize) -> Submission {
+    Submission {
+        buffer: RING_BUFFER,
+        ..channel(opcode, handle, at)
+    }
+}
+
+const fn map_at(object: u64, address: u64) -> Submission {
+    Submission {
+        second: object,
+        length: 1,
+        flags: flags::MAP_WRITE,
+        ..Submission::about(Opcode::Map, TOKEN, 0, address)
+    }
 }
 
 // A call into an inbox nobody reads ends at its deadline; a timer tells the world's time.

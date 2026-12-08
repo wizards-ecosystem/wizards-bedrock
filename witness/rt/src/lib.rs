@@ -121,22 +121,58 @@ macro_rules! entry {
     };
 }
 
+// The start of a thread the program creates: the kernel enters it with its argument in `rdi` and
+// `rsp` on a 16-byte aligned top, so the trampoline's `call` leaves the alignment Rust expects.
+// `thread_entry()` names the trampoline for `ThreadCreate`.
+#[macro_export]
+macro_rules! thread_entry {
+    ($main:path) => {
+        const __WITNESS_THREAD: fn(u64) -> u64 = $main;
+
+        #[allow(unsafe_code, reason = "witness-rt code expanding under the caller's deny")]
+        #[unsafe(naked)]
+        unsafe extern "C" fn __witness_thread() -> ! {
+            ::core::arch::naked_asm!(
+                "call {start}",
+                "ud2",
+                start = sym __witness_thread_start,
+            )
+        }
+
+        extern "C" fn __witness_thread_start(argument: u64) -> ! {
+            $crate::exit_thread(__WITNESS_THREAD(argument))
+        }
+
+        fn thread_entry() -> u64 {
+            __witness_thread as usize as u64
+        }
+    };
+}
+
 // A user-half thread base is set only through `set_thread_base`, so `fs:0` never reads memory a
 // live reference covers.
 pub fn call(call: Call, argument: u64) -> u64 {
-    if call.number() == Call::ThreadBase.number() && argument < NONCANONICAL {
-        fault_with(argument);
+    call_with(call, [argument, 0, 0, 0, 0])
+}
+
+// The arguments in `rdi`, `rsi`, `rdx`, `r10` and `r8`, as the synchronous calls take them.
+pub fn call_with(call: Call, arguments: [u64; 5]) -> u64 {
+    if call.number() == Call::ThreadBase.number() && arguments[0] < NONCANONICAL {
+        fault_with(arguments[0]);
     }
-    gate(call, argument)
+    gate(call, arguments)
 }
 
 pub fn set_thread_base(word: &'static u64) -> u64 {
-    gate(Call::ThreadBase, ptr::from_ref(word).addr() as u64)
+    gate(
+        Call::ThreadBase,
+        [ptr::from_ref(word).addr() as u64, 0, 0, 0, 0],
+    )
 }
 
 // `AC` is set only across the gate, so trap entry must establish SMAP and no Rust access runs
 // under alignment checking.
-fn gate(call: Call, argument: u64) -> u64 {
+fn gate(call: Call, [rdi, rsi, rdx, r10, r8]: [u64; 5]) -> u64 {
     let answer;
     // SAFETY: the gate enters the kernel, which preserves every register but `rax` and writes
     // only memory it shares with the program; the flags are restored around it.
@@ -153,15 +189,24 @@ fn gate(call: Call, argument: u64) -> u64 {
             set = const ALIGNMENT_CHECK,
             clear = const !ALIGNMENT_CHECK.cast_signed(),
             inout("rax") call.number() => answer,
-            in("rdi") argument,
+            in("rdi") rdi,
+            in("rsi") rsi,
+            in("rdx") rdx,
+            in("r10") r10,
+            in("r8") r8,
         );
     }
     answer
 }
 
 pub fn exit(status: u64) -> ! {
-    gate(Call::Exit, status);
+    gate(Call::Exit, [status, 0, 0, 0, 0]);
     fault_with(Call::Exit.number())
+}
+
+pub fn exit_thread(status: u64) -> ! {
+    gate(Call::ThreadExit, [status, 0, 0, 0, 0]);
+    fault_with(Call::ThreadExit.number())
 }
 
 pub fn fault_with(marker: u64) -> ! {
@@ -376,6 +421,14 @@ impl Data {
         (!DATA_TAKEN.swap(true, Ordering::AcqRel)).then_some(Self {
             base: entry.buffer as usize,
         })
+    }
+
+    // A page the program mapped writable at `base` for its life, such as a registered buffer, or
+    // buffer 0 handed to a thread it created; only volatile byte accesses reach it.
+    pub fn mapped(base: u64) -> Self {
+        Self {
+            base: base as usize,
+        }
     }
 
     pub fn write(&mut self, at: usize, bytes: &[u8]) {

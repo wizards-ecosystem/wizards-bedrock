@@ -80,6 +80,10 @@ const CHECKS: &[Check] = &[
     ),
     ("calls end once", processes::calls_end_once),
     (
+        "calls echo on both paths",
+        processes::calls_echo_on_both_paths,
+    ),
+    (
         "two spaces map one address to different memory",
         address_spaces::two_spaces_map_one_address_to_different_memory,
     ),

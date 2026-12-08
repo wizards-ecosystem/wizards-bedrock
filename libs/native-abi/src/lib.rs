@@ -132,6 +132,7 @@ pub mod witness {
         pub const CHANNELS: u64 = 15;
         pub const CALLS: u64 = 16;
         pub const SERVED: u64 = 17;
+        pub const CALL_ECHO: u64 = 18;
     }
 
     // `SERVED` exits with its draw and this bit, so no failure status can pass for one.
@@ -143,7 +144,7 @@ pub mod witness {
         pub const READER: u64 = 1;
     }
 
-    // The operand of `CALLS`: the half a witness runs.
+    // The operand of `CALLS` and `CALL_ECHO`: the half a witness runs.
     pub mod calls {
         pub const SERVER: u64 = 0;
         pub const CLIENT: u64 = 1;
