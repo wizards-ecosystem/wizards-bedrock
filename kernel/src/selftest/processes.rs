@@ -362,8 +362,13 @@ pub(super) fn calls_echo_on_both_paths(context: &mut ThreadContext) -> bool {
     let Ok(_client) = user::spawn_echoing_calls(context, client_world, client_birth, CLIENT) else {
         return false;
     };
-    yields_until(context, || memory::mapped_abroad(client_world))
-        && worlds::killed(context, client_world, root, before + client_reserved)
+    // The server's ring read for its peer's close follows its check of the lent word.
+    let lent = yields_until(context, || {
+        memory::mapped_abroad(client_world)
+            && registry::pin(server_world, Admission::Live)
+                .is_some_and(|world| channel::ring_reading(&world))
+    });
+    lent && worlds::killed(context, client_world, root, before + client_reserved)
         && agreed(&last_rites_for(&server))
         && worlds::killed(
             context,

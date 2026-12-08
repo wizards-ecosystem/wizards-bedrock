@@ -653,6 +653,26 @@ pub(crate) fn queued(world: &World, endpoint: Local<Endpoint>) -> u8 {
     held(world, endpoint).state.lock_leaf().inbox.count()
 }
 
+// Some endpoint of the world has a ring read waiting on it.
+#[cfg(feature = "selftest")]
+pub(crate) fn ring_reading(world: &World) -> bool {
+    let mut last = None;
+    while let Some(endpoint) = world.endpoints.after(last) {
+        last = Some(endpoint);
+        let reading = world.endpoints.hold(endpoint).is_some_and(|held| {
+            held.state
+                .lock_leaf()
+                .armed
+                .iter()
+                .any(|reader| matches!(reader, Some(Reader::Ring { .. })))
+        });
+        if reading {
+            return true;
+        }
+    }
+    false
+}
+
 // Pops the head message when it fits the room the reader holds, counting the moved endpoints it
 // earmarked a new home for and the slot a call's reply right needs; `None` leaves it queued.
 pub(crate) fn take(
