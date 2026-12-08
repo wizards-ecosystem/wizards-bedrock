@@ -1025,11 +1025,13 @@ handles leave the caller's table as one move while the spawn runs and come back 
 The entry must lie in an executable record of a sealed executable object, and the 64 bytes under
 the 16-byte aligned stack top in one writable object record, where the entry block goes. Into the
 caller's own world the staged space itself becomes the process's; into a descendant every object
-it maps is copied once into that world, sealed as before, with each executable copy charged first
-to the quota its original was charged to, and every record rebuilt at its address. The kernel
+it maps is copied once into that world, in the state the spawn's plan saw (an original sealed
+after the plan gives a writable copy), with each executable copy charged first to the quota its
+original was charged to, and every record rebuilt at its address. The kernel
 then maps the ring, buffer 0 and time page, builds the table, ring, process and an observation in
 the caller's world, and creates the thread. Only once the thread exists does the endpoint move
-into the new table's first entry, re-homed when the world differs, and the space go to the
+into the new table's first entry with exactly the rights the caller held, re-homed when the world
+differs, and the space go to the
 process, so a thread that cannot start leaves both where they were. The caller receives a process
 handle with `DUPLICATE TRANSFER WAIT INSPECT`; a staged space and a process handle never leave
 their world. A staged space whose last handle goes while it still holds records is cleared by the
@@ -1039,7 +1041,9 @@ reaper, and a dying world clears all of its staged spaces at `ClearSpaces`.
 with its status, faulted with its vector, or killed. It answers at once for a process that has
 ended; otherwise it registers in one of `limits::OBSERVERS` (4) slots of the observation under the
 lock its status is written under, and the teardown's P0 answers every registered wait once its pin
-is released. A cancelled or abandoned wait gives its slot back.
+is released. A pending wait holds its own reference to the observation, so closing the last
+process handle leaves it registered; the one path that settles it (the answer, a cancel or the
+ring's abandon) gives back its slot and that reference.
 
 `MemorySeal` with flag bit 1 seals for execution against the code quota its `second` handle names
 (`MODIFY`). A code quota handle names a world's quota weakly and enters only that world or an

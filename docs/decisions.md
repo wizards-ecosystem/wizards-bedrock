@@ -1091,16 +1091,19 @@ number and is added here, as one entry or as an amending id on the entry it chan
   undone, and prepaying threads, which is the scheduler rewrite Phase 8 owns.
 - **D-769** `ProcessSpawn` takes the space and bootstrap handles out of the caller's table as one
   move, so a sibling's close or move refuses the spawn or waits for it, and restores both on a
-  refusal. The space handle needs `TRANSFER` beside `MAP`, and the endpoint keeps the rights it
-  held. The new table gets the endpoint as its first entry.
+  refusal. The space handle needs `TRANSFER` beside `MAP`. The new table gets the endpoint as its
+  first entry with exactly the rights the caller held, so a spawn never widens them.
 - **D-770** A spawn into a descendant copies each object its staged space maps once, keeping the
-  object's kind and state, and debits every sealed executable copy to the quota its original was
+  object's kind and the state the spawn's plan saw, so a seal after the plan leaves the copy
+  writable and undebited, and debits every sealed executable copy to the quota its original was
   charged to before anything is built, all or none. The copy credits that quota when it goes. The
   staged space stays its own after the spawn and is cleared when its last reference goes.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's
-  world is released. A cancelled or abandoned wait gives its slot back.
+  world is released. A pending wait holds its own strong reference, so closing the last process
+  handle leaves it registered and it is answered exactly once; whichever of the answer, a cancel
+  or the ring's abandon settles it gives back its slot and that reference.
 - **D-772** A code quota handle names a world's quota weakly, with `TRANSFER MODIFY`, and enters
   only that world or an ancestor, as a world handle does. `MemorySeal` with flag bit 1 seals for
   execution against the quota in `second`.
