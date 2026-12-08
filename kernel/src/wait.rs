@@ -29,6 +29,17 @@ impl WaitQueue {
         thread::wait_on(context, &self.links, until, ready);
     }
 
+    // As `wait_until`, handing the processor to `to` when the wait blocks.
+    pub(crate) fn wait_handing(
+        &self,
+        context: &mut ThreadContext,
+        until: Option<u64>,
+        ready: impl Fn() -> bool,
+        to: Option<thread::Sleeper>,
+    ) {
+        thread::wait_handing(context, &self.links, until, ready, to);
+    }
+
     // Safe from a trap handler.
     pub(crate) fn wake_all(&self) -> usize {
         thread::wake_waiters(&self.links)

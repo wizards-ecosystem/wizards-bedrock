@@ -47,6 +47,8 @@ pub mod message {
     pub const FLAGS_AT: usize = 4;
     // Written back on a cancelled or timed-out call the server had already received.
     pub const DELIVERED: u32 = 1 << 0;
+    // Written back by `ReplyReceive` when its reply was refused; its receive still ran.
+    pub const REPLY_REFUSED: u32 = 1 << 1;
     pub const BYTES: usize = 8;
     pub const HANDLES: usize = 12;
     pub const BYTE_CAPACITY: usize = 16;
@@ -161,6 +163,9 @@ pub enum Call {
     RingWait,
     ThreadBase,
     ThreadExit,
+    Call,
+    Receive,
+    ReplyReceive,
     Unknown(u64),
 }
 
@@ -172,6 +177,9 @@ impl Call {
             2 => Self::ThreadBase,
             3 => Self::RingWait,
             4 => Self::ThreadExit,
+            5 => Self::Call,
+            6 => Self::Receive,
+            7 => Self::ReplyReceive,
             other => Self::Unknown(other),
         }
     }
@@ -183,6 +191,9 @@ impl Call {
             Self::ThreadBase => 2,
             Self::RingWait => 3,
             Self::ThreadExit => 4,
+            Self::Call => 5,
+            Self::Receive => 6,
+            Self::ReplyReceive => 7,
             Self::Unknown(other) => other,
         }
     }

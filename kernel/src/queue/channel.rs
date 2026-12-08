@@ -348,7 +348,7 @@ fn settle(queue: &Queue, mut process: Process<'_, '_>, index: usize, entry: Pend
 
 // `None` when the inbox is empty and the peer still open, so the read must wait. A call whose
 // caller gave up while it was queued is discarded with its handles, and the next entry is read.
-fn attempt(
+pub(super) fn attempt(
     queue: &Queue,
     process: &mut Process<'_, '_>,
     token: u32,

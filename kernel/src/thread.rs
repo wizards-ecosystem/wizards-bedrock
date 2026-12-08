@@ -19,8 +19,10 @@ use wost::sync::{Leaf, SpinLock};
 use crate::arena::Local;
 use crate::process::ProcessRef;
 use crate::processors::MAX_PROCESSORS;
+use crate::queue::CallSlot;
 use crate::time::{self, NANOSECONDS_PER_MS};
 use crate::timepage::WorldClock;
+use crate::wait::WaitQueue;
 use crate::world::{self, ThreadPool, World, registry};
 use crate::{mem, rank};
 
@@ -139,14 +141,14 @@ pub(crate) struct ThreadRef {
 }
 
 impl ThreadRef {
-    fn tag(self) -> [u64; 2] {
+    pub(crate) fn tag(self) -> [u64; 2] {
         [
             u64::from(self.world.node) << u32::BITS | u64::from(self.world.generation),
             self.thread.to_bits(),
         ]
     }
 
-    fn from_tag(tag: [u64; 2]) -> Self {
+    pub(crate) fn from_tag(tag: [u64; 2]) -> Self {
         Self {
             world: NodeRef {
                 node: (tag[0] >> u32::BITS) as u32,
@@ -158,6 +160,17 @@ impl ThreadRef {
 
     pub(crate) fn id(self) -> u64 {
         self.thread.to_bits()
+    }
+
+    pub(crate) const fn world(self) -> NodeRef {
+        self.world
+    }
+
+    // The record in its own world, already held by the caller.
+    pub(crate) fn hold_in(self, world: &World) -> Option<Hold<Thread>> {
+        (world.node() == self.world)
+            .then(|| world.threads.hold(self.thread))
+            .flatten()
     }
 
     fn hold(self) -> Option<Resolved> {
@@ -224,6 +237,9 @@ struct Sched {
     reap_next: Option<ThreadRef>,
     member_previous: Option<Local<Thread>>,
     member_next: Option<Local<Thread>>,
+    // The blocked caller at the root of the synchronous calls this thread serves, which pays for
+    // its running time.
+    charge_to: Option<ThreadRef>,
 }
 
 impl Sched {
@@ -243,6 +259,7 @@ impl Sched {
             reap_next: None,
             member_previous: None,
             member_next: None,
+            charge_to: None,
         }
     }
 }
@@ -257,6 +274,30 @@ pub(crate) struct Thread {
     wake: AtomicU64,
     sched: SpinLock<Leaf, Sched>,
     program: SpinLock<Leaf, Program>,
+    // The cell of the synchronous call this thread makes, and the wait its outcome ends.
+    call: CallSlot,
+    called: WaitQueue,
+}
+
+impl Thread {
+    pub(crate) const fn call(&self) -> &CallSlot {
+        &self.call
+    }
+
+    pub(crate) fn wake_caller(&self) {
+        self.called.wake_all();
+    }
+
+    // The calling thread waits here for its call's outcome, handing the processor to `to`.
+    pub(crate) fn wait_call(
+        &self,
+        context: &mut ThreadContext,
+        until: Option<u64>,
+        ready: impl Fn() -> bool,
+        to: Option<Sleeper>,
+    ) {
+        self.called.wait_handing(context, until, ready, to);
+    }
 }
 
 fn sched<R>(thread: &Thread, change: impl FnOnce(&mut Sched) -> R) -> R {
@@ -625,14 +666,32 @@ pub(crate) fn report_processors() {
     crate::info!("{}", Record::Ran(Ran { processors }));
 }
 
+// A thread serving a synchronous call also debits its blocked caller's lag by the same virtual
+// time, so the caller pays for it when it is placed again.
 fn charge(thread: &Thread, now: u64) {
-    sched(thread, |sched| {
+    let (units, donor) = sched(thread, |sched| {
+        let before = sched.entity.vruntime();
         sched.entity.charge(now.saturating_sub(sched.started));
         sched.started = now;
         if sched.entity.slice_is_spent() {
             sched.entity.renew_deadline(SLICE_NS);
         }
+        (
+            sched.entity.vruntime().wrapping_sub(before),
+            sched.charge_to,
+        )
     });
+    if let Some(donor) = donor.and_then(ThreadRef::hold) {
+        let units = i64::try_from(units).unwrap_or(i64::MAX);
+        sched(&donor, |sched| sched.lag = sched.lag.saturating_sub(units));
+    }
+}
+
+// The current thread's donation ends once it has answered the call that began it.
+pub(crate) fn end_donation() {
+    if let Some(held) = current().and_then(ThreadRef::hold) {
+        sched(&held, |sched| sched.charge_to = None);
+    }
 }
 
 #[derive(Debug)]
@@ -901,6 +960,8 @@ fn create(
         wake: AtomicU64::new(Word::default().bits()),
         sched: SpinLock::new(Sched::new(this_processor())),
         program: SpinLock::new(program(prepared.start)),
+        call: CallSlot::new(),
+        called: WaitQueue::new(),
     });
     join(&world, thread);
     let thread = ThreadRef {
@@ -943,6 +1004,8 @@ pub(crate) fn adopt_boot(context: &mut ThreadContext) {
         wake: AtomicU64::new(Word::default().bits()),
         sched: SpinLock::new(first),
         program: SpinLock::new(program(None)),
+        call: CallSlot::new(),
+        called: WaitQueue::new(),
     });
     join(&world, thread);
     drop(world);
@@ -1292,13 +1355,13 @@ pub(crate) fn sleep_ms(context: &mut ThreadContext, milliseconds: u64) {
             continue;
         };
         register(me, Some(wake_at));
-        block(context, me, Some(wake_at));
+        block(context, me, Some(wake_at), None);
         finish_wait(context, me, None);
     }
     saved.restore();
 }
 
-fn register(me: ThreadRef, deadline: Option<u64>) {
+fn register(me: ThreadRef, deadline: Option<u64>) -> u64 {
     let held = resolved(me);
     let Some(word) = advance(&held, Event::Park) else {
         panic!("thread {} began a wait while not running", held.name);
@@ -1307,6 +1370,56 @@ fn register(me: ThreadRef, deadline: Option<u64>) {
     sched(&held, |sched| {
         sched.wait = Some(Wait { sequence, deadline });
     });
+    sequence
+}
+
+// A wait a thread registered, which a waker ends by claiming its sequence.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Sleeper {
+    thread: ThreadRef,
+    sequence: u64,
+}
+
+impl Sleeper {
+    // A stale sleeper's wait already ended, and claiming it changes nothing.
+    pub(crate) fn wake(self) {
+        let Some(held) = self.thread.hold() else {
+            return;
+        };
+        // Armed always: a handler that woke it may return to ring 3 and strand the woken thread.
+        if wake(&held, self.sequence) == Some(Wake::Waking) {
+            reschedule_timer(Some(time::scheduler_now_ns()));
+        }
+    }
+}
+
+// Registers a wait, lets `arm` publish it where a waker finds it, and blocks until a waker or
+// `until` ends it; a wait `arm` declines ends at once. `None` when no wait was registered.
+pub(crate) fn wait_armed(
+    context: &mut ThreadContext,
+    until: Option<u64>,
+    arm: impl FnOnce(Sleeper) -> bool,
+) -> Option<Sleeper> {
+    if until.is_some() && !time::is_calibrated() {
+        return None;
+    }
+    let saved = interrupt::disable();
+    let me = current().filter(|_| until.is_none_or(|deadline| time::now_ns() < deadline));
+    let Some(me) = me else {
+        saved.restore();
+        return None;
+    };
+    let sleeper = Sleeper {
+        thread: me,
+        sequence: register(me, until),
+    };
+    if !arm(sleeper) {
+        claim(&resolved(me), sleeper.sequence);
+    }
+    block(context, me, until, None);
+    finish_wait(context, me, None);
+    saved.restore();
+    Some(sleeper)
 }
 
 // `ready` runs under the wait list's lock, so it may take only leaf locks no waker holds.
@@ -1316,16 +1429,37 @@ pub(crate) fn wait_on(
     until: Option<u64>,
     ready: impl Fn() -> bool,
 ) {
+    wait_handing(context, list, until, ready, None);
+}
+
+// As `wait_on`, and when the wait blocks, the processor goes straight to the thread `to` sleeps
+// on, if its wait can still be claimed, instead of to the scheduler's choice; a wait that does not
+// block wakes `to` the ordinary way.
+pub(crate) fn wait_handing(
+    context: &mut ThreadContext,
+    list: &WaitList,
+    until: Option<u64>,
+    ready: impl Fn() -> bool,
+    to: Option<Sleeper>,
+) {
+    let wake_instead = || {
+        if let Some(to) = to {
+            to.wake();
+        }
+    };
     if until.is_some() && !time::is_calibrated() {
+        wake_instead();
         return;
     }
     let mut saved = interrupt::disable();
     if until.is_some_and(|deadline| time::now_ns() >= deadline) {
+        wake_instead();
         saved.restore();
         return;
     }
     // The boot thread before its record: only an interrupt can change what it waits for.
     let Some(me) = current() else {
+        wake_instead();
         if !ready() && saved.were_enabled() {
             saved.wait_for_interrupt();
         }
@@ -1336,19 +1470,34 @@ pub(crate) fn wait_on(
         let mut links = list.lock(context);
         if ready() {
             drop(links);
+            wake_instead();
             saved.restore();
             return;
         }
         register(me, until);
         links.push(me);
     }
-    block(context, me, until);
+    block(context, me, until, to);
     finish_wait(context, me, Some(list));
     saved.restore();
 }
 
-// Interrupts are off and the word is at Parking; it returns once the wait has ended.
-fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>) {
+// Interrupts are off and the word is at Parking; it returns once the wait has ended. A thread
+// handed the processor runs in the blocking thread's place: it takes its entity, so it continues
+// its position in time here, and bills the root of its call chain.
+fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Option<Sleeper>) {
+    // Claimed and off its last processor before this queue's lock, since that processor may still
+    // be switching away from it.
+    let handed = to.and_then(|to| {
+        let held = to.thread.hold()?;
+        if claim(&held, to.sequence) != Some(Wake::Waking) {
+            return None;
+        }
+        while held.task.is_on_cpu() {
+            core::hint::spin_loop();
+        }
+        Some(held)
+    });
     let now = time::scheduler_now_ns();
     let cpu = this_processor();
     let mut queue = QUEUES[cpu].lock(context);
@@ -1358,9 +1507,6 @@ fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>) {
     charge(&held, now);
     queue.wake_due(now);
     let average = queue.average(true);
-    let Some(next) = queue.choose(Mode::Leave) else {
-        panic!("processor {cpu} schedules without an idle thread");
-    };
     if advance(&held, Event::Block).is_none() {
         // A waker claimed the wait after it registered: it is over before it blocked.
         assert!(
@@ -1370,15 +1516,35 @@ fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>) {
         let event = queue.next_event(now);
         drop(queue);
         reschedule_timer(event);
+        if let Some(handed) = handed {
+            place_woken(&handed);
+        }
         return;
     }
-    sched(&held, |sched| {
+    let (entity, root) = sched(&held, |sched| {
         sched.lag = sched.entity.lag(average.unwrap_or(0));
+        (sched.entity, sched.charge_to.take().unwrap_or(me))
     });
     if let Some(deadline) = until {
         queue.sleep(cpu, &held, deadline);
     }
     drop(held);
+    let next = match handed {
+        Some(next) => {
+            sched(&next, |sched| {
+                sched.entity = entity;
+                sched.charge_to = Some(root);
+            });
+            assert!(
+                advance(&next, Event::Place).is_some(),
+                "a handed thread could not be placed"
+            );
+            next
+        }
+        None => queue
+            .choose(Mode::Leave)
+            .unwrap_or_else(|| panic!("processor {cpu} schedules without an idle thread")),
+    };
     let claimed = queue.switch_in(cpu, next, now);
     let event = queue.hand_over();
     drop(queue);

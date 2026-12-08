@@ -11,7 +11,7 @@ use wost::arch::current::{cpu, usercopy};
 use super::STACK_BYTES;
 use crate::handle::TableRef;
 use crate::process::ProcessRef;
-use crate::queue::QueueRef;
+use crate::queue::{Exchange, Queue, QueueRef};
 use crate::{info, thread, warn};
 
 const ENTRY_STACK_BYTES: u64 = (entry::BYTES as u64 + 15) & !15;
@@ -64,6 +64,41 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
             thread::note_exit(registers.rdi());
             thread::retire(context)
         }
+        Call::Call => {
+            let exchange = exchange(
+                registers.rdi(),
+                registers.rsi(),
+                registers.rdx(),
+                registers.r10(),
+            );
+            let answer =
+                synchronous(|queue, authority| queue.call_and_wait(context, authority, exchange));
+            registers.set_return(answer);
+        }
+        Call::Receive => {
+            let exchange = exchange(
+                registers.rdi(),
+                registers.rsi(),
+                registers.rdx(),
+                registers.r10(),
+            );
+            let answer =
+                synchronous(|queue, authority| queue.receive(context, authority, exchange));
+            registers.set_return(answer);
+        }
+        Call::ReplyReceive => {
+            let right = registers.rdi();
+            let exchange = exchange(
+                registers.rsi(),
+                registers.rdx(),
+                registers.r10(),
+                registers.r8(),
+            );
+            let answer = synchronous(|queue, authority| {
+                queue.reply_receive(context, authority, right, exchange)
+            });
+            registers.set_return(answer);
+        }
         Call::RingEnter => registers.set_return(serve_ring(context)),
         Call::RingWait => registers.set_return(wait_ring(context)),
         Call::ThreadBase => {
@@ -101,6 +136,26 @@ fn serve_ring(context: &mut thread::ThreadContext) -> u64 {
     ring.expire(crate::time::now_ns());
     ring.serve(context, here, table);
     ring.served_since(before) as u64
+}
+
+const fn exchange(endpoint: u64, buffer: u64, at: u64, deadline: u64) -> Exchange {
+    Exchange {
+        endpoint,
+        buffer,
+        at,
+        deadline,
+    }
+}
+
+// A ring status in `rax`, or `-ENOSYS` for a thread with no process.
+fn synchronous(serve: impl FnOnce(&Queue, (QueueRef, TableRef)) -> u32) -> u64 {
+    let Some((here, table)) = authority_of() else {
+        return ENOSYS;
+    };
+    let Some(ring) = here.hold() else {
+        return ENOSYS;
+    };
+    u64::from(serve(&ring, (here, table)))
 }
 
 fn authority_of() -> Option<(QueueRef, TableRef)> {

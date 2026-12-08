@@ -831,9 +831,29 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 2 | `ThreadBase` | sets `FS_BASE` to `rdi`; `-EINVAL` outside user space |
 | 3 | `RingWait` | returns at once when nothing is in flight, else sleeps until an operation is due and serves it |
 | 4 | `ThreadExit` | ends the calling thread; when it is the process's last, the process ends with the status in `rdi`. It does not return |
+| 5 | `Call` | calls endpoint `rdi` with the descriptor in buffer `rsi` at `rdx`, deadline `r10` in world nanoseconds (`u64::MAX` none); returns the status, the reply in the same descriptor |
+| 6 | `Receive` | reads endpoint `rdi`'s head message into the descriptor in buffer `rsi` at `rdx`, waiting until deadline `r10`; returns the status, with the reply right of a call in the descriptor |
+| 7 | `ReplyReceive` | replies through right `rdi` with the descriptor in buffer `rdx` at `r10`, then receives on endpoint `rsi` into it until deadline `r8`; a refused reply sets descriptor flag `REPLY_REFUSED` |
 
 An unknown number answers `-ENOSYS` (`-38`) and is counted for the service worker to report. Calls
-run in the calling thread's context with interrupts on. `RingWait` blocks on the ring's wait queue
+run in the calling thread's context with interrupts on.
+
+Calls 5 to 7 are the synchronous half of call and reply (`kernel/src/queue/call.rs`). A
+synchronous call is admitted as a ring `ChannelCall` is, but its cell and staging lie in the calling
+thread's record, and the reply right names that thread: a call word carries a tag bit telling a
+thread cell from a pending slot, beside the slot and the cell generation. A thread blocked in
+`Receive` waits armed on its endpoint with the sequence of its wait. A call that pops such a reader
+claims its wait and hands it the processor directly (`thread::wait_handing`), without the
+scheduler's choice: the server takes the caller's entity, so it continues the caller's position in
+time on that processor, and names the root of the caller's chain as `charge_to`. While it runs,
+each charge also debits that blocked caller's lag, so the caller pays for its server when it is
+placed again; the donation ends when the server blocks or answers a call. The caller waits on its
+cell until an outcome, its deadline or a kill. A deadline or a kill moves the cell to `TimedOut` or
+`Cancelled` through the same transition as a ring call's, writing `DELIVERED` when the server had
+received it; when the peer decided the call first, or is copying its reply in, that outcome stands
+and the caller takes it. A woken `Receive` takes itself off the endpoint, reads, and passes the wake
+on when it does not take the head message. A message too large answers `TOO_SMALL` with its size in
+the descriptor's counts. `ReplyReceive` is `Reply` followed by `Receive` in one call. `RingWait` blocks on the ring's wait queue
 until a completion is posted or the earliest deadline passes, and file work goes to the service
 worker (section 9).
 

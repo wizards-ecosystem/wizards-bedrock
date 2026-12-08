@@ -2,21 +2,23 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use channel_state::{CallEvent, CallState, Cell, CellRefusal};
 use native_abi::Rights;
-use native_abi::message::{BYTES_AT, DELIVERED, FLAGS_AT};
-use native_abi::ring::{Completion, SUBMISSIONS, Submission, status};
+use native_abi::message::{BYTES, BYTES_AT, DELIVERED, FLAGS_AT, REPLY_REFUSED};
+use native_abi::ring::{Completion, Opcode, SUBMISSIONS, Submission, status};
 use world_tree::NodeRef;
 use wost::mm::pool::{self, ArenaFrame, Earmark, FrameKind};
+use wost::mm::slab::Hold;
 use wost::sync::{Leaf, SpinLock};
 
 use super::channel::{
-    Message, Room, describe, endpoint, header, install, read_message, room, send,
+    Message, Room, attempt, describe, endpoint, header, install, read_message, room, send,
 };
-use super::{Pending, PendingKind, Process, Queue, QueueRef, answer, refuse, unresolved};
+use super::{Exchange, Pending, PendingKind, Process, Queue, QueueRef, answer, refuse, unresolved};
 use crate::arena::Local;
-use crate::channel::{self, Endpoint, Moved, NONE_MOVED, NONE_RECEIVED};
-use crate::handle::Reservations;
+use crate::channel::{self, ArmRefusal, Endpoint, Moved, NONE_MOVED, NONE_RECEIVED, Reader};
+use crate::handle::{Reservations, TableRef};
 use crate::object::ObjectRef;
-use crate::world::World;
+use crate::thread::{self, Thread, ThreadContext, ThreadRef};
+use crate::world::{self, World};
 
 pub(crate) const RIGHTS: Rights = Rights::TRANSFER.union(Rights::WRITE);
 
@@ -24,53 +26,108 @@ pub(super) const NEVER: u64 = u64::MAX;
 
 const SLOT_BITS: u32 = 3;
 
+// Set in a call word whose cell lies in a thread record rather than a pending slot.
+const THREAD: u64 = 1 << SLOT_BITS;
+
+const TAG_BITS: u32 = SLOT_BITS + 1;
+
 const _: () = assert!(
     SUBMISSIONS <= 1 << SLOT_BITS,
     "a call names its pending slot in three bits"
 );
 
-// A call names its caller's queue, the pending slot it waits in and that slot's cell generation.
+// Where a caller waits: a ring call in a pending slot of its queue, a synchronous call in its
+// thread's record.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Home {
+    Ring { queue: QueueRef, slot: usize },
+    Thread(ThreadRef),
+}
+
+// A call names where its caller waits and that cell's generation, below 2^60, so the word holds
+// it above the four tag bits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Caller {
-    queue: QueueRef,
-    call: u64,
+    home: Home,
+    generation: u64,
 }
 
 impl Caller {
-    fn new(queue: QueueRef, slot: usize, generation: u64) -> Self {
-        Self {
-            queue,
-            call: generation << SLOT_BITS | slot as u64,
+    fn world(self) -> NodeRef {
+        match self.home {
+            Home::Ring { queue, .. } => queue.world,
+            Home::Thread(thread) => thread.world(),
         }
     }
 
-    fn slot(self) -> usize {
-        (self.call & ((1 << SLOT_BITS) - 1)) as usize
-    }
-
-    fn generation(self) -> u64 {
-        self.call >> SLOT_BITS
-    }
-
     pub(crate) fn to_words(self) -> [u64; 3] {
-        let world = self.queue.world;
-        [
-            u64::from(world.node) << u32::BITS | u64::from(world.generation),
-            self.queue.queue.to_bits(),
-            self.call,
-        ]
+        let call = self.generation << TAG_BITS;
+        match self.home {
+            Home::Ring { queue, slot } => {
+                let world = queue.world;
+                [
+                    u64::from(world.node) << u32::BITS | u64::from(world.generation),
+                    queue.queue.to_bits(),
+                    call | slot as u64,
+                ]
+            }
+            Home::Thread(thread) => {
+                let [world, local] = thread.tag();
+                [world, local, call | THREAD]
+            }
+        }
     }
 
-    pub(crate) fn from_words([world, queue, call]: [u64; 3]) -> Self {
-        Self {
-            queue: QueueRef {
-                world: NodeRef {
-                    node: (world >> u32::BITS) as u32,
-                    generation: world as u32,
+    pub(crate) fn from_words([world, place, call]: [u64; 3]) -> Self {
+        let home = if call & THREAD == 0 {
+            Home::Ring {
+                queue: QueueRef {
+                    world: NodeRef {
+                        node: (world >> u32::BITS) as u32,
+                        generation: world as u32,
+                    },
+                    queue: Local::from_bits(place),
                 },
-                queue: Local::from_bits(queue),
-            },
-            call,
+                slot: (call & ((1 << SLOT_BITS) - 1)) as usize,
+            }
+        } else {
+            Home::Thread(ThreadRef::from_tag([world, place]))
+        };
+        Self {
+            home,
+            generation: call >> TAG_BITS,
+        }
+    }
+}
+
+// The cell a caller waits on, held for one step in the caller's world.
+enum Callee {
+    Ring(Hold<Queue>, usize),
+    Thread(Hold<Thread>),
+}
+
+impl Callee {
+    fn find(there: &World, caller: Caller) -> Option<Self> {
+        match caller.home {
+            Home::Ring { queue, slot } => {
+                let held = there.queues.hold(queue.queue)?;
+                (slot < held.calls.len()).then_some(Self::Ring(held, slot))
+            }
+            Home::Thread(thread) => thread.hold_in(there).map(Self::Thread),
+        }
+    }
+
+    fn slot(&self) -> &CallSlot {
+        match self {
+            Self::Ring(queue, slot) => &queue.calls[*slot],
+            Self::Thread(thread) => thread.call(),
+        }
+    }
+
+    fn wake(&self, generation: u64) {
+        match self {
+            Self::Ring(queue, slot) => queue.ready_call(*slot, generation),
+            Self::Thread(thread) => thread.wake_caller(),
         }
     }
 }
@@ -107,20 +164,20 @@ impl CallCell {
 
     pub(crate) fn commit(&self, caller: Caller) {
         assert!(
-            self.step(CallEvent::Commit, caller.generation()).is_ok(),
+            self.step(CallEvent::Commit, caller.generation).is_ok(),
             "a call committed from a cell that was not idle"
         );
     }
 }
 
 #[derive(Debug)]
-pub(super) struct CallSlot {
+pub(crate) struct CallSlot {
     cell: CallCell,
     stage: SpinLock<Leaf, Option<Stage>>,
 }
 
 impl CallSlot {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             cell: CallCell(AtomicU64::new(Cell::IDLE.bits())),
             stage: SpinLock::new(None),
@@ -128,9 +185,11 @@ impl CallSlot {
     }
 }
 
-// What a caller prepaid at admission, and what its reply staged there.
+// What a caller prepaid at admission, and what its reply staged there; the descriptor lies in a
+// buffer of the caller's queue.
 #[derive(Debug)]
 struct Stage {
+    queue: QueueRef,
     buffer: u32,
     at: u64,
     room: Room,
@@ -138,6 +197,39 @@ struct Stage {
     handles: Option<ArenaFrame>,
     earmark: Option<Earmark>,
     slots: Reservations,
+}
+
+// Reads the call's descriptor and prepays its reply: the endpoint it goes to and its stage.
+fn admit(
+    queue: &Queue,
+    process: &mut Process<'_, '_>,
+    (handle, buffer, at): (u64, u32, u64),
+    message: &mut Message,
+) -> Result<(Local<Endpoint>, Stage), u32> {
+    let room = {
+        let named = queue.buffer(buffer).ok_or(status::BAD_BUFFER)?;
+        let header = header(&named, at)?;
+        let room = room(&header, at, &named)?;
+        read_message(&named, &header, at, message)?;
+        room
+    };
+    let to = endpoint(process, handle, Rights::WRITE)?;
+    let slots = process
+        .table_ref
+        .reserve_slots(room.handles)
+        .map_err(|_| status::NO_HANDLE_SLOT)?;
+    let (handles, earmark) = prepay(process, room.handles).ok_or(status::NO_MEMORY)?;
+    let stage = Stage {
+        queue: process.here,
+        buffer,
+        at,
+        room,
+        replied: (0, 0),
+        handles,
+        earmark,
+        slots,
+    };
+    Ok((to, stage))
 }
 
 pub(super) fn call(
@@ -150,27 +242,10 @@ pub(super) fn call(
         return Some(refuse(token, status::UNAVAILABLE));
     }
     let mut message = Message::EMPTY;
-    let room = match queue
-        .buffer(submission.buffer)
-        .ok_or(status::BAD_BUFFER)
-        .and_then(|buffer| {
-            let header = header(&buffer, submission.at)?;
-            let room = room(&header, submission.at, &buffer)?;
-            read_message(&buffer, &header, submission.at, &mut message)?;
-            Ok(room)
-        }) {
-        Ok(room) => room,
+    let named = (submission.handle, submission.buffer, submission.at);
+    let (to, stage) = match admit(queue, &mut process, named, &mut message) {
+        Ok(admitted) => admitted,
         Err(code) => return Some(refuse(token, code)),
-    };
-    let to = match endpoint(&mut process, submission.handle, Rights::WRITE) {
-        Ok(endpoint) => endpoint,
-        Err(code) => return Some(refuse(token, code)),
-    };
-    let Ok(slots) = process.table_ref.reserve_slots(room.handles) else {
-        return Some(refuse(token, status::NO_HANDLE_SLOT));
-    };
-    let Some((handles, earmark)) = prepay(&mut process, room.handles) else {
-        return Some(refuse(token, status::NO_MEMORY));
     };
     let deadline_ns = queue.clock().to_host_ns(submission.argument);
     let kind = PendingKind::ChannelCall {
@@ -186,16 +261,14 @@ pub(super) fn call(
         cell.state() == CallState::Idle,
         "a free pending slot held a call"
     );
-    let caller = Caller::new(process.here, index, cell.generation());
-    *call.stage.lock_leaf() = Some(Stage {
-        buffer: submission.buffer,
-        at: submission.at,
-        room,
-        replied: (0, 0),
-        handles,
-        earmark,
-        slots,
-    });
+    let caller = Caller {
+        home: Home::Ring {
+            queue: process.here,
+            slot: index,
+        },
+        generation: cell.generation(),
+    };
+    *call.stage.lock_leaf() = Some(stage);
     match send(&mut process, to, &message, Some((caller, &call.cell))) {
         Ok(reader) => {
             if let Some(reader) = reader {
@@ -270,6 +343,9 @@ pub(super) fn reply(queue: &Queue, process: Process<'_, '_>, submission: Submiss
     if matches!(claimed, Ok(()) | Err(Unanswered::Gone)) {
         let _ = process.table.spend(process.context, submission.handle);
     }
+    if claimed.is_ok() {
+        thread::end_donation();
+    }
     match claimed {
         Ok(()) => answer(token, 0),
         Err(Unanswered::Gone) => refuse(token, status::PEER_CLOSED),
@@ -302,34 +378,33 @@ fn claim(
     moved: &mut Moved,
     count: usize,
 ) -> Result<(), Unanswered> {
-    let there = channel::reach(world, caller.queue.world).ok_or(Unanswered::Gone)?;
+    let there = channel::reach(world, caller.world()).ok_or(Unanswered::Gone)?;
     if !channel::admits(&there, world.node(), moved) {
         return Err(Unanswered::Denied);
     }
-    let queue = there
-        .queues
-        .hold(caller.queue.queue)
-        .ok_or(Unanswered::Gone)?;
-    let call = queue.calls.get(caller.slot()).ok_or(Unanswered::Gone)?;
-    if call.cell.load().generation() != caller.generation() {
+    let callee = Callee::find(&there, caller).ok_or(Unanswered::Gone)?;
+    let call = callee.slot();
+    if call.cell.load().generation() != caller.generation {
         return Err(Unanswered::Gone);
     }
-    let (buffer, at, room) = call
+    let (queue, buffer, at, room) = call
         .stage
         .lock_leaf()
         .as_ref()
-        .map(|stage| (stage.buffer, stage.at, stage.room))
+        .map(|stage| (stage.queue, stage.buffer, stage.at, stage.room))
         .ok_or(Unanswered::Gone)?;
     if bytes.len() > usize::from(room.bytes) || count > usize::from(room.handles) {
         return Err(Unanswered::TooSmall(room));
     }
     call.cell
-        .step(CallEvent::Claim, caller.generation())
+        .step(CallEvent::Claim, caller.generation)
         .map_err(|_| Unanswered::Gone)?;
     // Registered for the process's life, and the call holds the process up while it is Replying.
     let copied = bytes.is_empty()
-        || queue.buffer(buffer).is_some_and(|buffer| {
-            usize::try_from(at).is_ok_and(|at| buffer.write(at + BYTES_AT, bytes))
+        || there.queues.hold(queue.queue).is_some_and(|queue| {
+            queue.buffer(buffer).is_some_and(|buffer| {
+                usize::try_from(at).is_ok_and(|at| buffer.write(at + BYTES_AT, bytes))
+            })
         });
     assert!(copied, "a reply left the room its caller declared");
     {
@@ -346,30 +421,27 @@ fn claim(
     }
     assert!(
         call.cell
-            .step(CallEvent::Complete, caller.generation())
+            .step(CallEvent::Complete, caller.generation)
             .is_ok(),
         "a claimed reply did not complete"
     );
-    queue.ready_call(caller.slot(), caller.generation());
+    callee.wake(caller.generation);
     Ok(())
 }
 
 // One transition of the caller's cell under at most one pin of its world; an outcome wakes it.
 fn settle(world: &World, caller: Caller, event: CallEvent) -> bool {
-    let Some(there) = channel::reach(world, caller.queue.world) else {
+    let Some(there) = channel::reach(world, caller.world()) else {
         return false;
     };
-    let Some(queue) = there.queues.hold(caller.queue.queue) else {
+    let Some(callee) = Callee::find(&there, caller) else {
         return false;
     };
-    let Some(call) = queue.calls.get(caller.slot()) else {
-        return false;
-    };
-    if call.cell.step(event, caller.generation()).is_err() {
+    if callee.slot().cell.step(event, caller.generation).is_err() {
         return false;
     }
     if event != CallEvent::Deliver {
-        queue.ready_call(caller.slot(), caller.generation());
+        callee.wake(caller.generation);
     }
     true
 }
@@ -407,7 +479,13 @@ pub(super) fn end(
     entry: Pending,
     event: CallEvent,
 ) -> Option<Completion> {
-    let call = &queue.calls[index];
+    let code = give_up(queue, &queue.calls[index], event)?;
+    Some(refuse(entry.token, code))
+}
+
+// The caller's cancel or deadline ends a queued or delivered call at once, writing `DELIVERED`
+// when the server had received it; `None` when the peer decided it first.
+fn give_up(queue: &Queue, call: &CallSlot, event: CallEvent) -> Option<u32> {
     let generation = call.cell.load().generation();
     let from = call.cell.step(event, generation).ok()?;
     let stage = consume(call, generation);
@@ -420,24 +498,31 @@ pub(super) fn end(
         usize::try_from(stage.at).is_ok_and(|at| buffer.write(at + FLAGS_AT, &flags.to_le_bytes()))
     });
     assert!(flagged, "a call's descriptor left its buffer");
-    drop(stage);
-    let code = if event == CallEvent::Timeout {
+    Some(if event == CallEvent::Timeout {
         status::TIMED_OUT
     } else {
         status::CANCELLED
-    };
-    Some(refuse(entry.token, code))
+    })
 }
 
-// An outcome the peer reached, taken in the caller's context: the reply's handles are installed
-// from what the caller prepaid.
 pub(super) fn serve(
     queue: &Queue,
     mut process: Process<'_, '_>,
     index: usize,
     entry: Pending,
 ) -> Completion {
-    let call = &queue.calls[index];
+    let (status, bytes, handles) = outcome(queue, &mut process, &queue.calls[index]);
+    Completion {
+        token: entry.token,
+        status,
+        value: u64::from(bytes),
+        extra: u64::from(handles),
+    }
+}
+
+// An outcome the peer reached, taken in the caller's context: the reply's handles are installed
+// from what the caller prepaid. The status, then the reply's bytes and handles on `OK`.
+fn outcome(queue: &Queue, process: &mut Process<'_, '_>, call: &CallSlot) -> (u32, u16, u16) {
     let cell = call.cell.load();
     let code = match cell.state() {
         CallState::Replied => status::OK,
@@ -447,7 +532,7 @@ pub(super) fn serve(
     };
     let mut stage = consume(call, cell.generation());
     if code != status::OK {
-        return refuse(entry.token, code);
+        return (code, 0, 0);
     }
     let (bytes, handles) = stage.replied;
     let mut received = NONE_RECEIVED;
@@ -457,7 +542,7 @@ pub(super) fn serve(
         }
     }
     let installed = install(
-        &mut process,
+        process,
         &mut stage.slots,
         &mut received,
         stage.earmark.as_mut(),
@@ -467,14 +552,9 @@ pub(super) fn serve(
         .buffer(stage.buffer)
         .is_some_and(|buffer| describe(&buffer, stage.at, usize::from(bytes), installed, 0));
     if !described {
-        return refuse(entry.token, status::BAD_BUFFER);
+        return (status::BAD_BUFFER, 0, 0);
     }
-    Completion {
-        token: entry.token,
-        status: status::OK,
-        value: u64::from(bytes),
-        extra: u64::from(handles),
-    }
+    (status::OK, bytes, handles)
 }
 
 // A dying caller's call its peer already decided: the staged handles go back to their worlds.
@@ -549,5 +629,247 @@ impl Queue {
             *deadline_ns = NEVER;
         }
         current.settling = false;
+    }
+}
+
+impl Queue {
+    // A synchronous call: admitted as a ring call is, its cell in the calling thread's record. The
+    // caller hands the processor to a server thread blocked in `Receive` on the endpoint, then
+    // waits for an outcome until its deadline; a kill cancels it.
+    pub(crate) fn call_and_wait(
+        &self,
+        context: &mut ThreadContext,
+        (here, table): (QueueRef, TableRef),
+        exchange: Exchange,
+    ) -> u32 {
+        let Ok(buffer) = u32::try_from(exchange.buffer) else {
+            return status::BAD_BUFFER;
+        };
+        if exchange.deadline != NEVER && !crate::time::is_calibrated() {
+            return status::UNAVAILABLE;
+        }
+        let Some(me) = thread::current() else {
+            return status::DEAD;
+        };
+        let Some((world, held)) = table.hold() else {
+            return status::DEAD;
+        };
+        let Some(record) = me.hold_in(&world) else {
+            return status::DEAD;
+        };
+        let call = record.call();
+        let mut message = Message::EMPTY;
+        let mut process = Process {
+            context: &mut *context,
+            world: &world,
+            table: &held,
+            table_ref: table,
+            here,
+        };
+        let named = (exchange.endpoint, buffer, exchange.at);
+        let (to, stage) = match admit(self, &mut process, named, &mut message) {
+            Ok(admitted) => admitted,
+            Err(code) => return code,
+        };
+        let cell = call.cell.load();
+        assert!(
+            cell.state() == CallState::Idle,
+            "a thread's finished call left its cell in use"
+        );
+        let generation = cell.generation();
+        let caller = Caller {
+            home: Home::Thread(me),
+            generation,
+        };
+        *call.stage.lock_leaf() = Some(stage);
+        let reader = match send(&mut process, to, &message, Some((caller, &call.cell))) {
+            Ok(reader) => reader,
+            Err(code) => {
+                drop(call.stage.lock_leaf().take());
+                return code;
+            }
+        };
+        drop(held);
+        let mut handed = match reader {
+            Some(Reader::Thread(sleeper)) => Some(sleeper),
+            Some(ring) => {
+                ring.wake();
+                None
+            }
+            None => None,
+        };
+        let mut until =
+            (exchange.deadline != NEVER).then(|| self.clock().to_host_ns(exchange.deadline));
+        let decided = || call.cell.load().state().is_outcome();
+        loop {
+            record.wait_call(context, until, decided, handed.take());
+            if decided() {
+                break;
+            }
+            let dying = world::current_is_dying();
+            let due = until.is_some_and(|deadline| {
+                !crate::time::is_calibrated() || crate::time::now_ns() >= deadline
+            });
+            if !dying && !due {
+                continue;
+            }
+            let event = if dying {
+                CallEvent::Cancel
+            } else {
+                CallEvent::Timeout
+            };
+            // A peer that is copying its reply in finishes in one pinned step; that outcome stands.
+            match give_up(self, call, event) {
+                Some(code) => return code,
+                None => until = None,
+            }
+        }
+        let Some((_, held)) = table.hold() else {
+            return status::DEAD;
+        };
+        let mut process = Process {
+            context,
+            world: &world,
+            table: &held,
+            table_ref: table,
+            here,
+        };
+        outcome(self, &mut process, call).0
+    }
+
+    // Reads the endpoint's head message into the descriptor, or waits for one until the deadline,
+    // armed on the endpoint where a caller can hand this thread the processor. A woken read that
+    // does not take the head message passes the wake on.
+    pub(crate) fn receive(
+        &self,
+        context: &mut ThreadContext,
+        (here, table): (QueueRef, TableRef),
+        exchange: Exchange,
+    ) -> u32 {
+        let Ok(buffer) = u32::try_from(exchange.buffer) else {
+            return status::BAD_BUFFER;
+        };
+        if exchange.deadline != NEVER && !crate::time::is_calibrated() {
+            return status::UNAVAILABLE;
+        }
+        let until =
+            (exchange.deadline != NEVER).then(|| self.clock().to_host_ns(exchange.deadline));
+        let submission = Submission {
+            buffer,
+            at: exchange.at,
+            ..Submission::about(Opcode::ChannelRead, 0, exchange.endpoint, 0)
+        };
+        let mut woken = false;
+        loop {
+            let Some((world, held)) = table.hold() else {
+                return status::DEAD;
+            };
+            let mut process = Process {
+                context: &mut *context,
+                world: &world,
+                table: &held,
+                table_ref: table,
+                here,
+            };
+            if let Some(read) = attempt(self, &mut process, 0, &submission) {
+                if read.status != status::OK
+                    && woken
+                    && let Ok(endpoint) = endpoint(&mut process, exchange.endpoint, Rights::READ)
+                {
+                    channel::pass(&world, endpoint);
+                }
+                if read.status == status::TOO_SMALL {
+                    self.describe_size(buffer, exchange.at, read);
+                }
+                return read.status;
+            }
+            if world::current_is_dying() {
+                return status::CANCELLED;
+            }
+            if until.is_some_and(|deadline| {
+                !crate::time::is_calibrated() || crate::time::now_ns() >= deadline
+            }) {
+                return status::TIMED_OUT;
+            }
+            let endpoint = match endpoint(&mut process, exchange.endpoint, Rights::READ) {
+                Ok(endpoint) => endpoint,
+                Err(code) => return code,
+            };
+            drop(held);
+            let mut full = false;
+            let sleeper = thread::wait_armed(context, until, |sleeper| {
+                match channel::arm(&world, endpoint, Reader::Thread(sleeper)) {
+                    Ok(()) => true,
+                    Err(ArmRefusal::Readable) => false,
+                    Err(ArmRefusal::Full) => {
+                        full = true;
+                        false
+                    }
+                }
+            });
+            if full {
+                return status::NO_ROOM;
+            }
+            woken = sleeper
+                .is_some_and(|sleeper| !channel::unarm(&world, endpoint, Reader::Thread(sleeper)));
+        }
+    }
+
+    // A reply, then a receive into the same descriptor; a refused reply leaves `REPLY_REFUSED` in
+    // the descriptor the receive wrote.
+    pub(crate) fn reply_receive(
+        &self,
+        context: &mut ThreadContext,
+        (here, table): (QueueRef, TableRef),
+        right: u64,
+        exchange: Exchange,
+    ) -> u32 {
+        let Ok(buffer) = u32::try_from(exchange.buffer) else {
+            return status::BAD_BUFFER;
+        };
+        let Some((world, held)) = table.hold() else {
+            return status::DEAD;
+        };
+        let process = Process {
+            context: &mut *context,
+            world: &world,
+            table: &held,
+            table_ref: table,
+            here,
+        };
+        let submission = Submission {
+            buffer,
+            at: exchange.at,
+            ..Submission::about(Opcode::Reply, 0, right, 0)
+        };
+        let replied = reply(self, process, submission).status;
+        drop(held);
+        drop(world);
+        let received = self.receive(context, (here, table), exchange);
+        if replied != status::OK {
+            self.flag(buffer, exchange.at, REPLY_REFUSED);
+        }
+        received
+    }
+
+    // A synchronous read returns only its status, so a message too large leaves its size in the
+    // descriptor's counts.
+    fn describe_size(&self, buffer: u32, at: u64, read: Completion) {
+        if let Some(buffer) = self.buffer(buffer)
+            && let Ok(at) = usize::try_from(at)
+        {
+            let mut counts = [0u8; 8];
+            counts[..4].copy_from_slice(&(read.value as u32).to_le_bytes());
+            counts[4..].copy_from_slice(&(read.extra as u32).to_le_bytes());
+            buffer.write(at + BYTES, &counts);
+        }
+    }
+
+    fn flag(&self, buffer: u32, at: u64, flags: u32) {
+        if let Some(buffer) = self.buffer(buffer)
+            && let Ok(at) = usize::try_from(at)
+        {
+            buffer.write(at + FLAGS_AT, &flags.to_le_bytes());
+        }
     }
 }

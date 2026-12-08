@@ -39,7 +39,7 @@ mod world;
 #[cfg(feature = "selftest")]
 pub(crate) use selftest::TestQueue;
 
-pub(crate) use call::{CallCell, Caller, abandon, close_call};
+pub(crate) use call::{CallCell, CallSlot, Caller, abandon, close_call};
 use ring::write_u32;
 use work::FILE_WORK;
 pub(crate) use work::{request_reap, request_reports, start_worker, worker_is_ready};
@@ -185,7 +185,7 @@ pub(crate) struct Queue {
     // Its own world, whose clock is resolved by generation at each use.
     world: NodeRef,
     // One call cell and its prepaid staging per pending slot.
-    calls: [call::CallSlot; SUBMISSIONS as usize],
+    calls: [CallSlot; SUBMISSIONS as usize],
     // Buffers 1 to 15: shareable objects of this world, each held with a writer until the process
     // ends, so a buffer a call was admitted against is still there when its reply lands.
     buffers: SpinLock<Leaf, [Option<Local<MemoryObject>>; REGISTERED]>,
@@ -333,7 +333,7 @@ impl Queue {
             served: AtomicUsize::new(0),
             readied: AtomicUsize::new(0),
             world,
-            calls: core::array::from_fn(|_| call::CallSlot::new()),
+            calls: core::array::from_fn(|_| CallSlot::new()),
             buffers: SpinLock::new([None; REGISTERED]),
         }
     }
@@ -788,6 +788,15 @@ impl Queue {
     pub(crate) fn served_since(&self, before: usize) -> usize {
         self.served_count().wrapping_sub(before)
     }
+}
+
+// The registers of a synchronous call that names an endpoint and a descriptor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Exchange {
+    pub(crate) endpoint: u64,
+    pub(crate) buffer: u64,
+    pub(crate) at: u64,
+    pub(crate) deadline: u64,
 }
 
 // What one admission may reach: the caller's context, world and table, and this queue's name.

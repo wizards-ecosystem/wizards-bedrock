@@ -13,6 +13,7 @@ use crate::arena::Local;
 use crate::object::{ENCODED, ObjectRef, ObjectType};
 use crate::queue::{self, CallCell, Caller, QueueRef};
 use crate::rank;
+use crate::thread::Sleeper;
 use crate::world::registry::{self, Pin};
 use crate::world::{EndpointPool, World};
 
@@ -62,12 +63,15 @@ pub(crate) enum Reader {
         slot: usize,
         id: u64,
     },
+    // A thread blocked in `Receive`, which reads in its own context once woken.
+    Thread(Sleeper),
 }
 
 impl Reader {
     pub(crate) fn wake(self) {
         match self {
             Self::Ring { queue, slot, id } => queue.ready(slot, id),
+            Self::Thread(sleeper) => sleeper.wake(),
         }
     }
 }
@@ -933,6 +937,26 @@ pub(crate) fn disarm(world: &World, endpoint: Local<Endpoint>, reader: Reader) {
     if let Some(next) = next {
         next.wake();
     }
+}
+
+// A woken reader takes itself off the endpoint; `false` when a write already took it, so the
+// wake is its to use or pass on.
+pub(crate) fn unarm(world: &World, endpoint: Local<Endpoint>, reader: Reader) -> bool {
+    if world.endpoints.acquire(endpoint).is_err() {
+        return false;
+    }
+    let removed = {
+        let hold = held(world, endpoint);
+        let mut state = hold.state.lock_leaf();
+        let found = state.armed.iter().position(|slot| *slot == Some(reader));
+        if let Some(at) = found {
+            state.armed[at] = None;
+            state.armed[at..].rotate_left(1);
+        }
+        found.is_some()
+    };
+    release(world, endpoint);
+    removed
 }
 
 // A read that ends without taking the head message wakes the next waiting read, so none stays

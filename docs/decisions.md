@@ -986,6 +986,22 @@ number and is added here, as one entry or as an amending id on the entry it chan
   when it is released, kernel threads in the root world included, so a world's threads limit
   bounds its threads and its children's shares together. Thread records hold two to an object page,
   since each now carries its binding and start.
+- **D-785** A synchronous caller's cell and staging lie in its thread record, and a reply right
+  names the thread: a tag bit in the call word tells a thread cell from a pending slot. A cell per
+  queue slot beyond the eight would bound a process's blocked callers by a fixed array; a thread
+  record already lives as long as the wait, and its teardown waits for the call's outcome as a ring
+  caller's does.
+- **D-786** On a hand-off the server takes the caller's entity and names the caller at the root of
+  the chain as `charge_to`; each charge of the server also debits that caller's lag. Charging only
+  the caller's entity would leave the server's own vruntime still, so a server that never answers
+  would win every pick on its processor; the debit makes the caller pay within the lag clamp of one
+  slice. The donation ends when the server blocks or answers.
+- **D-787** A synchronous caller killed or past its deadline takes the `Cancel` or `Timeout`
+  transition itself; when that is refused because the peer decided the call or is copying a reply
+  in, it waits without a deadline for that outcome, which one pinned step completes. A woken
+  `Receive` passes the wake on when it does not take the head message, as a ring read does, and a
+  refused reply in `ReplyReceive` is reported only by `REPLY_REFUSED`, since the call returns the
+  receive's status.
 
 ## Storage
 

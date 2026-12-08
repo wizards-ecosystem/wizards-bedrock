@@ -199,9 +199,10 @@ Phase 7:
 - Channels carry messages and moved handles between endpoints in one world or across worlds,
   re-homing a moved endpoint into its reader's world (`kernel/src/channel.rs`), and a ring
   `ChannelCall` is answered once by a single-use reply right (`kernel/src/queue/call.rs`). Only the
-  kernel starts a program in a child world, memory objects do not cross worlds, and no thread
-  blocks in a call: the synchronous calls, donation and the bootstrap roles need them. Registered
-  buffers carry descriptors beside buffer 0 (`kernel/src/queue.rs`).
+  kernel starts a program in a child world and memory objects do not cross worlds: the bootstrap
+  roles need both. Registered buffers carry descriptors beside buffer 0 (`kernel/src/queue.rs`),
+  and threads call, receive and reply synchronously, handing the processor to a waiting server
+  that the caller pays for (`kernel/src/queue/call.rs`, `kernel/src/thread.rs`).
 - No space holds a reservation, so a `Map` with `EXECUTE` answers `NO_ADDRESS`, and no program
   holds a code quota handle (`kernel/src/queue/memory.rs`). C9's `Reserve` and bootstrap roles
   need both.
