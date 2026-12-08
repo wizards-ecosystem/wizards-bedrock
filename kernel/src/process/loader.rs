@@ -106,7 +106,13 @@ pub(crate) fn spawn_loader(
             world: root,
             endpoint: lone,
         };
-        spawn(context, (root, root), &mut seat, begin, bootstrap)
+        spawn(
+            context,
+            (root, root),
+            &mut seat,
+            begin,
+            (bootstrap, channel::RIGHTS),
+        )
     });
     if spawned.is_err() {
         if let Some(lone) = endpoint {

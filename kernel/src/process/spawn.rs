@@ -1,3 +1,4 @@
+use native_abi::Rights;
 use world_tree::{NodeRef, WorldState};
 use wost::arch::current::paging::{AddressSpace, UserAccess};
 use wost::mm::pool::{self as frames, Earmark};
@@ -44,9 +45,9 @@ struct Spawner {
 }
 
 // A process in `target` from the staged space in `seat`, of `spawner`'s world, started at `begin`
-// with `bootstrap`, an endpoint of the spawner's world, as its first handle. Into the spawner's
-// own world the space itself is bound and leaves the seat; into a descendant it is copied and
-// stays. Every check and earmark comes before anything is built, and a refusal leaves the space in
+// with `bootstrap`, an endpoint of the spawner's world, as its first handle with the rights given.
+// Into the spawner's own world the space itself is bound and leaves the seat; into a descendant it
+// is copied and stays. Every check and earmark comes before anything is built, and a refusal leaves the space in
 // the seat as it came, with the endpoint untouched. On success the endpoint's reference is the new
 // table's.
 pub(crate) fn spawn(
@@ -54,7 +55,7 @@ pub(crate) fn spawn(
     (spawner, target): (NodeRef, NodeRef),
     seat: &mut Option<Space>,
     begin: Begin,
-    bootstrap: Peer,
+    bootstrap: (Peer, Rights),
 ) -> Result<ObservationRef, Refusal> {
     let isolated = match crate::interrupts::user_isolation() {
         UserIsolation::Closed => return Err(Refusal::Dead),
@@ -204,7 +205,7 @@ fn build(
     seat: &mut Option<Space>,
     (mut earmark, mut spawner): (Earmark, Spawner),
     begin: Begin,
-    bootstrap: Peer,
+    (bootstrap, rights): (Peer, Rights),
 ) -> Result<ObservationRef, Refused> {
     let Some(space) = seat.as_mut() else {
         return Err((Refusal::Dead, None));
@@ -290,7 +291,6 @@ fn build(
         let Some((_, table)) = held.objects().table.hold() else {
             panic!("a process lost its table before its first thread ran");
         };
-        let rights = channel::RIGHTS;
         let object = crate::object::ObjectRef::Endpoint(endpoint);
         let Ok(handle) = table.insert(context, object, rights) else {
             panic!("a fresh table refused its first entry");

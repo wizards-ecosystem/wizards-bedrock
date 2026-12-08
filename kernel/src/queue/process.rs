@@ -72,6 +72,9 @@ pub(super) fn spawn(queue: &Queue, process: Process<'_, '_>, submission: Submiss
     if let Err(error) = process.table.take(process.context, &moved, &mut taken) {
         return refuse(token, unresolved(error));
     }
+    let Some((_, granted)) = taken[1] else {
+        panic!("a take that succeeded left the bootstrap endpoint behind");
+    };
     let world = process.world;
     let Some(held) = world.staged.hold(staged) else {
         process.table.restore(process.context, &moved);
@@ -100,7 +103,13 @@ pub(super) fn spawn(queue: &Queue, process: Process<'_, '_>, submission: Submiss
         world: here,
         endpoint,
     };
-    let spawned = process::spawn(process.context, (here, target), &mut seat, begin, bootstrap);
+    let spawned = process::spawn(
+        process.context,
+        (here, target),
+        &mut seat,
+        begin,
+        (bootstrap, granted),
+    );
     let observation = match spawned {
         Ok(observation) => {
             match seat {
