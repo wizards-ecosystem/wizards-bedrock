@@ -282,6 +282,7 @@ Later phases:
 | The reseed signal: which virtual device tells a copy's Linux to reseed, and how Bedrock checks the guest did (D-747) | At Phase 12 | Linux's VM generation ID and vsock paths |
 | The reference image (D-746): which small Linux, which container runtime inside it, and how a standard container image reaches the world | At Phase 12 | Image size and boot-then-clone time |
 | Cloud NICs (virtio-net, ENA, gVNIC) | At a named deployment | That deployment |
+| Per-world groups in each processor's run queue, so one world's thread count cannot take processor time or sleeper turns from another | Before worlds of different owners share a processor | How group weights derive from world budgets, and the lag rule when a group empties and refills |
 | Ring version 2: unsolicited records for signals and scheduler notices (D-80, D-181) | At Phase 17 | Coalescing and overflow rules |
 | A bounded runner for static Linux binaries, at most about eighty system calls, with fork, control groups, ptrace and io_uring never offered | Late, after the planned phases | Phase 12's clone measurements: whether a cloned box is too heavy for small static servers |
 | Hardware for the user-interrupt and protection-key checks | When a phase needs them | Cost at that time |
