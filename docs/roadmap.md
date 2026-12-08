@@ -188,7 +188,7 @@ Phase 7:
   (`kernel/src/queue/memory.rs`, `kernel/src/space.rs`); no call changes a mapping's permission.
   A shareable object moves to another world as a weak name and maps there through a mapper slot
   its creator prepaid; the owner takes every such mapping down before its frames go, and a dying
-  world takes its own down before its threads stop.
+  world takes its own down before any of its processes releases its handles.
 - The kernel parses ELF and loads one borrowed Limine module (`kernel/src/user/load.rs`,
   `wost/src/boot/limine_glue.rs`). The user-space loader replaces it and needs every module as owned
   frames; the kernel keeps its mapper checks.

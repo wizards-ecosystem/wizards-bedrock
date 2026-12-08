@@ -608,7 +608,7 @@ fn doom(world: &World, memory: Local<MemoryObject>) {
 // or held them.
 pub(crate) fn collect(context: &mut ThreadContext, node: NodeRef) {
     if let Some(world) = registry::hold(node) {
-        world.memories_queued.store(false, Ordering::Release);
+        world.memories_queued.swap(false, Ordering::AcqRel);
         end_doomed(context, &world, condemn);
     }
 }

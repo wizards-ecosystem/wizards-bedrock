@@ -146,7 +146,7 @@ against them. A statement changes only together with the code it governs.
 - **Sharing.** Only a shareable object enters another world, and there it is a weak name. A
   mapping of it in another world holds one of the mapper slots its creator prepaid, at most 64.
   Every such mapping is removed and flushed before the object's frames return, and, when the
-  owner world dies, before any of its processes releases its handles.
+  owner world dies, before any of its processes begins releasing its handles after the death.
 - **Loading.** A user thread starts only inside an executable mapping of a sealed executable object
   in its own address space. The kernel parses no executable format.
 

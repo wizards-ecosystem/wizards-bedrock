@@ -889,7 +889,7 @@ one. A leaf names its arena data frame by reference: the frame's token counts it
 writable leaves, refuses to seal while a writable one remains and to be freed while any remains, and
 once mapped waits for every other processor to pass the newest shootdown before it seals or frees.
 A mapping of another world's shareable object holds no reference to it. Under the space, `Map`
-claims one of the object's mapper slots for the mapping process and address, maps the pages from the
+claims one of the object's mapper slots for the mapping process, maps the pages from the
 caller's own table earmark, then commits the slot; `Unmap` and a process teardown clear the leaves,
 wait for the flush and free the slot. A `Map` holds the object only while its last reference
 remains, so a mapper never keeps a condemned object from ending. The object's owner revokes: when

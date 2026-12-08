@@ -97,7 +97,7 @@ pub(crate) fn submit_endpoints(node: NodeRef) {
     crate::queue::request_reap();
 }
 
-// Once per world, when its chain of doomed memory objects turns non-empty.
+// Once per world while no collection of its doomed memory objects is queued.
 pub(crate) fn submit_memories(node: NodeRef) {
     PENDING.lock_ranked().push(Work::Memories(node));
     crate::queue::request_reap();

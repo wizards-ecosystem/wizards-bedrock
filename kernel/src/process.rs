@@ -266,7 +266,7 @@ impl ProcessRef {
         let Err(failure) = spawned else {
             return Ok(());
         };
-        // The space is out only for another thread's bounded operation.
+        // The space is out only for another thread's or a revoker's bounded operation.
         if let SpaceAuthority::Released(mut released) = failure.authority {
             while let Err(unreturned) = process.give_back(released) {
                 released = unreturned;
