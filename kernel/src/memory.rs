@@ -630,8 +630,8 @@ fn end_doomed(context: &mut ThreadContext, world: &World, again: fn(&World, Loca
     }
 }
 
-// A dying world takes its objects out of every other world's space before its threads stop, so
-// no mapping elsewhere outlives the moment its endpoints close.
+// A dying world takes its objects out of every other world's space before its processes close
+// their handles, so no mapping elsewhere outlives the moment its endpoints close.
 pub(crate) fn revoke_all(context: &mut ThreadContext, world: &World) -> Progress {
     let mut revoked = true;
     let mut last = None;

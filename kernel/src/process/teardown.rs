@@ -1,9 +1,11 @@
-use world_tree::{ProcessStep, Progress};
+use core::sync::atomic::Ordering;
+
+use world_tree::{ProcessStep, Progress, WorldState};
 
 use super::observation::observe;
 use super::{Process, ProcessRef, status_of};
 use crate::thread::ThreadContext;
-use crate::world::World;
+use crate::world::{World, registry};
 use crate::{info, warn};
 
 // One step of the process teardown; `Pending` leaves the process for the reaper's next round.
@@ -85,8 +87,14 @@ fn abandon(process: &Process) -> Progress {
     }
 }
 
-// P3: the registered buffers, the table and every reference its entries hold go back.
+// P3: the registered buffers, the table and every reference its entries hold go back. In a dying
+// world only once its objects are mapped nowhere else, so no peer hears it close before that.
 fn drain(world: &World, process: &Process) -> Progress {
+    if !world.unshared.load(Ordering::Acquire)
+        && registry::state(world.node()) != Some(WorldState::Live)
+    {
+        return Progress::Pending;
+    }
     #[cfg(feature = "selftest")]
     keep_rites(process);
     if let Some(queue) = process.objects.ring.hold() {

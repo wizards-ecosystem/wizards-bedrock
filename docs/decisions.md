@@ -1042,10 +1042,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
   for the common unshared object, and keeping a mapped object alive until its mappers unmap would
   let another world keep the owner's frames.
 - **D-763** A dying world revokes every mapping of its objects in other worlds in the step that
-  stops its threads, before stopping them, and ends the objects it still has, those in transit
-  included, in the step that revokes mappers. Revoking only in that later step lets a process
-  teardown close an endpoint first, so a mapper told its peer closed could still find the mapping;
-  moving the step would change the proven teardown order in `libs/world-tree`.
+  stops its threads, and its processes release their tables only once that revocation is done; it
+  ends the objects it still has, those in transit included, in the step that revokes mappers.
+  Revoking only in that later step lets a process teardown close an endpoint first, so a mapper
+  told its peer closed could still find the mapping, and revoking before the threads stop does not
+  help, because a thread returning to ring 3 retires on its own and its process's teardown closes
+  its endpoints at once. Moving the step would change the proven teardown order in
+  `libs/world-tree`.
 - **D-764** `MemoryCreate` reads `second` as the mapper slot count, at most `limits::MAPPERS` (64),
   and refuses slots on a sealable object, without a new ring version: a program built for the
   earlier kernel passes 0 and gets the same answers.

@@ -1,3 +1,5 @@
+use core::sync::atomic::Ordering;
+
 use world_tree::{Admission, Limits, MAX_DEPTH, NodeRef, Path, Progress, WorldState, WorldStep};
 use wost::mm::pool::{self, ArenaId, Dissolved};
 
@@ -55,19 +57,21 @@ pub(crate) fn inspect(node: NodeRef) -> Option<(usize, usize)> {
 }
 
 // One step of the world teardown; each waits only on its own threads, pins, or another world's
-// space for the length of one operation there.
+// space for the operation that has it out and the records it then takes down.
 pub(crate) fn step(context: &mut ThreadContext, node: NodeRef, step: WorldStep) -> Progress {
     match step {
         WorldStep::Kill => kill_descendants(node),
-        // Mappings in other worlds go before any thread stops, so they are gone before the
-        // world's endpoints close toward their peers.
+        // The processes close their handles only once the mappings in other worlds are gone, so
+        // those go before the world's endpoints close toward their peers.
         WorldStep::ExitProcesses => {
-            let revoked = registry::hold(node)
-                .map_or(Progress::Done, |world| memory::revoke_all(context, &world));
-            if revoked == Progress::Done {
-                thread::stop_world(node);
-            }
-            revoked
+            thread::stop_world(node);
+            registry::hold(node).map_or(Progress::Done, |world| {
+                let revoked = memory::revoke_all(context, &world);
+                if revoked == Progress::Done {
+                    world.unshared.store(true, Ordering::Release);
+                }
+                revoked
+            })
         }
         WorldStep::Quiesce => quiesce(node),
         // Endpoints are destroyed at Detach, once no other world can pin them; their forwards are

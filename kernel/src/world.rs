@@ -87,6 +87,8 @@ pub(crate) struct World {
     pub(crate) doomed_memories: AtomicU64,
     // A reaper collection of that chain is queued and has not started.
     pub(crate) memories_queued: AtomicBool,
+    // Set once the dying world's objects are mapped in no other world.
+    pub(crate) unshared: AtomicBool,
     pub(crate) code: CodeQuota,
     pub(crate) tables: TablePool,
     pub(crate) queues: QueuePool,
@@ -132,6 +134,7 @@ impl World {
             condemned: AtomicU64::new(crate::channel::NO_ENDPOINT),
             doomed_memories: AtomicU64::new(crate::memory::NO_OBJECT),
             memories_queued: AtomicBool::new(false),
+            unshared: AtomicBool::new(false),
             code: CodeQuota::new(CODE_PAGES),
             tables: Pool::new(),
             queues: Pool::new(),

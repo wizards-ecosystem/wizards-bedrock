@@ -353,10 +353,10 @@ back, so nothing changes.
 `world::kill` turns a Live world Dying under its life lock, so no child joins it after, stops its
 arena from earmarking or donating, and hands it to the reaper. The teardown
 (`kernel/src/world/teardown.rs`) kills every descendant in its frozen set, each of which tears
-down by itself; takes every mapping of its memory objects out of other worlds' spaces, waiting at
-most for the operation that has such a space out and the records it then takes down; wakes its
-threads through the list that links them in their records, each of which retires at its next
-return to ring 3, and waits until the reaper has released every one, record and stack, every
+down by itself; wakes its threads through the list that links them in their records, each of which
+retires at its next return to ring 3, and takes every mapping of its memory objects out of other
+worlds' spaces, waiting at most for the operation that has such a space out and the records it
+then takes down; waits until the reaper has released every thread, record and stack, every
 process's own teardown has released it and no spawn into it is in flight; repoints every record
 that still names one of its forwarded endpoints, while other worlds can still pin it; ends every
 memory object it still has, those in transit included; closes the pin word and waits for the counted pins to drain; once no hold
@@ -902,11 +902,12 @@ and that operation, or the process teardown clearing the space, takes down every
 is being revoked, waits for each flush and frees each slot before it puts the space back. A mapper
 that takes its own mapping down, by `Unmap`, its teardown or a map that finds its slot revoked and
 answers `DEAD`, frees a revoked slot too. The owner releases the frames only once every slot is free
-again. A dying world revokes every mapping of its objects in other worlds before it stops its
-threads, so they are gone before its endpoints close toward their peers; once no other world can
-take a reference it ends every object it still has, those in transit included
-(`kernel/src/memory.rs`, `kernel/src/space.rs`, `kernel/src/process.rs`). Registered buffers,
-`MemoryCopy` and `MemorySeal` take only objects of the caller's world.
+again. A dying world revokes every mapping of its objects in other worlds as it stops its threads,
+and its processes release their tables only once that is done, so the mappings are gone before its
+endpoints close toward their peers; once no other world can take a reference it ends every object it
+still has, those in transit included (`kernel/src/memory.rs`, `kernel/src/space.rs`,
+`kernel/src/process.rs`). Registered buffers, `MemoryCopy` and `MemorySeal` take only objects of the
+caller's world.
 
 The loader writes each segment of the image into its own sealable object, seals it read-only or
 executable against the world's code quota (65536 pages for the root), then maps it by record; the
@@ -1053,9 +1054,9 @@ to its process's space and counts the thread out (`ProcessRef::depart`). For the
 thread, if nothing ended the process before, its own `ThreadExit` status becomes the process's
 ending, and the reaper runs the teardown steps of `kernel/src/process/teardown.rs` in order: P0
 fixes the status and writes it to the observation; P1 confirms every thread is counted out; P2 ends
-every queued operation with `CANCELLED` and waits for a running one; P3 releases the registered
-buffers and returns the table and ring to the world's pools, the table releasing every object its
-entries held; P4 clears and reclaims the address space; P5 releases the process and writes the
+every queued operation with `CANCELLED` and waits for a running one; P3, in a dying world only once
+that world's objects are mapped in no other world, releases the registered buffers and returns the
+table and ring to the world's pools, the table releasing every object its entries held; P4 clears and reclaims the address space; P5 releases the process and writes the
 ending as an `exit` or `fault` boot record, once. Then the reaper frees the thread's record and
 stack, as it does at once for a kernel thread. A step that must wait leaves the thread at
 the tail and the reaper moves to the next one, so one stuck teardown never delays another.
