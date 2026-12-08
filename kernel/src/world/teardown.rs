@@ -87,9 +87,9 @@ pub(crate) fn step(context: &mut ThreadContext, node: NodeRef, step: WorldStep) 
             registry::hold(node).map_or(Progress::Done, |world| memory::end_all(context, &world))
         }
         // The staged spaces' records hold the world's objects, which the next step ends.
-        WorldStep::ClearSpaces => {
-            registry::hold(node).map_or(Progress::Done, |world| space::end_all(context, &world))
-        }
+        WorldStep::ClearSpaces => registry::hold(node).map_or(Progress::Done, |world| {
+            space::staged::end_all(context, &world)
+        }),
         WorldStep::AbandonQueuesAndTables | WorldStep::Reclaim | WorldStep::Finished => {
             Progress::Done
         }

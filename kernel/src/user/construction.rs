@@ -301,7 +301,7 @@ fn build(
 
     let launch = Launch {
         entry,
-        stack: stack + super::STACK_BYTES,
+        stack: stack + STACK_BYTES,
         argument,
         operand,
         bootstrap_handle: handle,
@@ -321,7 +321,7 @@ fn build(
         objects,
     );
     // The process takes the space only once its thread is bound to it.
-    let arrange = || {
+    let arrange = |_: &mut thread::ThreadContext| {
         let Some(space) = construction.space.take() else {
             return false;
         };

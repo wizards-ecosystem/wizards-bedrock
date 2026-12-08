@@ -1,7 +1,8 @@
 use memory_object::{
-    Extent, ObjectState, PLACEMENT_SAMPLES, Record, RecordRefusal, Records, place,
+    Extent, ObjectState, PLACEMENT_SAMPLES, Record, RecordRefusal, Records, Seal, place,
 };
 use native_abi::limits::{PLACEMENT_START, USER_MAPPING_END};
+use world_tree::NodeRef;
 use wost::arch::current::paging::{AddressSpace, Flush, MapError, UserAccess};
 use wost::mm::SharedFrame;
 use wost::mm::pool::Earmark;
@@ -11,11 +12,11 @@ use x86_paging::PAGE_SIZE;
 use crate::arena::{Local, Pages};
 use crate::memory::{self, Claim, Foreign, MemoryObject};
 use crate::thread::ThreadContext;
-use crate::world::World;
+use crate::world::{MemoryPool, World};
 
 pub(crate) mod staged;
 
-pub(crate) use staged::{Absent, Staged, collect, end_all, release};
+pub(crate) use staged::{Absent, Staged};
 
 const _: () = assert!(
     native_abi::limits::SPACE_RECORDS as usize == memory_object::RECORDS,
@@ -475,6 +476,17 @@ impl Space {
     // A thread starts only inside an executable record of a sealed executable object, on a
     // 16-byte aligned stack top whose first push lands in a writable object record.
     pub(crate) fn admits_thread(&mut self, world: &World, entry: u64, stack: u64) -> bool {
+        self.admits_start(world, entry, stack, 8)
+    }
+
+    // As `admits_thread`, with the `below` bytes under the stack top in one writable record.
+    pub(crate) fn admits_start(
+        &mut self,
+        world: &World,
+        entry: u64,
+        stack: u64,
+        below: u64,
+    ) -> bool {
         let executable = self
             .object_record(entry)
             .is_some_and(|(_, access, memory, _)| {
@@ -484,12 +496,169 @@ impl Space {
                         .hold(memory)
                         .is_some_and(|object| object.state() == ObjectState::SealedExec)
             });
+        let lowest = stack
+            .checked_sub(below)
+            .and_then(|lowest| self.object_record(lowest));
+        let highest = stack
+            .checked_sub(1)
+            .and_then(|highest| self.object_record(highest));
         let writable = stack.is_multiple_of(16)
-            && stack
-                .checked_sub(8)
-                .and_then(|first_push| self.object_record(first_push))
-                .is_some_and(|(_, access, ..)| access == UserAccess::Write);
+            && below != 0
+            && lowest.is_some_and(|(extent, access, ..)| {
+                access == UserAccess::Write && highest.is_some_and(|(other, ..)| other == extent)
+            });
         executable && writable
+    }
+
+    // Room for `more` records, and no record a copy or a process could not carry.
+    pub(crate) fn is_stageable(&mut self, more: usize) -> bool {
+        let records = self.records();
+        let carried = (0..records.count()).all(|position| {
+            records.get(position).is_some_and(|record| {
+                !matches!(
+                    record.value.target,
+                    Target::Foreign { .. } | Target::Shared(_)
+                )
+            })
+        });
+        carried && records.count() + more <= memory_object::RECORDS
+    }
+
+    // The ring, buffer 0 and time page records come down, their leaves cleared and their tables
+    // pruned, so a refused spawn leaves its staged space as it was.
+    pub(crate) fn unshare(&mut self, context: &mut ThreadContext) {
+        let mut position = 0;
+        while let Some(record) = self.records().get(position) {
+            let Target::Shared(page) = record.value.target else {
+                position += 1;
+                continue;
+            };
+            let at = record.extent.first() * PAGE_SIZE;
+            let flush = match self.shared[page as usize].take() {
+                Some(frame) => match self.address.clear_frame(at, frame.frame()) {
+                    Ok(flush) => flush,
+                    Err(MapError::NotMapped(_)) => Flush::none(),
+                    Err(reason) => panic!("a shared page refused to clear: {reason}"),
+                },
+                None => Flush::none(),
+            };
+            let removed = self.records().remove(record.extent);
+            assert!(removed.is_ok(), "a shared record vanished");
+            self.address
+                .prune(at, record.extent.pages() * PAGE_SIZE, flush)
+                .wait(context);
+        }
+    }
+
+    // The frames a copy into another world takes, and each sealed executable object's pages with
+    // the world whose quota it was charged to.
+    pub(crate) fn plan_copy(&mut self, world: &World) -> Option<CopyPlan> {
+        let mut plan = CopyPlan {
+            frames: 0,
+            charges: [None; memory_object::RECORDS],
+        };
+        let mut seen = [None; memory_object::RECORDS];
+        for position in 0..self.records().count() {
+            let record = self.records().get(position)?;
+            let Target::Object { memory, .. } = record.value.target else {
+                continue;
+            };
+            let tables = u32::try_from(x86_paging::tables_for(record.extent.pages())).ok()?;
+            plan.frames = plan.frames.checked_add(tables)?;
+            if seen.contains(&Some(memory)) {
+                continue;
+            }
+            seen[position] = Some(memory);
+            let object = world.memories.hold(memory)?;
+            plan.frames = plan
+                .frames
+                .checked_add(MemoryPool::frames_for(1)?)?
+                .checked_add(MemoryObject::frames_for(object.pages(), 0)?)?;
+            if object.state() == ObjectState::SealedExec {
+                plan.charges[position] = Some((object.charged()?, object.pages()));
+            }
+        }
+        Some(plan)
+    }
+
+    // Every object this space maps is copied once into `to`, sealed as it was, and every record
+    // is rebuilt at its address in `address`; sealed executable copies are charged where their
+    // originals were, which the caller has debited. A refused copy is cleared before it
+    // returns.
+    pub(crate) fn copy_into(
+        &mut self,
+        context: &mut ThreadContext,
+        (from, to): (&World, &World),
+        earmark: &mut Earmark,
+        address: AddressSpace,
+    ) -> Result<Self, MapError> {
+        let mut copy = Self::new(address, to.placement_seed(), earmark);
+        let mut copies = [None; memory_object::RECORDS];
+        for position in 0..self.records().count() {
+            let Some(record) = self.records().get(position) else {
+                break;
+            };
+            let target = match record.value.target {
+                Target::Object { memory, first } => {
+                    let found = copies
+                        .iter()
+                        .flatten()
+                        .find(|(original, _)| *original == memory)
+                        .map(|&(_, copied)| copied);
+                    let copied = match found {
+                        Some(copied) => {
+                            let acquired = to.memories.acquire(copied).is_ok();
+                            assert!(acquired, "a copied object lost its first record");
+                            copied
+                        }
+                        None => {
+                            let copied = copy_object(context, from, to, earmark, memory);
+                            copies[position] = Some((memory, copied));
+                            copied
+                        }
+                    };
+                    if record.value.access == UserAccess::Write {
+                        let Some(object) = to.memories.hold(copied) else {
+                            panic!("a copied object went before its record");
+                        };
+                        assert!(
+                            object.acquire_writer().is_ok(),
+                            "a writable copy refused its writer"
+                        );
+                    }
+                    Target::Object {
+                        memory: copied,
+                        first,
+                    }
+                }
+                Target::Reserved | Target::Guard => record.value.target,
+                Target::Foreign { .. } | Target::Shared(_) => {
+                    panic!("a staged space held a record no copy carries")
+                }
+            };
+            let mapping = Mapping {
+                access: record.value.access,
+                target,
+            };
+            let inserted = copy.records().insert(record.extent, mapping);
+            assert!(inserted.is_ok(), "a copied record set refused a record");
+        }
+        for position in 0..copy.records().count() {
+            let Some(record) = copy.records().get(position) else {
+                break;
+            };
+            if let Target::Object { .. } = record.value.target
+                && let Err(reason) =
+                    copy.fill(context, to, earmark, record.extent.first() * PAGE_SIZE)
+            {
+                copy.clear(context, to);
+                if let Err(failure) = copy.address().reclaim(None) {
+                    panic!("a refused copy refused its table cleanup: {failure}");
+                }
+                return Err(reason);
+            }
+        }
+        Ok(copy)
     }
 
     fn object_record(&mut self, at: u64) -> Option<(Extent, UserAccess, Local<MemoryObject>, u32)> {
@@ -502,6 +671,52 @@ impl Space {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CopyPlan {
+    pub(crate) frames: u32,
+    pub(crate) charges: [Option<(NodeRef, u32)>; memory_object::RECORDS],
+}
+
+// A fresh object in `to` with the contents and state of `memory` in `from`.
+fn copy_object(
+    context: &mut ThreadContext,
+    from: &World,
+    to: &World,
+    earmark: &mut Earmark,
+    memory: Local<MemoryObject>,
+) -> Local<MemoryObject> {
+    let Some(original) = from.memories.hold(memory) else {
+        panic!("a staged record outlived the object it holds");
+    };
+    let object = MemoryObject::new(earmark, original.kind(), original.pages(), 0);
+    assert!(
+        object.acquire_writer().is_ok(),
+        "a fresh copy refused its writer"
+    );
+    let mut chunk = [0u8; COPY_CHUNK];
+    let mut at = 0;
+    while at < original.bytes() {
+        let copied = original.read(at, &mut chunk) && object.write(at, &chunk);
+        assert!(copied, "a copy inside both objects' bounds was refused");
+        at += COPY_CHUNK as u64;
+    }
+    object.release_writer();
+    let sealed = match original.state() {
+        ObjectState::Writable => Ok(()),
+        ObjectState::SealedRead => object.seal_charged(context, Seal::Read, None),
+        ObjectState::SealedExec => object.seal_charged(context, Seal::Execute, original.charged()),
+    };
+    assert!(sealed.is_ok(), "a fresh copy refused its seal");
+    to.memories.insert(earmark, || object)
+}
+
+const COPY_CHUNK: usize = 512;
+
+const _: () = assert!(
+    (PAGE_SIZE as usize).is_multiple_of(COPY_CHUNK),
+    "a copy's chunks tile every page"
+);
 
 fn release(world: &World, mapping: Mapping) {
     match mapping.target {

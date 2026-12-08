@@ -1176,7 +1176,7 @@ pub(crate) fn spawn_in_space(
     entry: Entry,
     binding: Binding,
     (owner, start): (ProcessRef, Option<Start>),
-    arrange: impl FnOnce() -> bool,
+    arrange: impl FnOnce(&mut ThreadContext) -> bool,
 ) -> Result<ThreadRef, SpaceSpawnError> {
     let refused = |reason, binding| SpaceSpawnError {
         reason,
@@ -1205,7 +1205,7 @@ pub(crate) fn spawn_in_space(
         }
     };
     held.program.lock_leaf().authority = Some(Authority::Bound(bound));
-    if !arrange() {
+    if !arrange(context) {
         retire_unstarted(thread);
         let Some(Authority::Bound(bound)) = held.program.lock_leaf().authority.take() else {
             panic!("an unstarted thread lost its binding");

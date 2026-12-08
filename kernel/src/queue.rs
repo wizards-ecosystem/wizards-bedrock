@@ -21,7 +21,7 @@ use crate::channel::Endpoint;
 use crate::handle::{HandleError, Table, TableRef};
 use crate::memory::MemoryObject;
 use crate::object::ObjectRef;
-use crate::process::ThreadRefusal;
+use crate::process::{Observation, ThreadRefusal};
 use crate::thread::{self, Start, ThreadContext};
 use crate::timepage::WorldClock;
 use crate::wait::WaitQueue;
@@ -30,6 +30,7 @@ use crate::world::{QueuePool, World, registry};
 mod call;
 mod channel;
 mod memory;
+mod process;
 mod ring;
 #[cfg(feature = "selftest")]
 mod selftest;
@@ -86,13 +87,21 @@ enum PendingKind {
         deadline_ns: u64,
         ready: bool,
     },
+    // Registered in the observation until the process ends; a cancel gives the slot back.
+    Wait {
+        observation: Local<Observation>,
+    },
 }
 
 impl PendingKind {
     const fn is_cancellable(self) -> bool {
         matches!(
             self,
-            Self::Timer { .. } | Self::Kill | Self::ChannelRead { .. } | Self::ChannelCall { .. }
+            Self::Timer { .. }
+                | Self::Kill
+                | Self::ChannelRead { .. }
+                | Self::ChannelCall { .. }
+                | Self::Wait { .. }
         ) || self.is_queued_work()
     }
 
@@ -118,7 +127,8 @@ impl PendingKind {
             | Self::Read { .. }
             | Self::Kill
             | Self::ChannelRead { .. }
-            | Self::ChannelCall { .. } => None,
+            | Self::ChannelCall { .. }
+            | Self::Wait { .. } => None,
         }
     }
 }
@@ -466,6 +476,8 @@ impl Queue {
             Opcode::WorldCreate => world::create(self, process, submission),
             Opcode::WorldKill => return world::kill(self, process, submission),
             Opcode::WorldInspect => world::inspect(process, submission),
+            Opcode::ProcessSpawn => process::spawn(self, process, submission),
+            Opcode::Wait => return process::wait(self, process, submission),
             Opcode::ThreadCreate => Self::create_thread(process, submission),
             Opcode::ChannelCreate => channel::create(process, submission),
             Opcode::ChannelWrite => channel::write(self, process, submission),
@@ -643,6 +655,7 @@ impl Queue {
             self.settle_pending(index, entry, status::CANCELLED, 0);
         }
         Self::disarm(here, index, entry);
+        Self::unwait(here, entry);
         // Unclaimed work goes now, so a queued OpenAt returns its slot promise before this reports.
         drop(FILE_WORK.remove(here, index, entry.id));
         self.served.fetch_add(1, Ordering::Release);
@@ -708,6 +721,7 @@ impl Queue {
             }
             self.settle_pending(index, entry, status::CANCELLED, 0);
             Self::disarm(here, index, entry);
+            Self::unwait(here, entry);
             drop(FILE_WORK.remove(here, index, entry.id));
             ended += 1;
         }
@@ -857,7 +871,7 @@ impl Fields {
                 argument: true,
                 ..none
             },
-            Opcode::Close | Opcode::WorldKill | Opcode::WorldInspect => Self {
+            Opcode::Close | Opcode::WorldKill | Opcode::WorldInspect | Opcode::Wait => Self {
                 handle: true,
                 ..none
             },
@@ -920,7 +934,7 @@ impl Fields {
                 length: true,
                 ..none
             },
-            Opcode::WorldCreate => Self {
+            Opcode::WorldCreate | Opcode::ProcessSpawn => Self {
                 buffer: true,
                 ..none
             },

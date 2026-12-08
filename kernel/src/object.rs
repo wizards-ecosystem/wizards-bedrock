@@ -252,7 +252,7 @@ impl ObjectRef {
             Self::Endpoint(endpoint) => channel::release(world, endpoint),
             Self::Memory(memory) => memory::release(world, memory),
             Self::Reply(caller) => queue::abandon(world, caller),
-            Self::Space(staged) => space::release(world, staged),
+            Self::Space(staged) => space::staged::release(world, staged),
             Self::Process(observation) => process::release(world, observation),
             Self::File(_)
             | Self::Directory(_)

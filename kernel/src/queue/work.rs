@@ -464,7 +464,8 @@ impl Queue {
             PendingKind::Timer { .. }
             | PendingKind::Kill
             | PendingKind::ChannelRead { .. }
-            | PendingKind::ChannelCall { .. } => {
+            | PendingKind::ChannelCall { .. }
+            | PendingKind::Wait { .. } => {
                 return WorkClaim::Stale;
             }
         };

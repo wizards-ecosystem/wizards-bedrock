@@ -147,7 +147,7 @@ pub(crate) fn run(context: &mut ThreadContext) -> bool {
                 true
             }
             Work::Spaces(node) => {
-                crate::space::collect(context, *node);
+                crate::space::staged::collect(context, *node);
                 true
             }
             Work::World(node, step) => loop {

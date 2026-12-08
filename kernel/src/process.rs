@@ -22,7 +22,7 @@ pub(crate) use observation::Rites;
 pub(crate) use observation::{
     Observation, ObservationRef, Observer, Waiter, Watched, ending, release,
 };
-pub(crate) use spawn::{Begin, Refusal, spawn};
+pub(crate) use spawn::{Begin, Refusal as SpawnRefusal, spawn};
 pub(crate) use teardown::step;
 
 // A process's table and queue in its world; each goes when its last reference does.
@@ -275,7 +275,7 @@ impl ProcessRef {
             crate::user::begin,
             binding,
             (self, Some(start)),
-            || process.join(),
+            |_| process.join(),
         );
         let Err(failure) = spawned else {
             return Ok(());

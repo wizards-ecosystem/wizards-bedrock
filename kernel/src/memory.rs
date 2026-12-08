@@ -251,6 +251,15 @@ impl MemoryObject {
         }
     }
 
+    pub(crate) const fn pages(&self) -> u32 {
+        self.pages
+    }
+
+    // The world whose code quota an execute seal charged.
+    pub(crate) fn charged(&self) -> Option<NodeRef> {
+        *self.charged.lock_leaf()
+    }
+
     pub(crate) fn bytes(&self) -> u64 {
         u64::from(self.pages) * PAGE_SIZE
     }
@@ -354,13 +363,24 @@ impl MemoryObject {
         {
             return Err(SealRefusal::NoQuota);
         }
-        if let Err(refusal) = self.transition(|word| word.seal(seal)) {
+        if let Err(refusal) = self.seal_charged(context, seal, payer.map(|payer| payer.world)) {
             if let Some(payer) = payer {
                 payer.quota.credit(self.pages);
             }
             return Err(SealRefusal::State(refusal));
         }
-        *self.charged.lock_leaf() = payer.map(|payer| payer.world);
+        Ok(())
+    }
+
+    // The quota of `charged` already carries this object's pages, and is credited when it goes.
+    pub(crate) fn seal_charged(
+        &self,
+        context: &mut ThreadContext,
+        seal: Seal,
+        charged: Option<NodeRef>,
+    ) -> Result<(), StateRefusal> {
+        self.transition(|word| word.seal(seal))?;
+        *self.charged.lock_leaf() = charged;
         let mut flush = Flush::none();
         {
             let mut blocks = self.frames.lock(context);

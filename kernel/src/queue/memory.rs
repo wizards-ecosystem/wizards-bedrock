@@ -12,9 +12,7 @@ use x86_paging::PAGE_SIZE;
 
 use super::{Process, Queue, answer, refuse, unresolved};
 use crate::arena::Local;
-use crate::memory::{
-    ClaimRefusal, Foreign, Kind, MemoryObject, Payer, SEALED_RIGHTS, SealRefusal,
-};
+use crate::memory::{ClaimRefusal, Foreign, Kind, MemoryObject, Payer, SEALED_RIGHTS, SealRefusal};
 use crate::object::ObjectRef;
 use crate::process::ProcessRef;
 use crate::space::{self, Absent, MapRefusal, Mapping, Space, Staged, Target, UnmapRefusal};
@@ -204,10 +202,12 @@ pub(super) fn seal(mut process: Process<'_, '_>, submission: Submission) -> Comp
     drop(object);
     drop(quota);
     // A close racing the seal took the handle first: the object it named is sealed and gone.
-    match process
-        .table
-        .replace(process.context, submission.handle, ObjectRef::Memory(local), rights)
-    {
+    match process.table.replace(
+        process.context,
+        submission.handle,
+        ObjectRef::Memory(local),
+        rights,
+    ) {
         Ok(handle) => answer(token, handle),
         Err(_) => refuse(token, status::BAD_HANDLE),
     }
@@ -293,17 +293,15 @@ fn prepare(
     else {
         return Err(status::NO_MEMORY);
     };
-    match placement.access {
-        UserAccess::Read => {}
-        UserAccess::Write => match object.acquire_writer() {
+    if placement.access == UserAccess::Execute && object.state() != ObjectState::SealedExec {
+        return Err(status::DENIED);
+    }
+    if placement.access == UserAccess::Write {
+        match object.acquire_writer() {
             Ok(()) => {}
             Err(StateRefusal::Saturated) => return Err(status::BUSY),
             Err(_) => return Err(status::DENIED),
-        },
-        UserAccess::Execute if object.state() != ObjectState::SealedExec => {
-            return Err(status::DENIED);
         }
-        UserAccess::Execute => {}
     }
     Ok((first, tables))
 }
@@ -534,7 +532,7 @@ fn with_named<R>(
                             Absent::Gone => status::DEAD,
                         })
                 });
-            space::release(world, local);
+            space::staged::release(world, local);
             done
         }
     }
