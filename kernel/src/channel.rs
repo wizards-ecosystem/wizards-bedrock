@@ -28,7 +28,7 @@ pub(crate) const RIGHTS: Rights = Rights::TRANSFER.union(Rights::READ).union(Rig
 // Reads waiting on one endpoint; a write wakes the oldest.
 const ARMED: usize = 8;
 
-// Records one write moves on to, by a forward or by its own link changing, before it answers busy.
+// Records a write moves on to, by a forward or a restart from its own link, before it answers busy.
 const HOPS: u32 = 4;
 
 pub(crate) type Moved = [Option<(ObjectRef, Rights)>; MESSAGE_HANDLES as usize];
@@ -483,10 +483,14 @@ fn write_from(
         let committed = match reach_record(world, to) {
             Some(there) => {
                 let live = there.live();
-                let committed = admit(&there, me.world, to, moved).and_then(|()| {
-                    let to = held(&there, to.endpoint);
-                    commit(&to, me, live, (bytes, moved, count), call)
-                });
+                let admitted = admit(&there, me.world, to, moved);
+                let committed = commit(
+                    &held(&there, to.endpoint),
+                    me,
+                    (live, admitted),
+                    (bytes, moved, count),
+                    call,
+                );
                 there.let_go(to.endpoint);
                 Some(committed?)
             }
@@ -568,10 +572,12 @@ fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
         }
 }
 
+// Admission is checked before the record's lock, since it reads the world's own, and counts only
+// where the message lands.
 fn commit(
     to: &Endpoint,
     from: Peer,
-    live: bool,
+    (live, admitted): (bool, Result<(), WriteRefusal>),
     (bytes, moved, count): (&[u8], &mut Moved, usize),
     call: Option<(Caller, &CallCell)>,
 ) -> Result<Commit, WriteRefusal> {
@@ -582,7 +588,7 @@ fn commit(
     match state.link {
         Link::Open(peer) if peer != from => return Ok(Commit::Elsewhere),
         Link::Open(_) if !live => return Err(WriteRefusal::PeerClosed),
-        Link::Open(_) => {}
+        Link::Open(_) => admitted?,
         Link::Forwarded(next) => return Ok(Commit::Follow(next)),
         Link::PeerClosed => return Err(WriteRefusal::PeerClosed),
     }
