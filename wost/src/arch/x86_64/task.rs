@@ -428,6 +428,10 @@ pub(super) fn switch_at_trap_exit(exit: ExitSwitch, interrupted: u64) {
         !interrupt::in_trap(),
         "a thread switch ran inside trap code"
     );
+    assert!(
+        !interrupt::are_enabled(),
+        "a trap exit switch ran with interrupts on"
+    );
     let used = interrupted
         .wrapping_sub(stack_pointer())
         .saturating_add(FRAME_BYTES);
@@ -438,7 +442,7 @@ pub(super) fn switch_at_trap_exit(exit: ExitSwitch, interrupted: u64) {
     #[cfg(feature = "selftest")]
     EXIT_SWITCHES.fetch_add(1, Ordering::Relaxed);
     // SAFETY: `prepare` took `save` from the record it left and `load` from the one it claimed,
-    // and IF has stayed clear since, so only trap code that has returned ran in between.
+    // and IF, checked clear above, has stayed clear since, so only returned trap code ran between.
     unsafe { switch(exit.save, exit.load) };
     finish_switch();
 }

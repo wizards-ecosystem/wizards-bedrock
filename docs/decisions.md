@@ -503,7 +503,7 @@ number and is added here, as one entry or as an amending id on the entry it chan
   Ring 3 is preempted in that handoff, so `switch_from_trap` serves only ring 0 frames, and the
   frame is validated with interrupts off until `iretq`. Wait queues are slot lists linked under the
   scheduler lock instead of an intrusive `wost` list, which keeps them free of `unsafe`.
-- **D-750** Every ring 0 trap phase except NMI, double fault and machine check runs on a guarded
+- **D-749** Every ring 0 trap phase except NMI, double fault and machine check runs on a guarded
   32 KiB per-processor interrupt stack in the entry area, mapped in the full root only. The handler
   returns a `TrapExit`: the scheduling decision and `prepare` run on the interrupt stack, and the
   naked switch runs afterwards on the interrupted thread's stack at trap depth zero, asserted
