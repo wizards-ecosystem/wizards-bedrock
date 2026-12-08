@@ -121,7 +121,13 @@ pub(crate) fn spawn(
         return Err(Refusal::NoMemory);
     };
     // From here each copy's quota goes back when the copy does.
-    let copied = staged.copy_into(context, (&spawner.world, &world), &mut earmark, address);
+    let copied = staged.copy_into(
+        context,
+        (&spawner.world, &world),
+        &mut earmark,
+        address,
+        &plan,
+    );
     let mut copy = Some(copied.map_err(|_| Refusal::NoMemory)?);
     build(
         context,

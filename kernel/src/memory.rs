@@ -372,15 +372,18 @@ impl MemoryObject {
         Ok(())
     }
 
-    // The quota of `charged` already carries this object's pages, and is credited when it goes.
+    // `charged` already carries the pages; the state moves under its lock, so a seal is seen charged.
     pub(crate) fn seal_charged(
         &self,
         context: &mut ThreadContext,
         seal: Seal,
         charged: Option<NodeRef>,
     ) -> Result<(), StateRefusal> {
-        self.transition(|word| word.seal(seal))?;
-        *self.charged.lock_leaf() = charged;
+        {
+            let mut slot = self.charged.lock_leaf();
+            self.transition(|word| word.seal(seal))?;
+            *slot = charged;
+        }
         let mut flush = Flush::none();
         {
             let mut blocks = self.frames.lock(context);

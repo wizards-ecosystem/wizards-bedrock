@@ -561,11 +561,12 @@ impl Space {
         }
     }
 
-    // The frames a copy into another world takes, and each sealed executable object's pages with
-    // the world whose quota it was charged to.
+    // The frames a copy into another world takes, the state each object is copied in, and each
+    // sealed executable object's pages with the world whose quota it was charged to.
     pub(crate) fn plan_copy(&mut self, world: &World) -> Option<CopyPlan> {
         let mut plan = CopyPlan {
             frames: 0,
+            states: [None; memory_object::RECORDS],
             charges: [None; memory_object::RECORDS],
         };
         let mut seen = [None; memory_object::RECORDS];
@@ -585,16 +586,18 @@ impl Space {
                 .frames
                 .checked_add(MemoryPool::frames_for(1)?)?
                 .checked_add(MemoryObject::frames_for(object.pages(), 0)?)?;
-            if object.state() == ObjectState::SealedExec {
+            let state = object.state();
+            if state == ObjectState::SealedExec {
                 plan.charges[position] = Some((object.charged()?, object.pages()));
             }
+            plan.states[position] = Some(state);
         }
         Some(plan)
     }
 
-    // Every object this space maps is copied once into `to`, sealed as it was, and every record
-    // is rebuilt at its address in `address`; sealed executable copies are charged where their
-    // originals were, which the caller has debited. A refused copy is cleared before it
+    // Every object this space maps is copied once into `to`, sealed as `plan` saw it, and every
+    // record is rebuilt at its address in `address`; sealed executable copies are charged where
+    // their originals were, which the caller has debited. A refused copy is cleared before it
     // returns.
     pub(crate) fn copy_into(
         &mut self,
@@ -602,6 +605,7 @@ impl Space {
         (from, to): (&World, &World),
         earmark: &mut Earmark,
         address: AddressSpace,
+        plan: &CopyPlan,
     ) -> Result<Self, MapError> {
         let mut copy = Self::new(address, to.placement_seed(), earmark);
         let mut copies = [None; memory_object::RECORDS];
@@ -623,7 +627,12 @@ impl Space {
                             copied
                         }
                         None => {
-                            let copied = copy_object(context, from, to, earmark, memory);
+                            let Some(state) = plan.states[position] else {
+                                panic!("a copy met an object its plan did not see");
+                            };
+                            let charged = plan.charges[position].map(|(world, _)| world);
+                            let copied =
+                                copy_object(context, (from, to), earmark, memory, (state, charged));
                             copies[position] = Some((memory, copied));
                             copied
                         }
@@ -686,16 +695,17 @@ impl Space {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CopyPlan {
     pub(crate) frames: u32,
+    pub(crate) states: [Option<ObjectState>; memory_object::RECORDS],
     pub(crate) charges: [Option<(NodeRef, u32)>; memory_object::RECORDS],
 }
 
-// A fresh object in `to` with the contents and state of `memory` in `from`.
+// A fresh object in `to` with the contents of `memory` in `from`, in the state its plan debited for.
 fn copy_object(
     context: &mut ThreadContext,
-    from: &World,
-    to: &World,
+    (from, to): (&World, &World),
     earmark: &mut Earmark,
     memory: Local<MemoryObject>,
+    (state, charged): (ObjectState, Option<NodeRef>),
 ) -> Local<MemoryObject> {
     let Some(original) = from.memories.hold(memory) else {
         panic!("a staged record outlived the object it holds");
@@ -713,10 +723,10 @@ fn copy_object(
         at += COPY_CHUNK as u64;
     }
     object.release_writer();
-    let sealed = match original.state() {
+    let sealed = match state {
         ObjectState::Writable => Ok(()),
         ObjectState::SealedRead => object.seal_charged(context, Seal::Read, None),
-        ObjectState::SealedExec => object.seal_charged(context, Seal::Execute, original.charged()),
+        ObjectState::SealedExec => object.seal_charged(context, Seal::Execute, charged),
     };
     assert!(sealed.is_ok(), "a fresh copy refused its seal");
     to.memories.insert(earmark, || object)
