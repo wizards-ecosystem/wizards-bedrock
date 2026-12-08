@@ -614,7 +614,7 @@ impl Queue {
             *ready = true;
         }
         self.readied.fetch_add(1, Ordering::Release);
-        self.waiters.wake_all();
+        self.waiters.wake_one();
     }
 
     pub(super) fn unclaim(&self, index: usize, entry: Pending) {

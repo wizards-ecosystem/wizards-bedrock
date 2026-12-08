@@ -542,7 +542,7 @@ impl QueueRef {
         queue
             .readied
             .fetch_add(1, core::sync::atomic::Ordering::Release);
-        queue.waiters.wake_all();
+        queue.waiters.wake_one();
     }
 }
 

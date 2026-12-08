@@ -519,8 +519,8 @@ due sleepers and arms its alarm at once for the rest, and a world's teardown cla
 threads 16 at a time with interrupts on between batches. Those two passes are capped; the rest are
 not. The pick still walks every queued thread on its processor, a sleeper's insert walks past every
 sleeper due no later and its unlink walks the list, all under the run-queue lock with interrupts
-off, and a wake of a wait list empties it under that list's lock. The pick and the sleeper list stay
-linear in one processor's threads until ordered structures replace them. An exiting thread marks its
+off, and a wake of a wait list empties it under that list's lock, except a ring's wake from outside
+its process, which takes only the oldest waiter. The pick and the sleeper list stay linear in one processor's threads until ordered structures replace them. An exiting thread marks its
 word dead and joins the reaper's list, linked through its record; the reaper frees the record and
 unmaps the stack only once the word is dead and `on_cpu` clear, after its process's teardown, and
 returns the frames when the stack's shootdown completes.
@@ -868,7 +868,11 @@ and the caller takes it. A woken `Receive` takes itself off the endpoint, reads,
 on when it does not take the head message. A message too large answers `TOO_SMALL` with its size in
 the descriptor's counts. `ReplyReceive` is `Reply` followed by `Receive` in one call. `RingWait` blocks on the ring's wait queue
 until a completion is posted or the earliest deadline passes, and file work goes to the service
-worker (section 9).
+worker (section 9). Every thread waiting on a ring returns once a completion is posted, since any of
+them may be the one to reap it. A waker outside the process (a write that readies a read, a call's
+outcome, a kill's answer, finished file work) wakes only the oldest waiter, whose thread serves every
+ready read and, when a completion it did not post itself has landed, wakes the rest in its own
+context; the waker's cost is then the same however many threads wait on the ring.
 
 ### Entry block and time page
 

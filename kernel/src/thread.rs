@@ -1603,27 +1603,44 @@ fn finish_wait(context: &mut ThreadContext, me: ThreadRef, list: Option<&WaitLis
     sched(&held, |sched| sched.wait = None);
 }
 
-// A linked thread whose wait already ended is skipped: its sequence no longer matches.
 pub(crate) fn wake_waiters(list: &WaitList) -> usize {
     let mut woken = 0;
     {
         let mut links = list.lock_ranked();
         while let Some(waiter) = links.pop() {
-            let held = resolved(waiter);
-            let Some(wait) = sched(&held, |sched| sched.wait) else {
-                continue;
-            };
-            if matches!(wake(&held, wait.sequence), Some(Wake::Woken | Wake::Waking)) {
-                woken += 1;
-            }
+            woken += usize::from(wake_linked(waiter));
         }
     }
+    after_wake(woken > 0);
+    woken
+}
 
-    // Armed always: a handler that woke it may return to ring 3 and strand the woken thread.
-    if woken > 0 {
+// The first link even when stale: a linked thread has not yet left its wait, so it runs past it.
+pub(crate) fn wake_first(list: &WaitList) {
+    let woken = {
+        let mut links = list.lock_ranked();
+        links.pop().is_some_and(wake_linked)
+    };
+    after_wake(woken);
+}
+
+// Under the list's lock; a linked thread whose wait already ended is skipped, as its sequence no
+// longer matches.
+fn wake_linked(waiter: ThreadRef) -> bool {
+    let held = resolved(waiter);
+    sched(&held, |sched| sched.wait).is_some_and(|wait| {
+        matches!(
+            wake(&held, wait.sequence),
+            Some(Wake::Woken | Wake::Waking)
+        )
+    })
+}
+
+// Armed always: a handler that woke it may return to ring 3 and strand the woken thread.
+fn after_wake(woken: bool) {
+    if woken {
         reschedule_timer(Some(time::scheduler_now_ns()));
     }
-    woken
 }
 
 // A waiter claimed before it blocked resumes at its block; only a blocked one is placed.

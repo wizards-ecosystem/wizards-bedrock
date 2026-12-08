@@ -269,7 +269,7 @@ impl QueueRef {
         assert!(index == pending, "a kill's pending entry moved");
         queue.settle_pending(index, entry, status::OK, 0);
         queue.served.fetch_add(1, Ordering::Release);
-        queue.waiters.wake_all();
+        queue.waiters.wake_one();
     }
 
     // The process's reference goes; `false` while a hold still borrows the queue.
@@ -744,9 +744,13 @@ impl Queue {
             .wait_until(context, self.earliest_deadline(), || {
                 self.served_count() != before || self.readied.load(Ordering::Acquire) != readied
             });
-        self.expire(crate::time::now_ns());
-        self.serve_ready(context, here, table);
-        self.served_since(before)
+        let own = self.expire(crate::time::now_ns()) + self.serve_ready(context, here, table);
+        let served = self.served_since(before);
+        // A waker outside the process wakes only one waiter, which tells the rest here.
+        if served > own {
+            self.waiters.wake_all();
+        }
+        served
     }
 
     // Each ready read is performed here, in the reader's context, and pays for what it installs.

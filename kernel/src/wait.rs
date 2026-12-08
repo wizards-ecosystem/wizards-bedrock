@@ -44,4 +44,9 @@ impl WaitQueue {
     pub(crate) fn wake_all(&self) -> usize {
         thread::wake_waiters(&self.links)
     }
+
+    // The oldest waiter, at a cost that does not grow with the list.
+    pub(crate) fn wake_one(&self) {
+        thread::wake_first(&self.links);
+    }
 }

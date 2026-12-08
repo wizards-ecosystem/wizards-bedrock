@@ -1063,6 +1063,15 @@ number and is added here, as one entry or as an amending id on the entry it chan
   what the space's records already name and outgrows the process's record. A lock over the space
   would hold a spin lock across fills and flush waits, and a sleeping lock would make every map
   and unmap of the process queue behind a dying owner.
+- **D-766** A ring's waker from outside its process (a write that readies a ring read, a call's
+  outcome, a kill's answer, the service worker's finished file work) wakes only the oldest waiter
+  on the ring; that thread serves every ready read, and when it finds a completion posted that it
+  did not post, wakes the other waiters in its own context. The contract stays that every waiting
+  thread returns once a completion is posted, since the kernel cannot tell which thread will reap
+  it. Waking the whole list in the waker made a write from one world cost as many wakes as the
+  reader's process has waiting threads. A per-queue edge the reader's threads observe still needs
+  some thread woken to observe it, which is this design. A capped batch from the waker with the
+  rest woken by the reader still makes the waker pay up to the cap per wake, for no gain over one.
 
 ## Storage
 

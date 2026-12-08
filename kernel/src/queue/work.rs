@@ -326,7 +326,7 @@ impl RunningWork {
 
         queue.settle_pending(self.work.pending, entry, status, value);
         queue.served.fetch_add(1, Ordering::Release);
-        queue.waiters.wake_all();
+        queue.waiters.wake_one();
     }
 }
 
