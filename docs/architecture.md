@@ -1194,8 +1194,8 @@ received call is never peer closed, and each moved handle is in exactly one plac
 lose the world they left, racing writes, closes and world deaths: at rest each live end names its
 peer's current record or reports peer closed with its peer dead, each entry is in exactly one
 place, no two re-homes wait on each other, each walk is bounded, no write answers peer closed while
-both ends live, each write moves on through a bounded number of records, and every re-home and
-write ends.
+both ends live, each write moves on through a bounded number of records and answers busy only
+after the peer began a re-home, and every re-home and write ends.
 Each `*.cfg` named after a mutation must violate its named invariant.
 `cargo xtask model-check` runs them with the digest-pinned `tools/tla/tla2tools.jar`, except
 `Rehome.tla`: its full configurations explore tens of millions of states, so it is run by hand from
