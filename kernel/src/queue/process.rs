@@ -153,7 +153,8 @@ const fn refused(refusal: Refusal) -> u32 {
 }
 
 // Answers at once for a process that has ended; otherwise registers after its pending entry, under
-// the lock its status is written under, so an ending after the check still answers it.
+// the lock its status is written under, so an ending after the check still answers it. A pending
+// wait holds a reference of its own, which whoever settles the entry releases.
 pub(super) fn wait(
     queue: &Queue,
     process: Process<'_, '_>,
@@ -171,11 +172,16 @@ pub(super) fn wait(
     if world.observations.acquire(observation).is_err() {
         return Some(refuse(token, status::BAD_HANDLE));
     }
+    if world.observations.acquire(observation).is_err() {
+        process::release(world, observation);
+        return Some(refuse(token, status::BAD_HANDLE));
+    }
     let inserted = queue
         .pending
         .lock_leaf()
         .insert(token, PendingKind::Wait { observation });
     let Some((pending, entry)) = inserted else {
+        process::release(world, observation);
         process::release(world, observation);
         return Some(refuse(token, status::NO_ROOM));
     };
@@ -192,7 +198,10 @@ pub(super) fn wait(
     if let Some(Watched::Waiting) = watched {
         return None;
     }
-    queue.pending.lock_leaf().slots[pending] = None;
+    // A cancel that claimed the entry first answered it and released its reference.
+    let (index, claimed) = queue.begin_settlement(|current| current.id == entry.id)?;
+    queue.unpark(index, claimed);
+    process::release(world, observation);
     Some(match watched {
         Some(Watched::Ended(status)) => {
             let (kind, detail) = process::ending(status);
@@ -209,7 +218,10 @@ pub(super) fn wait(
 impl QueueRef {
     // A process's ending answers a `Wait`; an entry cancelled since is skipped by its id.
     pub(crate) fn complete_wait(self, pending: usize, id: u64, kind: u64, detail: u64) {
-        let Some(queue) = self.hold() else {
+        let Some(world) = registry::hold(self.world) else {
+            return;
+        };
+        let Some(queue) = world.queues.hold(self.queue) else {
             return;
         };
         let Some((index, entry)) = queue.begin_settlement(|entry| {
@@ -218,6 +230,9 @@ impl QueueRef {
             return;
         };
         assert!(index == pending, "a wait's pending entry moved");
+        let PendingKind::Wait { observation } = entry.kind else {
+            panic!("a wait's pending entry changed its kind");
+        };
         let completion = Completion {
             token: entry.token,
             status: status::OK,
@@ -227,19 +242,22 @@ impl QueueRef {
         queue.settle_with(index, entry, completion);
         queue.served.fetch_add(1, Ordering::Release);
         queue.wake_from_outside();
+        process::release(&world, observation);
     }
 }
 
 impl Queue {
-    // A wait that ended otherwise gives its observation slot back.
+    // A wait that ended otherwise gives its observation slot and its reference back.
     pub(super) fn unwait(here: QueueRef, entry: Pending) {
         let PendingKind::Wait { observation } = entry.kind else {
             return;
         };
-        if let Some(world) = registry::hold(here.world)
-            && let Some(held) = world.observations.hold(observation)
-        {
+        let Some(world) = registry::hold(here.world) else {
+            return;
+        };
+        if let Some(held) = world.observations.hold(observation) {
             held.unwatch(here, entry.id);
         }
+        process::release(&world, observation);
     }
 }
