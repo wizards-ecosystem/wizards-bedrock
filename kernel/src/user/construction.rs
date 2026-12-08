@@ -416,7 +416,7 @@ fn earmark(
     let stack_tables = u32::try_from(x86_paging::tables_for(u64::from(STACK_PAGES))).ok();
     let shared_tables = u32::try_from(3 * x86_paging::tables_for(1)).ok();
     let stack = world::MemoryPool::frames_for(1)
-        .zip(MemoryObject::frames_for(STACK_PAGES))
+        .zip(MemoryObject::frames_for(STACK_PAGES, 0))
         .zip(stack_tables)
         .and_then(|((record, contents), tables)| record.checked_add(contents)?.checked_add(tables));
     let frames = world::TablePool::frames_for(1)
@@ -482,7 +482,7 @@ fn place_stack(
     earmark: &mut Earmark,
     space: &mut space::Space,
 ) -> Result<u64, SpawnError> {
-    let object = MemoryObject::new(earmark, Kind::Sealable, STACK_PAGES);
+    let object = MemoryObject::new(earmark, Kind::Sealable, STACK_PAGES, 0);
     assert!(
         object.acquire_writer().is_ok(),
         "a fresh stack object refused its writer"

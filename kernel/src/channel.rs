@@ -558,11 +558,13 @@ pub(crate) fn admits(there: &World, here: NodeRef, moved: &Moved) -> bool {
         .all(|&(object, _)| enters(there, here, object))
 }
 
-// A memory object stays in its world, and a world handle enters only that world or an ancestor.
+// A memory object leaves its world only when shareable and only from its owner, and a world handle
+// enters only that world or an ancestor.
 fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
     from == there.node()
         || match object {
-            ObjectRef::Memory(_) => false,
+            ObjectRef::Memory(memory) => crate::memory::shareable(from, memory),
+            ObjectRef::ForeignMemory(_) => false,
             ObjectRef::World(node) => there.governs(node),
             ObjectRef::Endpoint(_)
             | ObjectRef::File(_)
@@ -711,7 +713,7 @@ pub(crate) fn arrive(earmark: Option<&mut Earmark>, world: &World, carried: Carr
                 rehome(earmark, world, from)
             })
             .map_or(ObjectRef::Dead(ObjectType::Endpoint), ObjectRef::Endpoint),
-        ObjectRef::Memory(_) => panic!("a memory object reached another world past its admission"),
+        ObjectRef::Memory(memory) => crate::memory::arrive(carried.origin, memory),
         object => object,
     }
 }
@@ -726,7 +728,7 @@ pub(crate) fn drop_carried(world: &World, carried: Carried) {
     }
 }
 
-// Of another world's objects only an endpoint holds a count there.
+// Of another world's objects only an endpoint or a memory object holds a count there.
 fn dispose(world: &World, carried: Carried, doomed: &mut Option<Local<Endpoint>>) {
     match carried.object {
         ObjectRef::Reply(caller) => queue::abandon(world, caller),
@@ -734,6 +736,11 @@ fn dispose(world: &World, carried: Carried, doomed: &mut Option<Local<Endpoint>>
         ObjectRef::Endpoint(moved) => {
             if let Some(origin) = registry::pin(carried.origin, Admission::Live) {
                 release_pinned(&origin, moved);
+            }
+        }
+        ObjectRef::Memory(moved) => {
+            if let Some(origin) = registry::pin(carried.origin, Admission::Live) {
+                crate::memory::release_pinned(&origin, moved);
             }
         }
         _ => {}

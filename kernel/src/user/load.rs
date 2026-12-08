@@ -130,7 +130,7 @@ impl Plan<'_> {
             .flatten()
             .try_fold(0u32, |sum, placement| {
                 sum.checked_add(MemoryPool::frames_for(1)?)?
-                    .checked_add(MemoryObject::frames_for(placement.pages)?)?
+                    .checked_add(MemoryObject::frames_for(placement.pages, 0)?)?
                     .checked_add(
                         u32::try_from(x86_paging::tables_for(u64::from(placement.pages))).ok()?,
                     )
@@ -167,7 +167,7 @@ impl Plan<'_> {
             .bytes
             .get(placement.from..placement.from + placement.len)
             .ok_or(LoadError::Truncated(at))?;
-        let object = MemoryObject::new(earmark, Kind::Sealable, placement.pages);
+        let object = MemoryObject::new(earmark, Kind::Sealable, placement.pages, 0);
         let written = object.acquire_writer().is_ok() && object.write(0, contents);
         assert!(written, "a fresh segment object refused its contents");
         let sealed = match placement.access {
@@ -198,20 +198,23 @@ impl Plan<'_> {
             access: placement.access,
             target: Target::Object { memory, first: 0 },
         };
-        space
-            .map(
-                context,
-                world,
-                earmark,
-                at,
-                u64::from(placement.pages),
-                mapping,
-            )
-            .map_err(|refusal| match refusal {
-                MapRefusal::Taken => LoadError::Overlapping(at),
-                MapRefusal::Full => LoadError::TooManySegments,
-                MapRefusal::Frames(reason) => LoadError::NotMapped(reason),
-            })
+        let Some(held) = world.memories.hold(memory) else {
+            panic!("a segment object went before its record was made");
+        };
+        let pages = u64::from(placement.pages);
+        let mapped = space.map(context, &held, earmark, at, pages, mapping);
+        if mapped.is_err() {
+            if placement.access == UserAccess::Write {
+                held.release_writer();
+            }
+            drop(held);
+            crate::memory::release(world, memory);
+        }
+        mapped.map_err(|refusal| match refusal {
+            MapRefusal::Taken => LoadError::Overlapping(at),
+            MapRefusal::Full => LoadError::TooManySegments,
+            MapRefusal::Frames(reason) => LoadError::NotMapped(reason),
+        })
     }
 }
 

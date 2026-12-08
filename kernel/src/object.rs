@@ -1,10 +1,9 @@
 use native_abi::Rights;
 use world_tree::NodeRef;
-use wost::mm::slab::Removal;
 
 use crate::arena::Local;
 use crate::channel::{self, Endpoint};
-use crate::memory::MemoryObject;
+use crate::memory::{self, Foreign, MemoryObject};
 use crate::queue::{self, Caller};
 use crate::world::World;
 
@@ -64,6 +63,8 @@ pub(crate) enum ObjectRef {
     File(crate::vfs::File),
     Directory(crate::vfs::Directory),
     Memory(Local<MemoryObject>),
+    // Weak: a shareable object of another world, mapped only through a slot its owner prepaid.
+    ForeignMemory(Foreign),
     // Weak: a world handle never keeps its world alive, and resolves under a pin or answers `DEAD`.
     World(NodeRef),
     // Weak and single-use: the call it answers lives in its caller's queue.
@@ -79,7 +80,7 @@ impl ObjectRef {
             Self::Endpoint(_) => ObjectType::Endpoint,
             Self::File(_) => ObjectType::File,
             Self::Directory(_) => ObjectType::Directory,
-            Self::Memory(_) => ObjectType::Memory,
+            Self::Memory(_) | Self::ForeignMemory(_) => ObjectType::Memory,
             Self::World(_) => ObjectType::World,
             Self::Reply(_) => ObjectType::Reply,
             Self::Dead(kind) => *kind,
@@ -92,6 +93,7 @@ impl ObjectRef {
             Self::Endpoint(_)
             | Self::Directory(_)
             | Self::Memory(_)
+            | Self::ForeignMemory(_)
             | Self::World(_)
             | Self::Reply(_)
             | Self::Dead(_) => None,
@@ -104,6 +106,7 @@ impl ObjectRef {
             Self::Endpoint(_)
             | Self::File(_)
             | Self::Memory(_)
+            | Self::ForeignMemory(_)
             | Self::World(_)
             | Self::Reply(_)
             | Self::Dead(_) => None,
@@ -126,6 +129,14 @@ impl ObjectRef {
             Self::Directory(crate::vfs::Directory::Dev) => (8, [0; 3]),
             Self::Dead(kind) => (9, [kind as u64, 0, 0]),
             Self::Reply(caller) => (10, caller.to_words()),
+            Self::ForeignMemory(Foreign { world, memory }) => (
+                11,
+                [
+                    memory.to_bits(),
+                    u64::from(world.node),
+                    u64::from(world.generation),
+                ],
+            ),
         };
         let mut bytes = [0; ENCODED];
         bytes[0] = tag;
@@ -170,6 +181,13 @@ impl ObjectRef {
             8 => Self::Directory(crate::vfs::Directory::Dev),
             9 => Self::Dead(ObjectType::from_code(first)?),
             10 => Self::Reply(Caller::from_words([first, second, third])),
+            11 => Self::ForeignMemory(Foreign {
+                world: NodeRef {
+                    node: second as u32,
+                    generation: third as u32,
+                },
+                memory: Local::from_bits(first),
+            }),
             _ => return None,
         };
         Some((object, rights))
@@ -181,7 +199,11 @@ impl ObjectRef {
         match self {
             Self::Endpoint(endpoint) => world.endpoints.acquire(endpoint).is_ok(),
             Self::Memory(memory) => world.memories.acquire(memory).is_ok(),
-            Self::File(_) | Self::Directory(_) | Self::World(_) | Self::Dead(_) => true,
+            Self::File(_)
+            | Self::Directory(_)
+            | Self::ForeignMemory(_)
+            | Self::World(_)
+            | Self::Dead(_) => true,
             Self::Reply(_) => false,
         }
     }
@@ -190,14 +212,13 @@ impl ObjectRef {
     pub(crate) fn release(self, world: &World) {
         match self {
             Self::Endpoint(endpoint) => channel::release(world, endpoint),
-            // Every hold is covered by its holder's strong reference, so the last one meets none.
-            Self::Memory(memory) => {
-                if let Err(Removal::Borrowed) = world.memories.destroy(memory) {
-                    panic!("a memory object's last reference went while a hold borrowed it");
-                }
-            }
+            Self::Memory(memory) => memory::release(world, memory),
             Self::Reply(caller) => queue::abandon(world, caller),
-            Self::File(_) | Self::Directory(_) | Self::World(_) | Self::Dead(_) => {}
+            Self::File(_)
+            | Self::Directory(_)
+            | Self::ForeignMemory(_)
+            | Self::World(_)
+            | Self::Dead(_) => {}
         }
     }
 }

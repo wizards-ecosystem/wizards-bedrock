@@ -6,14 +6,16 @@ use crate::rank;
 use crate::thread::{self, ThreadContext, ThreadRef};
 use crate::world;
 
-// An arena node holds its world's teardown, one collection of its world's endpoints and one left
-// by the node's last world, which the next round pops, so the ring cannot overflow.
-const DEPTH: usize = 3 * pool::capacity() as usize;
+// An arena node holds its world's teardown, one collection each of its world's endpoints and
+// memory objects, and one of each left by the node's last world, which the next round pops, so the
+// ring cannot overflow.
+const DEPTH: usize = 5 * pool::capacity() as usize;
 
 #[derive(Clone, Copy, Debug)]
 enum Work {
     World(NodeRef, WorldStep),
     Endpoints(NodeRef),
+    Memories(NodeRef),
 }
 
 #[derive(Debug)]
@@ -95,6 +97,12 @@ pub(crate) fn submit_endpoints(node: NodeRef) {
     crate::queue::request_reap();
 }
 
+// Once per world, when its chain of doomed memory objects turns non-empty.
+pub(crate) fn submit_memories(node: NodeRef) {
+    PENDING.lock_ranked().push(Work::Memories(node));
+    crate::queue::request_reap();
+}
+
 pub(crate) fn submit_world(node: NodeRef) {
     PENDING
         .lock_ranked()
@@ -127,8 +135,12 @@ pub(crate) fn run(context: &mut ThreadContext) -> bool {
                 crate::channel::collect(*node);
                 true
             }
+            Work::Memories(node) => {
+                crate::memory::collect(context, *node);
+                true
+            }
             Work::World(node, step) => loop {
-                match world::step(*node, *step) {
+                match world::step(context, *node, *step) {
                     Progress::Done if *step == WorldStep::Finished => break true,
                     Progress::Done => *step = step.next(Progress::Done),
                     Progress::Pending => break false,

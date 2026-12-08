@@ -2,7 +2,8 @@ use world_tree::{Admission, Limits, MAX_DEPTH, NodeRef, Path, Progress, WorldSta
 use wost::mm::pool::{self, ArenaId, Dissolved};
 
 use super::{DESCENDANTS, Killer, registry};
-use crate::{reaper, thread};
+use crate::thread::ThreadContext;
+use crate::{memory, reaper, thread};
 
 // Surrendered frames one dissolve call zeroes with interrupts off.
 const DISSOLVE_CHUNK: u32 = 512;
@@ -53,13 +54,20 @@ pub(crate) fn inspect(node: NodeRef) -> Option<(usize, usize)> {
     pool::usage(world.arena).map(|usage| (usage.reserved(), usage.used()))
 }
 
-// One step of the world teardown; each waits only on its own threads or pins.
-pub(crate) fn step(node: NodeRef, step: WorldStep) -> Progress {
+// One step of the world teardown; each waits only on its own threads, pins, or another world's
+// space for the length of one operation there.
+pub(crate) fn step(context: &mut ThreadContext, node: NodeRef, step: WorldStep) -> Progress {
     match step {
         WorldStep::Kill => kill_descendants(node),
+        // Mappings in other worlds go before any thread stops, so they are gone before the
+        // world's endpoints close toward their peers.
         WorldStep::ExitProcesses => {
-            thread::stop_world(node);
-            Progress::Done
+            let revoked = registry::hold(node)
+                .map_or(Progress::Done, |world| memory::revoke_all(context, &world));
+            if revoked == Progress::Done {
+                thread::stop_world(node);
+            }
+            revoked
         }
         WorldStep::Quiesce => quiesce(node),
         // Endpoints are destroyed at Detach, once no other world can pin them; their forwards are
@@ -71,9 +79,11 @@ pub(crate) fn step(node: NodeRef, step: WorldStep) -> Progress {
             Progress::Done
         }
         // What these release is held only by the world's processes, whose teardowns ran in Quiesce.
+        WorldStep::RevokeMappers => {
+            registry::hold(node).map_or(Progress::Done, |world| memory::end_all(context, &world))
+        }
         WorldStep::AbandonQueuesAndTables
         | WorldStep::ClearSpaces
-        | WorldStep::RevokeMappers
         | WorldStep::Reclaim
         | WorldStep::Finished => Progress::Done,
         WorldStep::ClosePins => {

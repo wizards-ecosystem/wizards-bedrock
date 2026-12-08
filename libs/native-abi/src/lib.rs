@@ -21,6 +21,8 @@ pub mod limits {
     pub const BUFFERS: u32 = 16;
     // Mapping records per address space, the kernel's own placements included.
     pub const SPACE_RECORDS: u32 = 64;
+    // Slots through which other worlds map one shareable memory object, prepaid by its creator.
+    pub const MAPPERS: u32 = 64;
     // Bytes of an `OpenAt` path, far below a page, because the kernel copies it onto its stack.
     pub const PATH_BYTES: usize = 256;
     // Components of a path, fixed so the length of an argument cannot set the resolver's work.

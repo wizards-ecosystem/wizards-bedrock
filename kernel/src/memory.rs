@@ -2,26 +2,131 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 mod quota;
 
-use memory_object::{ObjectState, Seal, StateRefusal, StateWord};
+use core::ops::Deref;
+
+use memory_object::{
+    MapperEvent, MapperRefusal, MapperSlot, MapperState, ObjectState, Seal, StateRefusal, StateWord,
+};
 use native_abi::Rights;
-use world_tree::NodeRef;
+use native_abi::limits::MAPPERS;
+use world_tree::{Admission, NodeRef, Progress};
 use wost::arch::current::paging::{Flush, FrameRef};
 use wost::mm::Sealing;
 use wost::mm::pool::{ArenaFrame, Earmark, FrameKind, SealedFrame};
-use wost::mm::slab::Blank;
+use wost::mm::slab::{Blank, Hold, Released, Removal};
 use wost::sync::{Leaf, SpinLock};
 use x86_paging::PAGE_SIZE;
 
 pub(crate) use quota::CodeQuota;
 
-use crate::arena::Pages;
+use crate::arena::{Local, Pages};
+use crate::object::{ObjectRef, ObjectType};
+use crate::process::ProcessRef;
 use crate::rank;
 use crate::thread::ThreadContext;
-use crate::world::registry;
+use crate::world::{World, registry};
 
 const PER_BLOCK: u32 = 64;
 
 const PAGE_BYTES: usize = PAGE_SIZE as usize;
+
+// A world's chain of objects left for the reaper, empty.
+pub(crate) const NO_OBJECT: u64 = u64::MAX;
+
+// An object of another world, named weakly: it keeps nothing alive there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Foreign {
+    pub(crate) world: NodeRef,
+    pub(crate) memory: Local<MemoryObject>,
+}
+
+impl Foreign {
+    // The object and its world's record, held for one operation while that world is live or dying.
+    pub(crate) fn reach(self) -> Option<Reached> {
+        let world = registry::hold(self.world)?;
+        let object = world.memories.hold(self.memory)?;
+        Some(Reached {
+            object,
+            _world: world,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Reached {
+    object: Hold<MemoryObject>,
+    _world: Hold<World>,
+}
+
+impl Deref for Reached {
+    type Target = MemoryObject;
+
+    fn deref(&self) -> &MemoryObject {
+        &self.object
+    }
+}
+
+// A mapper slot as the mapping record in the mapper's space names it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Claim {
+    pub(crate) slot: u16,
+    pub(crate) generation: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ClaimRefusal {
+    // The object or its world is ending.
+    Closed,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Mapper {
+    slot: MapperSlot,
+    // The process whose space maps the object, and the address there.
+    process: Option<ProcessRef>,
+    at: u64,
+}
+
+#[derive(Debug)]
+struct MapperBlock {
+    mappers: [Mapper; MAPPERS as usize],
+}
+
+impl Blank for MapperBlock {
+    const BLANK: Self = Self {
+        mappers: [Mapper {
+            slot: MapperSlot::FREE,
+            process: None,
+            at: 0,
+        }; MAPPERS as usize],
+    };
+}
+
+// The slots other worlds map the object through, prepaid by its creator.
+#[derive(Debug)]
+struct Mappers {
+    block: Pages<MapperBlock>,
+    count: u32,
+    // Set once the object or its world is ending: no slot is claimed after.
+    closed: bool,
+    // The next object on its world's chain for the reaper.
+    doomed: Option<Local<MemoryObject>>,
+}
+
+impl Mappers {
+    fn mapper(&mut self, index: u32) -> &mut Mapper {
+        let block = if index < self.count {
+            self.block.get_mut(0)
+        } else {
+            None
+        };
+        let Some(mapper) = block.and_then(|block| block.mappers.get_mut(index as usize)) else {
+            panic!("a memory object lost mapper slot {index}");
+        };
+        mapper
+    }
+}
 
 #[derive(Debug)]
 enum Frame {
@@ -87,19 +192,23 @@ pub(crate) struct MemoryObject {
     pages: u32,
     frames: SpinLock<rank::Object, Pages<Block>>,
     charged: SpinLock<Leaf, Option<NodeRef>>,
+    mappers: SpinLock<Leaf, Mappers>,
 }
 
 impl MemoryObject {
-    // The block pages and one data frame per page; `None` when no arena could hold them.
-    pub(crate) fn frames_for(pages: u32) -> Option<u32> {
+    // The block pages, one data frame per page and the mapper slots' page; `None` when no arena
+    // could hold them.
+    pub(crate) fn frames_for(pages: u32, mappers: u32) -> Option<u32> {
         let blocks = pages.div_ceil(PER_BLOCK);
-        if blocks > object_pool::PAGES {
+        if blocks > object_pool::PAGES || mappers > MAPPERS {
             return None;
         }
-        Pages::<Block>::frames_for(blocks).checked_add(pages)
+        Pages::<Block>::frames_for(blocks)
+            .checked_add(pages)?
+            .checked_add(Pages::<MapperBlock>::frames_for(u32::from(mappers > 0)))
     }
 
-    pub(crate) fn new(earmark: &mut Earmark, kind: Kind, pages: u32) -> Self {
+    pub(crate) fn new(earmark: &mut Earmark, kind: Kind, pages: u32, mappers: u32) -> Self {
         let mut blocks = Pages::build(earmark, pages.div_ceil(PER_BLOCK));
         for page in 0..pages {
             let Some(frame) = earmark.take(FrameKind::ArenaData) else {
@@ -113,6 +222,12 @@ impl MemoryObject {
             pages,
             frames: SpinLock::new(blocks),
             charged: SpinLock::new(None),
+            mappers: SpinLock::new(Mappers {
+                block: Pages::build(earmark, u32::from(mappers > 0)),
+                count: mappers,
+                closed: false,
+                doomed: None,
+            }),
         }
     }
 
@@ -289,6 +404,261 @@ impl MemoryObject {
             visit(index, frame)?;
         }
         Ok(())
+    }
+}
+
+impl MemoryObject {
+    // Free to Reserved for the mapping `process` makes at `at`.
+    pub(crate) fn claim(&self, process: ProcessRef, at: u64) -> Result<Claim, ClaimRefusal> {
+        let mut mappers = self.mappers.lock_leaf();
+        if mappers.closed {
+            return Err(ClaimRefusal::Closed);
+        }
+        for index in 0..mappers.count {
+            let mapper = mappers.mapper(index);
+            if let Ok(slot) = mapper.slot.next(MapperEvent::Claim) {
+                *mapper = Mapper {
+                    slot,
+                    process: Some(process),
+                    at,
+                };
+                return Ok(Claim {
+                    slot: index as u16,
+                    generation: slot.generation(),
+                });
+            }
+        }
+        Err(ClaimRefusal::Full)
+    }
+
+    // `false` when the owner revoked the slot meanwhile; the mapper then takes its mapping down.
+    pub(crate) fn commit(&self, claim: Claim) -> bool {
+        let mut mappers = self.mappers.lock_leaf();
+        let mapper = mappers.mapper(u32::from(claim.slot));
+        match mapper.slot.next(MapperEvent::Commit(claim.generation)) {
+            Ok(slot) => {
+                mapper.slot = slot;
+                true
+            }
+            Err(MapperRefusal::Revoking) => false,
+            Err(refusal) => panic!("a reserved mapper slot left its mapper: {refusal}"),
+        }
+    }
+
+    // The mapping is gone and flushed. A slot its owner is revoking, or already freed, is the
+    // owner's to finish.
+    pub(crate) fn vacate(&self, claim: Claim) {
+        let mut mappers = self.mappers.lock_leaf();
+        let mapper = mappers.mapper(u32::from(claim.slot));
+        let event = if mapper.slot.state() == MapperState::Reserved {
+            MapperEvent::Abort(claim.generation)
+        } else {
+            MapperEvent::Unmap(claim.generation)
+        };
+        if let Ok(slot) = mapper.slot.next(event) {
+            mapper.slot = slot;
+        }
+    }
+
+    // No slot is claimed after this; `true` when no other world maps the object.
+    fn close(&self) -> bool {
+        let mut mappers = self.mappers.lock_leaf();
+        mappers.closed = true;
+        let count = mappers.count;
+        (0..count).all(|index| {
+            matches!(
+                mappers.mapper(index).slot.state(),
+                MapperState::Free | MapperState::Retired
+            )
+        })
+    }
+
+    // Takes every mapping of this object out of the other worlds' spaces and frees its slot;
+    // `false` while such a space is out for an operation of its own, for the reaper to retry.
+    pub(crate) fn revoke(&self, context: &mut ThreadContext, here: Foreign) -> bool {
+        let count = {
+            let mut mappers = self.mappers.lock_leaf();
+            mappers.closed = true;
+            for index in 0..mappers.count {
+                let mapper = mappers.mapper(index);
+                let revoke = MapperEvent::Revoke(mapper.slot.generation());
+                if let Ok(slot) = mapper.slot.next(revoke) {
+                    mapper.slot = slot;
+                }
+            }
+            mappers.count
+        };
+        let mut revoked = true;
+        for index in 0..count {
+            let mapper = *self.mappers.lock_leaf().mapper(index);
+            if mapper.slot.state() != MapperState::Revoking {
+                continue;
+            }
+            let Some(process) = mapper.process else {
+                panic!("a mapper slot was claimed for no space");
+            };
+            let claim = Claim {
+                slot: index as u16,
+                generation: mapper.slot.generation(),
+            };
+            if !crate::space::revoke(context, process, self, here, claim, mapper.at) {
+                revoked = false;
+                continue;
+            }
+            let mut mappers = self.mappers.lock_leaf();
+            let mapper = mappers.mapper(index);
+            match mapper.slot.next(MapperEvent::Finish(claim.generation)) {
+                Ok(slot) => mapper.slot = slot,
+                Err(refusal) => panic!("a revoking mapper slot changed under its owner: {refusal}"),
+            }
+        }
+        revoked
+    }
+}
+
+// Outside any pin or lock. The last reference ends the object here unless another world maps it
+// or holds it for a moment; the reaper ends it then.
+pub(crate) fn release(world: &World, memory: Local<MemoryObject>) {
+    if let Ok(Released::NowZero) = world.memories.release(memory) {
+        let unmapped = world
+            .memories
+            .hold(memory)
+            .is_some_and(|object| object.close());
+        if !(unmapped && remove(world, memory)) {
+            condemn(world, memory);
+        }
+    }
+}
+
+// Under a pin of the object's world, so a last release leaves the end to the reaper; `false` once
+// no reference remains.
+pub(crate) fn release_pinned(world: &World, memory: Local<MemoryObject>) -> bool {
+    match world.memories.release(memory) {
+        Ok(Released::Held) => true,
+        Ok(Released::NowZero) => {
+            condemn(world, memory);
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+// Only a shareable object enters another world.
+pub(crate) fn shareable(world: NodeRef, memory: Local<MemoryObject>) -> bool {
+    registry::hold(world)
+        .and_then(|world| world.memories.hold(memory))
+        .is_some_and(|object| object.kind() == Kind::Shareable)
+}
+
+// An object moved out of `origin` arrives as a weak name and the sender's count goes; it arrives
+// dead when that count was the last or `origin` is no longer live.
+pub(crate) fn arrive(origin: NodeRef, memory: Local<MemoryObject>) -> ObjectRef {
+    match registry::pin(origin, Admission::Live) {
+        Some(world) if release_pinned(&world, memory) => ObjectRef::ForeignMemory(Foreign {
+            world: origin,
+            memory,
+        }),
+        _ => ObjectRef::Dead(ObjectType::Memory),
+    }
+}
+
+// `false` while a hold still borrows the object.
+fn remove(world: &World, memory: Local<MemoryObject>) -> bool {
+    !matches!(world.memories.remove(memory), Err(Removal::Borrowed))
+}
+
+fn condemn(world: &World, memory: Local<MemoryObject>) {
+    let Some(object) = world.memories.hold(memory) else {
+        panic!("a memory object went before the reaper ended it");
+    };
+    let mut head = world.doomed_memories.load(Ordering::Acquire);
+    loop {
+        object.mappers.lock_leaf().doomed = (head != NO_OBJECT).then(|| Local::from_bits(head));
+        match world.doomed_memories.compare_exchange(
+            head,
+            memory.to_bits(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(now) => head = now,
+        }
+    }
+    drop(object);
+    if head == NO_OBJECT {
+        crate::reaper::submit_memories(world.node());
+    }
+}
+
+// The reaper's step for a world's objects whose last reference went while another world mapped
+// or held them.
+pub(crate) fn collect(context: &mut ThreadContext, node: NodeRef) {
+    if let Some(world) = registry::hold(node) {
+        end_doomed(context, &world);
+    }
+}
+
+fn end_doomed(context: &mut ThreadContext, world: &World) {
+    let first = world.doomed_memories.swap(NO_OBJECT, Ordering::AcqRel);
+    let mut next = (first != NO_OBJECT).then(|| Local::from_bits(first));
+    while let Some(memory) = next {
+        let Some(object) = world.memories.hold(memory) else {
+            panic!("a condemned memory object went before the reaper ended it");
+        };
+        next = object.mappers.lock_leaf().doomed.take();
+        let here = Foreign {
+            world: world.node(),
+            memory,
+        };
+        let revoked = object.revoke(context, here);
+        drop(object);
+        if !(revoked && remove(world, memory)) {
+            condemn(world, memory);
+        }
+    }
+}
+
+// A dying world takes its objects out of every other world's space before its threads stop, so
+// no mapping elsewhere outlives the moment its endpoints close.
+pub(crate) fn revoke_all(context: &mut ThreadContext, world: &World) -> Progress {
+    let mut revoked = true;
+    let mut last = None;
+    while let Some(memory) = world.memories.after(last) {
+        last = Some(memory);
+        if let Some(object) = world.memories.hold(memory) {
+            let here = Foreign {
+                world: world.node(),
+                memory,
+            };
+            revoked &= object.revoke(context, here);
+        }
+    }
+    if revoked {
+        Progress::Done
+    } else {
+        Progress::Pending
+    }
+}
+
+// Once no other world can take a reference, a dying world's objects all end, those still in
+// transit included; nobody releases their counts in inboxes after this.
+pub(crate) fn end_all(context: &mut ThreadContext, world: &World) -> Progress {
+    end_doomed(context, world);
+    let mut last = None;
+    while let Some(memory) = world.memories.after(last) {
+        last = Some(memory);
+        while let Ok(released) = world.memories.release(memory) {
+            if let Released::NowZero = released {
+                condemn(world, memory);
+                break;
+            }
+        }
+    }
+    end_doomed(context, world);
+    if world.memories.is_empty() {
+        Progress::Done
+    } else {
+        Progress::Pending
     }
 }
 

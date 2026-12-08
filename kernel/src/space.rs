@@ -9,8 +9,8 @@ use wost::mm::slab::Blank;
 use x86_paging::PAGE_SIZE;
 
 use crate::arena::{Local, Pages};
-use crate::memory::MemoryObject;
-use crate::object::ObjectRef;
+use crate::memory::{self, Claim, Foreign, MemoryObject};
+use crate::process::ProcessRef;
 use crate::thread::ThreadContext;
 use crate::world::World;
 
@@ -25,6 +25,13 @@ pub(crate) enum Target {
     Object {
         memory: Local<MemoryObject>,
         first: u32,
+    },
+    // Weak: another world's object through the slot its owner prepaid, and a writer while it maps
+    // `Write`. The owner takes the record down before the object's frames go.
+    Foreign {
+        object: Foreign,
+        first: u32,
+        claim: Claim,
     },
     // A ring, buffer 0 or time page, whose frame the space keeps while it maps it.
     Shared(Page),
@@ -151,39 +158,33 @@ impl Space {
         Some(extent.first() * PAGE_SIZE)
     }
 
-    // Records the mapping at `at` and maps its pages, its tables taken from `tables`. It takes over
-    // the references the mapping carries; a refusal leaves no record and no leaf and lets them go.
+    // Records the mapping at `at` and maps its pages of `object`, its tables taken from `tables`.
+    // A refusal leaves no record and no leaf, and the references the mapping names stay the
+    // caller's.
     pub(crate) fn map(
         &mut self,
         context: &mut ThreadContext,
-        world: &World,
+        object: &MemoryObject,
         tables: &mut Earmark,
         at: u64,
         pages: u64,
         mapping: Mapping,
     ) -> Result<(), MapRefusal> {
-        let inserted = Extent::new(at / PAGE_SIZE, pages)
-            .ok_or(MapRefusal::Taken)
-            .and_then(|extent| {
-                self.records()
-                    .insert(extent, mapping)
-                    .map(|()| extent)
-                    .map_err(|refusal| match refusal {
-                        RecordRefusal::Full => MapRefusal::Full,
-                        _ => MapRefusal::Taken,
-                    })
-            });
-        let extent = match inserted {
-            Ok(extent) => extent,
-            Err(refusal) => {
-                release(world, mapping);
-                return Err(refusal);
-            }
+        let first = match mapping.target {
+            Target::Object { first, .. } | Target::Foreign { first, .. } => first,
+            Target::Shared(_) | Target::Guard => panic!("a space mapped a record of no object"),
         };
-        self.fill(context, world, tables, at).map_err(|reason| {
+        let extent = Extent::new(at / PAGE_SIZE, pages).ok_or(MapRefusal::Taken)?;
+        self.records()
+            .insert(extent, mapping)
+            .map_err(|refusal| match refusal {
+                RecordRefusal::Full => MapRefusal::Full,
+                _ => MapRefusal::Taken,
+            })?;
+        let filled = self.fill_from(context, object, tables, extent, mapping.access, first);
+        filled.map_err(|reason| {
             let removed = self.records().remove(extent);
             assert!(removed.is_ok(), "a refused mapping lost its record");
-            release(world, mapping);
             MapRefusal::Frames(reason)
         })
     }
@@ -202,24 +203,26 @@ impl Space {
         let Some(object) = world.memories.hold(memory) else {
             panic!("a mapping record outlived the object it holds");
         };
-        let mut mapped = 0;
+        self.fill_from(context, &object, tables, extent, access, first)
+    }
+
+    fn fill_from(
+        &mut self,
+        context: &mut ThreadContext,
+        object: &MemoryObject,
+        tables: &mut Earmark,
+        extent: Extent,
+        access: UserAccess,
+        first: u32,
+    ) -> Result<(), MapError> {
+        let at = extent.first() * PAGE_SIZE;
         let filled = object.frames(context, first, extent.pages(), |page, frame| {
             self.address
                 .map_frame(at + page * PAGE_SIZE, frame, access, tables)?;
-            mapped += 1;
             Ok(())
         });
         if filled.is_err() {
-            let mut flush = Flush::none();
-            let cleared = object.frames(context, first, mapped, |page, frame| {
-                let cleared = self.address.clear_frame(at + page * PAGE_SIZE, frame)?;
-                flush.merge(cleared);
-                Ok::<(), MapError>(())
-            });
-            if let Err(reason) = cleared {
-                panic!("a mapping written a moment ago refused to clear: {reason}");
-            }
-            drop(object);
+            let flush = self.clear_object(context, object, extent, first);
             self.address
                 .prune(at, extent.pages() * PAGE_SIZE, flush)
                 .wait(context);
@@ -270,7 +273,10 @@ impl Space {
             .filter(|record| record.extent == extent)
             .ok_or(UnmapRefusal::NotFound)?
             .value;
-        if !matches!(mapping.target, Target::Object { .. }) {
+        if !matches!(
+            mapping.target,
+            Target::Object { .. } | Target::Foreign { .. }
+        ) {
             return Err(UnmapRefusal::NotAnObject);
         }
         let removed = self.records().remove(extent);
@@ -310,23 +316,42 @@ impl Space {
         mapping: Mapping,
     ) -> Flush {
         let at = extent.first() * PAGE_SIZE;
-        let (memory, first) = match mapping.target {
-            Target::Object { memory, first } => (memory, first),
+        match mapping.target {
+            Target::Object { memory, first } => {
+                let Some(object) = world.memories.hold(memory) else {
+                    panic!("a mapping record outlived the object it holds");
+                };
+                self.clear_object(context, &object, extent, first)
+            }
+            Target::Foreign { object, first, .. } => {
+                let Some(object) = object.reach() else {
+                    panic!("a foreign mapping outlived the object it maps");
+                };
+                self.clear_object(context, &object, extent, first)
+            }
             Target::Shared(page) => {
                 let Some(frame) = &self.shared[page as usize] else {
                     return Flush::none();
                 };
-                return match self.address.clear_frame(at, frame.frame()) {
+                match self.address.clear_frame(at, frame.frame()) {
                     Ok(flush) => flush,
                     Err(MapError::NotMapped(_)) => Flush::none(),
                     Err(reason) => panic!("a shared page refused to clear: {reason}"),
-                };
+                }
             }
-            Target::Guard => return Flush::none(),
-        };
-        let Some(object) = world.memories.hold(memory) else {
-            panic!("a mapping record outlived the object it holds");
-        };
+            Target::Guard => Flush::none(),
+        }
+    }
+
+    // A page never mapped (a fill refused part way) has no leaf to clear.
+    fn clear_object(
+        &mut self,
+        context: &mut ThreadContext,
+        object: &MemoryObject,
+        extent: Extent,
+        first: u32,
+    ) -> Flush {
+        let at = extent.first() * PAGE_SIZE;
         let mut flush = Flush::none();
         let cleared = object.frames(context, first, extent.pages(), |page, frame| {
             match self.address.clear_frame(at + page * PAGE_SIZE, frame) {
@@ -340,6 +365,37 @@ impl Space {
             panic!("a recorded mapping refused to clear: {reason}");
         }
         flush
+    }
+
+    // The record at `at` that maps `object` through `claim`, taken down and flushed, with its access;
+    // `None` when the mapper took it down first.
+    pub(crate) fn withdraw(
+        &mut self,
+        context: &mut ThreadContext,
+        object: &MemoryObject,
+        mapped: Foreign,
+        claim: Claim,
+        at: u64,
+    ) -> Option<UserAccess> {
+        let record = self.records().covering(Extent::new(at / PAGE_SIZE, 1)?)?;
+        let Target::Foreign {
+            object: named,
+            first,
+            claim: held,
+        } = record.value.target
+        else {
+            return None;
+        };
+        if named != mapped || held != claim || record.extent.first() * PAGE_SIZE != at {
+            return None;
+        }
+        let removed = self.records().remove(record.extent);
+        assert!(removed.is_ok(), "a withdrawn record vanished");
+        let flush = self.clear_object(context, object, record.extent, first);
+        self.address
+            .prune(at, record.extent.pages() * PAGE_SIZE, flush)
+            .wait(context);
+        Some(record.value.access)
     }
 
     // A thread starts only inside an executable record of a sealed executable object, on a
@@ -368,20 +424,52 @@ impl Space {
             Target::Object { memory, first } => {
                 Some((record.extent, record.value.access, memory, first))
             }
-            Target::Shared(_) | Target::Guard => None,
+            Target::Foreign { .. } | Target::Shared(_) | Target::Guard => None,
         }
     }
 }
 
-fn release(world: &World, mapping: Mapping) {
-    let Target::Object { memory, .. } = mapping.target else {
-        return;
+// The owner's side of a revocation; `false` while the mapping process has its space out.
+pub(crate) fn revoke(
+    context: &mut ThreadContext,
+    process: ProcessRef,
+    object: &MemoryObject,
+    mapped: Foreign,
+    claim: Claim,
+    at: u64,
+) -> bool {
+    let Some((_, mapper)) = process.hold() else {
+        return true;
     };
-    if mapping.access == UserAccess::Write {
-        let Some(object) = world.memories.hold(memory) else {
-            panic!("a writable mapping outlived the object it holds");
-        };
-        object.release_writer();
+    let withdrawn = mapper.with_space(|space| space.withdraw(context, object, mapped, claim, at));
+    match withdrawn {
+        Some(Some(UserAccess::Write)) => object.release_writer(),
+        Some(_) => {}
+        None => return false,
     }
-    ObjectRef::Memory(memory).release(world);
+    true
+}
+
+fn release(world: &World, mapping: Mapping) {
+    match mapping.target {
+        Target::Object { memory, .. } => {
+            if mapping.access == UserAccess::Write {
+                let Some(object) = world.memories.hold(memory) else {
+                    panic!("a writable mapping outlived the object it holds");
+                };
+                object.release_writer();
+            }
+            memory::release(world, memory);
+        }
+        Target::Foreign { object, claim, .. } => {
+            let Some(object) = object.reach() else {
+                panic!("a foreign mapping outlived the object it maps");
+            };
+            if mapping.access == UserAccess::Write {
+                object.release_writer();
+            }
+            object.vacate(claim);
+        }
+        Target::Shared(_) | Target::Guard => {}
+    }
 }

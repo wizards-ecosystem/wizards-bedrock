@@ -83,6 +83,8 @@ pub(crate) struct World {
     spaces: AtomicU64,
     // Endpoints that lost their last reference under a pin, for the reaper to destroy.
     pub(crate) condemned: AtomicU64,
+    // Memory objects whose last reference went while another world mapped or held them.
+    pub(crate) doomed_memories: AtomicU64,
     pub(crate) code: CodeQuota,
     pub(crate) tables: TablePool,
     pub(crate) queues: QueuePool,
@@ -126,6 +128,7 @@ impl World {
             ordinals: AtomicU64::new(0),
             spaces: AtomicU64::new(0),
             condemned: AtomicU64::new(crate::channel::NO_ENDPOINT),
+            doomed_memories: AtomicU64::new(crate::memory::NO_OBJECT),
             code: CodeQuota::new(CODE_PAGES),
             tables: Pool::new(),
             queues: Pool::new(),

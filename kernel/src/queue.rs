@@ -865,6 +865,7 @@ impl Fields {
                 ..none
             },
             Opcode::MemoryCreate => Self {
+                second: true,
                 argument: true,
                 flags: flags::SHAREABLE,
                 ..none

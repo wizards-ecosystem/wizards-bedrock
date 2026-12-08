@@ -2,20 +2,22 @@ use core::ops::Deref;
 
 use memory_object::{ObjectState, Seal, StateRefusal};
 use native_abi::Rights;
+use native_abi::limits::MAPPERS;
 use native_abi::ring::{Completion, Submission, flags, status};
+use world_tree::WorldState;
 use wost::arch::current::paging::{MapError, UserAccess};
-use wost::mm::pool;
+use wost::mm::pool::{self, Earmark};
 use wost::mm::slab::Hold;
 use x86_paging::PAGE_SIZE;
 
 use super::{Process, Queue, answer, refuse, unresolved};
 use crate::arena::Local;
-use crate::memory::{Kind, MemoryObject, SEALED_RIGHTS, SealRefusal};
+use crate::memory::{ClaimRefusal, Foreign, Kind, MemoryObject, SEALED_RIGHTS, SealRefusal};
 use crate::object::ObjectRef;
 use crate::process::ProcessRef;
 use crate::space::{MapRefusal, Mapping, Target, UnmapRefusal};
 use crate::thread;
-use crate::world::{MemoryPool, World};
+use crate::world::{MemoryPool, World, registry};
 
 // The largest run of a copy held on the stack at once.
 const COPY_CHUNK: usize = 512;
@@ -33,8 +35,15 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
     else {
         return refuse(token, status::DENIED);
     };
+    // Only a shareable object reaches another world, so only it has slots to map it there.
+    let mappers = match u32::try_from(submission.second) {
+        Ok(0) => 0,
+        _ if kind == Kind::Sealable => return refuse(token, status::DENIED),
+        Ok(mappers) if mappers <= MAPPERS => mappers,
+        _ => return refuse(token, status::LIMIT),
+    };
     let Some(frames) = MemoryPool::frames_for(1)
-        .zip(MemoryObject::frames_for(pages))
+        .zip(MemoryObject::frames_for(pages, mappers))
         .and_then(|(record, contents)| record.checked_add(contents))
     else {
         return refuse(token, status::NO_MEMORY);
@@ -45,7 +54,7 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
     let Ok(mut earmark) = pool::earmark(process.context, process.world.arena(), frames) else {
         return refuse(token, status::NO_MEMORY);
     };
-    let object = MemoryObject::new(&mut earmark, kind, pages);
+    let object = MemoryObject::new(&mut earmark, kind, pages, mappers);
     let object = ObjectRef::Memory(process.world.memories.insert(&mut earmark, || object));
     drop(earmark);
     let rights = kind.rights();
@@ -180,6 +189,14 @@ pub(super) fn seal(mut process: Process<'_, '_>, submission: Submission) -> Comp
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Placement {
+    access: UserAccess,
+    at: u64,
+    offset: u64,
+    pages: u64,
+}
+
 // Rights first, then the object's state, then the address; each refusal changes nothing.
 pub(super) fn map(mut process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
@@ -194,88 +211,191 @@ pub(super) fn map(mut process: Process<'_, '_>, submission: Submission) -> Compl
         return refuse(token, status::BAD_HANDLE);
     }
     let wanted = wanted.union(Rights::MAP).union(Rights::READ);
-    let local = match resolve(&mut process, submission.second, wanted) {
-        Ok(local) => local,
-        Err(status) => return refuse(token, status),
+    let (object, rights) = match process.table.resolve(process.context, submission.second) {
+        Ok(resolved) => resolved,
+        Err(error) => return refuse(token, unresolved(error)),
     };
-    let Some(object) = Held::take(process.world, local) else {
-        return refuse(token, status::BAD_HANDLE);
-    };
-    let (at, offset, pages) = (
-        submission.argument,
-        submission.offset,
-        u64::from(submission.length),
-    );
-    if pages == 0 || !at.is_multiple_of(PAGE_SIZE) || !offset.is_multiple_of(PAGE_SIZE) {
+    if !matches!(object, ObjectRef::Memory(_) | ObjectRef::ForeignMemory(_))
+        || !rights.contains(wanted)
+    {
         return refuse(token, status::DENIED);
     }
-    let Some(first) = u32::try_from(offset / PAGE_SIZE).ok().filter(|first| {
-        pages
-            .checked_add(u64::from(*first))
-            .is_some_and(|end| end * PAGE_SIZE <= object.bytes())
-    }) else {
-        return refuse(token, status::BAD_BUFFER);
+    let placement = Placement {
+        access,
+        at: submission.argument,
+        offset: submission.offset,
+        pages: u64::from(submission.length),
     };
-    // A refusal here, before any reference or writer is taken, changes nothing.
-    let Some(mut tables) = u32::try_from(x86_paging::tables_for(pages))
+    if placement.pages == 0
+        || !placement.at.is_multiple_of(PAGE_SIZE)
+        || !placement.offset.is_multiple_of(PAGE_SIZE)
+    {
+        return refuse(token, status::DENIED);
+    }
+    let mapped = match object {
+        ObjectRef::Memory(local) => map_own(&mut process, local, placement),
+        ObjectRef::ForeignMemory(foreign) => map_foreign(&mut process, foreign, placement),
+        _ => Err(status::DENIED),
+    };
+    match mapped {
+        Ok(()) => answer(token, placement.at),
+        Err(status) => refuse(token, status),
+    }
+}
+
+// The object's first page and the tables the range needs, and its writer for a writable map; a
+// refusal changes nothing.
+fn prepare(
+    process: &mut Process<'_, '_>,
+    object: &MemoryObject,
+    placement: Placement,
+) -> Result<(u32, Earmark), u32> {
+    let Some(first) = u32::try_from(placement.offset / PAGE_SIZE)
+        .ok()
+        .filter(|first| {
+            placement
+                .pages
+                .checked_add(u64::from(*first))
+                .is_some_and(|end| end * PAGE_SIZE <= object.bytes())
+        })
+    else {
+        return Err(status::BAD_BUFFER);
+    };
+    let Some(tables) = u32::try_from(x86_paging::tables_for(placement.pages))
         .ok()
         .and_then(|frames| pool::earmark(process.context, process.world.arena(), frames).ok())
     else {
-        return refuse(token, status::NO_MEMORY);
+        return Err(status::NO_MEMORY);
     };
-    match access {
+    match placement.access {
         UserAccess::Read => {}
         UserAccess::Write => match object.acquire_writer() {
             Ok(()) => {}
-            Err(StateRefusal::Saturated) => return refuse(token, status::BUSY),
-            Err(_) => return refuse(token, status::DENIED),
+            Err(StateRefusal::Saturated) => return Err(status::BUSY),
+            Err(_) => return Err(status::DENIED),
         },
         UserAccess::Execute if object.state() != ObjectState::SealedExec => {
-            return refuse(token, status::DENIED);
+            return Err(status::DENIED);
         }
         // An executable map lands only inside a reservation, and spaces hold none yet.
-        UserAccess::Execute => return refuse(token, status::NO_ADDRESS),
+        UserAccess::Execute => return Err(status::NO_ADDRESS),
     }
-    // The record's own strong reference; the space lets it and the writer go on a refusal.
-    if !ObjectRef::Memory(local).acquire(process.world) {
-        if access == UserAccess::Write {
-            object.release_writer();
-        }
-        return refuse(token, status::BAD_HANDLE);
+    Ok((first, tables))
+}
+
+fn refused(refusal: MapRefusal) -> u32 {
+    match refusal {
+        MapRefusal::Full => status::LIMIT,
+        MapRefusal::Frames(MapError::OutOfMemory) => status::NO_MEMORY,
+        MapRefusal::Taken | MapRefusal::Frames(_) => status::NO_ADDRESS,
     }
+}
+
+// The record holds a strong reference of its own; `object` keeps one through the operation, so a
+// refusal's release is never the last.
+fn map_own(
+    process: &mut Process<'_, '_>,
+    local: Local<MemoryObject>,
+    placement: Placement,
+) -> Result<(), u32> {
+    let object = Held::take(process.world, local).ok_or(status::BAD_HANDLE)?;
+    let (first, mut tables) = prepare(process, &object, placement)?;
     let mapping = Mapping {
-        access,
+        access: placement.access,
         target: Target::Object {
             memory: local,
             first,
         },
     };
     let (context, world) = (&mut *process.context, process.world);
-    let Some((_, caller)) = thread::current_process().and_then(ProcessRef::hold) else {
-        if access == UserAccess::Write {
+    let held = ObjectRef::Memory(local).acquire(world);
+    let mapped = thread::current_process()
+        .and_then(ProcessRef::hold)
+        .filter(|_| held)
+        .ok_or(status::BAD_HANDLE)
+        .and_then(|(_, caller)| {
+            caller
+                .with_space(|space| {
+                    space.map(
+                        context,
+                        &*object,
+                        &mut tables,
+                        placement.at,
+                        placement.pages,
+                        mapping,
+                    )
+                })
+                .ok_or(status::BUSY)?
+                .map_err(refused)
+        });
+    if mapped.is_err() {
+        if placement.access == UserAccess::Write {
             object.release_writer();
         }
-        drop(object);
-        ObjectRef::Memory(local).release(world);
-        return refuse(token, status::BAD_HANDLE);
-    };
-    drop(object);
-    match caller.with_space(|space| space.map(context, world, &mut tables, at, pages, mapping)) {
-        Some(Ok(())) => answer(token, at),
-        Some(Err(MapRefusal::Full)) => refuse(token, status::LIMIT),
-        Some(Err(MapRefusal::Frames(MapError::OutOfMemory))) => refuse(token, status::NO_MEMORY),
-        Some(Err(MapRefusal::Taken | MapRefusal::Frames(_))) => refuse(token, status::NO_ADDRESS),
-        // Another thread's operation has the space; the closure never took the references.
-        None => {
-            if access == UserAccess::Write
-                && let Some(object) = world.memories.hold(local)
-            {
-                object.release_writer();
-            }
+        if held {
             ObjectRef::Memory(local).release(world);
-            refuse(token, status::BUSY)
         }
     }
+    mapped
+}
+
+// Under the caller's space: a slot of the owner's is claimed, the pages mapped, then the slot
+// committed. An owner that revoked the slot meanwhile finds the record gone once the space is back.
+fn map_foreign(
+    process: &mut Process<'_, '_>,
+    foreign: Foreign,
+    placement: Placement,
+) -> Result<(), u32> {
+    let object = foreign
+        .reach()
+        .filter(|_| registry::state(foreign.world) == Some(WorldState::Live))
+        .ok_or(status::DEAD)?;
+    let (first, mut tables) = prepare(process, &object, placement)?;
+    let context = &mut *process.context;
+    let mapped = thread::current_process()
+        .and_then(|mapper| Some((mapper, mapper.hold()?.1)))
+        .ok_or(status::BAD_HANDLE)
+        .and_then(|(mapper, caller)| {
+            caller
+                .with_space(|space| {
+                    let claim =
+                        object
+                            .claim(mapper, placement.at)
+                            .map_err(|refusal| match refusal {
+                                ClaimRefusal::Closed => status::DEAD,
+                                ClaimRefusal::Full => status::LIMIT,
+                            })?;
+                    let mapping = Mapping {
+                        access: placement.access,
+                        target: Target::Foreign {
+                            object: foreign,
+                            first,
+                            claim,
+                        },
+                    };
+                    let at = placement.at;
+                    if let Err(refusal) =
+                        space.map(context, &*object, &mut tables, at, placement.pages, mapping)
+                    {
+                        object.vacate(claim);
+                        return Err(refused(refusal));
+                    }
+                    if object.commit(claim) {
+                        return Ok(());
+                    }
+                    let withdrawn = space.withdraw(context, &*object, foreign, claim, at);
+                    assert!(
+                        withdrawn.is_some(),
+                        "a mapping vanished under its own space"
+                    );
+                    Err(status::DEAD)
+                })
+                .ok_or(status::BUSY)?
+        });
+    if mapped.is_err() && placement.access == UserAccess::Write {
+        object.release_writer();
+    }
+    mapped
 }
 
 // Whole records only; it answers after the flush that removed the last translation.
