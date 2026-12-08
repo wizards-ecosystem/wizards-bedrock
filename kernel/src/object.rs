@@ -4,7 +4,9 @@ use world_tree::NodeRef;
 use crate::arena::Local;
 use crate::channel::{self, Endpoint};
 use crate::memory::{self, Foreign, MemoryObject};
+use crate::process::{self, Observation};
 use crate::queue::{self, Caller};
+use crate::space::{self, Staged};
 use crate::world::World;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -15,6 +17,9 @@ pub(crate) enum ObjectType {
     Memory,
     World,
     Reply,
+    Space,
+    Process,
+    CodeQuota,
 }
 
 impl ObjectType {
@@ -29,6 +34,9 @@ impl ObjectType {
                 .union(Rights::MAP),
             Self::World => Rights::SPAWN.union(Rights::KILL),
             Self::Reply => Rights::WRITE,
+            Self::Space => Rights::MAP,
+            Self::Process => Rights::NONE,
+            Self::CodeQuota => Rights::MODIFY,
         }
     }
 
@@ -40,6 +48,9 @@ impl ObjectType {
             3 => Self::Memory,
             4 => Self::World,
             5 => Self::Reply,
+            6 => Self::Space,
+            7 => Self::Process,
+            8 => Self::CodeQuota,
             _ => return None,
         })
     }
@@ -69,6 +80,12 @@ pub(crate) enum ObjectRef {
     World(NodeRef),
     // Weak and single-use: the call it answers lives in its caller's queue.
     Reply(Caller),
+    // A staged address space no process has yet; it never leaves its world.
+    Space(Local<Staged>),
+    // The spawner's observation of a process; it never leaves its world.
+    Process(Local<Observation>),
+    // Weak: the code quota of a world, which execute seals are charged to.
+    CodeQuota(NodeRef),
     // An object whose world died in transit, or that may not enter its holder's world: every use
     // answers `DEAD`.
     Dead(ObjectType),
@@ -83,6 +100,9 @@ impl ObjectRef {
             Self::Memory(_) | Self::ForeignMemory(_) => ObjectType::Memory,
             Self::World(_) => ObjectType::World,
             Self::Reply(_) => ObjectType::Reply,
+            Self::Space(_) => ObjectType::Space,
+            Self::Process(_) => ObjectType::Process,
+            Self::CodeQuota(_) => ObjectType::CodeQuota,
             Self::Dead(kind) => *kind,
         }
     }
@@ -96,6 +116,9 @@ impl ObjectRef {
             | Self::ForeignMemory(_)
             | Self::World(_)
             | Self::Reply(_)
+            | Self::Space(_)
+            | Self::Process(_)
+            | Self::CodeQuota(_)
             | Self::Dead(_) => None,
         }
     }
@@ -109,6 +132,9 @@ impl ObjectRef {
             | Self::ForeignMemory(_)
             | Self::World(_)
             | Self::Reply(_)
+            | Self::Space(_)
+            | Self::Process(_)
+            | Self::CodeQuota(_)
             | Self::Dead(_) => None,
         }
     }
@@ -137,6 +163,9 @@ impl ObjectRef {
                     u64::from(world.generation),
                 ],
             ),
+            Self::Space(staged) => (12, [staged.to_bits(), 0, 0]),
+            Self::Process(observation) => (13, [observation.to_bits(), 0, 0]),
+            Self::CodeQuota(node) => (14, [u64::from(node.node), u64::from(node.generation), 0]),
         };
         let mut bytes = [0; ENCODED];
         bytes[0] = tag;
@@ -188,6 +217,12 @@ impl ObjectRef {
                 },
                 memory: Local::from_bits(first),
             }),
+            12 => Self::Space(Local::from_bits(first)),
+            13 => Self::Process(Local::from_bits(first)),
+            14 => Self::CodeQuota(NodeRef {
+                node: first as u32,
+                generation: second as u32,
+            }),
             _ => return None,
         };
         Some((object, rights))
@@ -199,10 +234,13 @@ impl ObjectRef {
         match self {
             Self::Endpoint(endpoint) => world.endpoints.acquire(endpoint).is_ok(),
             Self::Memory(memory) => world.memories.acquire(memory).is_ok(),
+            Self::Space(staged) => world.staged.acquire(staged).is_ok(),
+            Self::Process(observation) => world.observations.acquire(observation).is_ok(),
             Self::File(_)
             | Self::Directory(_)
             | Self::ForeignMemory(_)
             | Self::World(_)
+            | Self::CodeQuota(_)
             | Self::Dead(_) => true,
             Self::Reply(_) => false,
         }
@@ -214,10 +252,13 @@ impl ObjectRef {
             Self::Endpoint(endpoint) => channel::release(world, endpoint),
             Self::Memory(memory) => memory::release(world, memory),
             Self::Reply(caller) => queue::abandon(world, caller),
+            Self::Space(staged) => space::release(world, staged),
+            Self::Process(observation) => process::release(world, observation),
             Self::File(_)
             | Self::Directory(_)
             | Self::ForeignMemory(_)
             | Self::World(_)
+            | Self::CodeQuota(_)
             | Self::Dead(_) => {}
         }
     }

@@ -14,7 +14,7 @@ mod selftest;
 
 #[cfg(feature = "selftest")]
 pub(crate) use call::refusals;
-pub(crate) use call::{begin, call, report, reports_pending};
+pub(crate) use call::{ENTRY_STACK_BYTES, begin, call, cross, report, reports_pending};
 #[cfg(feature = "selftest")]
 pub(crate) use construction::spawn_in;
 pub(crate) use construction::{SpawnError, spawn};
@@ -35,18 +35,19 @@ pub(crate) const CODE: u64 = 0x0000_4000_0000_0000;
 
 const STACK_BYTES: u64 = PAGE_SIZE;
 
+// The first thread's start: `stack` is its top, under which the entry block is written.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Launch {
-    entry: u64,
-    stack: u64,
-    argument: u64,
-    operand: u64,
-    bootstrap_handle: u64,
-    which: u64,
-    root: PhysicalAddress,
-    ring: u64,
-    data: u64,
-    time: u64,
+    pub(crate) entry: u64,
+    pub(crate) stack: u64,
+    pub(crate) argument: u64,
+    pub(crate) operand: u64,
+    pub(crate) bootstrap_handle: u64,
+    pub(crate) which: u64,
+    pub(crate) root: PhysicalAddress,
+    pub(crate) ring: u64,
+    pub(crate) data: u64,
+    pub(crate) time: u64,
 }
 
 #[derive(Debug)]

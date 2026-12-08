@@ -301,7 +301,7 @@ fn build(
 
     let launch = Launch {
         entry,
-        stack,
+        stack: stack + super::STACK_BYTES,
         argument,
         operand,
         bootstrap_handle: handle,
@@ -329,7 +329,7 @@ fn build(
             construction.space = Some(space);
             return false;
         };
-        held.commit(space);
+        held.commit(space, handle);
         true
     };
     let spawned = thread::spawn_in_space(context, name, cross, binding, (process, None), arrange);

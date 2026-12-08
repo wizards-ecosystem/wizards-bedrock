@@ -21,6 +21,7 @@ use crate::handle::Table;
 use crate::memory::{CodeQuota, MemoryObject};
 use crate::process::{Observation, Process};
 use crate::queue::Queue;
+use crate::space::Staged;
 use crate::thread::{Thread, ThreadContext};
 use crate::{info, random, rank, thread, timepage, warn};
 
@@ -89,6 +90,10 @@ pub(crate) struct World {
     pub(crate) memories_queued: AtomicBool,
     // Set once the dying world's objects are mapped in no other world.
     pub(crate) unshared: AtomicBool,
+    // Staged spaces whose last reference went while they still held records.
+    pub(crate) doomed_spaces: AtomicU64,
+    // A reaper collection of that chain is queued and has not started.
+    pub(crate) staged_queued: AtomicBool,
     pub(crate) code: CodeQuota,
     pub(crate) tables: TablePool,
     pub(crate) queues: QueuePool,
@@ -98,6 +103,7 @@ pub(crate) struct World {
     pub(crate) members: thread::MemberList,
     pub(crate) observations: ObservationPool,
     pub(crate) memories: MemoryPool,
+    pub(crate) staged: StagedPool,
 }
 
 pub(crate) type TablePool = Pool<Table, 16>;
@@ -107,6 +113,7 @@ pub(crate) type ProcessPool = Pool<Process, 4>;
 pub(crate) type ThreadPool = Pool<Thread, 2>;
 pub(crate) type ObservationPool = Pool<Observation, 16>;
 pub(crate) type MemoryPool = Pool<MemoryObject, 16>;
+pub(crate) type StagedPool = Pool<Staged, 4>;
 
 impl World {
     fn new(
@@ -135,6 +142,8 @@ impl World {
             doomed_memories: AtomicU64::new(crate::memory::NO_OBJECT),
             memories_queued: AtomicBool::new(false),
             unshared: AtomicBool::new(false),
+            doomed_spaces: AtomicU64::new(crate::space::staged::NO_SPACE),
+            staged_queued: AtomicBool::new(false),
             code: CodeQuota::new(CODE_PAGES),
             tables: Pool::new(),
             queues: Pool::new(),
@@ -144,6 +153,7 @@ impl World {
             members: SpinLock::new(thread::Members::EMPTY),
             observations: Pool::new(),
             memories: Pool::new(),
+            staged: Pool::new(),
         }
     }
 
@@ -209,6 +219,7 @@ impl World {
         self.processes.close();
         self.observations.close();
         self.memories.close();
+        self.staged.close();
         self.threads.close();
     }
 

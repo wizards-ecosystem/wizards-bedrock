@@ -558,14 +558,15 @@ pub(crate) fn admits(there: &World, here: NodeRef, moved: &Moved) -> bool {
         .all(|&(object, _)| enters(there, here, object))
 }
 
-// A memory object leaves its world only when shareable and only from its owner, and a world handle
-// enters only that world or an ancestor.
+// A memory object leaves its world only when shareable and only from its owner, a world or code
+// quota handle enters only that world or an ancestor, and a staged space or a process handle stays
+// home.
 fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
     from == there.node()
         || match object {
             ObjectRef::Memory(memory) => crate::memory::shareable(from, memory),
-            ObjectRef::ForeignMemory(_) => false,
-            ObjectRef::World(node) => there.governs(node),
+            ObjectRef::ForeignMemory(_) | ObjectRef::Space(_) | ObjectRef::Process(_) => false,
+            ObjectRef::World(node) | ObjectRef::CodeQuota(node) => there.governs(node),
             ObjectRef::Endpoint(_)
             | ObjectRef::File(_)
             | ObjectRef::Directory(_)

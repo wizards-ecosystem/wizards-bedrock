@@ -88,8 +88,11 @@ pub mod status {
 pub mod flags {
     // `MemoryCreate`: the object may be duplicated and shared, and is never sealed.
     pub const SHAREABLE: u64 = 1 << 0;
-    // `MemorySeal`: sealed read-only.
+    // `MemorySeal`: sealed read-only, or executable against the code quota in `second`.
     pub const SEAL_READ: u64 = 1 << 0;
+    pub const SEAL_EXECUTE: u64 = 1 << 1;
+    // `Reserve`: the alignment as log2 pages, at most this.
+    pub const RESERVE_ALIGNMENT: u64 = 9;
     // `Map`: the mapping is writable, or executable; never both.
     pub const MAP_WRITE: u64 = 1 << 0;
     pub const MAP_EXECUTE: u64 = 1 << 1;
@@ -110,11 +113,15 @@ pub enum Opcode {
     MemoryCreate,
     MemoryCopy,
     MemorySeal,
+    SpaceCreate,
+    Reserve,
     Map,
     Unmap,
     WorldCreate,
     WorldKill,
     WorldInspect,
+    ProcessSpawn,
+    Wait,
     ThreadCreate,
     ChannelCreate,
     ChannelWrite,
@@ -140,11 +147,15 @@ impl Opcode {
             11 => Self::MemoryCreate,
             12 => Self::MemoryCopy,
             13 => Self::MemorySeal,
+            14 => Self::SpaceCreate,
+            15 => Self::Reserve,
             16 => Self::Map,
             17 => Self::Unmap,
             18 => Self::WorldCreate,
             19 => Self::WorldKill,
             20 => Self::WorldInspect,
+            21 => Self::ProcessSpawn,
+            22 => Self::Wait,
             23 => Self::ThreadCreate,
             24 => Self::ChannelCreate,
             25 => Self::ChannelWrite,
@@ -170,11 +181,15 @@ impl Opcode {
             Self::MemoryCreate => 11,
             Self::MemoryCopy => 12,
             Self::MemorySeal => 13,
+            Self::SpaceCreate => 14,
+            Self::Reserve => 15,
             Self::Map => 16,
             Self::Unmap => 17,
             Self::WorldCreate => 18,
             Self::WorldKill => 19,
             Self::WorldInspect => 20,
+            Self::ProcessSpawn => 21,
+            Self::Wait => 22,
             Self::ThreadCreate => 23,
             Self::ChannelCreate => 24,
             Self::ChannelWrite => 25,

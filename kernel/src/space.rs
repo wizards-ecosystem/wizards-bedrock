@@ -13,6 +13,10 @@ use crate::memory::{self, Claim, Foreign, MemoryObject};
 use crate::thread::ThreadContext;
 use crate::world::World;
 
+pub(crate) mod staged;
+
+pub(crate) use staged::{Absent, Staged, collect, end_all, release};
+
 const _: () = assert!(
     native_abi::limits::SPACE_RECORDS as usize == memory_object::RECORDS,
     "the ABI's record limit is the record set's"
@@ -35,6 +39,8 @@ pub(crate) enum Target {
     // A ring, buffer 0 or time page, whose frame the space keeps while it maps it.
     Shared(Page),
     Guard,
+    // Room an executable map is carved from, mapped to nothing.
+    Reserved,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,14 +122,29 @@ impl Space {
         guard: u64,
         mapping: Mapping,
     ) -> Option<u64> {
-        let placed = self.record_placed(pages, guard, mapping);
+        let placed = self.record_placed(pages, guard, 0, mapping);
         if placed.is_none() {
             release(world, mapping);
         }
         placed
     }
 
-    fn record_placed(&mut self, pages: u64, guard: u64, mapping: Mapping) -> Option<u64> {
+    // A seeded range of `pages` pages aligned to `2^align` pages, recorded as reserved.
+    pub(crate) fn reserve(&mut self, pages: u64, align: u8) -> Option<u64> {
+        let mapping = Mapping {
+            access: UserAccess::Read,
+            target: Target::Reserved,
+        };
+        self.record_placed(pages, 0, align, mapping)
+    }
+
+    fn record_placed(
+        &mut self,
+        pages: u64,
+        guard: u64,
+        align: u8,
+        mapping: Mapping,
+    ) -> Option<u64> {
         let range = Extent::new(
             PLACEMENT_START / PAGE_SIZE,
             (USER_MAPPING_END - PLACEMENT_START) / PAGE_SIZE,
@@ -137,7 +158,7 @@ impl Space {
             *sample = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
         }
         let counter = self.counter;
-        let placed = place(self.records(), &samples, counter, range, total, 0).ok()?;
+        let placed = place(self.records(), &samples, counter, range, total, align).ok()?;
         let extent = Extent::new(placed.first + guard, pages)?;
         // Both records fit or neither is made, so a refusal leaves the set as it was.
         if self.records().count() + usize::from(guard != 0) + 1 > memory_object::RECORDS {
@@ -171,21 +192,50 @@ impl Space {
     ) -> Result<(), MapRefusal> {
         let first = match mapping.target {
             Target::Object { first, .. } | Target::Foreign { first, .. } => first,
-            Target::Shared(_) | Target::Guard => panic!("a space mapped a record of no object"),
+            Target::Shared(_) | Target::Guard | Target::Reserved => {
+                panic!("a space mapped a record of no object")
+            }
         };
         let extent = Extent::new(at / PAGE_SIZE, pages).ok_or(MapRefusal::Taken)?;
-        self.records()
-            .insert(extent, mapping)
-            .map_err(|refusal| match refusal {
-                RecordRefusal::Full => MapRefusal::Full,
-                _ => MapRefusal::Taken,
-            })?;
+        let refused = |refusal| match refusal {
+            RecordRefusal::Full => MapRefusal::Full,
+            _ => MapRefusal::Taken,
+        };
+        // An executable map lands only inside a reservation, whose remainders stay reserved.
+        let carved = if mapping.access == UserAccess::Execute {
+            let reservation = self
+                .records()
+                .covering(extent)
+                .filter(|record| record.value.target == Target::Reserved)
+                .ok_or(MapRefusal::Taken)?;
+            self.records().carve(extent, mapping).map_err(refused)?;
+            Some(reservation)
+        } else {
+            self.records().insert(extent, mapping).map_err(refused)?;
+            None
+        };
         let filled = self.fill_from(context, object, tables, extent, mapping.access, first);
         filled.map_err(|reason| {
             let removed = self.records().remove(extent);
             assert!(removed.is_ok(), "a refused mapping lost its record");
+            if let Some(reservation) = carved {
+                self.restore(reservation, extent);
+            }
             MapRefusal::Frames(reason)
         })
+    }
+
+    // The reservation an executable record was carved from, whole again.
+    fn restore(&mut self, reservation: Record<Mapping>, carved: Extent) {
+        let whole = reservation.extent;
+        let left = Extent::new(whole.first(), carved.first() - whole.first());
+        let right = Extent::new(carved.end(), whole.end() - carved.end());
+        for remainder in [left, right].into_iter().flatten() {
+            let removed = self.records().remove(remainder);
+            assert!(removed.is_ok(), "a carved reservation lost a remainder");
+        }
+        let inserted = self.records().insert(whole, reservation.value);
+        assert!(inserted.is_ok(), "a reservation could not be made whole");
     }
 
     // Maps every page of the object record at `at`; a refusal clears what it mapped.
@@ -338,7 +388,7 @@ impl Space {
                     Err(reason) => panic!("a shared page refused to clear: {reason}"),
                 }
             }
-            Target::Guard => Flush::none(),
+            Target::Guard | Target::Reserved => Flush::none(),
         }
     }
 
@@ -448,7 +498,7 @@ impl Space {
             Target::Object { memory, first } => {
                 Some((record.extent, record.value.access, memory, first))
             }
-            Target::Foreign { .. } | Target::Shared(_) | Target::Guard => None,
+            Target::Foreign { .. } | Target::Shared(_) | Target::Guard | Target::Reserved => None,
         }
     }
 }
@@ -473,6 +523,6 @@ fn release(world: &World, mapping: Mapping) {
             }
             object.vacate(claim);
         }
-        Target::Shared(_) | Target::Guard => {}
+        Target::Shared(_) | Target::Guard | Target::Reserved => {}
     }
 }

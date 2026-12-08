@@ -5,7 +5,7 @@ use wost::mm::pool::{self, ArenaId, Dissolved};
 
 use super::{DESCENDANTS, Killer, registry};
 use crate::thread::ThreadContext;
-use crate::{memory, reaper, thread};
+use crate::{memory, reaper, space, thread};
 
 // Surrendered frames one dissolve call zeroes with interrupts off.
 const DISSOLVE_CHUNK: u32 = 512;
@@ -86,10 +86,13 @@ pub(crate) fn step(context: &mut ThreadContext, node: NodeRef, step: WorldStep) 
         WorldStep::RevokeMappers => {
             registry::hold(node).map_or(Progress::Done, |world| memory::end_all(context, &world))
         }
-        WorldStep::AbandonQueuesAndTables
-        | WorldStep::ClearSpaces
-        | WorldStep::Reclaim
-        | WorldStep::Finished => Progress::Done,
+        // The staged spaces' records hold the world's objects, which the next step ends.
+        WorldStep::ClearSpaces => {
+            registry::hold(node).map_or(Progress::Done, |world| space::end_all(context, &world))
+        }
+        WorldStep::AbandonQueuesAndTables | WorldStep::Reclaim | WorldStep::Finished => {
+            Progress::Done
+        }
         WorldStep::ClosePins => {
             if registry::close(node) == 0 {
                 Progress::Done

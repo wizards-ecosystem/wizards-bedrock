@@ -8,13 +8,12 @@ use wost::arch::current::interrupt::UserRegisters;
 use wost::arch::current::task;
 use wost::arch::current::{cpu, usercopy};
 
-use super::STACK_BYTES;
 use crate::handle::TableRef;
 use crate::process::ProcessRef;
 use crate::queue::{Exchange, Queue, QueueRef};
 use crate::{info, thread, warn};
 
-const ENTRY_STACK_BYTES: u64 = (entry::BYTES as u64 + 15) & !15;
+pub(crate) const ENTRY_STACK_BYTES: u64 = (entry::BYTES as u64 + 15) & !15;
 
 static REFUSED_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -199,7 +198,7 @@ pub(crate) fn begin(context: &mut thread::ThreadContext, _: usize) {
 }
 
 // The switch that scheduled this thread already set `RSP0` and installed its tables.
-pub(super) fn cross(context: &mut thread::ThreadContext, _: usize) {
+pub(crate) fn cross(context: &mut thread::ThreadContext, _: usize) {
     let Some(launch) = thread::current_process()
         .and_then(ProcessRef::hold)
         .map(|(_, process)| process.launch())
@@ -218,7 +217,7 @@ pub(super) fn cross(context: &mut thread::ThreadContext, _: usize) {
         thread::retire(context);
     }
 
-    let top = launch.stack + STACK_BYTES - ENTRY_STACK_BYTES;
+    let top = launch.stack - ENTRY_STACK_BYTES;
     if usercopy::copy_to_user(top + offset::VERSION as u64, &entry::VERSION.to_le_bytes()).is_err()
         || usercopy::copy_to_user(
             top + offset::ARGUMENT as u64,

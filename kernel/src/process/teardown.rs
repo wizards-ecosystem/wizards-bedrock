@@ -57,9 +57,14 @@ fn exit(process: &Process) -> Progress {
         }
         status
     };
-    observe(process.observer, |observation| {
-        observation.record(status);
-    });
+    // Answered once the pin is gone, so no queue is posted to with interrupts off.
+    let waiters = observe(process.observer, |observation| observation.record(status)).flatten();
+    let (kind, detail) = super::observation::ending(status);
+    for waiter in waiters.into_iter().flatten().flatten() {
+        waiter
+            .queue
+            .complete_wait(waiter.pending, waiter.id, kind, detail);
+    }
     Progress::Done
 }
 

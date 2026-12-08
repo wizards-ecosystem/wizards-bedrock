@@ -40,6 +40,13 @@ pub mod limits {
     pub const MESSAGE_BYTES: u32 = 2048;
     pub const MESSAGE_HANDLES: u32 = 16;
     pub const MESSAGE_SPAN: usize = super::message::BYTES_AT + MESSAGE_BYTES as usize;
+    // Pending `Wait`s on one process, prepaid in its observation.
+    pub const OBSERVERS: u32 = 4;
+}
+
+pub mod address {
+    // The loader's link and map address; everything it loads is placed at random.
+    pub const LOADER: u64 = 0x0020_0000;
 }
 
 // The message descriptor `ChannelWrite` reads and `ChannelRead` fills, 8-byte aligned.
@@ -83,6 +90,69 @@ pub mod world {
     pub mod flags {
         // Grants the raw time right, which only a world holding it may pass on.
         pub const RAW_TIME: u32 = 1;
+    }
+}
+
+// The spawn descriptor `ProcessSpawn` reads once from a buffer, 8-byte aligned.
+pub mod spawn {
+    pub const VERSION: u32 = 1;
+    pub const BYTES: usize = 64;
+
+    pub mod offset {
+        pub const VERSION: usize = 0;
+        pub const FLAGS: usize = 4;
+        // 0 names the caller's own world.
+        pub const WORLD: usize = 8;
+        pub const SPACE: usize = 16;
+        pub const ENTRY: usize = 24;
+        pub const STACK_TOP: usize = 32;
+        pub const ARGUMENT: usize = 40;
+        pub const OPERAND: usize = 48;
+        pub const BOOTSTRAP: usize = 56;
+    }
+}
+
+// How a waited process ended: `Wait` answers the detail as its value and the kind as its extra.
+pub mod wait {
+    // The detail is the exit status.
+    pub const EXITED: u64 = 1;
+    // The detail is the fault vector.
+    pub const FAULTED: u64 = 2;
+    pub const KILLED: u64 = 3;
+}
+
+// The payload of the first message in a process's bootstrap endpoint.
+pub mod bootstrap {
+    pub const MAGIC: u32 = 0x5342_5A57;
+    // A reader refuses another major and ignores a larger minor.
+    pub const MAJOR: u16 = 1;
+    pub const MINOR: u16 = 0;
+    pub const HEADER_BYTES: usize = 32;
+    // A role is a kind `u16` and the index of its handle in the message, `u16`.
+    pub const ROLE_BYTES: usize = 4;
+
+    pub mod offset {
+        pub const MAGIC: usize = 0;
+        pub const MAJOR: usize = 4;
+        pub const MINOR: usize = 6;
+        pub const TOTAL: usize = 8;
+        pub const ROLES: usize = 12;
+        pub const ROLE_COUNT: usize = 14;
+        // NUL-separated UTF-8.
+        pub const ARGUMENTS: usize = 16;
+        pub const ARGUMENTS_LENGTH: usize = 20;
+        pub const FLAGS: usize = 24;
+    }
+
+    pub mod role {
+        pub const PARENT: u16 = 1;
+        pub const ROOT_DIRECTORY: u16 = 2;
+        pub const CONSOLE: u16 = 3;
+        pub const INPUT: u16 = 4;
+        // The n-th image role is named by the n-th argument.
+        pub const IMAGE: u16 = 5;
+        pub const WORLD: u16 = 6;
+        pub const CODE_QUOTA: u16 = 7;
     }
 }
 

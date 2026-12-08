@@ -459,6 +459,8 @@ impl Queue {
             Opcode::MemoryCreate => memory::create(process, submission),
             Opcode::MemoryCopy => memory::copy(process, submission),
             Opcode::MemorySeal => memory::seal(process, submission),
+            Opcode::SpaceCreate => memory::create_space(process, submission),
+            Opcode::Reserve => memory::reserve(process, submission),
             Opcode::Map => memory::map(process, submission),
             Opcode::Unmap => memory::unmap(process, submission),
             Opcode::WorldCreate => world::create(self, process, submission),
@@ -849,7 +851,7 @@ impl Fields {
                 argument: true,
                 ..none
             },
-            Opcode::Uptime | Opcode::ChannelCreate => none,
+            Opcode::Uptime | Opcode::ChannelCreate | Opcode::SpaceCreate => none,
             Opcode::Duplicate | Opcode::BufferRegister => Self {
                 handle: true,
                 argument: true,
@@ -894,7 +896,13 @@ impl Fields {
             Opcode::MemorySeal => Self {
                 handle: true,
                 second: true,
-                flags: flags::SEAL_READ,
+                flags: flags::SEAL_READ | flags::SEAL_EXECUTE,
+                ..none
+            },
+            Opcode::Reserve => Self {
+                handle: true,
+                argument: true,
+                flags: (flags::RESERVE_ALIGNMENT + 1).next_power_of_two() - 1,
                 ..none
             },
             Opcode::Map => Self {

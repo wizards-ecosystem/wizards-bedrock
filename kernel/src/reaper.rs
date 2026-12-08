@@ -6,16 +6,17 @@ use crate::rank;
 use crate::thread::{self, ThreadContext, ThreadRef};
 use crate::world;
 
-// An arena node holds its world's teardown, one collection each of its world's endpoints and
-// memory objects, and one of each left by the node's last world, which the next round pops, so the
-// ring cannot overflow.
-const DEPTH: usize = 5 * pool::capacity() as usize;
+// An arena node holds its world's teardown, one collection each of its world's endpoints, memory
+// objects and staged spaces, and one of each collection left by the node's last world, which the
+// next round pops, so the ring cannot overflow.
+const DEPTH: usize = 7 * pool::capacity() as usize;
 
 #[derive(Clone, Copy, Debug)]
 enum Work {
     World(NodeRef, WorldStep),
     Endpoints(NodeRef),
     Memories(NodeRef),
+    Spaces(NodeRef),
 }
 
 #[derive(Debug)]
@@ -103,6 +104,12 @@ pub(crate) fn submit_memories(node: NodeRef) {
     crate::queue::request_reap();
 }
 
+// Once per world while no collection of its condemned staged spaces is queued.
+pub(crate) fn submit_spaces(node: NodeRef) {
+    PENDING.lock_ranked().push(Work::Spaces(node));
+    crate::queue::request_reap();
+}
+
 pub(crate) fn submit_world(node: NodeRef) {
     PENDING
         .lock_ranked()
@@ -137,6 +144,10 @@ pub(crate) fn run(context: &mut ThreadContext) -> bool {
             }
             Work::Memories(node) => {
                 crate::memory::collect(context, *node);
+                true
+            }
+            Work::Spaces(node) => {
+                crate::space::collect(context, *node);
                 true
             }
             Work::World(node, step) => loop {

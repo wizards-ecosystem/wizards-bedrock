@@ -1,4 +1,5 @@
 mod observation;
+mod spawn;
 mod teardown;
 
 use boot_record::{Exit, Record};
@@ -18,7 +19,10 @@ use crate::world::{World, registry};
 
 #[cfg(feature = "selftest")]
 pub(crate) use observation::Rites;
-pub(crate) use observation::{Observation, ObservationRef, Observer};
+pub(crate) use observation::{
+    Observation, ObservationRef, Observer, Waiter, Watched, ending, release,
+};
+pub(crate) use spawn::{Begin, Refusal, spawn};
 pub(crate) use teardown::step;
 
 // A process's table and queue in its world; each goes when its last reference does.
@@ -57,6 +61,8 @@ struct Life {
     ending: Option<Record>,
     // Threads whose binding the reaper has not yet taken back; the teardown runs at zero.
     threads: u32,
+    // The first entry of its table, placed as its first thread was admitted.
+    bootstrap: u64,
     // Taken while the table and ring still live; observable only once the record is gone.
     #[cfg(feature = "selftest")]
     rites: Option<Rites>,
@@ -92,6 +98,7 @@ impl Process {
                 step: ProcessStep::Exit,
                 ending: None,
                 threads: 0,
+                bootstrap: 0,
                 #[cfg(feature = "selftest")]
                 rites: None,
             }),
@@ -103,8 +110,11 @@ impl Process {
         }
     }
 
-    pub(crate) const fn launch(&self) -> Launch {
-        self.launch
+    pub(crate) fn launch(&self) -> Launch {
+        Launch {
+            bootstrap_handle: self.life.lock_leaf().bootstrap,
+            ..self.launch
+        }
     }
 
     pub(crate) const fn objects(&self) -> &Objects {
@@ -112,8 +122,12 @@ impl Process {
     }
 
     // The first thread is bound and its space installed: from here the teardown owns both.
-    pub(crate) fn commit(&self, space: Space) {
-        self.life.lock_leaf().threads = 1;
+    pub(crate) fn commit(&self, space: Space, bootstrap: u64) {
+        {
+            let mut life = self.life.lock_leaf();
+            life.threads = 1;
+            life.bootstrap = bootstrap;
+        }
         let mut seat = self.space.lock_leaf();
         assert!(
             seat.space.is_none() && !seat.out,

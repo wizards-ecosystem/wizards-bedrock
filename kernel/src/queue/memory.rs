@@ -12,11 +12,13 @@ use x86_paging::PAGE_SIZE;
 
 use super::{Process, Queue, answer, refuse, unresolved};
 use crate::arena::Local;
-use crate::memory::{ClaimRefusal, Foreign, Kind, MemoryObject, SEALED_RIGHTS, SealRefusal};
+use crate::memory::{
+    ClaimRefusal, Foreign, Kind, MemoryObject, Payer, SEALED_RIGHTS, SealRefusal,
+};
 use crate::object::ObjectRef;
 use crate::process::ProcessRef;
-use crate::space::{MapRefusal, Mapping, Target, UnmapRefusal};
-use crate::thread;
+use crate::space::{self, Absent, MapRefusal, Mapping, Space, Staged, Target, UnmapRefusal};
+use crate::thread::{self, ThreadContext};
 use crate::world::{MemoryPool, World, registry};
 
 // The largest run of a copy held on the stack at once.
@@ -156,11 +158,29 @@ pub(super) fn register(
 }
 
 // The object's single handle becomes one new handle without `WRITE`; a refusal leaves both alone.
+// An execute seal is charged to the code quota `second` names.
 pub(super) fn seal(mut process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
-    if submission.flags != flags::SEAL_READ || submission.second != 0 {
-        return refuse(token, status::DENIED);
-    }
+    let (kind, rights) = match (submission.flags, submission.second) {
+        (flags::SEAL_READ, 0) => (Seal::Read, SEALED_RIGHTS),
+        (flags::SEAL_EXECUTE, quota) if quota != 0 => {
+            (Seal::Execute, SEALED_RIGHTS.union(Rights::EXECUTE))
+        }
+        _ => return refuse(token, status::DENIED),
+    };
+    let quota = match kind {
+        Seal::Read => None,
+        Seal::Execute => match process.table.resolve(process.context, submission.second) {
+            Ok((ObjectRef::CodeQuota(node), held)) if held.contains(Rights::MODIFY) => {
+                match registry::hold(node) {
+                    Some(world) => Some((node, world)),
+                    None => return refuse(token, status::DEAD),
+                }
+            }
+            Ok(_) => return refuse(token, status::DENIED),
+            Err(error) => return refuse(token, unresolved(error)),
+        },
+    };
     let local = match resolve(&mut process, submission.handle, Rights::WRITE) {
         Ok(local) => local,
         Err(status) => return refuse(token, status),
@@ -171,19 +191,23 @@ pub(super) fn seal(mut process: Process<'_, '_>, submission: Submission) -> Comp
     if object.kind() != Kind::Sealable || !process.table.renewable(submission.handle) {
         return refuse(token, status::DENIED);
     }
-    match object.seal(process.context, Seal::Read, None) {
+    let payer = quota.as_ref().map(|(node, world)| Payer {
+        world: *node,
+        quota: &world.code,
+    });
+    match object.seal(process.context, kind, payer) {
         Ok(()) => {}
         Err(SealRefusal::State(StateRefusal::Busy)) => return refuse(token, status::BUSY),
-        Err(_) => return refuse(token, status::DENIED),
+        Err(SealRefusal::NoQuota) => return refuse(token, status::NO_QUOTA),
+        Err(SealRefusal::State(_)) => return refuse(token, status::DENIED),
     }
     drop(object);
+    drop(quota);
     // A close racing the seal took the handle first: the object it named is sealed and gone.
-    match process.table.replace(
-        process.context,
-        submission.handle,
-        ObjectRef::Memory(local),
-        SEALED_RIGHTS,
-    ) {
+    match process
+        .table
+        .replace(process.context, submission.handle, ObjectRef::Memory(local), rights)
+    {
         Ok(handle) => answer(token, handle),
         Err(_) => refuse(token, status::BAD_HANDLE),
     }
@@ -206,10 +230,10 @@ pub(super) fn map(mut process: Process<'_, '_>, submission: Submission) -> Compl
         flags::MAP_EXECUTE => (UserAccess::Execute, Rights::EXECUTE),
         _ => return refuse(token, status::DENIED),
     };
-    // A space other than the caller's is named only once spaces are objects.
-    if submission.handle != 0 {
-        return refuse(token, status::BAD_HANDLE);
-    }
+    let named = match named_space(&mut process, submission.handle) {
+        Ok(named) => named,
+        Err(status) => return refuse(token, status),
+    };
     let wanted = wanted.union(Rights::MAP).union(Rights::READ);
     let (object, rights) = match process.table.resolve(process.context, submission.second) {
         Ok(resolved) => resolved,
@@ -232,9 +256,11 @@ pub(super) fn map(mut process: Process<'_, '_>, submission: Submission) -> Compl
     {
         return refuse(token, status::DENIED);
     }
-    let mapped = match object {
-        ObjectRef::Memory(local) => map_own(&mut process, local, placement),
-        ObjectRef::ForeignMemory(foreign) => map_foreign(&mut process, foreign, placement),
+    let mapped = match (object, named) {
+        (ObjectRef::Memory(local), named) => map_own(&mut process, named, local, placement),
+        (ObjectRef::ForeignMemory(foreign), NamedSpace::Own) => {
+            map_foreign(&mut process, foreign, placement)
+        }
         _ => Err(status::DENIED),
     };
     match mapped {
@@ -277,8 +303,7 @@ fn prepare(
         UserAccess::Execute if object.state() != ObjectState::SealedExec => {
             return Err(status::DENIED);
         }
-        // An executable map lands only inside a reservation, and spaces hold none yet.
-        UserAccess::Execute => return Err(status::NO_ADDRESS),
+        UserAccess::Execute => {}
     }
     Ok((first, tables))
 }
@@ -295,6 +320,7 @@ fn refused(refusal: MapRefusal) -> u32 {
 // refusal's release is never the last.
 fn map_own(
     process: &mut Process<'_, '_>,
+    named: NamedSpace,
     local: Local<MemoryObject>,
     placement: Placement,
 ) -> Result<(), u32> {
@@ -307,27 +333,23 @@ fn map_own(
             first,
         },
     };
-    let (context, world) = (&mut *process.context, process.world);
+    let world = process.world;
     let held = ObjectRef::Memory(local).acquire(world);
-    let mapped = thread::current_process()
-        .and_then(ProcessRef::hold)
-        .filter(|_| held)
-        .ok_or(status::BAD_HANDLE)
-        .and_then(|(_, caller)| {
-            caller
-                .with_space(context, |context, space| {
-                    space.map(
-                        context,
-                        &object,
-                        &mut tables,
-                        placement.at,
-                        placement.pages,
-                        mapping,
-                    )
-                })
-                .ok_or(status::BUSY)?
-                .map_err(refused)
-        });
+    let mapped = if held {
+        with_named(process, named, |context, space| {
+            space.map(
+                context,
+                &object,
+                &mut tables,
+                placement.at,
+                placement.pages,
+                mapping,
+            )
+        })
+        .and_then(|mapped| mapped.map_err(refused))
+    } else {
+        Err(status::BAD_HANDLE)
+    };
     if mapped.is_err() {
         if placement.access == UserAccess::Write {
             object.release_writer();
@@ -398,26 +420,123 @@ fn map_foreign(
 }
 
 // Whole records only; it answers after the flush that removed the last translation.
-pub(super) fn unmap(process: Process<'_, '_>, submission: Submission) -> Completion {
+pub(super) fn unmap(mut process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
-    if submission.handle != 0 {
-        return refuse(token, status::BAD_HANDLE);
-    }
+    let named = match named_space(&mut process, submission.handle) {
+        Ok(named) => named,
+        Err(status) => return refuse(token, status),
+    };
     let (at, pages) = (submission.argument, u64::from(submission.length));
     if pages == 0 || !at.is_multiple_of(PAGE_SIZE) {
         return refuse(token, status::DENIED);
     }
-    let Some((_, caller)) = thread::current_process().and_then(ProcessRef::hold) else {
-        return refuse(token, status::BAD_HANDLE);
-    };
-    let (context, world) = (process.context, process.world);
-    match caller.with_space(context, |context, space| {
+    let world = process.world;
+    match with_named(&mut process, named, |context, space| {
         space.unmap(context, world, at, pages)
     }) {
-        Some(Ok(())) => answer(token, 0),
-        Some(Err(UnmapRefusal::NotFound)) => refuse(token, status::NOT_FOUND),
-        Some(Err(UnmapRefusal::NotAnObject)) => refuse(token, status::DENIED),
-        None => refuse(token, status::BUSY),
+        Ok(Ok(())) => answer(token, 0),
+        Ok(Err(UnmapRefusal::NotFound)) => refuse(token, status::NOT_FOUND),
+        Ok(Err(UnmapRefusal::NotAnObject)) => refuse(token, status::DENIED),
+        Err(status) => refuse(token, status),
+    }
+}
+
+// An empty staged space in the caller's world, for a process the caller will spawn.
+pub(super) fn create_space(process: Process<'_, '_>, submission: Submission) -> Completion {
+    let token = submission.token;
+    let Ok(reservation) = process.table_ref.reserve_slot() else {
+        return refuse(token, status::NO_HANDLE_SLOT);
+    };
+    let Ok(staged) = space::staged::create(process.context, process.world) else {
+        return refuse(token, status::NO_MEMORY);
+    };
+    let object = ObjectRef::Space(staged);
+    match reservation.install(process.context, object, SPACE_RIGHTS, SPACE_RIGHTS) {
+        Ok(handle) => answer(token, handle),
+        Err(_) => {
+            object.release(process.world);
+            refuse(token, status::BAD_HANDLE)
+        }
+    }
+}
+
+const SPACE_RIGHTS: Rights = Rights::TRANSFER.union(Rights::MAP);
+
+// A seeded range recorded as reserved, aligned to `2^flags` pages, which executable maps carve.
+pub(super) fn reserve(mut process: Process<'_, '_>, submission: Submission) -> Completion {
+    let token = submission.token;
+    let named = match named_space(&mut process, submission.handle) {
+        Ok(named) => named,
+        Err(status) => return refuse(token, status),
+    };
+    let (Ok(align), pages) = (u8::try_from(submission.flags), submission.argument) else {
+        return refuse(token, status::DENIED);
+    };
+    if pages == 0 || u64::from(align) > flags::RESERVE_ALIGNMENT {
+        return refuse(token, status::DENIED);
+    }
+    match with_named(&mut process, named, |_, space| space.reserve(pages, align)) {
+        Ok(Some(at)) => answer(token, at),
+        Ok(None) => refuse(token, status::NO_ADDRESS),
+        Err(status) => refuse(token, status),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NamedSpace {
+    Own,
+    Staged(Local<Staged>),
+}
+
+// Handle 0 names the caller's own space.
+fn named_space(process: &mut Process<'_, '_>, handle: u64) -> Result<NamedSpace, u32> {
+    if handle == 0 {
+        return Ok(NamedSpace::Own);
+    }
+    match process.table.resolve(process.context, handle) {
+        Ok((ObjectRef::Space(staged), rights)) if rights.contains(Rights::MAP) => {
+            Ok(NamedSpace::Staged(staged))
+        }
+        Ok(_) => Err(status::DENIED),
+        Err(error) => Err(unresolved(error)),
+    }
+}
+
+// The space for one operation; a staged one under a reference of the operation's own, so a close
+// racing it leaves the last release here.
+fn with_named<R>(
+    process: &mut Process<'_, '_>,
+    named: NamedSpace,
+    operate: impl FnOnce(&mut ThreadContext, &mut Space) -> R,
+) -> Result<R, u32> {
+    let (context, world) = (&mut *process.context, process.world);
+    match named {
+        NamedSpace::Own => {
+            let (_, caller) = thread::current_process()
+                .and_then(ProcessRef::hold)
+                .ok_or(status::BAD_HANDLE)?;
+            caller.with_space(context, operate).ok_or(status::BUSY)
+        }
+        NamedSpace::Staged(local) => {
+            world
+                .staged
+                .acquire(local)
+                .map_err(|_| status::BAD_HANDLE)?;
+            let done = world
+                .staged
+                .hold(local)
+                .ok_or(status::BAD_HANDLE)
+                .and_then(|staged| {
+                    staged
+                        .with_space(context, operate)
+                        .map_err(|absent| match absent {
+                            Absent::Busy => status::BUSY,
+                            Absent::Gone => status::DEAD,
+                        })
+                });
+            space::release(world, local);
+            done
+        }
     }
 }
 
