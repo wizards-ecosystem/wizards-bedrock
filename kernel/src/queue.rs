@@ -1,7 +1,7 @@
 // Every entry is copied out once and only the copy is validated; the page is never re-read.
 
 use core::num::NonZeroU64;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use channel_state::CallEvent;
 use native_abi::Rights;
@@ -182,6 +182,9 @@ pub(crate) struct Queue {
     served: AtomicUsize,
     // Bumped by each write that readies a read here, so a sleeping waiter sees it.
     readied: AtomicUsize,
+    // Set by a waker outside the process before it wakes one waiter; the first thread to leave its
+    // wait after that wakes the rest.
+    passed_on: AtomicBool,
     // Its own world, whose clock is resolved by generation at each use.
     world: NodeRef,
     // One call cell and its prepaid staging per pending slot.
@@ -269,7 +272,7 @@ impl QueueRef {
         assert!(index == pending, "a kill's pending entry moved");
         queue.settle_pending(index, entry, status::OK, 0);
         queue.served.fetch_add(1, Ordering::Release);
-        queue.waiters.wake_one();
+        queue.wake_from_outside();
     }
 
     // The process's reference goes; `false` while a hold still borrows the queue.
@@ -332,6 +335,7 @@ impl Queue {
             pending: SpinLock::new(PendingTable::new()),
             served: AtomicUsize::new(0),
             readied: AtomicUsize::new(0),
+            passed_on: AtomicBool::new(false),
             world,
             calls: core::array::from_fn(|_| CallSlot::new()),
             buffers: SpinLock::new([None; REGISTERED]),
@@ -744,13 +748,18 @@ impl Queue {
             .wait_until(context, self.earliest_deadline(), || {
                 self.served_count() != before || self.readied.load(Ordering::Acquire) != readied
             });
-        let own = self.expire(crate::time::now_ns()) + self.serve_ready(context, here, table);
-        let served = self.served_since(before);
-        // A waker outside the process wakes only one waiter, which tells the rest here.
-        if served > own {
+        self.expire(crate::time::now_ns());
+        self.serve_ready(context, here, table);
+        if self.passed_on.swap(false, Ordering::AcqRel) {
             self.waiters.wake_all();
         }
-        served
+        self.served_since(before)
+    }
+
+    // A waker outside the process wakes one waiter, which wakes the rest in its own context.
+    pub(super) fn wake_from_outside(&self) {
+        self.passed_on.store(true, Ordering::Release);
+        self.waiters.wake_one();
     }
 
     // Each ready read is performed here, in the reader's context, and pays for what it installs.

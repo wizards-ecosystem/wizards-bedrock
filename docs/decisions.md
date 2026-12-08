@@ -1063,15 +1063,19 @@ number and is added here, as one entry or as an amending id on the entry it chan
   what the space's records already name and outgrows the process's record. A lock over the space
   would hold a spin lock across fills and flush waits, and a sleeping lock would make every map
   and unmap of the process queue behind a dying owner.
-- **D-766** A ring's waker from outside its process (a write that readies a ring read, a call's
-  outcome, a kill's answer, the service worker's finished file work) wakes only the oldest waiter
-  on the ring; that thread serves every ready read, and when it finds a completion posted that it
-  did not post, wakes the other waiters in its own context. The contract stays that every waiting
-  thread returns once a completion is posted, since the kernel cannot tell which thread will reap
-  it. Waking the whole list in the waker made a write from one world cost as many wakes as the
-  reader's process has waiting threads. A per-queue edge the reader's threads observe still needs
-  some thread woken to observe it, which is this design. A capped batch from the waker with the
-  rest woken by the reader still makes the waker pay up to the cap per wake, for no gain over one.
+- **D-766** A ring's waker outside its process (a write or a peer's close that readies a ring read,
+  a server's outcome that readies a ring call, a kill's answer, the service worker's finished file
+  work) wakes only the oldest linked waiter on the ring and marks the ring for a pass-on. The first
+  of the process's threads to leave its wait after that serves every ready read and wakes the
+  ring's other waiters in its own context, once per mark. A linked thread always runs that step
+  when its wait ends, whether woken, timed out or stopped by its process's ending, so the single
+  wake is never lost, and every thread waiting on the ring still returns once a completion is
+  posted, since the kernel cannot tell which thread will reap it. The waker's own work per wake is
+  then constant; it still takes the ring's wait-list lock, which the reader's threads also hold, so
+  its wait for that lock is not yet bounded. Rejected: waking the whole list from the waker, which
+  billed one world for another's thread count; a capped batch from the waker, which still bills it
+  up to the cap for no gain over one; and passing on from every woken thread, which wakes threads
+  that already waited again.
 
 ## Storage
 
