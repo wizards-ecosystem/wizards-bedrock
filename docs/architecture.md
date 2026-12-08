@@ -952,9 +952,10 @@ is bound, the weak name of its observation and a count of its threads. Each thre
 owner. There is no parent and no fork; the kernel spawns one program at boot. How a program ended is
 kept in the process when the thread that ended it retires: `Exit` stores its status, and a fault
 stores the vector, error code, `CR2` (for a page fault, read before interrupts reopen; zero
-otherwise) and `RIP`. Either one wakes the process's waiting threads, and each thread of an ending
-process retires on its way back to ring 3. The process state machine (`libs/world-tree`) takes
-Running to Exited once, then to Released.
+otherwise) and `RIP`. Either one wakes the process's waiting threads, a thread that registers a
+wait afterwards ends it at once, and each thread of an ending process retires on its way back to
+ring 3, a created thread before it first enters ring 3. The process state machine
+(`libs/world-tree`) takes Running to Exited once, then to Released.
 
 `ThreadCreate` starts another thread of the calling process (`Process::spawn_thread`). The
 thread's record and kernel stack are charged to the world's arena, and the thread to the threads

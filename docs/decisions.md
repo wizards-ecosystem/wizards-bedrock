@@ -1002,6 +1002,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   `Receive` passes the wake on when it does not take the head message, as a ring read does, and a
   refused reply in `ReplyReceive` is reported only by `REPLY_REFUSED`, since the call returns the
   receive's status.
+- **D-758** A thread checks its process's ending and its world's death after it registers a wait,
+  and ends that wait itself when either holds; the stop that an ending process runs walks its
+  world's threads once and starts a pass again from the head when the pass's first thread left the
+  list. A wait registered after the walk passed its thread is then never left blocked. Repeating the
+  stop until the threads are gone, as a world's teardown repeats its stop each round, needs a driver
+  that runs while a thread stays blocked, and a process's ending has none.
 
 ## Storage
 
