@@ -218,6 +218,7 @@ pub(super) fn send(
         Err(refusal) => {
             process.table.restore(process.context, named);
             Err(match refusal {
+                WriteRefusal::Gone => status::BAD_HANDLE,
                 WriteRefusal::PeerClosed => status::PEER_CLOSED,
                 WriteRefusal::Full => status::FULL,
                 WriteRefusal::Denied => status::DENIED,
@@ -368,6 +369,7 @@ pub(super) fn attempt(
     };
     loop {
         let (bytes, handles, foreign, call) = match channel::head(process.world, endpoint) {
+            Head::Gone => return Some(refuse(token, status::BAD_HANDLE)),
             Head::Empty => return None,
             Head::PeerClosed => return Some(refuse(token, status::PEER_CLOSED)),
             Head::Message {

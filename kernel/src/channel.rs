@@ -254,10 +254,17 @@ impl State {
     fn closed(&self) -> bool {
         !matches!(self.link, Link::Open(_))
     }
+
+    // Re-homed or being re-homed: the endpoint left its table in a message.
+    fn leaving(&self) -> bool {
+        self.frozen || matches!(self.link, Link::Forwarded(_))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum WriteRefusal {
+    // The sending endpoint lost its last reference.
+    Gone,
     PeerClosed,
     Full,
     // An endpoint written into its own inbox, or an object that may not enter the peer's world.
@@ -266,6 +273,8 @@ pub(crate) enum WriteRefusal {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Head {
+    // The endpoint lost its last reference or left its table.
+    Gone,
     Empty,
     PeerClosed,
     Message {
@@ -409,6 +418,19 @@ fn held(world: &World, endpoint: Local<Endpoint>) -> Hold<Endpoint> {
         .unwrap_or_else(|| panic!("an endpoint went while a strong reference held it"))
 }
 
+// One locked step on an endpoint a handle named, under a reference of its own, so a close by
+// another thread cannot take the record mid-step; `None` once it lost its last reference.
+fn named<R>(
+    world: &World,
+    endpoint: Local<Endpoint>,
+    step: impl FnOnce(&mut State) -> R,
+) -> Option<R> {
+    world.endpoints.acquire(endpoint).ok()?;
+    let done = step(&mut held(world, endpoint).state.lock_leaf());
+    release(world, endpoint);
+    Some(done)
+}
+
 enum Commit {
     Done(Option<Reader>),
     Follow(Peer),
@@ -425,6 +447,20 @@ pub(crate) fn write(
     bytes: &[u8],
     moved: &mut Moved,
     count: usize,
+    call: Option<(Caller, &CallCell)>,
+) -> Result<Option<Reader>, WriteRefusal> {
+    if world.endpoints.acquire(from).is_err() {
+        return Err(WriteRefusal::Gone);
+    }
+    let written = write_from(world, from, (bytes, moved, count), call);
+    release(world, from);
+    written
+}
+
+fn write_from(
+    world: &World,
+    from: Local<Endpoint>,
+    (bytes, moved, count): (&[u8], &mut Moved, usize),
     call: Option<(Caller, &CallCell)>,
 ) -> Result<Option<Reader>, WriteRefusal> {
     let me = Peer {
@@ -558,9 +594,8 @@ fn pop_armed(state: &mut State) -> Option<Reader> {
 }
 
 pub(crate) fn head(world: &World, endpoint: Local<Endpoint>) -> Head {
-    let hold = held(world, endpoint);
-    let state = hold.state.lock_leaf();
-    match state.inbox.head() {
+    named(world, endpoint, |state| match state.inbox.head() {
+        _ if state.leaving() => Head::Gone,
         Some(entry) => Head::Message {
             bytes: entry.descriptor.bytes(),
             handles: entry.descriptor.handles(),
@@ -569,7 +604,8 @@ pub(crate) fn head(world: &World, endpoint: Local<Endpoint>) -> Head {
         },
         None if state.closed() => Head::PeerClosed,
         None => Head::Empty,
-    }
+    })
+    .unwrap_or(Head::Gone)
 }
 
 #[cfg(feature = "selftest")]
@@ -586,28 +622,29 @@ pub(crate) fn take(
     into: &mut [u8],
     received: &mut Received,
 ) -> Option<(u16, u16, Option<Caller>)> {
-    let hold = held(world, endpoint);
-    let mut state = hold.state.lock_leaf();
-    let entry = state.inbox.head()?;
-    let (bytes, handles) = (entry.descriptor.bytes(), entry.descriptor.handles());
-    if bytes > room.0
-        || handles > room.1
-        || state.foreign(&entry, world.node()) > room.2
-        || (state.called(entry.index).is_some() && !room.3)
-    {
-        return None;
-    }
-    let mut done = 0;
-    for span in entry.descriptor.byte_spans() {
-        let chunk = &mut into[done..done + usize::from(span.len)];
-        assert!(
-            state.bytes.read_at(usize::from(span.at), chunk),
-            "an inbox span left its byte ring"
-        );
-        done += chunk.len();
-    }
-    let caller = state.pop(received)?;
-    Some((bytes, handles, caller))
+    named(world, endpoint, |state| {
+        let entry = state.inbox.head().filter(|_| !state.leaving())?;
+        let (bytes, handles) = (entry.descriptor.bytes(), entry.descriptor.handles());
+        if bytes > room.0
+            || handles > room.1
+            || state.foreign(&entry, world.node()) > room.2
+            || (state.called(entry.index).is_some() && !room.3)
+        {
+            return None;
+        }
+        let mut done = 0;
+        for span in entry.descriptor.byte_spans() {
+            let chunk = &mut into[done..done + usize::from(span.len)];
+            assert!(
+                state.bytes.read_at(usize::from(span.at), chunk),
+                "an inbox span left its byte ring"
+            );
+            done += chunk.len();
+        }
+        let caller = state.pop(received)?;
+        Some((bytes, handles, caller))
+    })
+    .flatten()
 }
 
 fn copy_frame(from: &ArenaFrame, to: &mut ArenaFrame) {
@@ -896,45 +933,40 @@ pub(crate) enum ArmRefusal {
     Full,
 }
 
-// Arms a reader unless a message or a closed peer is already there to read.
+// Arms a reader unless a read would answer at once: a message, a closed peer, or an endpoint gone.
 pub(crate) fn arm(
     world: &World,
     endpoint: Local<Endpoint>,
     reader: Reader,
 ) -> Result<(), ArmRefusal> {
-    let hold = held(world, endpoint);
-    let mut state = hold.state.lock_leaf();
-    if state.inbox.count() > 0 || state.closed() {
-        return Err(ArmRefusal::Readable);
-    }
-    let free = state
-        .armed
-        .iter_mut()
-        .find(|slot| slot.is_none())
-        .ok_or(ArmRefusal::Full)?;
-    *free = Some(reader);
-    Ok(())
+    named(world, endpoint, |state| {
+        if state.inbox.count() > 0 || state.closed() || state.leaving() {
+            return Err(ArmRefusal::Readable);
+        }
+        let free = state
+            .armed
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(ArmRefusal::Full)?;
+        *free = Some(reader);
+        Ok(())
+    })
+    .unwrap_or(Err(ArmRefusal::Readable))
 }
 
 // A settled read that a write had already woken passes the wake on.
 pub(crate) fn disarm(world: &World, endpoint: Local<Endpoint>, reader: Reader) {
-    if world.endpoints.acquire(endpoint).is_err() {
-        return;
-    }
-    let next = {
-        let hold = held(world, endpoint);
-        let mut state = hold.state.lock_leaf();
+    let next = named(world, endpoint, |state| {
         match state.armed.iter().position(|slot| *slot == Some(reader)) {
             Some(at) => {
                 state.armed[at] = None;
                 state.armed[at..].rotate_left(1);
                 None
             }
-            None => next_reader(&mut state),
+            None => next_reader(state),
         }
-    };
-    release(world, endpoint);
-    if let Some(next) = next {
+    });
+    if let Some(next) = next.flatten() {
         next.wake();
     }
 }
@@ -942,32 +974,21 @@ pub(crate) fn disarm(world: &World, endpoint: Local<Endpoint>, reader: Reader) {
 // A woken reader takes itself off the endpoint; `false` when a write already took it, so the
 // wake is its to use or pass on.
 pub(crate) fn unarm(world: &World, endpoint: Local<Endpoint>, reader: Reader) -> bool {
-    if world.endpoints.acquire(endpoint).is_err() {
-        return false;
-    }
-    let removed = {
-        let hold = held(world, endpoint);
-        let mut state = hold.state.lock_leaf();
+    named(world, endpoint, |state| {
         let found = state.armed.iter().position(|slot| *slot == Some(reader));
         if let Some(at) = found {
             state.armed[at] = None;
             state.armed[at..].rotate_left(1);
         }
         found.is_some()
-    };
-    release(world, endpoint);
-    removed
+    })
+    .unwrap_or(false)
 }
 
 // A read that ends without taking the head message wakes the next waiting read, so none stays
 // waiting while a message is queued.
 pub(crate) fn pass(world: &World, endpoint: Local<Endpoint>) {
-    if world.endpoints.acquire(endpoint).is_err() {
-        return;
-    }
-    let next = next_reader(&mut held(world, endpoint).state.lock_leaf());
-    release(world, endpoint);
-    if let Some(next) = next {
+    if let Some(next) = named(world, endpoint, next_reader).flatten() {
         next.wake();
     }
 }
