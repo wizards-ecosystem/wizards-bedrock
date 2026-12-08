@@ -846,7 +846,8 @@ fn stop(node: NodeRef, only: Option<ProcessRef>) -> bool {
     world.threads.is_empty()
 }
 
-// A pass ends early if `start` left the list meanwhile; the teardown's next round walks it again.
+// A pass whose `start` left the list meanwhile starts again from the head, since a process's stop
+// walks only once.
 fn stop_batch(
     world: &Hold<World>,
     (node, only): (NodeRef, Option<ProcessRef>),
@@ -858,7 +859,10 @@ fn stop_batch(
             .threads
             .hold(start)
             .is_some_and(|held| sched(&held, |sched| sched.member_previous.is_some()));
-    let mut cursor = linked.then_some(start);
+    if !linked {
+        return (members.first, false);
+    }
+    let mut cursor = Some(start);
     let mut woken = false;
     for _ in 0..BATCH {
         let Some(at) = cursor else {
@@ -1413,7 +1417,7 @@ pub(crate) fn wait_armed(
         thread: me,
         sequence: register(me, until),
     };
-    if !arm(sleeper) {
+    if !arm(sleeper) || world::current_is_dying() {
         claim(&resolved(me), sleeper.sequence);
     }
     block(context, me, until, None);
@@ -1466,7 +1470,7 @@ pub(crate) fn wait_handing(
         saved.restore();
         return;
     };
-    {
+    let sequence = {
         let mut links = list.lock(context);
         if ready() {
             drop(links);
@@ -1474,8 +1478,13 @@ pub(crate) fn wait_handing(
             saved.restore();
             return;
         }
-        register(me, until);
+        let sequence = register(me, until);
         links.push(me);
+        sequence
+    };
+    // After the registration a stop's walk may have missed, so an ending process's wait ends.
+    if world::current_is_dying() {
+        claim(&resolved(me), sequence);
     }
     block(context, me, until, to);
     finish_wait(context, me, Some(list));
