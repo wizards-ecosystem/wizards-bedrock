@@ -1628,12 +1628,8 @@ pub(crate) fn wake_first(list: &WaitList) {
 // longer matches.
 fn wake_linked(waiter: ThreadRef) -> bool {
     let held = resolved(waiter);
-    sched(&held, |sched| sched.wait).is_some_and(|wait| {
-        matches!(
-            wake(&held, wait.sequence),
-            Some(Wake::Woken | Wake::Waking)
-        )
-    })
+    sched(&held, |sched| sched.wait)
+        .is_some_and(|wait| matches!(wake(&held, wait.sequence), Some(Wake::Woken | Wake::Waking)))
 }
 
 // Armed always: a handler that woke it may return to ring 3 and strand the woken thread.
