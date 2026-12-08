@@ -189,6 +189,9 @@ pub(crate) fn begin(context: &mut thread::ThreadContext, _: usize) {
     if cpu::page_table_base() != root || !crate::interrupts::maskable_interrupts_are_ready() {
         thread::retire(context);
     }
+    if crate::world::current_is_dying() {
+        thread::retire(context);
+    }
     thread::refresh_clock();
     let refused = task::enter_user(context, start.entry, start.stack, start.argument);
     warn!("user: a created thread was refused entry to ring 3: {refused}");
