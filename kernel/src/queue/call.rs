@@ -865,11 +865,15 @@ impl Queue {
         }
     }
 
+    // Only into a descriptor whose header validates, so an `at` the program chose stays in bounds.
     fn flag(&self, buffer: u32, at: u64, flags: u32) {
         if let Some(buffer) = self.buffer(buffer)
-            && let Ok(at) = usize::try_from(at)
+            && header(&buffer, at).is_ok()
+            && let Some(at) = usize::try_from(at)
+                .ok()
+                .and_then(|at| at.checked_add(FLAGS_AT))
         {
-            buffer.write(at + FLAGS_AT, &flags.to_le_bytes());
+            buffer.write(at, &flags.to_le_bytes());
         }
     }
 }
