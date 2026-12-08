@@ -1,0 +1,20 @@
+[package]
+name = "order-tree"
+description = "An intrusive augmented AVL tree over records the caller stores"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vstd.workspace = true
+
+[dev-dependencies]
+eevdf.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.verus]
+verify = true
