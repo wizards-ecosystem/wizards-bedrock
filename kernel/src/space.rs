@@ -139,6 +139,17 @@ impl Space {
         self.record_placed(pages, 0, align, mapping)
     }
 
+    // A reservation at a fixed address, for an image linked there; `false` when the range is taken.
+    pub(crate) fn reserve_at(&mut self, at: u64, pages: u64) -> bool {
+        let mapping = Mapping {
+            access: UserAccess::Read,
+            target: Target::Reserved,
+        };
+        Extent::new(at / PAGE_SIZE, pages)
+            .filter(|_| at.is_multiple_of(PAGE_SIZE))
+            .is_some_and(|extent| self.records().insert(extent, mapping).is_ok())
+    }
+
     fn record_placed(
         &mut self,
         pages: u64,

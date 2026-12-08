@@ -154,6 +154,61 @@ pub mod bootstrap {
         pub const WORLD: u16 = 6;
         pub const CODE_QUOTA: u16 = 7;
     }
+
+    // Writes a message whose `roles[i]` kind names the message's handle `i`, then the arguments
+    // each followed by a NUL; the bytes written, or `None` when `out` is too small.
+    pub fn encode(roles: &[u16], arguments: &[&[u8]], out: &mut [u8]) -> Option<usize> {
+        let roles_at = HEADER_BYTES;
+        let arguments_at = roles_at.checked_add(roles.len().checked_mul(ROLE_BYTES)?)?;
+        let length = arguments
+            .iter()
+            .try_fold(0usize, |sum, argument| sum.checked_add(argument.len() + 1))?;
+        let total = arguments_at.checked_add(length)?;
+        let out = out.get_mut(..total)?;
+        out.fill(0);
+        let put = |out: &mut [u8], at: usize, bytes: &[u8]| {
+            out[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        put(out, offset::MAGIC, &MAGIC.to_le_bytes());
+        put(out, offset::MAJOR, &MAJOR.to_le_bytes());
+        put(out, offset::MINOR, &MINOR.to_le_bytes());
+        put(
+            out,
+            offset::TOTAL,
+            &u32::try_from(total).ok()?.to_le_bytes(),
+        );
+        put(
+            out,
+            offset::ROLES,
+            &u16::try_from(roles_at).ok()?.to_le_bytes(),
+        );
+        put(
+            out,
+            offset::ROLE_COUNT,
+            &u16::try_from(roles.len()).ok()?.to_le_bytes(),
+        );
+        put(
+            out,
+            offset::ARGUMENTS,
+            &u32::try_from(arguments_at).ok()?.to_le_bytes(),
+        );
+        put(
+            out,
+            offset::ARGUMENTS_LENGTH,
+            &u32::try_from(length).ok()?.to_le_bytes(),
+        );
+        for (index, kind) in roles.iter().enumerate() {
+            let at = roles_at + index * ROLE_BYTES;
+            put(out, at, &kind.to_le_bytes());
+            put(out, at + 2, &u16::try_from(index).ok()?.to_le_bytes());
+        }
+        let mut at = arguments_at;
+        for argument in arguments {
+            put(out, at, argument);
+            at += argument.len() + 1;
+        }
+        Some(total)
+    }
 }
 
 pub mod entry {

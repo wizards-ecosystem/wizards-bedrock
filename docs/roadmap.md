@@ -190,8 +190,8 @@ Phase 7:
   its creator prepaid; the owner takes every such mapping down before its frames go, and a dying
   world takes its own down before any of its processes releases its handles.
 - The kernel parses ELF and loads one borrowed Limine module (`kernel/src/user/load.rs`,
-  `wost/src/boot/limine_glue.rs`). The user-space loader replaces it and needs every module as owned
-  frames; the kernel keeps its mapper checks.
+  `wost/src/boot/limine_glue.rs`) until the user-space loader replaces it; the kernel keeps its
+  mapper checks.
 - A process runs many threads, each holding a binding its space counts
   (`wost/src/arch/x86_64/paging.rs`, `kernel/src/process.rs`), and one space operation runs at a
   time: a second answers `BUSY`.
@@ -201,14 +201,17 @@ Phase 7:
   needs the log.
 - Channels carry messages and moved handles between endpoints in one world or across worlds,
   re-homing a moved endpoint into its reader's world (`kernel/src/channel.rs`), and a ring
-  `ChannelCall` is answered once by a single-use reply right (`kernel/src/queue/call.rs`). Only the
-  kernel starts a program in a child world, which the bootstrap roles need. Registered buffers
+  `ChannelCall` is answered once by a single-use reply right (`kernel/src/queue/call.rs`). Registered buffers
   carry descriptors beside buffer 0 (`kernel/src/queue.rs`), and threads call, receive and reply
   synchronously, handing the processor to a waiting server that the caller pays for
   (`kernel/src/queue/call.rs`, `kernel/src/thread.rs`).
-- No space holds a reservation, so a `Map` with `EXECUTE` answers `NO_ADDRESS`, and no program
-  holds a code quota handle (`kernel/src/queue/memory.rs`). C9's `Reserve` and bootstrap roles
-  need both.
+- Programs spawn processes from staged spaces into their own world or a descendant and wait for
+  them (`kernel/src/process/spawn.rs`, `kernel/src/queue/process.rs`). A spawn is not infallible
+  past its checks: thread records, kernel stacks and task slots are not earmarked with the world's
+  frames, so a thread that cannot start unwinds the spawn. The kernel can start the loader with
+  its bootstrap message (`kernel/src/process/loader.rs`) but boots `witness.elf` through its own
+  ELF loader, from the one module Limine hands over, borrowed; the loader needs every module, and
+  adopting their frames needs them as owned frames.
 
 Phase 8:
 - An `Unmapped` from a generic `unmap` settles its shootdown when dropped, so one dropped under a

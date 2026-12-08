@@ -810,12 +810,16 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 10 | `BufferRegister` | makes the shareable memory object `handle` (`READ WRITE`) buffer `argument`, 1 to 15 (`BAD_BUFFER` otherwise); a sealable object answers `DENIED`, a registered index `BUSY` |
 | 11 | `MemoryCreate` | makes an object of `argument` zeroed pages in the caller's world; flag bit 0 makes it shareable, and `second` gives a shareable object that many mapper slots, at most 64 (`limits::MAPPERS`, `LIMIT` past it; `DENIED` on a sealable object), paid for by the caller. Completes with a handle: sealable `TRANSFER READ WRITE MAP`, shareable adds `DUPLICATE` |
 | 12 | `MemoryCopy` | copies `length` bytes from object `second` at byte `argument` into object `handle` at byte `offset`; needs `READ` and `WRITE`, and both ranges inside their objects (`BAD_BUFFER` otherwise) |
-| 13 | `MemorySeal` | with flag bit 0, seals the sealable object `handle` read-only; needs `WRITE` and no writer (`BUSY`), and a writable mapping is a writer. Completes with the new handle `DUPLICATE TRANSFER READ MAP`; the old value is gone |
-| 16 | `Map` | maps `length` pages of object `second` from byte `offset` (page aligned) at address `argument` in the caller's space (`handle` 0); flag bit 0 `WRITE` takes a writer, bit 1 `EXECUTE` needs a sealed executable object, its `EXECUTE` right and a reservation. Needs `MAP` and `READ`; rights are checked before state and address. Completes with the address, or `NO_ADDRESS` when the range is taken or not user memory, `LIMIT` past 64 records. An object of another world maps through one of its mapper slots: `LIMIT` when none is free, `DEAD` when the object or its world is ending |
+| 13 | `MemorySeal` | with flag bit 0, seals the sealable object `handle` read-only, or with bit 1 for execution against the code quota `second` (`MODIFY`, `NO_QUOTA` past it); needs `WRITE` and no writer (`BUSY`), and a writable mapping is a writer. Completes with the new handle `DUPLICATE TRANSFER READ MAP`; the old value is gone |
+| 14 | `SpaceCreate` | makes an empty staged space in the caller's world; completes with a handle `TRANSFER MAP` that `Reserve`, `Map`, `Unmap` and `ProcessSpawn` name. `NO_MEMORY` when the arena cannot cover its tables |
+| 15 | `Reserve` | records a seeded range of `argument` pages, aligned to 2 to the power of `flags` pages (at most 9), in space `handle` (0 for the caller's, `MAP`); completes with its address, `NO_ADDRESS` when none fits |
+| 16 | `Map` | maps `length` pages of object `second` from byte `offset` (page aligned) at address `argument` in space `handle` (0 for the caller's, else a staged space with `MAP`); flag bit 0 `WRITE` takes a writer, bit 1 `EXECUTE` needs a sealed executable object, its `EXECUTE` right and lands inside a `Reserved` record, which it carves. Needs `MAP` and `READ`; rights are checked before state and address. Completes with the address, or `NO_ADDRESS` when the range is taken or not user memory, `LIMIT` past 64 records. An object of another world maps through one of its mapper slots: `LIMIT` when none is free, `DEAD` when the object or its world is ending |
 | 17 | `Unmap` | removes the whole mapping record at `argument` of `length` pages (`NOT_FOUND` otherwise) and completes after the flush that cleared its translations; only then does a writable record's writer go |
 | 18 | `WorldCreate` | makes a child of the caller's world from the 40-byte world descriptor in buffer 0 at `at` (8-byte aligned): version 2, frames per colour, colour mask (0 for the parent's), descendants, threads and handles per table, flags (bit 0 grants the raw time right) and precision in nanoseconds (`u64` at 32, 0 for the parent's). Completes with a world handle `DUPLICATE TRANSFER INSPECT SPAWN KILL`; `NO_MEMORY` when the parent cannot donate the frames, `LIMIT` past a budget, the depth, the parent's mask, or a precision finer than the parent's or not the root's times a power of two, `DENIED` for an unknown flag or a raw grant from a world without the right, `DEAD` when an ancestor is dying |
 | 19 | `WorldKill` | needs `KILL`; completes once the world is gone and its frames are its heir's, while its descendants end on their own; `DEAD` for a world already dying, `DENIED` for the root, `NO_ROOM` past 8 waiting kills of one world. A cancel ends the wait, not the kill |
 | 20 | `WorldInspect` | `handle` names a world (`INSPECT`) or is 0 for the caller's; completes with the frames the world reserves, and `extra` with the frames it uses |
+| 21 | `ProcessSpawn` | spawns a process from the 64-byte spawn descriptor in buffer `buffer` at `at` (8-byte aligned, `native_abi::spawn`) into the caller's world or a descendant (`SPAWN`); consumes the staged space and moves the bootstrap endpoint (both `TRANSFER`). Completes with a process handle `DUPLICATE TRANSFER WAIT INSPECT`; `DENIED` for a bad start or stack, `NO_QUOTA`, `NO_MEMORY`, `LIMIT`, `DEAD` |
+| 22 | `Wait` | needs `WAIT` on a process handle; completes when the process has ended with the detail as value and the kind (1 exited, 2 faulted, 3 killed) as `extra`; `LIMIT` past 4 pending waits |
 | 23 | `ThreadCreate` | starts a thread of the calling process at `argument` with its stack top in `offset` and `second` in `rdi`, and no entry block. The entry must lie in an executable record of a sealed executable object and the top, 16-byte aligned, just above a writable object record, in the caller's space (`DENIED` otherwise); `LIMIT` past the world's threads limit, `BUSY` while another thread's operation has the space, `DEAD` once the process is ending |
 
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
@@ -1009,13 +1013,49 @@ The space leaves the process for one operation at a time (`Process::with_space`)
 `Unmap` or `ThreadCreate` while another operation has it answers `BUSY`. An operation takes down
 every mapping revoked while it had the space before it puts the space back.
 
+A program spawns a process with `ProcessSpawn` (`kernel/src/queue/process.rs`,
+`kernel/src/process/spawn.rs`). It first builds a staged space in its own world: `SpaceCreate`
+makes an empty space and a handle with `TRANSFER MAP` (`kernel/src/space/staged.rs`), `Reserve`
+records a seeded range aligned to 2 to the power of its flags in pages, and `Map` and `Unmap` name
+the space by that handle. An executable `Map` lands only inside a `Reserved` record, carving it,
+and a staged space refuses another world's object. The spawn descriptor (`native_abi::spawn`)
+names the target world (the caller's own or a descendant, with `SPAWN`), the staged space, the
+entry, the stack top, the argument, the operand and a bootstrap endpoint. The space and endpoint
+handles leave the caller's table as one move while the spawn runs and come back on any refusal.
+The entry must lie in an executable record of a sealed executable object, and the 64 bytes under
+the 16-byte aligned stack top in one writable object record, where the entry block goes. Into the
+caller's own world the staged space itself becomes the process's; into a descendant every object
+it maps is copied once into that world, sealed as before, with each executable copy charged first
+to the quota its original was charged to, and every record rebuilt at its address. The kernel
+then maps the ring, buffer 0 and time page, builds the table, ring, process and an observation in
+the caller's world, and creates the thread. Only once the thread exists does the endpoint move
+into the new table's first entry, re-homed when the world differs, and the space go to the
+process, so a thread that cannot start leaves both where they were. The caller receives a process
+handle with `DUPLICATE TRANSFER WAIT INSPECT`; a staged space and a process handle never leave
+their world. A staged space whose last handle goes while it still holds records is cleared by the
+reaper, and a dying world clears all of its staged spaces at `ClearSpaces`.
+
+`Wait` on a process handle answers with the ending's detail and kind (`native_abi::wait`): exited
+with its status, faulted with its vector, or killed. It answers at once for a process that has
+ended; otherwise it registers in one of `limits::OBSERVERS` (4) slots of the observation under the
+lock its status is written under, and the teardown's P0 answers every registered wait once its pin
+is released. A cancelled or abandoned wait gives its slot back.
+
+`MemorySeal` with flag bit 1 seals for execution against the code quota its `second` handle names
+(`MODIFY`). A code quota handle names a world's quota weakly and enters only that world or an
+ancestor. `process::spawn_loader` (`kernel/src/process/loader.rs`) starts the loader in the root
+world: it copies the loader module into an object sealed for execution, mapped whole at
+`address::LOADER` and entered at its first byte, gives it a stack, and posts one bootstrap message
+(`native_abi::bootstrap`) into an endpoint with no peer: an image role per module, each sealed
+read-only and named by its argument, the root world without `KILL` and the root's code quota.
+The boot does not call it yet; it still spawns `witness.elf` through the in-kernel loader.
+
 The observation (`kernel/src/process/observation.rs`) is an object in the spawner's world, the root
 for a kernel spawn, paid from the spawner's arena. The spawner holds it strongly and the process
 names it only weakly, so the spawned world can die while the spawner still reads it. The teardown
 takes a strong reference of its own for each write, so whichever of it and the spawner lets go last
 removes the observation. The status lands there once: an exit becomes `Exited(status)`, a fault
-`Faulted(vector)`, and an end with no recorded reason `Killed`. A second write is refused. Nothing
-yet reads it back into ring 3.
+`Faulted(vector)`, and an end with no recorded reason `Killed`. A second write is refused.
 
 The loader (`kernel/src/user/load.rs`, over `libs/elf64`) maps the Limine module. It refuses a
 segment that is writable and executable, runs past the file, overlaps another, is misaligned or

@@ -416,6 +416,44 @@ pub(crate) fn alone(earmark: &mut Earmark, world: &World) -> Option<Local<Endpoi
     Endpoint::insert(earmark, world, Link::PeerClosed)
 }
 
+// The kernel's message into a birth endpoint no other endpoint names, its moved references held by
+// the inbox; `false` when the inbox has no room, leaving `moved` with the caller.
+pub(crate) fn post_alone(
+    world: &World,
+    endpoint: Local<Endpoint>,
+    bytes: &[u8],
+    moved: &mut Moved,
+) -> bool {
+    let count = moved.iter().flatten().count();
+    let (Ok(length), Ok(handles)) = (u16::try_from(bytes.len()), u16::try_from(count)) else {
+        return false;
+    };
+    let hold = held(world, endpoint);
+    let mut state = hold.state.lock_leaf();
+    assert!(
+        state.link == Link::PeerClosed,
+        "the kernel posted to an endpoint with a peer"
+    );
+    let Ok(entry) = state.inbox.push(length, handles) else {
+        return false;
+    };
+    let mut done = 0;
+    for span in entry.descriptor.byte_spans() {
+        let chunk = &bytes[done..done + usize::from(span.len)];
+        assert!(
+            state.bytes.write_at(usize::from(span.at), chunk),
+            "an inbox span left its byte ring"
+        );
+        done += chunk.len();
+    }
+    let mut taken = moved.iter_mut().filter_map(Option::take);
+    for slot in spanned(entry.descriptor.handle_spans()) {
+        state.hand(slot, taken.next(), world.node());
+    }
+    state.mark(entry.index, None);
+    true
+}
+
 fn held(world: &World, endpoint: Local<Endpoint>) -> Hold<Endpoint> {
     world
         .endpoints

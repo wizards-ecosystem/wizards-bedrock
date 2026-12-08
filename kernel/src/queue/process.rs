@@ -217,7 +217,7 @@ impl QueueRef {
         };
         queue.settle_with(index, entry, completion);
         queue.served.fetch_add(1, Ordering::Release);
-        queue.waiters.wake_all();
+        queue.wake_from_outside();
     }
 }
 

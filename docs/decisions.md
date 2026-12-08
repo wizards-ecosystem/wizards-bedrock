@@ -1076,6 +1076,46 @@ number and is added here, as one entry or as an amending id on the entry it chan
   billed one world for another's thread count; a capped batch from the waker, which still bills it
   up to the cap for no gain over one; and passing on from every woken thread, which wakes threads
   that already waited again.
+- **D-767** A staged space is an object of its world named by a handle with `TRANSFER MAP` and no
+  `DUPLICATE`; it never enters another world, and a `Map` of another world's object into it is
+  refused `DENIED`. A mapper slot names the process whose space maps the object, and a staged
+  space has no process, so an owner could not revoke such a mapping, and a copy into a descendant
+  would need a new slot from a third world. Rejected: slots that name a staged space (a second
+  revocation path for no caller) and carrying the foreign name into the copy.
+- **D-768** `ProcessSpawn` is not infallible past its checks, because a thread record, its kernel
+  stack and its task slot are not yet earmarked with the world's frames. The bootstrap endpoint
+  moves into the new table and the space is installed only in the step that admits the created
+  thread to its process, before it can run; a thread that cannot start leaves the staged space as
+  it was (the ring, buffer 0 and time page records taken down again) and the endpoint in the
+  caller's table. Rejected: re-homing the endpoint before the thread exists, which cannot be
+  undone, and prepaying threads, which is the scheduler rewrite Phase 8 owns.
+- **D-769** `ProcessSpawn` takes the space and bootstrap handles out of the caller's table as one
+  move, so a sibling's close or move refuses the spawn or waits for it, and restores both on a
+  refusal. The space handle needs `TRANSFER` beside `MAP`, and the endpoint keeps the rights it
+  held. The new table gets the endpoint as its first entry.
+- **D-770** A spawn into a descendant copies each object its staged space maps once, keeping the
+  object's kind and state, and debits every sealed executable copy to the quota its original was
+  charged to before anything is built, all or none. The copy credits that quota when it goes. The
+  staged space stays its own after the spawn and is cleared when its last reference goes.
+- **D-771** A process handle names the observation in the spawner's world and holds it strongly.
+  `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
+  after the check answers it; waiters are answered after the teardown's pin of the observation's
+  world is released. A cancelled or abandoned wait gives its slot back.
+- **D-772** A code quota handle names a world's quota weakly, with `TRANSFER MODIFY`, and enters
+  only that world or an ancestor, as a world handle does. `MemorySeal` with flag bit 1 seals for
+  execution against the quota in `second`.
+- **D-773** An executable `Map` carves its range out of a `Reserved` record, whose remainders stay
+  reserved; a refused fill makes the reservation whole again. `Unmap` of an executable record
+  leaves its range free, not reserved. `Reserve` places a range aligned to 2 to the power of its
+  flags in pages, at most 9.
+- **D-774** A staged space whose last reference goes while it holds records is cleared by the
+  reaper, one queued collection per world; one already spent or cleared ends at once. A dying
+  world clears every staged space at `ClearSpaces`, before its objects end.
+- **D-775** The kernel spawns the loader by copying the loader module and each image module into
+  fresh objects of the root world: the loader sealed for execution against the root's quota and
+  mapped whole at `address::LOADER`, entered at its first byte, and each image sealed read-only.
+  Its bootstrap endpoint has no peer and holds the one message the kernel writes. Rejected for
+  now: adopting the module frames in place, which needs every module handed over as owned frames.
 
 ## Storage
 

@@ -1,3 +1,4 @@
+mod loader;
 mod observation;
 mod spawn;
 mod teardown;
@@ -17,6 +18,11 @@ use crate::thread::{self, SpaceAuthority, SpawnError, Start, ThreadContext, Thre
 use crate::user::Launch;
 use crate::world::{World, registry};
 
+#[expect(
+    unused_imports,
+    reason = "the boot spawns the loader once the loader image ships"
+)]
+pub(crate) use loader::{Image, spawn_loader};
 #[cfg(feature = "selftest")]
 pub(crate) use observation::Rites;
 pub(crate) use observation::{
