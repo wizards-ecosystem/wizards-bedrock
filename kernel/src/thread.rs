@@ -51,6 +51,9 @@ const SLICE_NS: u64 = 3 * NANOSECONDS_PER_MS;
 // processor ignores its timer.
 const BATCH: usize = 16;
 
+// Restarted passes a stop makes before it walks the whole list in one.
+const RESTARTS: usize = 4;
+
 pub(crate) fn boot_stack_layout() -> Option<StackLayout> {
     StackLayout::new(WINDOW, BOOT_STACK_BYTES, GUARD_BYTES, 1)
 }
@@ -857,35 +860,42 @@ fn stop(node: NodeRef, only: Option<ProcessRef>) -> bool {
         return true;
     };
     let mut cursor = world.members.lock_ranked().first;
+    let mut restarts = 0;
     while let Some(start) = cursor {
-        let (next, woken) = stop_batch(&world, (node, only), start);
+        let whole = restarts >= RESTARTS;
+        let (next, woken, restarted) = stop_batch(&world, (node, only), start, whole);
         if woken {
             reschedule_timer(Some(time::scheduler_now_ns()));
         }
+        restarts += usize::from(restarted);
         cursor = next;
     }
     world.threads.is_empty()
 }
 
 // A pass whose `start` left the list meanwhile starts again from the head, since a process's stop
-// walks only once.
+// walks only once; past `RESTARTS` the walk is one `whole` pass under the list's lock, so threads
+// that keep leaving cannot hold it off.
 fn stop_batch(
     world: &Hold<World>,
     (node, only): (NodeRef, Option<ProcessRef>),
     start: Local<Thread>,
-) -> (Option<Local<Thread>>, bool) {
+    whole: bool,
+) -> (Option<Local<Thread>>, bool, bool) {
     let members = world.members.lock_ranked();
     let linked = members.first == Some(start)
         || world
             .threads
             .hold(start)
             .is_some_and(|held| sched(&held, |sched| sched.member_previous.is_some()));
-    if !linked {
-        return (members.first, false);
-    }
-    let mut cursor = Some(start);
+    let mut cursor = match (linked, whole) {
+        (true, _) => Some(start),
+        (false, true) => members.first,
+        (false, false) => return (members.first, false, true),
+    };
+    let limit = if whole { usize::MAX } else { BATCH };
     let mut woken = false;
-    for _ in 0..BATCH {
+    for _ in 0..limit {
         let Some(at) = cursor else {
             break;
         };
@@ -905,7 +915,7 @@ fn stop_batch(
         }
         cursor = next;
     }
-    (cursor, woken)
+    (cursor, woken, false)
 }
 
 pub(crate) fn current() -> Option<ThreadRef> {
