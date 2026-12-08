@@ -116,7 +116,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `native-abi` | every value that crosses ring 3: calls, errors, the entry block, ring layout, rights, the time page and fixed addresses |
 | `nvme` | NVMe registers, queues and commands |
 | `object-pool` | object slot indices, generations that retire, strong counts and page arithmetic |
-| `order-tree` | an intrusive augmented AVL tree over records the caller stores, with a one-descent pick |
+| `order-tree` | an intrusive augmented AVL tree over records the caller stores, with a one-descent pick; it requires the keys in one tree to be strictly ordered, so wrapping deadlines must lie within half the ring |
 | `panic-record` | escaped, framed panic records |
 | `path-walk` | paths that cannot name an ancestor |
 | `pci-config` | configuration-space addresses, BARs, claims and topology |

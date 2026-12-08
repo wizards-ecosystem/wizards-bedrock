@@ -414,6 +414,15 @@ pub open spec fn pow2(n: nat) -> nat
     }
 }
 
+pub proof fn lemma_empty<A: Augment, Id>(t: Tree<Id>, m: Map<Id, Node<Id, A::Key, A::Summary>>)
+    requires
+        t.spec_root() is None,
+        t.spec_first() is None,
+    ensures
+        valid::<A, Id>(t, m),
+{
+}
+
 pub proof fn lemma_first_where_split<Id>(l: Seq<Id>, i: Id, r: Seq<Id>, p: spec_fn(Id) -> bool)
     ensures
         first_where(l + seq![i] + r, p) == match first_where(l, p) {
@@ -476,7 +485,7 @@ pub proof fn lemma_members<A: Augment, Id>(
     requires
         avl::<A, Id>(m, x, lo, hi),
     ensures
-        forall|j: Id| #[trigger] members(m, x).contains(j) ==> m.contains_key(j),
+        forall|j: Id| #[trigger] members(m, x).contains(j) ==> m.contains_key(j) && m[j].height > 0,
         forall|k: int|
             0 <= k < entries(m, x).len() ==> members(m, x).contains(#[trigger] entries(m, x)[k]),
         (entries(m, x).len() == 0) == (x is None),
@@ -667,6 +676,86 @@ pub proof fn lemma_apart<A: Augment, Id>(
     }
     if members(m, n.right).contains(i) {
         assert(A::below(k, m[i].key));
+    }
+}
+
+// Pick: under the tree invariant and a strict order, entries run in strictly increasing key order,
+// so the first eligible entry has the earliest key of all eligible entries.
+pub proof fn lemma_sorted<A: Augment, Id>(t: Tree<Id>, m: Map<Id, Node<Id, A::Key, A::Summary>>)
+    requires
+        valid::<A, Id>(t, m),
+        ordered::<A, Id>(m, members(m, t.spec_root())),
+    ensures
+        forall|a: int, b: int|
+            #![trigger entries(m, t.spec_root())[a], entries(m, t.spec_root())[b]]
+            0 <= a < b < entries(m, t.spec_root()).len() ==> A::below(
+                m[entries(m, t.spec_root())[a]].key,
+                m[entries(m, t.spec_root())[b]].key,
+            ),
+{
+    let ids = members(m, t.spec_root());
+    lemma_keyed(m, t.spec_root(), ids);
+    lemma_sorted_at::<A, Id>(m, t.spec_root(), None, None, key_set(m, ids));
+}
+
+pub proof fn lemma_sorted_at<A: Augment, Id>(
+    m: Map<Id, Node<Id, A::Key, A::Summary>>,
+    x: Option<Id>,
+    lo: Option<A::Key>,
+    hi: Option<A::Key>,
+    keys: Set<A::Key>,
+)
+    requires
+        avl::<A, Id>(m, x, lo, hi),
+        strict_order::<A>(keys),
+        keyed(m, x, keys),
+        bound_in(lo, keys),
+        bound_in(hi, keys),
+    ensures
+        forall|a: int, b: int|
+            #![trigger entries(m, x)[a], entries(m, x)[b]]
+            0 <= a < b < entries(m, x).len() ==> A::below(
+                m[entries(m, x)[a]].key,
+                m[entries(m, x)[b]].key,
+            ),
+    decreases height_of(m, x),
+{
+    if let Some(i) = x {
+        let n = m[i];
+        lemma_node::<A, Id>(m, i, lo, hi, keys);
+        lemma_apart::<A, Id>(m, i, n, lo, hi, keys);
+        lemma_members::<A, Id>(m, n.left, lo, Some(n.key));
+        lemma_members::<A, Id>(m, n.right, Some(n.key), hi);
+        lemma_sorted_at::<A, Id>(m, n.left, lo, Some(n.key), keys);
+        lemma_sorted_at::<A, Id>(m, n.right, Some(n.key), hi, keys);
+        let el = entries(m, n.left);
+        let er = entries(m, n.right);
+        let e = entries(m, x);
+        assert(e == el + seq![i] + er);
+        assert forall|a: int, b: int|
+            #![trigger e[a], e[b]]
+            0 <= a < b < e.len() implies A::below(m[e[a]].key, m[e[b]].key) by {
+            let s = el.len() as int;
+            if b < s {
+                assert(e[a] == el[a] && e[b] == el[b]);
+            } else if a > s {
+                assert(e[a] == er[a - s - 1] && e[b] == er[b - s - 1]);
+            } else if a == s {
+                assert(e[a] == i);
+                assert(e[b] == er[b - s - 1]);
+                assert(members(m, n.right).contains(er[b - s - 1]));
+            } else if b == s {
+                assert(e[a] == el[a]);
+                assert(e[b] == i);
+                assert(members(m, n.left).contains(el[a]));
+            } else {
+                assert(e[a] == el[a]);
+                assert(e[b] == er[b - s - 1]);
+                assert(members(m, n.left).contains(el[a]));
+                assert(members(m, n.right).contains(er[b - s - 1]));
+                assert(A::below(m[e[a]].key, n.key) && A::below(n.key, m[e[b]].key));
+            }
+        }
     }
 }
 

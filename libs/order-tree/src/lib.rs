@@ -85,10 +85,21 @@ pub trait Store<Id, A: Augment> {
         ensures
             final(self).view() == old(self).view().insert(id, node),
     ;
+
+    fn same(a: Id, b: Id) -> (r: bool)
+        ensures
+            r == (a == b),
+    ;
 }
 
 impl<Id: Copy> Tree<Id> {
-    pub exec const EMPTY: Self = Self { root: None, first: None };
+    pub exec const EMPTY: Self
+        ensures
+            Self::EMPTY.spec_root() is None,
+            Self::EMPTY.spec_first() is None,
+    {
+        Self { root: None, first: None }
+    }
 
     pub fn first(&self) -> (r: Option<Id>)
         ensures
@@ -97,7 +108,7 @@ impl<Id: Copy> Tree<Id> {
         self.first
     }
 
-    pub fn insert<A: Augment, S: Store<Id, A>>(&mut self, store: &mut S, id: Id)
+    pub fn insert<A: Augment, S: Store<Id, A>>(&mut self, store: &mut S, id: Id) -> (r: bool)
         requires
             proof::valid::<A, Id>(*old(self), old(store).view()),
             old(store).view().contains_key(id),
@@ -106,40 +117,48 @@ impl<Id: Copy> Tree<Id> {
                 proof::members(old(store).view(), old(self).spec_root()).insert(id),
             ),
             forall|j: Id| #[trigger]
-                proof::members(old(store).view(), old(self).spec_root()).contains(j)
+                proof::members(old(store).view(), old(self).spec_root()).contains(j) && j != id
                     ==> old(store).view()[j].key != old(store).view()[id].key,
             proof::entries(old(store).view(), old(self).spec_root()).len() <= u64::MAX,
         ensures
+            r == (old(store).view()[id].height == 0),
             proof::valid::<A, Id>(*final(self), final(store).view()),
-            proof::members(final(store).view(), final(self).spec_root()) == proof::members(
+            r ==> proof::members(final(store).view(), final(self).spec_root()) == proof::members(
                 old(store).view(),
                 old(self).spec_root(),
             ).insert(id),
-            proof::entries(final(store).view(), final(self).spec_root()).len() == proof::entries(
-                old(store).view(),
-                old(self).spec_root(),
-            ).len() + 1,
-            proof::kept(
+            r ==> proof::entries(final(store).view(), final(self).spec_root()).len()
+                == proof::entries(old(store).view(), old(self).spec_root()).len() + 1,
+            r ==> proof::kept(
                 old(store).view(),
                 final(store).view(),
                 proof::members(old(store).view(), old(self).spec_root()).insert(id),
             ),
+            !r ==> *final(self) == *old(self) && final(store).view() == old(store).view(),
     {
         let ghost m0 = store.view();
         let ghost ids = proof::members(m0, self.root).insert(id);
         let ghost keys = proof::key_set(m0, ids);
+        let new = store.node(id);
+        if new.height != 0 {
+            return false;
+        }
         proof {
             proof::lemma_keyed(m0, self.root, ids);
             proof::lemma_key_set(m0, ids, id);
             proof::lemma_height_fits::<A, Id>(m0, self.root, None, None);
             proof::lemma_members::<A, Id>(m0, self.root, None, None);
+            assert(!proof::members(m0, self.root).contains(id));
+            assert forall|j: Id| #[trigger]
+                proof::members(m0, self.root).contains(j) implies m0[j].key != new.key by {
+                assert(j != id);
+            }
         }
-        let key = store.node(id).key;
         let (root, leftmost) = insert_at::<A, Id, S>(
             store,
             self.root,
             id,
-            key,
+            new.key,
             Ghost((None, None)),
             Ghost(keys),
             Ghost(proof::height_of(m0, self.root)),
@@ -148,52 +167,81 @@ impl<Id: Copy> Tree<Id> {
         if leftmost {
             self.first = Some(id);
         }
+        true
     }
 
-    pub fn remove<A: Augment, S: Store<Id, A>>(&mut self, store: &mut S, id: Id)
+    pub fn remove<A: Augment, S: Store<Id, A>>(&mut self, store: &mut S, id: Id) -> (r: bool)
         requires
             proof::valid::<A, Id>(*old(self), old(store).view()),
-            proof::members(old(store).view(), old(self).spec_root()).contains(id),
             proof::ordered::<A, Id>(
                 old(store).view(),
                 proof::members(old(store).view(), old(self).spec_root()),
             ),
         ensures
+            r == proof::members(old(store).view(), old(self).spec_root()).contains(id),
             proof::valid::<A, Id>(*final(self), final(store).view()),
             proof::members(final(store).view(), final(self).spec_root()) == proof::members(
                 old(store).view(),
                 old(self).spec_root(),
             ).remove(id),
-            proof::entries(final(store).view(), final(self).spec_root()).len() + 1
-                == proof::entries(old(store).view(), old(self).spec_root()).len(),
             proof::kept(
                 old(store).view(),
                 final(store).view(),
                 proof::members(old(store).view(), old(self).spec_root()),
             ),
+            r ==> proof::entries(final(store).view(), final(self).spec_root()).len() + 1
+                == proof::entries(old(store).view(), old(self).spec_root()).len(),
+            r ==> final(store).view()[id].height == 0,
+            !r ==> *final(self) == *old(self) && final(store).view() == old(store).view(),
     {
         let ghost m0 = store.view();
         let ghost ids = proof::members(m0, self.root);
         let ghost keys = proof::key_set(m0, ids);
         proof {
             proof::lemma_keyed(m0, self.root, ids);
-            proof::lemma_key_set(m0, ids, id);
             proof::lemma_members::<A, Id>(m0, self.root, None, None);
         }
-        let key = store.node(id).key;
-        let (root, leftmost, first) = remove_at::<A, Id, S>(
+        let mut gone = store.node(id);
+        let Some((root, leftmost, first)) = remove_at::<A, Id, S>(
             store,
             self.root,
-            key,
-            Ghost(id),
+            gone.key,
+            id,
             Ghost((None, None)),
             Ghost(keys),
             Ghost(proof::height_of(m0, self.root)),
-        );
+        ) else {
+            proof {
+                assert(ids.remove(id) =~= ids);
+            }
+            return false;
+        };
+        let ghost m1 = store.view();
+        proof {
+            assert(m0.contains_key(id));
+            assert(m1.dom().contains(id));
+            assert(m1[id].key == gone.key && m1[id].own == gone.own);
+        }
+        gone.height = 0;
+        store.set(id, gone);
+        proof {
+            let m2 = store.view();
+            proof::lemma_set_kept(m1, id, gone, set![id]);
+            assert forall|j: Id| #[trigger] proof::members(m1, root).contains(j) implies !set![
+                id,
+            ].contains(j) by {
+                assert(ids.remove(id).contains(j));
+            }
+            proof::lemma_untouched::<A, Id>(m1, m2, root, None, None, set![id], keys);
+            proof::lemma_kept_wider(m1, m2, set![id], ids);
+            proof::lemma_kept_chain(m0, m1, m2, ids);
+            assert(m2[id] == gone);
+        }
         self.root = root;
         if leftmost {
             self.first = first;
         }
+        true
     }
 
     // One descent: left while the left subtree's summary satisfies the query, else this node if
@@ -300,6 +348,7 @@ fn joined<A: Augment, Id: Copy>(
 }
 
 // Writes node `i` above its two children and rotates if they differ in height by two.
+#[inline(never)]
 fn balance<A: Augment, Id: Copy, S: Store<Id, A>>(
     store: &mut S,
     i: Id,
@@ -377,6 +426,7 @@ fn balance<A: Augment, Id: Copy, S: Store<Id, A>>(
 
 // The left child is two higher than the right: one rotation, or two when the left child's inner
 // subtree is the higher.
+#[inline(never)]
 fn lean_left<A: Augment, Id: Copy, S: Store<Id, A>>(
     store: &mut S,
     i: Id,
@@ -412,8 +462,6 @@ fn lean_left<A: Augment, Id: Copy, S: Store<Id, A>>(
 {
     let ghost m0 = store.view();
     let ghost lo = bounds.0;
-    let ghost hi = bounds.1;
-    let ghost touched = proof::members(m0, n.left).union(proof::members(m0, n.right)).insert(i);
     let Some(l) = n.left else {
         proof {
             assert(false);
@@ -425,10 +473,78 @@ fn lean_left<A: Augment, Id: Copy, S: Store<Id, A>>(
     }
     let ln = store.node(l);
     proof {
+        proof::lemma_node::<A, Id>(m0, l, lo, Some(n.key), keys);
+        proof::lemma_present::<A, Id>(m0, ln.left, lo, Some(ln.key));
+        proof::lemma_present::<A, Id>(m0, ln.right, Some(ln.key), Some(n.key));
+    }
+    let outer = child::<A, Id, S>(store, ln.left);
+    let inner = child::<A, Id, S>(store, ln.right);
+    if outer.0 >= inner.0 {
+        lean_left_once::<A, Id, S>(store, i, n, ln, outer, inner, right, Ghost(bounds), Ghost(keys))
+    } else {
+        lean_left_twice::<A, Id, S>(store, i, n, ln, outer, right, Ghost(bounds), Ghost(keys))
+    }
+}
+
+// One rotation to the right: the left child rises.
+#[expect(clippy::too_many_arguments, reason = "a rotation reuses its caller's reads")]
+fn lean_left_once<A: Augment, Id: Copy, S: Store<Id, A>>(
+    store: &mut S,
+    i: Id,
+    n: Node<Id, A::Key, A::Summary>,
+    ln: Node<Id, A::Key, A::Summary>,
+    outer: (u8, Option<A::Summary>),
+    inner: (u8, Option<A::Summary>),
+    right: (u8, Option<A::Summary>),
+    Ghost(bounds): Ghost<Bounds<A::Key>>,
+    Ghost(keys): Ghost<Set<A::Key>>,
+) -> (r: Id)
+    requires
+        proof::joinable::<A, Id>(old(store).view(), i, n, bounds.0, bounds.1, keys),
+        proof::height_of(old(store).view(), n.left) == proof::height_of(old(store).view(), n.right)
+            + 2,
+        right.0 as nat == proof::height_of(old(store).view(), n.right),
+        right.1 == proof::summary_of(old(store).view(), n.right),
+        n.left is Some,
+        n.left matches Some(j) ==> old(store).view()[j] == ln,
+        outer.0 as nat == proof::height_of(old(store).view(), ln.left),
+        outer.1 == proof::summary_of(old(store).view(), ln.left),
+        inner.0 as nat == proof::height_of(old(store).view(), ln.right),
+        inner.1 == proof::summary_of(old(store).view(), ln.right),
+        outer.0 >= inner.0,
+    ensures
+        proof::rebuilt::<A, Id>(
+            old(store).view(),
+            final(store).view(),
+            i,
+            n,
+            r,
+            bounds.0,
+            bounds.1,
+            keys,
+        ),
+        proof::height_of(final(store).view(), Some(r)) == proof::height_of(
+            old(store).view(),
+            n.left,
+        ) || proof::height_of(final(store).view(), Some(r)) == proof::height_of(
+            old(store).view(),
+            n.left,
+        ) + 1,
+{
+    let ghost m0 = store.view();
+    let ghost lo = bounds.0;
+    let ghost hi = bounds.1;
+    let ghost touched = proof::members(m0, n.left).union(proof::members(m0, n.right)).insert(i);
+    let Some(l) = n.left else {
+        proof {
+            assert(false);
+        }
+        return i;
+    };
+    proof {
         proof::lemma_apart::<A, Id>(m0, i, n, lo, hi, keys);
         proof::lemma_node::<A, Id>(m0, l, lo, Some(n.key), keys);
         proof::lemma_apart::<A, Id>(m0, l, ln, lo, Some(n.key), keys);
-        proof::lemma_present::<A, Id>(m0, ln.left, lo, Some(ln.key));
         proof::lemma_present::<A, Id>(m0, ln.right, Some(ln.key), Some(n.key));
         assert(proof::members(m0, n.left).contains(l));
         assert(l != i);
@@ -438,210 +554,273 @@ fn lean_left<A: Augment, Id: Copy, S: Store<Id, A>>(
             assert(A::below(ln.key, n.key) && A::below(n.key, h));
         }
     }
-    let outer = child::<A, Id, S>(store, ln.left);
-    let inner = child::<A, Id, S>(store, ln.right);
-    if outer.0 >= inner.0 {
-        let mut lower = n;
-        lower.left = ln.right;
-        let new_i = joined::<A, Id>(lower, inner, right);
-        store.set(i, new_i);
-        let ghost m1 = store.view();
-        let mut upper = ln;
-        upper.right = Some(i);
-        let new_l = joined::<A, Id>(upper, outer, (new_i.height, Some(new_i.summary)));
-        store.set(l, new_l);
-        proof {
-            let m2 = store.view();
-            let changed = set![i, l];
-            proof::lemma_set_kept(m0, i, new_i, changed);
-            proof::lemma_set_kept(m1, l, new_l, changed);
-            proof::lemma_kept_chain(m0, m1, m2, changed);
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, ln.left).contains(j) implies !changed.contains(j) by {
-                assert(proof::members(m0, n.left).contains(j));
-            }
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, ln.right).contains(j) implies !changed.contains(j) by {
-                assert(proof::members(m0, n.left).contains(j));
-            }
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, n.right).contains(j) implies !changed.contains(j) by {
-                if j == l {
-                    assert(proof::members(m0, n.left).contains(l));
-                }
-            }
-            proof::lemma_untouched::<A, Id>(m0, m2, ln.left, lo, Some(ln.key), changed, keys);
-            proof::lemma_untouched::<A, Id>(
-                m0,
-                m2,
-                ln.right,
-                Some(ln.key),
-                Some(n.key),
-                changed,
-                keys,
-            );
-            proof::lemma_untouched::<A, Id>(m0, m2, n.right, Some(n.key), hi, changed, keys);
-            assert(m2[i] == new_i);
-            assert(m2[l] == new_l);
-            assert(proof::avl::<A, Id>(m2, Some(i), Some(ln.key), hi));
-            assert(proof::entries(m2, Some(i)) == proof::entries(m0, ln.right) + seq![i]
-                + proof::entries(m0, n.right));
-            assert(proof::members(m2, Some(i)) == proof::members(m0, ln.right).union(
-                proof::members(m0, n.right),
-            ).insert(i));
-            assert(proof::avl::<A, Id>(m2, Some(l), lo, hi));
-            assert(proof::entries(m2, Some(l)) =~= proof::entries(m0, n.left) + seq![i]
-                + proof::entries(m0, n.right));
-            assert(proof::members(m2, Some(l)) =~= touched);
-            assert forall|j: Id| #[trigger] proof::members(m2, Some(l)).contains(j) implies keys.contains(
-                m2[j].key,
-            ) by {
-                assert(touched.contains(j));
-                if j != i && j != l {
-                    if proof::members(m0, n.left).contains(j) {
-                        if proof::members(m0, ln.left).contains(j) {
-                            assert(proof::members(m2, ln.left).contains(j));
-                        } else {
-                            assert(proof::members(m2, ln.right).contains(j));
-                        }
-                    } else {
-                        assert(proof::members(m2, n.right).contains(j));
-                    }
-                }
-            }
-            proof::lemma_kept_wider(m0, m2, changed, touched);
+    let mut lower = n;
+    lower.left = ln.right;
+    let new_i = joined::<A, Id>(lower, inner, right);
+    store.set(i, new_i);
+    let ghost m1 = store.view();
+    let mut upper = ln;
+    upper.right = Some(i);
+    let new_l = joined::<A, Id>(upper, outer, (new_i.height, Some(new_i.summary)));
+    store.set(l, new_l);
+    proof {
+        let m2 = store.view();
+        let changed = set![i, l];
+        proof::lemma_set_kept(m0, i, new_i, changed);
+        proof::lemma_set_kept(m1, l, new_l, changed);
+        proof::lemma_kept_chain(m0, m1, m2, changed);
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, ln.left).contains(j) implies !changed.contains(j) by {
+            assert(proof::members(m0, n.left).contains(j));
         }
-        l
-    } else {
-        let Some(b) = ln.right else {
-            proof {
-                assert(false);
-            }
-            return i;
-        };
-        let bn = store.node(b);
-        proof {
-            proof::lemma_node::<A, Id>(m0, b, Some(ln.key), Some(n.key), keys);
-            proof::lemma_apart::<A, Id>(m0, b, bn, Some(ln.key), Some(n.key), keys);
-            proof::lemma_present::<A, Id>(m0, bn.left, Some(ln.key), Some(bn.key));
-            proof::lemma_present::<A, Id>(m0, bn.right, Some(bn.key), Some(n.key));
-            assert(proof::members(m0, ln.right).contains(b));
-            assert(proof::members(m0, n.left).contains(b));
-            assert(b != i);
-            assert(b != l);
-            if let Some(lb) = lo {
-                assert(A::below(lb, ln.key) && A::below(ln.key, bn.key));
-            }
-            if let Some(h) = hi {
-                assert(A::below(bn.key, n.key) && A::below(n.key, h));
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, ln.right).contains(j) implies !changed.contains(j) by {
+            assert(proof::members(m0, n.left).contains(j));
+        }
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, n.right).contains(j) implies !changed.contains(j) by {
+            if j == l {
+                assert(proof::members(m0, n.left).contains(l));
             }
         }
-        let inner_left = child::<A, Id, S>(store, bn.left);
-        let inner_right = child::<A, Id, S>(store, bn.right);
-        let mut left_part = ln;
-        left_part.right = bn.left;
-        let new_l = joined::<A, Id>(left_part, outer, inner_left);
-        store.set(l, new_l);
-        let ghost m1 = store.view();
-        let mut right_part = n;
-        right_part.left = bn.right;
-        let new_i = joined::<A, Id>(right_part, inner_right, right);
-        store.set(i, new_i);
-        let ghost m2 = store.view();
-        let mut top = bn;
-        top.left = Some(l);
-        top.right = Some(i);
-        let new_b = joined::<A, Id>(
-            top,
-            (new_l.height, Some(new_l.summary)),
-            (new_i.height, Some(new_i.summary)),
+        proof::lemma_untouched::<A, Id>(m0, m2, ln.left, lo, Some(ln.key), changed, keys);
+        proof::lemma_untouched::<A, Id>(
+            m0,
+            m2,
+            ln.right,
+            Some(ln.key),
+            Some(n.key),
+            changed,
+            keys,
         );
-        store.set(b, new_b);
-        proof {
-            let m3 = store.view();
-            let changed = set![l, i, b];
-            proof::lemma_set_kept(m0, l, new_l, changed);
-            proof::lemma_set_kept(m1, i, new_i, changed);
-            proof::lemma_set_kept(m2, b, new_b, changed);
-            proof::lemma_kept_chain(m0, m1, m2, changed);
-            proof::lemma_kept_chain(m0, m2, m3, changed);
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, ln.left).contains(j) implies !changed.contains(j) by {
-                assert(proof::members(m0, n.left).contains(j));
-            }
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, bn.left).contains(j) implies !changed.contains(j) by {
-                assert(proof::members(m0, ln.right).contains(j));
-                assert(proof::members(m0, n.left).contains(j));
-            }
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, bn.right).contains(j) implies !changed.contains(j) by {
-                assert(proof::members(m0, ln.right).contains(j));
-                assert(proof::members(m0, n.left).contains(j));
-            }
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, n.right).contains(j) implies !changed.contains(j) by {
-                if j == l || j == b {
-                    assert(proof::members(m0, n.left).contains(j));
-                }
-            }
-            proof::lemma_untouched::<A, Id>(m0, m3, ln.left, lo, Some(ln.key), changed, keys);
-            proof::lemma_untouched::<A, Id>(
-                m0,
-                m3,
-                bn.left,
-                Some(ln.key),
-                Some(bn.key),
-                changed,
-                keys,
-            );
-            proof::lemma_untouched::<A, Id>(
-                m0,
-                m3,
-                bn.right,
-                Some(bn.key),
-                Some(n.key),
-                changed,
-                keys,
-            );
-            proof::lemma_untouched::<A, Id>(m0, m3, n.right, Some(n.key), hi, changed, keys);
-            assert(m3[l] == new_l);
-            assert(m3[i] == new_i);
-            assert(m3[b] == new_b);
-            assert(proof::avl::<A, Id>(m3, Some(l), lo, Some(bn.key)));
-            assert(proof::avl::<A, Id>(m3, Some(i), Some(bn.key), hi));
-            assert(proof::avl::<A, Id>(m3, Some(b), lo, hi));
-            assert(proof::entries(m3, Some(l)) == proof::entries(m0, ln.left) + seq![l]
-                + proof::entries(m0, bn.left));
-            assert(proof::entries(m3, Some(i)) == proof::entries(m0, bn.right) + seq![i]
-                + proof::entries(m0, n.right));
-            assert(proof::entries(m3, Some(b)) =~= proof::entries(m0, n.left) + seq![i]
-                + proof::entries(m0, n.right));
-            assert(proof::members(m3, Some(l)) == proof::members(m0, ln.left).union(
-                proof::members(m0, bn.left),
-            ).insert(l));
-            assert(proof::members(m3, Some(i)) == proof::members(m0, bn.right).union(
-                proof::members(m0, n.right),
-            ).insert(i));
-            assert(proof::members(m3, Some(b)) =~= touched);
-            assert forall|j: Id| #[trigger] proof::members(m3, Some(b)).contains(j) implies keys.contains(
-                m3[j].key,
-            ) by {
-                assert(touched.contains(j));
-                assert(m0.contains_key(j));
+        proof::lemma_untouched::<A, Id>(m0, m2, n.right, Some(n.key), hi, changed, keys);
+        assert(m2[i] == new_i);
+        assert(m2[l] == new_l);
+        assert(proof::avl::<A, Id>(m2, Some(i), Some(ln.key), hi));
+        assert(proof::entries(m2, Some(i)) == proof::entries(m0, ln.right) + seq![i]
+            + proof::entries(m0, n.right));
+        assert(proof::members(m2, Some(i)) == proof::members(m0, ln.right).union(
+            proof::members(m0, n.right),
+        ).insert(i));
+        assert(proof::avl::<A, Id>(m2, Some(l), lo, hi));
+        assert(proof::entries(m2, Some(l)) =~= proof::entries(m0, n.left) + seq![i]
+            + proof::entries(m0, n.right));
+        assert(proof::members(m2, Some(l)) =~= touched);
+        assert forall|j: Id| #[trigger] proof::members(m2, Some(l)).contains(j) implies keys.contains(
+            m2[j].key,
+        ) by {
+            assert(touched.contains(j));
+            if j != i && j != l {
                 if proof::members(m0, n.left).contains(j) {
-                    assert(keys.contains(m0[j].key));
-                } else if j != i {
-                    assert(proof::members(m0, n.right).contains(j));
+                    if proof::members(m0, ln.left).contains(j) {
+                        assert(proof::members(m2, ln.left).contains(j));
+                    } else {
+                        assert(proof::members(m2, ln.right).contains(j));
+                    }
+                } else {
+                    assert(proof::members(m2, n.right).contains(j));
                 }
             }
-            proof::lemma_kept_wider(m0, m3, changed, touched);
         }
-        b
+        proof::lemma_kept_wider(m0, m2, changed, touched);
     }
+    l
+}
+
+// Two rotations: the left child's right child rises above both.
+#[expect(clippy::too_many_arguments, reason = "a rotation reuses its caller's reads")]
+fn lean_left_twice<A: Augment, Id: Copy, S: Store<Id, A>>(
+    store: &mut S,
+    i: Id,
+    n: Node<Id, A::Key, A::Summary>,
+    ln: Node<Id, A::Key, A::Summary>,
+    outer: (u8, Option<A::Summary>),
+    right: (u8, Option<A::Summary>),
+    Ghost(bounds): Ghost<Bounds<A::Key>>,
+    Ghost(keys): Ghost<Set<A::Key>>,
+) -> (r: Id)
+    requires
+        proof::joinable::<A, Id>(old(store).view(), i, n, bounds.0, bounds.1, keys),
+        proof::height_of(old(store).view(), n.left) == proof::height_of(old(store).view(), n.right)
+            + 2,
+        right.0 as nat == proof::height_of(old(store).view(), n.right),
+        right.1 == proof::summary_of(old(store).view(), n.right),
+        n.left is Some,
+        n.left matches Some(j) ==> old(store).view()[j] == ln,
+        outer.0 as nat == proof::height_of(old(store).view(), ln.left),
+        outer.1 == proof::summary_of(old(store).view(), ln.left),
+        proof::height_of(old(store).view(), ln.right) > outer.0 as nat,
+    ensures
+        proof::rebuilt::<A, Id>(
+            old(store).view(),
+            final(store).view(),
+            i,
+            n,
+            r,
+            bounds.0,
+            bounds.1,
+            keys,
+        ),
+        proof::height_of(final(store).view(), Some(r)) == proof::height_of(
+            old(store).view(),
+            n.left,
+        ) || proof::height_of(final(store).view(), Some(r)) == proof::height_of(
+            old(store).view(),
+            n.left,
+        ) + 1,
+{
+    let ghost m0 = store.view();
+    let ghost lo = bounds.0;
+    let ghost hi = bounds.1;
+    let ghost touched = proof::members(m0, n.left).union(proof::members(m0, n.right)).insert(i);
+    let Some(l) = n.left else {
+        proof {
+            assert(false);
+        }
+        return i;
+    };
+    proof {
+        proof::lemma_apart::<A, Id>(m0, i, n, lo, hi, keys);
+        proof::lemma_node::<A, Id>(m0, l, lo, Some(n.key), keys);
+        proof::lemma_apart::<A, Id>(m0, l, ln, lo, Some(n.key), keys);
+        proof::lemma_present::<A, Id>(m0, ln.right, Some(ln.key), Some(n.key));
+        assert(proof::members(m0, n.left).contains(l));
+        assert(l != i);
+        assert(!proof::members(m0, n.right).contains(l));
+        assert(A::below(ln.key, n.key));
+        if let Some(h) = hi {
+            assert(A::below(ln.key, n.key) && A::below(n.key, h));
+        }
+    }
+    let Some(b) = ln.right else {
+        proof {
+            assert(false);
+        }
+        return i;
+    };
+    let bn = store.node(b);
+    proof {
+        proof::lemma_node::<A, Id>(m0, b, Some(ln.key), Some(n.key), keys);
+        proof::lemma_apart::<A, Id>(m0, b, bn, Some(ln.key), Some(n.key), keys);
+        proof::lemma_present::<A, Id>(m0, bn.left, Some(ln.key), Some(bn.key));
+        proof::lemma_present::<A, Id>(m0, bn.right, Some(bn.key), Some(n.key));
+        assert(proof::members(m0, ln.right).contains(b));
+        assert(proof::members(m0, n.left).contains(b));
+        assert(b != i);
+        assert(b != l);
+        if let Some(lb) = lo {
+            assert(A::below(lb, ln.key) && A::below(ln.key, bn.key));
+        }
+        if let Some(h) = hi {
+            assert(A::below(bn.key, n.key) && A::below(n.key, h));
+        }
+    }
+    let inner_left = child::<A, Id, S>(store, bn.left);
+    let inner_right = child::<A, Id, S>(store, bn.right);
+    let mut left_part = ln;
+    left_part.right = bn.left;
+    let new_l = joined::<A, Id>(left_part, outer, inner_left);
+    store.set(l, new_l);
+    let ghost m1 = store.view();
+    let mut right_part = n;
+    right_part.left = bn.right;
+    let new_i = joined::<A, Id>(right_part, inner_right, right);
+    store.set(i, new_i);
+    let ghost m2 = store.view();
+    let mut top = bn;
+    top.left = Some(l);
+    top.right = Some(i);
+    let new_b = joined::<A, Id>(
+        top,
+        (new_l.height, Some(new_l.summary)),
+        (new_i.height, Some(new_i.summary)),
+    );
+    store.set(b, new_b);
+    proof {
+        let m3 = store.view();
+        let changed = set![l, i, b];
+        proof::lemma_set_kept(m0, l, new_l, changed);
+        proof::lemma_set_kept(m1, i, new_i, changed);
+        proof::lemma_set_kept(m2, b, new_b, changed);
+        proof::lemma_kept_chain(m0, m1, m2, changed);
+        proof::lemma_kept_chain(m0, m2, m3, changed);
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, ln.left).contains(j) implies !changed.contains(j) by {
+            assert(proof::members(m0, n.left).contains(j));
+        }
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, bn.left).contains(j) implies !changed.contains(j) by {
+            assert(proof::members(m0, ln.right).contains(j));
+            assert(proof::members(m0, n.left).contains(j));
+        }
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, bn.right).contains(j) implies !changed.contains(j) by {
+            assert(proof::members(m0, ln.right).contains(j));
+            assert(proof::members(m0, n.left).contains(j));
+        }
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, n.right).contains(j) implies !changed.contains(j) by {
+            if j == l || j == b {
+                assert(proof::members(m0, n.left).contains(j));
+            }
+        }
+        proof::lemma_untouched::<A, Id>(m0, m3, ln.left, lo, Some(ln.key), changed, keys);
+        proof::lemma_untouched::<A, Id>(
+            m0,
+            m3,
+            bn.left,
+            Some(ln.key),
+            Some(bn.key),
+            changed,
+            keys,
+        );
+        proof::lemma_untouched::<A, Id>(
+            m0,
+            m3,
+            bn.right,
+            Some(bn.key),
+            Some(n.key),
+            changed,
+            keys,
+        );
+        proof::lemma_untouched::<A, Id>(m0, m3, n.right, Some(n.key), hi, changed, keys);
+        assert(m3[l] == new_l);
+        assert(m3[i] == new_i);
+        assert(m3[b] == new_b);
+        assert(proof::avl::<A, Id>(m3, Some(l), lo, Some(bn.key)));
+        assert(proof::avl::<A, Id>(m3, Some(i), Some(bn.key), hi));
+        assert(proof::avl::<A, Id>(m3, Some(b), lo, hi));
+        assert(proof::entries(m3, Some(l)) == proof::entries(m0, ln.left) + seq![l]
+            + proof::entries(m0, bn.left));
+        assert(proof::entries(m3, Some(i)) == proof::entries(m0, bn.right) + seq![i]
+            + proof::entries(m0, n.right));
+        assert(proof::entries(m3, Some(b)) =~= proof::entries(m0, n.left) + seq![i]
+            + proof::entries(m0, n.right));
+        assert(proof::members(m3, Some(l)) == proof::members(m0, ln.left).union(
+            proof::members(m0, bn.left),
+        ).insert(l));
+        assert(proof::members(m3, Some(i)) == proof::members(m0, bn.right).union(
+            proof::members(m0, n.right),
+        ).insert(i));
+        assert(proof::members(m3, Some(b)) =~= touched);
+        assert forall|j: Id| #[trigger] proof::members(m3, Some(b)).contains(j) implies keys.contains(
+            m3[j].key,
+        ) by {
+            assert(touched.contains(j));
+            assert(m0.contains_key(j));
+            if proof::members(m0, n.left).contains(j) {
+                assert(keys.contains(m0[j].key));
+            } else if j != i {
+                assert(proof::members(m0, n.right).contains(j));
+            }
+        }
+        proof::lemma_kept_wider(m0, m3, changed, touched);
+    }
+    b
 }
 
 // The mirror of `lean_left`.
+#[inline(never)]
 fn lean_right<A: Augment, Id: Copy, S: Store<Id, A>>(
     store: &mut S,
     i: Id,
@@ -676,9 +855,7 @@ fn lean_right<A: Augment, Id: Copy, S: Store<Id, A>>(
         ) + 1,
 {
     let ghost m0 = store.view();
-    let ghost lo = bounds.0;
     let ghost hi = bounds.1;
-    let ghost touched = proof::members(m0, n.left).union(proof::members(m0, n.right)).insert(i);
     let Some(r) = n.right else {
         proof {
             assert(false);
@@ -690,11 +867,79 @@ fn lean_right<A: Augment, Id: Copy, S: Store<Id, A>>(
     }
     let rn = store.node(r);
     proof {
+        proof::lemma_node::<A, Id>(m0, r, Some(n.key), hi, keys);
+        proof::lemma_present::<A, Id>(m0, rn.left, Some(n.key), Some(rn.key));
+        proof::lemma_present::<A, Id>(m0, rn.right, Some(rn.key), hi);
+    }
+    let outer = child::<A, Id, S>(store, rn.right);
+    let inner = child::<A, Id, S>(store, rn.left);
+    if outer.0 >= inner.0 {
+        lean_right_once::<A, Id, S>(store, i, n, rn, outer, inner, left, Ghost(bounds), Ghost(keys))
+    } else {
+        lean_right_twice::<A, Id, S>(store, i, n, rn, outer, left, Ghost(bounds), Ghost(keys))
+    }
+}
+
+// One rotation to the left: the right child rises.
+#[expect(clippy::too_many_arguments, reason = "a rotation reuses its caller's reads")]
+fn lean_right_once<A: Augment, Id: Copy, S: Store<Id, A>>(
+    store: &mut S,
+    i: Id,
+    n: Node<Id, A::Key, A::Summary>,
+    rn: Node<Id, A::Key, A::Summary>,
+    outer: (u8, Option<A::Summary>),
+    inner: (u8, Option<A::Summary>),
+    left: (u8, Option<A::Summary>),
+    Ghost(bounds): Ghost<Bounds<A::Key>>,
+    Ghost(keys): Ghost<Set<A::Key>>,
+) -> (r: Id)
+    requires
+        proof::joinable::<A, Id>(old(store).view(), i, n, bounds.0, bounds.1, keys),
+        proof::height_of(old(store).view(), n.right) == proof::height_of(old(store).view(), n.left)
+            + 2,
+        left.0 as nat == proof::height_of(old(store).view(), n.left),
+        left.1 == proof::summary_of(old(store).view(), n.left),
+        n.right is Some,
+        n.right matches Some(j) ==> old(store).view()[j] == rn,
+        outer.0 as nat == proof::height_of(old(store).view(), rn.right),
+        outer.1 == proof::summary_of(old(store).view(), rn.right),
+        inner.0 as nat == proof::height_of(old(store).view(), rn.left),
+        inner.1 == proof::summary_of(old(store).view(), rn.left),
+        outer.0 >= inner.0,
+    ensures
+        proof::rebuilt::<A, Id>(
+            old(store).view(),
+            final(store).view(),
+            i,
+            n,
+            r,
+            bounds.0,
+            bounds.1,
+            keys,
+        ),
+        proof::height_of(final(store).view(), Some(r)) == proof::height_of(
+            old(store).view(),
+            n.right,
+        ) || proof::height_of(final(store).view(), Some(r)) == proof::height_of(
+            old(store).view(),
+            n.right,
+        ) + 1,
+{
+    let ghost m0 = store.view();
+    let ghost lo = bounds.0;
+    let ghost hi = bounds.1;
+    let ghost touched = proof::members(m0, n.left).union(proof::members(m0, n.right)).insert(i);
+    let Some(r) = n.right else {
+        proof {
+            assert(false);
+        }
+        return i;
+    };
+    proof {
         proof::lemma_apart::<A, Id>(m0, i, n, lo, hi, keys);
         proof::lemma_node::<A, Id>(m0, r, Some(n.key), hi, keys);
         proof::lemma_apart::<A, Id>(m0, r, rn, Some(n.key), hi, keys);
         proof::lemma_present::<A, Id>(m0, rn.left, Some(n.key), Some(rn.key));
-        proof::lemma_present::<A, Id>(m0, rn.right, Some(rn.key), hi);
         assert(proof::members(m0, n.right).contains(r));
         assert(r != i);
         assert(!proof::members(m0, n.left).contains(r));
@@ -703,203 +948,266 @@ fn lean_right<A: Augment, Id: Copy, S: Store<Id, A>>(
             assert(A::below(lb, n.key) && A::below(n.key, rn.key));
         }
     }
-    let outer = child::<A, Id, S>(store, rn.right);
-    let inner = child::<A, Id, S>(store, rn.left);
-    if outer.0 >= inner.0 {
-        let mut lower = n;
-        lower.right = rn.left;
-        let new_i = joined::<A, Id>(lower, left, inner);
-        store.set(i, new_i);
-        let ghost m1 = store.view();
-        let mut upper = rn;
-        upper.left = Some(i);
-        let new_r = joined::<A, Id>(upper, (new_i.height, Some(new_i.summary)), outer);
-        store.set(r, new_r);
-        proof {
-            let m2 = store.view();
-            let changed = set![i, r];
-            proof::lemma_set_kept(m0, i, new_i, changed);
-            proof::lemma_set_kept(m1, r, new_r, changed);
-            proof::lemma_kept_chain(m0, m1, m2, changed);
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, rn.right).contains(j) implies !changed.contains(j) by {
-                assert(proof::members(m0, n.right).contains(j));
-            }
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, rn.left).contains(j) implies !changed.contains(j) by {
-                assert(proof::members(m0, n.right).contains(j));
-            }
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, n.left).contains(j) implies !changed.contains(j) by {
-                if j == r {
-                    assert(proof::members(m0, n.right).contains(r));
-                }
-            }
-            proof::lemma_untouched::<A, Id>(m0, m2, rn.right, Some(rn.key), hi, changed, keys);
-            proof::lemma_untouched::<A, Id>(
-                m0,
-                m2,
-                rn.left,
-                Some(n.key),
-                Some(rn.key),
-                changed,
-                keys,
-            );
-            proof::lemma_untouched::<A, Id>(m0, m2, n.left, lo, Some(n.key), changed, keys);
-            assert(m2[i] == new_i);
-            assert(m2[r] == new_r);
-            assert(proof::avl::<A, Id>(m2, Some(i), lo, Some(rn.key)));
-            assert(proof::entries(m2, Some(i)) == proof::entries(m0, n.left) + seq![i]
-                + proof::entries(m0, rn.left));
-            assert(proof::members(m2, Some(i)) == proof::members(m0, n.left).union(
-                proof::members(m0, rn.left),
-            ).insert(i));
-            assert(proof::avl::<A, Id>(m2, Some(r), lo, hi));
-            assert(proof::entries(m2, Some(r)) =~= proof::entries(m0, n.left) + seq![i]
-                + proof::entries(m0, n.right));
-            assert(proof::members(m2, Some(r)) =~= touched);
-            assert forall|j: Id| #[trigger] proof::members(m2, Some(r)).contains(j) implies keys.contains(
-                m2[j].key,
-            ) by {
-                assert(touched.contains(j));
-                assert(m0.contains_key(j));
-                if proof::members(m0, n.right).contains(j) {
-                    assert(keys.contains(m0[j].key));
-                } else if j != i {
-                    assert(proof::members(m0, n.left).contains(j));
-                }
-            }
-            proof::lemma_kept_wider(m0, m2, changed, touched);
+    let mut lower = n;
+    lower.right = rn.left;
+    let new_i = joined::<A, Id>(lower, left, inner);
+    store.set(i, new_i);
+    let ghost m1 = store.view();
+    let mut upper = rn;
+    upper.left = Some(i);
+    let new_r = joined::<A, Id>(upper, (new_i.height, Some(new_i.summary)), outer);
+    store.set(r, new_r);
+    proof {
+        let m2 = store.view();
+        let changed = set![i, r];
+        proof::lemma_set_kept(m0, i, new_i, changed);
+        proof::lemma_set_kept(m1, r, new_r, changed);
+        proof::lemma_kept_chain(m0, m1, m2, changed);
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, rn.right).contains(j) implies !changed.contains(j) by {
+            assert(proof::members(m0, n.right).contains(j));
         }
-        r
-    } else {
-        let Some(c) = rn.left else {
-            proof {
-                assert(false);
-            }
-            return i;
-        };
-        let cn = store.node(c);
-        proof {
-            proof::lemma_node::<A, Id>(m0, c, Some(n.key), Some(rn.key), keys);
-            proof::lemma_apart::<A, Id>(m0, c, cn, Some(n.key), Some(rn.key), keys);
-            proof::lemma_present::<A, Id>(m0, cn.left, Some(n.key), Some(cn.key));
-            proof::lemma_present::<A, Id>(m0, cn.right, Some(cn.key), Some(rn.key));
-            assert(proof::members(m0, rn.left).contains(c));
-            assert(proof::members(m0, n.right).contains(c));
-            assert(c != i);
-            assert(c != r);
-            if let Some(lb) = lo {
-                assert(A::below(lb, n.key) && A::below(n.key, cn.key));
-            }
-            if let Some(h) = hi {
-                assert(A::below(cn.key, rn.key) && A::below(rn.key, h));
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, rn.left).contains(j) implies !changed.contains(j) by {
+            assert(proof::members(m0, n.right).contains(j));
+        }
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, n.left).contains(j) implies !changed.contains(j) by {
+            if j == r {
+                assert(proof::members(m0, n.right).contains(r));
             }
         }
-        let inner_left = child::<A, Id, S>(store, cn.left);
-        let inner_right = child::<A, Id, S>(store, cn.right);
-        let mut left_part = n;
-        left_part.right = cn.left;
-        let new_i = joined::<A, Id>(left_part, left, inner_left);
-        store.set(i, new_i);
-        let ghost m1 = store.view();
-        let mut right_part = rn;
-        right_part.left = cn.right;
-        let new_r = joined::<A, Id>(right_part, inner_right, outer);
-        store.set(r, new_r);
-        let ghost m2 = store.view();
-        let mut top = cn;
-        top.left = Some(i);
-        top.right = Some(r);
-        let new_c = joined::<A, Id>(
-            top,
-            (new_i.height, Some(new_i.summary)),
-            (new_r.height, Some(new_r.summary)),
+        proof::lemma_untouched::<A, Id>(m0, m2, rn.right, Some(rn.key), hi, changed, keys);
+        proof::lemma_untouched::<A, Id>(
+            m0,
+            m2,
+            rn.left,
+            Some(n.key),
+            Some(rn.key),
+            changed,
+            keys,
         );
-        store.set(c, new_c);
-        proof {
-            let m3 = store.view();
-            let changed = set![i, r, c];
-            proof::lemma_set_kept(m0, i, new_i, changed);
-            proof::lemma_set_kept(m1, r, new_r, changed);
-            proof::lemma_set_kept(m2, c, new_c, changed);
-            proof::lemma_kept_chain(m0, m1, m2, changed);
-            proof::lemma_kept_chain(m0, m2, m3, changed);
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, rn.right).contains(j) implies !changed.contains(j) by {
-                assert(proof::members(m0, n.right).contains(j));
+        proof::lemma_untouched::<A, Id>(m0, m2, n.left, lo, Some(n.key), changed, keys);
+        assert(m2[i] == new_i);
+        assert(m2[r] == new_r);
+        assert(proof::avl::<A, Id>(m2, Some(i), lo, Some(rn.key)));
+        assert(proof::entries(m2, Some(i)) == proof::entries(m0, n.left) + seq![i]
+            + proof::entries(m0, rn.left));
+        assert(proof::members(m2, Some(i)) == proof::members(m0, n.left).union(
+            proof::members(m0, rn.left),
+        ).insert(i));
+        assert(proof::avl::<A, Id>(m2, Some(r), lo, hi));
+        assert(proof::entries(m2, Some(r)) =~= proof::entries(m0, n.left) + seq![i]
+            + proof::entries(m0, n.right));
+        assert(proof::members(m2, Some(r)) =~= touched);
+        assert forall|j: Id| #[trigger] proof::members(m2, Some(r)).contains(j) implies keys.contains(
+            m2[j].key,
+        ) by {
+            assert(touched.contains(j));
+            assert(m0.contains_key(j));
+            if proof::members(m0, n.right).contains(j) {
+                assert(keys.contains(m0[j].key));
+            } else if j != i {
+                assert(proof::members(m0, n.left).contains(j));
             }
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, cn.left).contains(j) implies !changed.contains(j) by {
-                assert(proof::members(m0, rn.left).contains(j));
-                assert(proof::members(m0, n.right).contains(j));
-            }
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, cn.right).contains(j) implies !changed.contains(j) by {
-                assert(proof::members(m0, rn.left).contains(j));
-                assert(proof::members(m0, n.right).contains(j));
-            }
-            assert forall|j: Id| #[trigger]
-                proof::members(m0, n.left).contains(j) implies !changed.contains(j) by {
-                if j == r || j == c {
-                    assert(proof::members(m0, n.right).contains(j));
-                }
-            }
-            proof::lemma_untouched::<A, Id>(m0, m3, rn.right, Some(rn.key), hi, changed, keys);
-            proof::lemma_untouched::<A, Id>(
-                m0,
-                m3,
-                cn.left,
-                Some(n.key),
-                Some(cn.key),
-                changed,
-                keys,
-            );
-            proof::lemma_untouched::<A, Id>(
-                m0,
-                m3,
-                cn.right,
-                Some(cn.key),
-                Some(rn.key),
-                changed,
-                keys,
-            );
-            proof::lemma_untouched::<A, Id>(m0, m3, n.left, lo, Some(n.key), changed, keys);
-            assert(m3[i] == new_i);
-            assert(m3[r] == new_r);
-            assert(m3[c] == new_c);
-            assert(proof::avl::<A, Id>(m3, Some(i), lo, Some(cn.key)));
-            assert(proof::avl::<A, Id>(m3, Some(r), Some(cn.key), hi));
-            assert(proof::avl::<A, Id>(m3, Some(c), lo, hi));
-            assert(proof::entries(m3, Some(i)) == proof::entries(m0, n.left) + seq![i]
-                + proof::entries(m0, cn.left));
-            assert(proof::entries(m3, Some(r)) == proof::entries(m0, cn.right) + seq![r]
-                + proof::entries(m0, rn.right));
-            assert(proof::entries(m3, Some(c)) =~= proof::entries(m0, n.left) + seq![i]
-                + proof::entries(m0, n.right));
-            assert(proof::members(m3, Some(i)) == proof::members(m0, n.left).union(
-                proof::members(m0, cn.left),
-            ).insert(i));
-            assert(proof::members(m3, Some(r)) == proof::members(m0, cn.right).union(
-                proof::members(m0, rn.right),
-            ).insert(r));
-            assert(proof::members(m3, Some(c)) =~= touched);
-            assert forall|j: Id| #[trigger] proof::members(m3, Some(c)).contains(j) implies keys.contains(
-                m3[j].key,
-            ) by {
-                assert(touched.contains(j));
-                assert(m0.contains_key(j));
-                if proof::members(m0, n.right).contains(j) {
-                    assert(keys.contains(m0[j].key));
-                } else if j != i {
-                    assert(proof::members(m0, n.left).contains(j));
-                }
-            }
-            proof::lemma_kept_wider(m0, m3, changed, touched);
         }
-        c
+        proof::lemma_kept_wider(m0, m2, changed, touched);
     }
+    r
 }
+
+// Two rotations: the right child's left child rises above both.
+#[expect(clippy::too_many_arguments, reason = "a rotation reuses its caller's reads")]
+fn lean_right_twice<A: Augment, Id: Copy, S: Store<Id, A>>(
+    store: &mut S,
+    i: Id,
+    n: Node<Id, A::Key, A::Summary>,
+    rn: Node<Id, A::Key, A::Summary>,
+    outer: (u8, Option<A::Summary>),
+    left: (u8, Option<A::Summary>),
+    Ghost(bounds): Ghost<Bounds<A::Key>>,
+    Ghost(keys): Ghost<Set<A::Key>>,
+) -> (r: Id)
+    requires
+        proof::joinable::<A, Id>(old(store).view(), i, n, bounds.0, bounds.1, keys),
+        proof::height_of(old(store).view(), n.right) == proof::height_of(old(store).view(), n.left)
+            + 2,
+        left.0 as nat == proof::height_of(old(store).view(), n.left),
+        left.1 == proof::summary_of(old(store).view(), n.left),
+        n.right is Some,
+        n.right matches Some(j) ==> old(store).view()[j] == rn,
+        outer.0 as nat == proof::height_of(old(store).view(), rn.right),
+        outer.1 == proof::summary_of(old(store).view(), rn.right),
+        proof::height_of(old(store).view(), rn.left) > outer.0 as nat,
+    ensures
+        proof::rebuilt::<A, Id>(
+            old(store).view(),
+            final(store).view(),
+            i,
+            n,
+            r,
+            bounds.0,
+            bounds.1,
+            keys,
+        ),
+        proof::height_of(final(store).view(), Some(r)) == proof::height_of(
+            old(store).view(),
+            n.right,
+        ) || proof::height_of(final(store).view(), Some(r)) == proof::height_of(
+            old(store).view(),
+            n.right,
+        ) + 1,
+{
+    let ghost m0 = store.view();
+    let ghost lo = bounds.0;
+    let ghost hi = bounds.1;
+    let ghost touched = proof::members(m0, n.left).union(proof::members(m0, n.right)).insert(i);
+    let Some(r) = n.right else {
+        proof {
+            assert(false);
+        }
+        return i;
+    };
+    proof {
+        proof::lemma_apart::<A, Id>(m0, i, n, lo, hi, keys);
+        proof::lemma_node::<A, Id>(m0, r, Some(n.key), hi, keys);
+        proof::lemma_apart::<A, Id>(m0, r, rn, Some(n.key), hi, keys);
+        proof::lemma_present::<A, Id>(m0, rn.left, Some(n.key), Some(rn.key));
+        assert(proof::members(m0, n.right).contains(r));
+        assert(r != i);
+        assert(!proof::members(m0, n.left).contains(r));
+        assert(A::below(n.key, rn.key));
+        if let Some(lb) = lo {
+            assert(A::below(lb, n.key) && A::below(n.key, rn.key));
+        }
+    }
+    let Some(c) = rn.left else {
+        proof {
+            assert(false);
+        }
+        return i;
+    };
+    let cn = store.node(c);
+    proof {
+        proof::lemma_node::<A, Id>(m0, c, Some(n.key), Some(rn.key), keys);
+        proof::lemma_apart::<A, Id>(m0, c, cn, Some(n.key), Some(rn.key), keys);
+        proof::lemma_present::<A, Id>(m0, cn.left, Some(n.key), Some(cn.key));
+        proof::lemma_present::<A, Id>(m0, cn.right, Some(cn.key), Some(rn.key));
+        assert(proof::members(m0, rn.left).contains(c));
+        assert(proof::members(m0, n.right).contains(c));
+        assert(c != i);
+        assert(c != r);
+        if let Some(lb) = lo {
+            assert(A::below(lb, n.key) && A::below(n.key, cn.key));
+        }
+        if let Some(h) = hi {
+            assert(A::below(cn.key, rn.key) && A::below(rn.key, h));
+        }
+    }
+    let inner_left = child::<A, Id, S>(store, cn.left);
+    let inner_right = child::<A, Id, S>(store, cn.right);
+    let mut left_part = n;
+    left_part.right = cn.left;
+    let new_i = joined::<A, Id>(left_part, left, inner_left);
+    store.set(i, new_i);
+    let ghost m1 = store.view();
+    let mut right_part = rn;
+    right_part.left = cn.right;
+    let new_r = joined::<A, Id>(right_part, inner_right, outer);
+    store.set(r, new_r);
+    let ghost m2 = store.view();
+    let mut top = cn;
+    top.left = Some(i);
+    top.right = Some(r);
+    let new_c = joined::<A, Id>(
+        top,
+        (new_i.height, Some(new_i.summary)),
+        (new_r.height, Some(new_r.summary)),
+    );
+    store.set(c, new_c);
+    proof {
+        let m3 = store.view();
+        let changed = set![i, r, c];
+        proof::lemma_set_kept(m0, i, new_i, changed);
+        proof::lemma_set_kept(m1, r, new_r, changed);
+        proof::lemma_set_kept(m2, c, new_c, changed);
+        proof::lemma_kept_chain(m0, m1, m2, changed);
+        proof::lemma_kept_chain(m0, m2, m3, changed);
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, rn.right).contains(j) implies !changed.contains(j) by {
+            assert(proof::members(m0, n.right).contains(j));
+        }
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, cn.left).contains(j) implies !changed.contains(j) by {
+            assert(proof::members(m0, rn.left).contains(j));
+            assert(proof::members(m0, n.right).contains(j));
+        }
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, cn.right).contains(j) implies !changed.contains(j) by {
+            assert(proof::members(m0, rn.left).contains(j));
+            assert(proof::members(m0, n.right).contains(j));
+        }
+        assert forall|j: Id| #[trigger]
+            proof::members(m0, n.left).contains(j) implies !changed.contains(j) by {
+            if j == r || j == c {
+                assert(proof::members(m0, n.right).contains(j));
+            }
+        }
+        proof::lemma_untouched::<A, Id>(m0, m3, rn.right, Some(rn.key), hi, changed, keys);
+        proof::lemma_untouched::<A, Id>(
+            m0,
+            m3,
+            cn.left,
+            Some(n.key),
+            Some(cn.key),
+            changed,
+            keys,
+        );
+        proof::lemma_untouched::<A, Id>(
+            m0,
+            m3,
+            cn.right,
+            Some(cn.key),
+            Some(rn.key),
+            changed,
+            keys,
+        );
+        proof::lemma_untouched::<A, Id>(m0, m3, n.left, lo, Some(n.key), changed, keys);
+        assert(m3[i] == new_i);
+        assert(m3[r] == new_r);
+        assert(m3[c] == new_c);
+        assert(proof::avl::<A, Id>(m3, Some(i), lo, Some(cn.key)));
+        assert(proof::avl::<A, Id>(m3, Some(r), Some(cn.key), hi));
+        assert(proof::avl::<A, Id>(m3, Some(c), lo, hi));
+        assert(proof::entries(m3, Some(i)) == proof::entries(m0, n.left) + seq![i]
+            + proof::entries(m0, cn.left));
+        assert(proof::entries(m3, Some(r)) == proof::entries(m0, cn.right) + seq![r]
+            + proof::entries(m0, rn.right));
+        assert(proof::entries(m3, Some(c)) =~= proof::entries(m0, n.left) + seq![i]
+            + proof::entries(m0, n.right));
+        assert(proof::members(m3, Some(i)) == proof::members(m0, n.left).union(
+            proof::members(m0, cn.left),
+        ).insert(i));
+        assert(proof::members(m3, Some(r)) == proof::members(m0, cn.right).union(
+            proof::members(m0, rn.right),
+        ).insert(r));
+        assert(proof::members(m3, Some(c)) =~= touched);
+        assert forall|j: Id| #[trigger] proof::members(m3, Some(c)).contains(j) implies keys.contains(
+            m3[j].key,
+        ) by {
+            assert(touched.contains(j));
+            assert(m0.contains_key(j));
+            if proof::members(m0, n.right).contains(j) {
+                assert(keys.contains(m0[j].key));
+            } else if j != i {
+                assert(proof::members(m0, n.left).contains(j));
+            }
+        }
+        proof::lemma_kept_wider(m0, m3, changed, touched);
+    }
+    c
+}
+
 
 fn insert_at<A: Augment, Id: Copy, S: Store<Id, A>>(
     store: &mut S,
@@ -1020,6 +1328,11 @@ fn insert_at<A: Augment, Id: Copy, S: Store<Id, A>>(
             assert(proof::members(m2, Some(r)) =~= touched);
             assert(proof::entries(m2, Some(r)) == ec + seq![i] + er);
             assert(proof::entries(m2, Some(r))[0] == ec[0]);
+            if !leftmost {
+                assert(proof::entries(m0, x) == el + seq![i] + er);
+                assert((el + seq![i])[0] == el[0]);
+                assert(proof::entries(m0, x)[0] == el[0]);
+            }
         }
         (r, leftmost)
     } else {
@@ -1080,11 +1393,11 @@ fn remove_at<A: Augment, Id: Copy, S: Store<Id, A>>(
     store: &mut S,
     x: Option<Id>,
     key: A::Key,
-    Ghost(id): Ghost<Id>,
+    id: Id,
     Ghost(bounds): Ghost<Bounds<A::Key>>,
     Ghost(keys): Ghost<Set<A::Key>>,
     Ghost(h): Ghost<nat>,
-) -> (r: (Option<Id>, bool, Option<Id>))
+) -> (r: Option<(Option<Id>, bool, Option<Id>)>)
     requires
         h == proof::height_of(old(store).view(), x),
         proof::avl::<A, Id>(old(store).view(), x, bounds.0, bounds.1),
@@ -1092,32 +1405,30 @@ fn remove_at<A: Augment, Id: Copy, S: Store<Id, A>>(
         proof::keyed(old(store).view(), x, keys),
         proof::bound_in(bounds.0, keys),
         proof::bound_in(bounds.1, keys),
-        proof::members(old(store).view(), x).contains(id),
-        old(store).view()[id].key == key,
+        proof::members(old(store).view(), x).contains(id) ==> old(store).view()[id].key == key,
     ensures
-        proof::shrunk::<A, Id>(
-            old(store).view(),
-            final(store).view(),
-            x,
-            id,
-            r.0,
-            r.1,
-            r.2,
-            bounds.0,
-            bounds.1,
-            keys,
-        ),
+        match r {
+            Some(t) => proof::members(old(store).view(), x).contains(id) && proof::shrunk::<A, Id>(
+                old(store).view(),
+                final(store).view(),
+                x,
+                id,
+                t.0,
+                t.1,
+                t.2,
+                bounds.0,
+                bounds.1,
+                keys,
+            ),
+            None => !proof::members(old(store).view(), x).contains(id) && final(store).view()
+                == old(store).view(),
+        },
     decreases h,
 {
     let ghost m0 = store.view();
     let ghost lo = bounds.0;
     let ghost hi = bounds.1;
-    let Some(i) = x else {
-        proof {
-            assert(false);
-        }
-        return (None, false, None);
-    };
+    let i = x?;
     proof {
         proof::lemma_present::<A, Id>(m0, x, lo, hi);
     }
@@ -1126,29 +1437,36 @@ fn remove_at<A: Augment, Id: Copy, S: Store<Id, A>>(
         proof::lemma_node::<A, Id>(m0, i, lo, hi, keys);
         proof::lemma_apart::<A, Id>(m0, i, n, lo, hi, keys);
         proof::lemma_members::<A, Id>(m0, n.left, lo, Some(n.key));
-        assert(keys.contains(key));
         assert(!A::below(n.key, n.key));
-        assert(!A::below(key, key));
     }
     if A::less(key, n.key) {
         proof {
-            if proof::members(m0, n.right).contains(id) {
-                assert(A::below(n.key, key) && A::below(key, n.key));
+            assert(proof::members(m0, x).contains(id) ==> proof::members(m0, n.left).contains(id))
+                by {
+                if proof::members(m0, x).contains(id) {
+                    assert(keys.contains(key));
+                    assert(!A::below(key, key));
+                    if proof::members(m0, n.right).contains(id) {
+                        assert(A::below(n.key, key) && A::below(key, n.key));
+                    }
+                    assert(id != i);
+                }
             }
-            assert(id != i);
-            assert(proof::members(m0, n.left).contains(id));
         }
         let (c, leftmost, first) = remove_at::<A, Id, S>(
             store,
             n.left,
             key,
-            Ghost(id),
+            id,
             Ghost((lo, Some(n.key))),
             Ghost(keys),
             Ghost(proof::height_of(m0, n.left)),
-        );
+        )?;
         let ghost m1 = store.view();
         proof {
+            assert(proof::members(m0, n.left).contains(id));
+            assert(id != i);
+            assert(!proof::members(m0, n.right).contains(id));
             proof::lemma_untouched::<A, Id>(
                 m0,
                 m1,
@@ -1193,26 +1511,35 @@ fn remove_at<A: Augment, Id: Copy, S: Store<Id, A>>(
                 assert(proof::entries(m2, Some(r))[0] == i);
             }
         }
-        (Some(r), leftmost, first)
+        Some((Some(r), leftmost, first))
     } else if A::less(n.key, key) {
         proof {
-            if proof::members(m0, n.left).contains(id) {
-                assert(A::below(key, n.key) && A::below(n.key, key));
+            assert(proof::members(m0, x).contains(id) ==> proof::members(m0, n.right).contains(id))
+                by {
+                if proof::members(m0, x).contains(id) {
+                    assert(keys.contains(key));
+                    assert(!A::below(key, key));
+                    if proof::members(m0, n.left).contains(id) {
+                        assert(A::below(key, n.key) && A::below(n.key, key));
+                    }
+                    assert(id != i);
+                }
             }
-            assert(id != i);
-            assert(proof::members(m0, n.right).contains(id));
         }
         let (c, _, _) = remove_at::<A, Id, S>(
             store,
             n.right,
             key,
-            Ghost(id),
+            id,
             Ghost((Some(n.key), hi)),
             Ghost(keys),
             Ghost(proof::height_of(m0, n.right)),
-        );
+        )?;
         let ghost m1 = store.view();
         proof {
+            assert(proof::members(m0, n.right).contains(id));
+            assert(id != i);
+            assert(!proof::members(m0, n.left).contains(id));
             proof::lemma_untouched::<A, Id>(
                 m0,
                 m1,
@@ -1250,15 +1577,24 @@ fn remove_at<A: Augment, Id: Copy, S: Store<Id, A>>(
                 assert(proof::entries(m0, x)[0] == i);
             }
         }
-        (Some(r), false, None)
+        Some((Some(r), false, None))
+    } else if !S::same(i, id) {
+        proof {
+            assert(!proof::members(m0, x).contains(id)) by {
+                if proof::members(m0, x).contains(id) {
+                    if proof::members(m0, n.left).contains(id) {
+                        assert(A::below(key, n.key));
+                    }
+                    if proof::members(m0, n.right).contains(id) {
+                        assert(A::below(n.key, key));
+                    }
+                    assert(id == i);
+                }
+            }
+        }
+        None
     } else {
         proof {
-            if proof::members(m0, n.left).contains(id) {
-                assert(A::below(key, n.key));
-            }
-            if proof::members(m0, n.right).contains(id) {
-                assert(A::below(n.key, key));
-            }
             assert(id == i);
             assert(proof::members(m0, n.left).union(proof::members(m0, n.right)) =~= proof::members(
                 m0,
@@ -1275,15 +1611,18 @@ fn remove_at<A: Augment, Id: Copy, S: Store<Id, A>>(
                         proof::lemma_leaf::<A, Id>(m0, rr, Some(n.key), hi);
                     }
                 }
-                (n.right, true, n.right)
+                Some((n.right, true, n.right))
             },
             (Some(_), None) => {
                 proof {
+                    let el = proof::entries(m0, n.left);
                     proof::lemma_widen_hi::<A, Id>(m0, n.left, lo, n.key, hi, keys);
                     assert(proof::members(m0, n.left) =~= proof::members(m0, x).remove(id));
-                    assert(proof::entries(m0, x) =~= proof::entries(m0, n.left) + seq![i]);
+                    assert(proof::entries(m0, x) =~= el + seq![i]);
+                    assert(el.len() > 0);
+                    assert((el + seq![i])[0] == el[0]);
                 }
-                (n.left, false, None)
+                Some((n.left, false, None))
             },
             (Some(_), Some(rr)) => {
                 proof {
@@ -1338,7 +1677,7 @@ fn remove_at<A: Augment, Id: Copy, S: Store<Id, A>>(
                     assert(proof::entries(m2, Some(r))[0] == el[0]);
                     assert(proof::entries(m0, x)[0] == el[0]);
                 }
-                (Some(r), false, None)
+                Some((Some(r), false, None))
             },
         }
     }
