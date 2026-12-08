@@ -95,7 +95,7 @@ pub(crate) struct World {
 }
 
 pub(crate) type TablePool = Pool<Table, 16>;
-pub(crate) type QueuePool = Pool<Queue, 2>;
+pub(crate) type QueuePool = Pool<Queue, 1>;
 pub(crate) type EndpointPool = Pool<Endpoint, 4>;
 pub(crate) type ProcessPool = Pool<Process, 4>;
 pub(crate) type ThreadPool = Pool<Thread, 2>;
