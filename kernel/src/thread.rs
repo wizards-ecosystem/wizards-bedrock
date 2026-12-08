@@ -213,6 +213,34 @@ fn resolved(thread: ThreadRef) -> Resolved {
         .unwrap_or_else(|| panic!("a scheduled thread's record is gone"))
 }
 
+// A synchronous call by its caller's thread and the generation of that thread's call cell.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Served {
+    caller: ThreadRef,
+    generation: u64,
+}
+
+impl Served {
+    fn is_served(self) -> bool {
+        self.caller
+            .hold()
+            .is_some_and(|held| held.call.is_served(self.generation))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Donation {
+    root: Served,
+    handed: Served,
+}
+
+impl Donation {
+    fn payer(self) -> Option<ThreadRef> {
+        (self.handed.is_served() && (self.root == self.handed || self.root.is_served()))
+            .then_some(self.root.caller)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Wait {
     sequence: u64,
@@ -237,9 +265,9 @@ struct Sched {
     reap_next: Option<ThreadRef>,
     member_previous: Option<Local<Thread>>,
     member_next: Option<Local<Thread>>,
-    // The blocked caller at the root of the synchronous calls this thread serves, which pays for
-    // its running time.
-    charge_to: Option<ThreadRef>,
+    // The synchronous call handed to this thread and the root of its chain, which pays for its
+    // running time while both calls are served.
+    charge_to: Option<Donation>,
 }
 
 impl Sched {
@@ -681,16 +709,12 @@ fn charge(thread: &Thread, now: u64) {
             sched.charge_to,
         )
     });
-    if let Some(donor) = donor.and_then(ThreadRef::hold) {
+    if let Some(donor) = donor
+        .and_then(Donation::payer)
+        .and_then(ThreadRef::hold)
+    {
         let units = i64::try_from(units).unwrap_or(i64::MAX);
         sched(&donor, |sched| sched.lag = sched.lag.saturating_sub(units));
-    }
-}
-
-// The current thread's donation ends once it has answered the call that began it.
-pub(crate) fn end_donation() {
-    if let Some(held) = current().and_then(ThreadRef::hold) {
-        sched(&held, |sched| sched.charge_to = None);
     }
 }
 
@@ -1493,7 +1517,7 @@ pub(crate) fn wait_handing(
 
 // Interrupts are off and the word is at Parking; it returns once the wait has ended. A thread
 // handed the processor runs in the blocking thread's place: it takes its entity, so it continues
-// its position in time here, and bills the root of its call chain.
+// its position in time here, and bills the root of its call chain while that call is served.
 fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Option<Sleeper>) {
     // Claimed and off its last processor before this queue's lock, since that processor may still
     // be switching away from it.
@@ -1530,19 +1554,26 @@ fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Opt
         }
         return;
     }
-    let (entity, root) = sched(&held, |sched| {
+    let (entity, donation) = sched(&held, |sched| {
         sched.lag = sched.entity.lag(average.unwrap_or(0));
-        (sched.entity, sched.charge_to.take().unwrap_or(me))
+        (sched.entity, sched.charge_to)
     });
+    let call = Served {
+        caller: me,
+        generation: held.call.generation(),
+    };
     if let Some(deadline) = until {
         queue.sleep(cpu, &held, deadline);
     }
     drop(held);
     let next = match handed {
         Some(next) => {
+            let root = donation
+                .filter(|donation| donation.payer().is_some())
+                .map_or(call, |donation| donation.root);
             sched(&next, |sched| {
                 sched.entity = entity;
-                sched.charge_to = Some(root);
+                sched.charge_to = Some(Donation { root, handed: call });
             });
             assert!(
                 advance(&next, Event::Place).is_some(),

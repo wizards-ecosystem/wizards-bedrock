@@ -845,9 +845,11 @@ thread cell from a pending slot, beside the slot and the cell generation. A thre
 `Receive` waits armed on its endpoint with the sequence of its wait. A call that pops such a reader
 claims its wait and hands it the processor directly (`thread::wait_handing`), without the
 scheduler's choice: the server takes the caller's entity, so it continues the caller's position in
-time on that processor, and names the root of the caller's chain as `charge_to`. While it runs,
-each charge also debits that blocked caller's lag, so the caller pays for its server when it is
-placed again; the donation ends when the server blocks or answers a call. The caller waits on its
+time on that processor, and records the call it was handed and the root of the caller's chain as
+`charge_to`. While the server has received both calls and not finished replying to them, each
+charge also debits the root caller's lag, so the caller pays for its server when it is placed
+again; the donation is checked against the calls' cells at each charge, so it ends with the call
+and outlasts the server's own blocking calls. The caller waits on its
 cell until an outcome, its deadline or a kill. A deadline or a kill moves the cell to `TimedOut` or
 `Cancelled` through the same transition as a ring call's, writing `DELIVERED` when the server had
 received it; when the peer decided the call first, or is copying its reply in, that outcome stands

@@ -991,11 +991,14 @@ number and is added here, as one entry or as an amending id on the entry it chan
   queue slot beyond the eight would bound a process's blocked callers by a fixed array; a thread
   record already lives as long as the wait, and its teardown waits for the call's outcome as a ring
   caller's does.
-- **D-756** On a hand-off the server takes the caller's entity and names the caller at the root of
-  the chain as `charge_to`; each charge of the server also debits that caller's lag. Charging only
-  the caller's entity would leave the server's own vruntime still, so a server that never answers
-  would win every pick on its processor; the debit makes the caller pay within the lag clamp of one
-  slice. The donation ends when the server blocks or answers.
+- **D-756** On a hand-off the server takes the caller's entity and records as `charge_to` the call
+  it was handed and the root of the chain; while the server has received both calls and not
+  finished replying to them, each charge of the server also debits the root caller's lag.
+  Charging only the caller's entity would leave the server's own vruntime still, so a server that
+  never answers would win every pick on its processor; the debit makes the caller pay within the
+  lag clamp of one slice. The donation is checked against the calls' cells at each charge rather than cleared by
+  an event, so it ends with the call however the call ends, a reply on another call does not end
+  it, and a middle server bills the root again once its own call returns.
 - **D-757** A synchronous caller killed or past its deadline takes the `Cancel` or `Timeout`
   transition itself; when that is refused because the peer decided the call or is copying a reply
   in, it waits without a deadline for that outcome, which one pinned step completes. A woken

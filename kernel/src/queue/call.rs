@@ -183,6 +183,17 @@ impl CallSlot {
             stage: SpinLock::new(None),
         }
     }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.cell.load().generation()
+    }
+
+    // The server received the call of this generation and has not finished its reply.
+    pub(crate) fn is_served(&self, generation: u64) -> bool {
+        let cell = self.cell.load();
+        cell.generation() == generation
+            && matches!(cell.state(), CallState::Delivered | CallState::Replying)
+    }
 }
 
 // What a caller prepaid at admission, and what its reply staged there; the descriptor lies in a
@@ -342,9 +353,6 @@ pub(super) fn reply(queue: &Queue, process: Process<'_, '_>, submission: Submiss
     }
     if matches!(claimed, Ok(()) | Err(Unanswered::Gone)) {
         let _ = process.table.spend(process.context, submission.handle);
-    }
-    if claimed.is_ok() {
-        thread::end_donation();
     }
     match claimed {
         Ok(()) => answer(token, 0),
