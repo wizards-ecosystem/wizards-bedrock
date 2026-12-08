@@ -709,10 +709,7 @@ fn charge(thread: &Thread, now: u64) {
             sched.charge_to,
         )
     });
-    if let Some(donor) = donor
-        .and_then(Donation::payer)
-        .and_then(ThreadRef::hold)
-    {
+    if let Some(donor) = donor.and_then(Donation::payer).and_then(ThreadRef::hold) {
         let units = i64::try_from(units).unwrap_or(i64::MAX);
         sched(&donor, |sched| sched.lag = sched.lag.saturating_sub(units));
     }
