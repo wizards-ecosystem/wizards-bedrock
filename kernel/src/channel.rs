@@ -419,7 +419,8 @@ fn held(world: &World, endpoint: Local<Endpoint>) -> Hold<Endpoint> {
 }
 
 // One locked step on an endpoint a handle named, under a reference of its own, so a close by
-// another thread cannot take the record mid-step; `None` once it lost its last reference.
+// another thread cannot take the record mid-step; `None` once it lost its last reference. A step
+// may run with interrupts off, so a last release here leaves the destruction to the reaper.
 fn named<R>(
     world: &World,
     endpoint: Local<Endpoint>,
@@ -427,7 +428,7 @@ fn named<R>(
 ) -> Option<R> {
     world.endpoints.acquire(endpoint).ok()?;
     let done = step(&mut held(world, endpoint).state.lock_leaf());
-    release(world, endpoint);
+    release_pinned(world, endpoint);
     Some(done)
 }
 
@@ -453,7 +454,7 @@ pub(crate) fn write(
         return Err(WriteRefusal::Gone);
     }
     let written = write_from(world, from, (bytes, moved, count), call);
-    release(world, from);
+    release_pinned(world, from);
     written
 }
 
@@ -1007,8 +1008,9 @@ pub(crate) fn release(world: &World, endpoint: Local<Endpoint>) {
     }
 }
 
-// Under a pin of its world an endpoint that lost its last reference joins that world's condemned
-// chain, which the reaper destroys as the owner, so no pinned step waits on another world.
+// Under a pin of its world, or for a step's own reference, an endpoint that lost its last reference
+// joins that world's condemned chain, which the reaper destroys as the owner, so no pinned step
+// waits on another world and no step destroys with interrupts off.
 fn release_pinned(world: &World, endpoint: Local<Endpoint>) {
     if let Ok(Released::NowZero) | Err(Refusal::Condemned) = world.endpoints.release(endpoint) {
         condemn(world, endpoint);
