@@ -318,7 +318,7 @@ fn map_own(
                 .with_space(|space| {
                     space.map(
                         context,
-                        &*object,
+                        &object,
                         &mut tables,
                         placement.at,
                         placement.pages,
@@ -375,7 +375,7 @@ fn map_foreign(
                     };
                     let at = placement.at;
                     if let Err(refusal) =
-                        space.map(context, &*object, &mut tables, at, placement.pages, mapping)
+                        space.map(context, &object, &mut tables, at, placement.pages, mapping)
                     {
                         object.vacate(claim);
                         return Err(refused(refusal));
@@ -383,7 +383,7 @@ fn map_foreign(
                     if object.commit(claim) {
                         return Ok(());
                     }
-                    let withdrawn = space.withdraw(context, &*object, foreign, claim, at);
+                    let withdrawn = space.withdraw(context, &object, foreign, claim, at);
                     assert!(
                         withdrawn.is_some(),
                         "a mapping vanished under its own space"

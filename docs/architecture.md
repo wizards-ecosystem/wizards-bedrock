@@ -353,11 +353,12 @@ back, so nothing changes.
 `world::kill` turns a Live world Dying under its life lock, so no child joins it after, stops its
 arena from earmarking or donating, and hands it to the reaper. The teardown
 (`kernel/src/world/teardown.rs`) kills every descendant in its frozen set, each of which tears
-down by itself; wakes its threads through the list that links them in their records, each of
-which retires at its next return to ring 3, and waits until the reaper has released every one,
-record and stack, every process's own teardown has released it and no spawn into it is in
-flight; repoints every record that still names one of its forwarded endpoints, while other worlds
-can still pin it; closes the pin word and waits for the counted pins to drain; once no hold
+down by itself; takes every mapping of its memory objects out of other worlds' spaces; wakes its
+threads through the list that links them in their records, each of which retires at its next
+return to ring 3, and waits until the reaper has released every one, record and stack, every
+process's own teardown has released it and no spawn into it is in flight; repoints every record
+that still names one of its forwarded endpoints, while other worlds can still pin it; ends every
+memory object it still has, those in transit included; closes the pin word and waits for the counted pins to drain; once no hold
 borrows the record, holds it alone (`hold` and `unpublished` read the state under the record
 pool's lock and refuse Closed, a pin is counted before Closed and drained by `ClosePins`, and the
 creator's holds touch only Free worlds), leaves every ancestor's set and only then credits the
@@ -629,8 +630,9 @@ arena frames taken when it is made, so a ring operation never allocates for a ha
 sit behind one object lock (`rank::Object`, taken with a thread context). Held and promised counts
 share one atomic word; a retired slot stays counted, so the quota never promises a slot that no
 longer exists. An entry names its object by `ObjectRef`: a `Local` endpoint or memory object in
-the same world, a world by its node, a reply right by its caller, or a `File` or `Directory`
-value. A local object is counted: a
+the same world, a shareable memory object of another world by its world and place, a world by its
+node, a reply right by its caller, or a `File` or `Directory` value. The foreign memory object
+and the world are weak names. A local object is counted: a
 handle holds one strong reference, a `Duplicate` takes another, and `Close` or the table's teardown
 releases it, so the object goes with its last reference. An entry is free, live, retired, or moving
 while a channel write holds it (`libs/handle-space`): a moving entry resolves for nothing, and the
@@ -661,13 +663,13 @@ it under a pin of that world for one step.
 table lock, each needing `TRANSFER` and keeping the rights the descriptor names within those it
 holds, then commits the message into the peer's inbox under the peer's lock. A full inbox answers
 `FULL`, a closed peer `PEER_CLOSED`, a peer that kept moving between worlds through the write
-`BUSY`, and moving the receiving endpoint into its own inbox `DENIED`, as does moving a memory
-object into another world or a world handle into a world that is neither it nor an ancestor; each
-restores every taken handle with its value and rights. A writing endpoint that left its table in a
-message meanwhile answers `BAD_HANDLE`. A committed message's handles are erased from the writer's
-table, and each object's strong reference moves with it, held by the inbox until a reader installs
-it. The writer reaches the peer only under a strong reference of its own, so the peer cannot go
-mid-write.
+`BUSY`, and moving the receiving endpoint into its own inbox `DENIED`, as does moving a sealable
+memory object, or another world's object, into another world, or a world handle into a world that
+is neither it nor an ancestor; each restores every taken handle with its value and rights. A writing
+endpoint that left its table in a message meanwhile answers `BAD_HANDLE`. A committed message's
+handles are erased from the writer's table, and each object's strong reference moves with it, held
+by the inbox until a reader installs it. The writer reaches the peer only under a strong reference
+of its own, so the peer cannot go mid-write.
 
 `ChannelRead` reads the head message into the descriptor at its buffer offset when it fits the
 declared room, reserving a table slot for each moved handle first; a message too large answers
@@ -707,8 +709,10 @@ four records this way and then answers `BUSY`, so its cost is fixed however ofte
 moves the peer; it waits only on a freeze, which each record has at most once. An object whose world
 is no longer live installs as a dead entry: every use answers `DEAD` and `Close` frees it. Each
 handle a re-homed inbox carries meets the rule of a direct write into the reader's world; one that
-may not enter, such as a memory object, arrives dead, and its reference stays in the old record
-until that record's own world destroys it.
+may not enter, such as a sealable memory object, arrives dead, and its reference stays in the old
+record until that record's own world destroys it. A shareable memory object read into another world
+arrives as a weak name: the read releases the sender's count under a pin of the sender's world, and
+the name arrives dead when that count was the last or the world is no longer live.
 
 An endpoint goes with its last strong reference. Its inbox's messages are destroyed with every
 handle they carry, each other world's count released under a pin of that world, its peer turns
@@ -801,10 +805,10 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 8 | `Random` | fills `length` bytes of `buffer` from `at` with output of the caller's world stream; completes with the byte count, or `UNAVAILABLE` before the generator is seeded |
 | 9 | `Close` | ends `handle`; its object goes once no handle or kernel reference holds it |
 | 10 | `BufferRegister` | makes the shareable memory object `handle` (`READ WRITE`) buffer `argument`, 1 to 15 (`BAD_BUFFER` otherwise); a sealable object answers `DENIED`, a registered index `BUSY` |
-| 11 | `MemoryCreate` | makes an object of `argument` zeroed pages in the caller's world; flag bit 0 makes it shareable. Completes with a handle: sealable `TRANSFER READ WRITE MAP`, shareable adds `DUPLICATE` |
+| 11 | `MemoryCreate` | makes an object of `argument` zeroed pages in the caller's world; flag bit 0 makes it shareable, and `second` gives a shareable object that many mapper slots, at most 64 (`limits::MAPPERS`, `LIMIT` past it; `DENIED` on a sealable object), paid for by the caller. Completes with a handle: sealable `TRANSFER READ WRITE MAP`, shareable adds `DUPLICATE` |
 | 12 | `MemoryCopy` | copies `length` bytes from object `second` at byte `argument` into object `handle` at byte `offset`; needs `READ` and `WRITE`, and both ranges inside their objects (`BAD_BUFFER` otherwise) |
 | 13 | `MemorySeal` | with flag bit 0, seals the sealable object `handle` read-only; needs `WRITE` and no writer (`BUSY`), and a writable mapping is a writer. Completes with the new handle `DUPLICATE TRANSFER READ MAP`; the old value is gone |
-| 16 | `Map` | maps `length` pages of object `second` from byte `offset` (page aligned) at address `argument` in the caller's space (`handle` 0); flag bit 0 `WRITE` takes a writer, bit 1 `EXECUTE` needs a sealed executable object, its `EXECUTE` right and a reservation. Needs `MAP` and `READ`; rights are checked before state and address. Completes with the address, or `NO_ADDRESS` when the range is taken or not user memory, `LIMIT` past 64 records |
+| 16 | `Map` | maps `length` pages of object `second` from byte `offset` (page aligned) at address `argument` in the caller's space (`handle` 0); flag bit 0 `WRITE` takes a writer, bit 1 `EXECUTE` needs a sealed executable object, its `EXECUTE` right and a reservation. Needs `MAP` and `READ`; rights are checked before state and address. Completes with the address, or `NO_ADDRESS` when the range is taken or not user memory, `LIMIT` past 64 records. An object of another world maps through one of its mapper slots: `LIMIT` when none is free, `DEAD` when the object or its world is ending |
 | 17 | `Unmap` | removes the whole mapping record at `argument` of `length` pages (`NOT_FOUND` otherwise) and completes after the flush that cleared its translations; only then does a writable record's writer go |
 | 18 | `WorldCreate` | makes a child of the caller's world from the 40-byte world descriptor in buffer 0 at `at` (8-byte aligned): version 2, frames per colour, colour mask (0 for the parent's), descendants, threads and handles per table, flags (bit 0 grants the raw time right) and precision in nanoseconds (`u64` at 32, 0 for the parent's). Completes with a world handle `DUPLICATE TRANSFER INSPECT SPAWN KILL`; `NO_MEMORY` when the parent cannot donate the frames, `LIMIT` past a budget, the depth, the parent's mask, or a precision finer than the parent's or not the root's times a power of two, `DENIED` for an unknown flag or a raw grant from a world without the right, `DEAD` when an ancestor is dying |
 | 19 | `WorldKill` | needs `KILL`; completes once the world is gone and its frames are its heir's, while its descendants end on their own; `DEAD` for a world already dying, `DENIED` for the root, `NO_ROOM` past 8 waiting kills of one world. A cancel ends the wait, not the kill |
@@ -883,6 +887,21 @@ Each placement and each `Map` is a mapping record of the space, at most 64
 one. A leaf names its arena data frame by reference: the frame's token counts its readable and
 writable leaves, refuses to seal while a writable one remains and to be freed while any remains, and
 once mapped waits for every other processor to pass the newest shootdown before it seals or frees.
+A mapping of another world's shareable object holds no reference to it. Under the space, `Map`
+claims one of the object's mapper slots for the mapping process and address, maps the pages from
+the caller's own table earmark, then commits the slot; `Unmap` and a process teardown clear the
+leaves, wait for the flush and free the slot. The object's owner revokes: when the object's last
+reference goes while a slot is claimed, or while another world holds the object for an operation,
+the object joins its world's chain of doomed objects, and the reaper closes it to new claims, takes
+each mapping out of the mapping process's space (once no operation there has the space out),
+waits for the flush and frees the slot, and only then releases its frames. A mapper that finds its
+slot revoked while it maps takes its own mapping down and answers `DEAD`, and the owner frees the
+slot once the record is gone. A dying world revokes every mapping of its objects in other worlds
+before it stops its threads, so they are gone before its endpoints close toward their peers, and
+once no other world can take a reference it ends every object it still has, those in transit
+included (`kernel/src/memory.rs`, `kernel/src/space.rs`). Registered buffers, `MemoryCopy` and
+`MemorySeal` take only objects of the caller's world.
+
 The loader writes each segment of the image into its own sealable object, seals it read-only or
 executable against the world's code quota (65536 pages for the root), then maps it by record; the
 stack is a writable object. A refused spawn and a process teardown clear the records, wait for that

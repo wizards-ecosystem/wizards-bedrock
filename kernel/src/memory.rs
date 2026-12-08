@@ -662,6 +662,27 @@ pub(crate) fn end_all(context: &mut ThreadContext, world: &World) -> Progress {
     }
 }
 
+// Some object of the world is mapped in another world's space through a committed slot.
+#[cfg(feature = "selftest")]
+pub(crate) fn mapped_abroad(node: NodeRef) -> bool {
+    let Some(world) = registry::hold(node) else {
+        return false;
+    };
+    let mut last = None;
+    while let Some(memory) = world.memories.after(last) {
+        last = Some(memory);
+        let occupied = world.memories.hold(memory).is_some_and(|object| {
+            let mut mappers = object.mappers.lock_leaf();
+            let count = mappers.count;
+            (0..count).any(|index| mappers.mapper(index).slot.state() == MapperState::Occupied)
+        });
+        if occupied {
+            return true;
+        }
+    }
+    false
+}
+
 // The frames go back to the arena here; a dropped object page would forget them.
 impl Drop for MemoryObject {
     fn drop(&mut self) {

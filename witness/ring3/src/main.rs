@@ -78,6 +78,8 @@ enum Failure {
     NotTimedOut = 38,
     SyncEchoLost = 39,
     ThreadRefused = 40,
+    LentLost = 41,
+    NotRevoked = 42,
 }
 
 fn behave(entry: &Entry) -> u64 {
@@ -547,12 +549,20 @@ const RING_BUFFER: u32 = 1;
 
 const OFFERED: u64 = 0x0FFE_4ED0;
 
+// The client's lent page, mapped at the same address in each world, and the word it holds.
+const LENT_AT: u64 = MAPPED_AT + (2 << 20);
+const LENT_WORD: u64 = 0x1E47_0B1E;
+
+// What the client lends: the server may map it, never write it or pass it on writable.
+const LENT: Rights = Rights::TRANSFER.union(Rights::READ).union(Rights::MAP);
+
 // Endpoint rights, so the client can call through the endpoint it is given.
 const ENDPOINT: Rights = Rights::TRANSFER.union(Rights::READ).union(Rights::WRITE);
 
 // An echo server in one world and its client in another, born connected: the server's first
 // thread answers on the ring from buffer 1, a thread it starts answers through `ReplyReceive`, and
-// the client sees both echo its bytes and moved handle, and a dropped right abandon its call.
+// the client sees both echo its bytes and moved handle, and a dropped right abandon its call. The
+// client then lends the server a page, which the client world's death takes back.
 fn call_echo(entry: &Entry) -> Result<(), Failure> {
     let mut ring = Session::open(entry)?;
     if entry.operand() == SERVER {
@@ -604,10 +614,39 @@ fn echo_server(ring: &mut Session, entry: &Entry) -> Result<(), Failure> {
         return Err(Failure::ChannelAnswer);
     }
     ring.expect(close(dropped), status::OK)?;
-    // Nothing writes to `idle`, so this read sleeps until the world is killed.
-    let (idle, _) = pair(ring)?;
-    awaited(ring, channel(Opcode::ChannelRead, idle, READ_AT))?;
-    Err(Failure::NotKilled)
+    map_lent(ring, &mut data, served)
+}
+
+// The lent page maps here read-only and shows the client's word. The client world's death takes
+// the mapping away before its endpoint closes, so the range is no longer mapped.
+fn map_lent(ring: &mut Session, data: &mut Data, served: u64) -> Result<(), Failure> {
+    ask_room(data);
+    let lent = awaited(ring, on_ring(Opcode::ChannelRead, served, READ_AT))?;
+    let (object, rights) = received(data);
+    if lent.status != status::OK || lent.extra != 1 || rights != LENT.bits() {
+        return Err(Failure::ChannelAnswer);
+    }
+    let read_only = Submission {
+        flags: 0,
+        ..map_at(object, LENT_AT)
+    };
+    ring.expect(read_only, status::OK)?;
+    let mut word = [0u8; 8];
+    Data::mapped(LENT_AT).read(0, &mut word);
+    if u64::from_le_bytes(word) != LENT_WORD {
+        return Err(Failure::LentLost);
+    }
+    ask_room(data);
+    if awaited(ring, on_ring(Opcode::ChannelRead, served, READ_AT))?.status != status::PEER_CLOSED {
+        return Err(Failure::ChannelAnswer);
+    }
+    let unmap = Submission {
+        length: 1,
+        ..Submission::about(Opcode::Unmap, TOKEN, 0, LENT_AT)
+    };
+    ring.expect(unmap, status::NOT_FOUND)
+        .map_err(|_| Failure::NotRevoked)?;
+    Ok(())
 }
 
 // The second thread: each call it receives is answered with its own descriptor, which echoes its
@@ -619,6 +658,10 @@ fn serve_synchronously(_: u64) -> u64 {
     let at = READ_AT as u64;
     let mut answer = witness_rt::call_with(Call::Receive, [endpoint, 0, at, u64::MAX, 0]);
     loop {
+        // The client's world died.
+        if answer == u64::from(status::PEER_CLOSED) {
+            return 0;
+        }
         if answer != u64::from(status::OK) {
             witness_rt::exit(Failure::ChannelAnswer as u64);
         }
@@ -647,7 +690,30 @@ fn echo_client(ring: &mut Session, entry: &Entry) -> Result<(), Failure> {
     if awaited(ring, calling(served))?.status != status::ABANDONED {
         return Err(Failure::NotAbandoned);
     }
-    Ok(())
+    lend(ring, &mut data, served)
+}
+
+// A word in a shareable object with one mapper slot, and a handle to it that may only map it read,
+// moved to the server; the client then waits to be killed.
+fn lend(ring: &mut Session, data: &mut Data, served: u64) -> Result<(), Failure> {
+    let lendable = Submission {
+        second: 1,
+        ..create(flags::SHAREABLE)
+    };
+    let lent = ring.expect(lendable, status::OK)?.value;
+    ring.expect(map_at(lent, LENT_AT), status::OK)?;
+    Data::mapped(LENT_AT).write(0, &LENT_WORD.to_le_bytes());
+    let copy = ring.expect(duplicate_as(lent, LENT), status::OK)?.value;
+    compose(data, LENT_WORD, copy);
+    data.write(
+        WRITE_AT + message::ENTRIES_AT + 8,
+        &LENT.bits().to_le_bytes(),
+    );
+    ring.expect(channel(Opcode::ChannelWrite, served, WRITE_AT), status::OK)?;
+    // Nothing writes to `idle`, so this read sleeps until the world is killed.
+    let (idle, _) = pair(ring)?;
+    awaited(ring, channel(Opcode::ChannelRead, idle, READ_AT))?;
+    Err(Failure::NotKilled)
 }
 
 // One call through `through` echoes its bytes and returns the handle it moved, which still names

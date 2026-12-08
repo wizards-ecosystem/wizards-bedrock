@@ -143,6 +143,10 @@ against them. A statement changes only together with the code it governs.
 - **Mappings.** Every present user page-table entry is the image of one mapping record. Unmap and
   protect only remove permission. A frame returns to its arena only when its object has no handle,
   mapping or pin and every flush that covers its removed translations has completed.
+- **Sharing.** Only a shareable object enters another world, and there it is a weak name. A
+  mapping of it in another world holds one of the mapper slots its creator prepaid, at most 64.
+  Every such mapping is removed and flushed before the object's frames return, and before the
+  owner world's threads stop when that world dies.
 - **Loading.** A user thread starts only inside an executable mapping of a sealed executable object
   in its own address space. The kernel parses no executable format.
 

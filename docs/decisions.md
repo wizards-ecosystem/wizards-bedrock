@@ -1024,6 +1024,31 @@ number and is added here, as one entry or as an amending id on the entry it chan
   process's ending; a cap that finished with one walk of the whole list was rejected, because that
   walk holds interrupts off for as many threads as the world has and so lets one world stretch
   another's timer latency.
+- **D-760** Only a shareable memory object enters another world, and only from its owner: the
+  read that installs it releases the sender's count and leaves the reader a weak name, dead when
+  that count was the last. Sending the last reference is not refused at the write, because a
+  sibling's close can still race it and only the read's release decides it exactly. A sealable
+  object stays home, since it has no mapper slots and its seal needs its single handle, and a
+  foreign name does not move on, since a third world could then map through slots it never saw
+  being lent.
+- **D-761** A map of another world's object claims its mapper slot, maps and commits while the
+  mapping process has its space out for the operation, holding the owner world's record rather
+  than pinning it; the owner revokes by taking that space for one operation. Claiming before the
+  space was taken would let a revoking owner find no record, free the slot and release frames the
+  claim then maps, and a pin cannot span the flush a fill may wait for.
+- **D-762** A memory object's last release ends it at once when no slot is claimed and no other
+  world holds it; otherwise, and always under a pin, it joins its world's chain of doomed objects,
+  which the reaper revokes and ends. Ending every object through the reaper would delay each close
+  for the common unshared object, and keeping a mapped object alive until its mappers unmap would
+  let another world keep the owner's frames.
+- **D-763** A dying world revokes every mapping of its objects in other worlds in the step that
+  stops its threads, before stopping them, and ends the objects it still has, those in transit
+  included, in the step that revokes mappers. Revoking only in that later step lets a process
+  teardown close an endpoint first, so a mapper told its peer closed could still find the mapping;
+  moving the step would change the proven teardown order in `libs/world-tree`.
+- **D-764** `MemoryCreate` reads `second` as the mapper slot count, at most `limits::MAPPERS` (64),
+  and refuses slots on a sealable object, without a new ring version: a program built for the
+  earlier kernel passes 0 and gets the same answers.
 
 ## Storage
 

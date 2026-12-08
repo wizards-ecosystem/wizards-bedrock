@@ -18,7 +18,7 @@ use crate::object::ObjectRef;
 use crate::process::Rites;
 use crate::thread::ThreadContext;
 use crate::world::{self, registry};
-use crate::{thread, time, user};
+use crate::{memory, thread, time, user};
 use native_abi::witness::calls::{CLIENT, SERVER};
 use native_abi::witness::channels::{READER, WRITER};
 use world_tree::{Admission, NodeRef};
@@ -333,7 +333,9 @@ pub(super) fn calls_end_once(context: &mut ThreadContext) -> bool {
 // An echo server and its client in sibling worlds, born connected: the server's first thread
 // answers through the ring from buffer 1 and a thread it starts answers through `ReplyReceive`;
 // the client sees both echo its bytes and moved handle, a spent right refused and a dropped right
-// abandon its call, and agrees. The server keeps waiting until its world is killed.
+// abandon its call. It then lends the server a shareable page with one mapper slot, which the
+// server maps read-only. Killing the client world takes that mapping away: the server, told its
+// peer closed, finds the range unmapped and agrees, and the client world's frames return.
 pub(super) fn calls_echo_on_both_paths(context: &mut ThreadContext) -> bool {
     let Some(root) = world::root() else {
         return false;
@@ -354,17 +356,18 @@ pub(super) fn calls_echo_on_both_paths(context: &mut ThreadContext) -> bool {
     let Some((server_birth, client_birth)) = root_channel(context, root) else {
         return false;
     };
-    let Ok(_server) = user::spawn_echoing_calls(context, server_world, server_birth, SERVER) else {
+    let Ok(server) = user::spawn_echoing_calls(context, server_world, server_birth, SERVER) else {
         return false;
     };
-    let Ok(client) = user::spawn_echoing_calls(context, client_world, client_birth, CLIENT) else {
+    let Ok(_client) = user::spawn_echoing_calls(context, client_world, client_birth, CLIENT) else {
         return false;
     };
-    agreed(&last_rites_for(&client))
-        && worlds::killed(context, server_world, root, before + server_reserved)
+    yields_until(context, || memory::mapped_abroad(client_world))
+        && worlds::killed(context, client_world, root, before + client_reserved)
+        && agreed(&last_rites_for(&server))
         && worlds::killed(
             context,
-            client_world,
+            server_world,
             root,
             before + server_reserved + client_reserved,
         )
