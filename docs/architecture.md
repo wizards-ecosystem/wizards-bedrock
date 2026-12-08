@@ -657,16 +657,17 @@ it under a pin of that world for one step.
 
 `ChannelWrite` reads a message descriptor from the registered buffer its submission names, at an
 8-byte aligned offset (`native_abi::message`: at most 2048 bytes and 16 handles,
-`native_abi::limits`). It takes every named handle out of the writer's table in one
-step under the table lock, each needing `TRANSFER` and keeping the rights the descriptor names
-within those it holds, then commits the message into the peer's inbox under the peer's lock. A full
-inbox answers `FULL`, a closed peer `PEER_CLOSED`, and moving the receiving endpoint into its own
-inbox `DENIED`, as does moving a memory object into another world or a world handle into a world
-that is neither it nor an ancestor; each restores every taken handle with its value and rights. A
-committed message's
-handles are erased from the writer's table, and each object's strong reference moves with it, held
-by the inbox until a reader installs it. The writer reaches the peer only under a strong reference
-of its own, so the peer cannot go mid-write.
+`native_abi::limits`). It takes every named handle out of the writer's table in one step under the
+table lock, each needing `TRANSFER` and keeping the rights the descriptor names within those it
+holds, then commits the message into the peer's inbox under the peer's lock. A full inbox answers
+`FULL`, a closed peer `PEER_CLOSED`, a peer that kept moving between worlds through the write
+`BUSY`, and moving the receiving endpoint into its own inbox `DENIED`, as does moving a memory
+object into another world or a world handle into a world that is neither it nor an ancestor; each
+restores every taken handle with its value and rights. A writing endpoint that left its table in a
+message meanwhile answers `BAD_HANDLE`. A committed message's handles are erased from the writer's
+table, and each object's strong reference moves with it, held by the inbox until a reader installs
+it. The writer reaches the peer only under a strong reference of its own, so the peer cannot go
+mid-write.
 
 `ChannelRead` reads the head message into the descriptor at its buffer offset when it fits the
 declared room, reserving a table slot for each moved handle first; a message too large answers
@@ -698,11 +699,16 @@ forwarded records. Each move sets a record only if it still names the old one, f
 forward and starts again at most once, so a teardown's walk is bounded whatever other worlds do:
 past that point the other side's re-home has finished and moved the name itself. Since the moved
 reference was the endpoint's only one, no handle names the old record afterwards: only a peer's
-write that raced the repoint meets the forwarded record, and it follows it. An object whose world is
-no longer live installs as a dead entry: every use answers `DEAD` and `Close` frees it. Each handle
-a re-homed inbox carries meets the rule of a direct write into the reader's world; one that may not
-enter, such as a memory object, arrives dead, and its reference stays in the old record until that
-record's own world destroys it.
+write that raced the repoint meets the forwarded record. A write follows every forward it meets, and
+when the record it reaches is gone, or names another record of the writer's side, it starts again
+from its own link, which each re-home of the peer moves before releasing the old record. A gone
+record that the writer's link still names means the peer closed. A write moves on through at most
+four records this way and then answers `BUSY`, so its cost is fixed however often another world
+moves the peer; it waits only on a freeze, which each record has at most once. An object whose world
+is no longer live installs as a dead entry: every use answers `DEAD` and `Close` frees it. Each
+handle a re-homed inbox carries meets the rule of a direct write into the reader's world; one that
+may not enter, such as a memory object, arrives dead, and its reference stays in the old record
+until that record's own world destroys it.
 
 An endpoint goes with its last strong reference. Its inbox's messages are destroyed with every
 handle they carry, each other world's count released under a pin of that world, its peer turns
@@ -1187,7 +1193,9 @@ received call is never peer closed, and each moved handle is in exactly one plac
 `models/Rehome.tla` checks the endpoint re-home over one channel whose ends both move, bounce and
 lose the world they left, racing writes, closes and world deaths: at rest each live end names its
 peer's current record or reports peer closed with its peer dead, each entry is in exactly one
-place, no two re-homes wait on each other, each walk is bounded, and every re-home and write ends.
+place, no two re-homes wait on each other, each walk is bounded, no write answers peer closed while
+both ends live, each write moves on through a bounded number of records, and every re-home and
+write ends.
 Each `*.cfg` named after a mutation must violate its named invariant.
 `cargo xtask model-check` runs them with the digest-pinned `tools/tla/tla2tools.jar`, except
 `Rehome.tla`: its full configurations explore tens of millions of states, so it is run by hand from

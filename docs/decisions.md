@@ -956,6 +956,15 @@ number and is added here, as one entry or as an amending id on the entry it chan
   a teardown's walk costs at most a few visits and three waits on a freeze per record it holds,
   whatever other worlds do, which keeps the Kill statement; an unbounded follow let a bounced end in
   two other worlds stretch it.
+- **D-759** A write follows every forward of its peer, and when the record it reaches is gone or
+  names another record of its side it starts again from its own link; it moves on through at most
+  four records and then answers `BUSY`. A re-home moves the writer's link before it releases the
+  old record, so a gone record that the link still names means the peer closed, and a live peer is
+  never answered `PEER_CLOSED`. Following one forward per attempt refused a live peer that moved
+  twice, and an uncapped restart let a world that bounced the peer stretch one write without bound.
+  A mark that held the peer's repoint until the write ended would make a reader's re-home spin on a
+  preemptible write in another world, and waiting for the writer's own link to move costs one wait
+  per re-home of the peer, so neither bounds the write. Amends D-718.
 - **D-481** The ring 3 witness is a cargo-built static `ET_EXEC` linked at `0x400000`, and the
   loader maps each segment at its `p_vaddr` with no per-program shift, because a position-dependent
   image holds absolute addresses that a shift breaks and the in-kernel loader takes no `ET_DYN`;

@@ -7,7 +7,7 @@
 \* Writes, closes, reads and world deaths race it, and both ends may move at once and again once
 \* installed. A forwarded record outlives every link that names it, a dying world's teardown
 \* renames every link to its forwarded records before the world dissolves, and a write waits out a
-\* freeze.
+\* freeze, follows every forward and starts again from its own link, for at most WriteHops records.
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
@@ -19,12 +19,15 @@ CONSTANTS
     FollowBound,        \* Forwards one walk may follow.
     ForwardedOutlives,  \* FALSE: a forwarded record goes with its last count, unrepointed.
     WriteWaitsFreeze,   \* FALSE is the mutation: a write commits into a frozen record.
-    Recheck             \* FALSE is the mutation: a walk follows without rereading its home.
+    Recheck,            \* FALSE is the mutation: a walk follows without rereading its home.
+    WriteHops,          \* Records one write moves on to before it answers busy.
+    ChaseWrite          \* FALSE is the mutation: a write follows one forward per attempt, no cap.
 
 ASSUME WorldCount \in Nat \ {0}
 ASSUME MovesA \in Nat /\ MovesB \in Nat /\ Writes \in Nat
 ASSUME WaitBound \in Nat /\ FollowBound \in Nat
 ASSUME ForwardedOutlives \in BOOLEAN /\ WriteWaitsFreeze \in BOOLEAN /\ Recheck \in BOOLEAN
+ASSUME WriteHops \in Nat /\ ChaseWrite \in BOOLEAN
 
 Worlds == 1..WorldCount
 Ends == {"A", "B"}
@@ -75,6 +78,8 @@ VARIABLES
     whop,       \* first, or forwarded once followed.
     wlink,      \* The writer's own link as it last read it.
     wwaited,    \* The write waited out a freeze at its target.
+    whops,      \* Records the write moved on to, by a forward or a restart.
+    wrongClose, \* A write answered peer closed while both ends were live.
     committed,  \* Entries committed into an inbox.
     read,       \* Entries read out.
     destroyed   \* Entries destroyed with their record.
@@ -83,7 +88,7 @@ recV == << home, link, frozen, inbox, status, held, everFwd, unnamed >>
 destroyV == << dpc, dcur >>
 endV == << dead, cur, moves >>
 moverV == << mpc, src, dst, copied, snap, cursor, settleTo, waited, follows >>
-writerV == << wpc, wentry, wtarget, whop, wlink, wwaited >>
+writerV == << wpc, wentry, wtarget, whop, wlink, wwaited, whops, wrongClose >>
 entryV == << committed, read, destroyed >>
 vars == << worldState, recV, destroyV, endV, moverV, writerV, entryV >>
 
@@ -119,6 +124,8 @@ Init ==
     /\ whop = [e \in Ends |-> "first"]
     /\ wlink = [e \in Ends |-> NoLink]
     /\ wwaited = [e \in Ends |-> FALSE]
+    /\ whops = [e \in Ends |-> 0]
+    /\ wrongClose = FALSE
     /\ committed = {}
     /\ read = {}
     /\ destroyed = {}
@@ -309,75 +316,115 @@ WBegin(e, x) ==
     /\ whop' = [whop EXCEPT ![e] = "first"]
     /\ wlink' = [wlink EXCEPT ![e] = link[me]]
     /\ wwaited' = [wwaited EXCEPT ![e] = FALSE]
-    /\ UNCHANGED << worldState, recV, destroyV, endV, moverV, entryV >>
+    /\ whops' = [whops EXCEPT ![e] = 0]
+    /\ UNCHANGED << worldState, recV, destroyV, endV, moverV, wrongClose, entryV >>
 
 WFixed == UNCHANGED << worldState, home, link, frozen, status, held, everFwd, unnamed, destroyV,
                        endV, moverV, read, destroyed >>
 
 WaitsHere(e) == frozen[wtarget[e]] /\ WriteWaitsFreeze
 
-Resends(e) ==
-    /\ whop[e] = "first"
-    /\ link[cur[e]] # wlink[e]
-    /\ IsOpen(link[cur[e]])
+\* `reach_record` reaches the target under the teardown admission and its lock step does not wait.
+Meet(e) == Reaches(wtarget[e]) /\ ~WaitsHere(e)
+
+Gone(e) == ~Reaches(wtarget[e])
+
+\* The target names another record of the writer's side.
+Elsewhere(e) ==
+    /\ Meet(e)
+    /\ IsOpen(link[wtarget[e]])
+    /\ link[wtarget[e]] # Open(cur[e])
 
 Follows(e) ==
+    /\ Meet(e)
     /\ IsFwd(link[wtarget[e]])
-    /\ whop[e] = "first" \/ wwaited[e]
+    /\ ChaseWrite \/ whop[e] = "first" \/ wwaited[e]
+
+\* A restart reads the writer's own link again: a gone target counts only once that link moved.
+Resends(e) ==
+    /\ IsOpen(link[cur[e]])
+    /\ IF ChaseWrite
+       THEN (Gone(e) /\ link[cur[e]] # wlink[e]) \/ Elsewhere(e)
+       ELSE Gone(e) /\ link[cur[e]] # wlink[e] /\ whop[e] = "first"
+
+CanHop(e) == ~ChaseWrite \/ whops[e] < WriteHops
+
+\* Both ends live in live worlds, the peer's move included.
+PeerLive(e) ==
+    LET o == Other(e) IN
+    /\ ~dead[o]
+    /\ worldState[home[cur[e]]] = "Live"
+    /\ worldState[home[cur[o]]] = "Live"
+    /\ mpc[o] # "idle" => worldState[dst[o]] = "Live"
 
 WResend(e) ==
     /\ wpc[e] = "write"
-    /\ ~Reachable(wtarget[e])
     /\ Resends(e)
+    /\ CanHop(e)
     /\ wtarget' = [wtarget EXCEPT ![e] = Target(link[cur[e]])]
     /\ wlink' = [wlink EXCEPT ![e] = link[cur[e]]]
+    /\ whop' = [whop EXCEPT ![e] = "first"]
     /\ wwaited' = [wwaited EXCEPT ![e] = FALSE]
-    /\ UNCHANGED << wpc, wentry, whop, inbox, committed >>
+    /\ whops' = [whops EXCEPT ![e] = @ + 1]
+    /\ UNCHANGED << wpc, wentry, wrongClose, inbox, committed >>
     /\ WFixed
 
 WWait(e) ==
     /\ wpc[e] = "write"
-    /\ Reachable(wtarget[e])
+    /\ Reaches(wtarget[e])
     /\ WaitsHere(e)
     /\ wwaited' = [wwaited EXCEPT ![e] = TRUE]
-    /\ UNCHANGED << wpc, wentry, wtarget, whop, wlink, inbox, committed >>
+    /\ UNCHANGED << wpc, wentry, wtarget, whop, wlink, whops, wrongClose, inbox, committed >>
     /\ WFixed
 
 WCommit(e) ==
     /\ wpc[e] = "write"
-    /\ Reachable(wtarget[e])
-    /\ ~WaitsHere(e)
+    /\ Meet(e)
     /\ link[wtarget[e]] = Open(cur[e])
+    /\ worldState[home[wtarget[e]]] = "Live"
     /\ inbox' = [inbox EXCEPT ![wtarget[e]] = @ \cup {wentry[e]}]
     /\ committed' = committed \cup {wentry[e]}
     /\ wpc' = [wpc EXCEPT ![e] = "idle"]
-    /\ UNCHANGED << wentry, wtarget, whop, wlink, wwaited >>
+    /\ UNCHANGED << wentry, wtarget, whop, wlink, wwaited, whops, wrongClose >>
     /\ WFixed
 
 \* After a waited-out freeze the forward it left is followed whatever the hop.
 WFollow(e) ==
     /\ wpc[e] = "write"
-    /\ Reachable(wtarget[e])
-    /\ ~WaitsHere(e)
     /\ Follows(e)
+    /\ CanHop(e)
     /\ wtarget' = [wtarget EXCEPT ![e] = Target(link[wtarget[e]])]
     /\ whop' = [whop EXCEPT ![e] = "forwarded"]
     /\ wwaited' = [wwaited EXCEPT ![e] = FALSE]
-    /\ UNCHANGED << wpc, wentry, wlink, inbox, committed >>
+    /\ whops' = [whops EXCEPT ![e] = @ + 1]
+    /\ UNCHANGED << wpc, wentry, wlink, wrongClose, inbox, committed >>
+    /\ WFixed
+
+\* The write would move on past WriteHops records, so it answers busy and changes nothing.
+WBusy(e) ==
+    /\ wpc[e] = "write"
+    /\ Follows(e) \/ Resends(e)
+    /\ ~CanHop(e)
+    /\ wpc' = [wpc EXCEPT ![e] = "idle"]
+    /\ UNCHANGED << wentry, wtarget, whop, wlink, wwaited, whops, wrongClose, inbox, committed >>
     /\ WFixed
 
 WRefuse(e) ==
     /\ wpc[e] = "write"
-    /\ \/ ~Reachable(wtarget[e]) /\ ~Resends(e)
-       \/ /\ Reachable(wtarget[e])
-          /\ ~WaitsHere(e)
+    /\ \/ Gone(e) /\ ~Resends(e)
+       \/ /\ Meet(e)
+          /\ link[wtarget[e]] = Open(cur[e])
+          /\ worldState[home[wtarget[e]]] # "Live"
+       \/ /\ Meet(e)
           /\ link[wtarget[e]] # Open(cur[e])
           /\ ~Follows(e)
+          /\ ~Resends(e)
     /\ wpc' = [wpc EXCEPT ![e] = "idle"]
-    /\ UNCHANGED << wentry, wtarget, whop, wlink, wwaited, inbox, committed >>
+    /\ wrongClose' = (wrongClose \/ PeerLive(e))
+    /\ UNCHANGED << wentry, wtarget, whop, wlink, wwaited, whops, inbox, committed >>
     /\ WFixed
 
-WStep(e) == WResend(e) \/ WWait(e) \/ WCommit(e) \/ WFollow(e) \/ WRefuse(e)
+WStep(e) == WResend(e) \/ WWait(e) \/ WCommit(e) \/ WFollow(e) \/ WBusy(e) \/ WRefuse(e)
 
 Read(e, x) ==
     /\ mpc[e] = "idle" /\ ~dead[e]
@@ -450,12 +497,12 @@ Toward(r) ==
     /\ UNCHANGED << worldState, home, frozen, inbox, held, everFwd, unnamed, endV, moverV, writerV,
                     entryV >>
 
-\* A link, or a walk, close or write that follows one, names the record.
+\* A link, or a walk or close that follows one, names the record. A write's target does not: the
+\* write takes its count only inside the step that reaches it.
 Named(r) ==
     \/ \E x \in Rec: Present(x) /\ link[x] \in {Open(r), Fwd(r)}
     \/ \E x \in Rec: dpc[x] = "toward" /\ dcur[x] = r
     \/ \E e \in Ends: mpc[e] \in {"walk", "settle", "readback"} /\ cursor[e] = r
-    \/ \E e \in Ends: wpc[e] = "write" /\ wtarget[e] = r
 
 \* A forwarded record in a live world goes once nothing names it.
 Retire(r) ==
@@ -562,6 +609,12 @@ EveryWriteEnds == \A e \in Ends: wpc[e] = "write" ~> wpc[e] = "idle"
 \* Bound: one walk waits out at most WaitBound freezes and follows at most FollowBound forwards.
 Bound == \A e \in Ends: Cardinality(waited[e]) <= WaitBound /\ follows[e] <= FollowBound
 
+\* NoFalseClose: a write never answers peer closed while both ends are live.
+NoFalseClose == ~wrongClose
+
+\* WriteBound: one write moves on to at most WriteHops records, however often the peer moves.
+WriteBound == \A e \in Ends: whops[e] <= WriteHops
+
 TypeOK ==
     /\ worldState \in [Worlds -> {"Live", "Dying", "Dead"}]
     /\ home \in [Rec -> 0..WorldCount]
@@ -573,6 +626,8 @@ TypeOK ==
     /\ dpc \in [Rec -> {"idle", "toward"}]
     /\ mpc \in [Ends -> {"idle", "frozen", "walk", "settle", "readback", "release"}]
     /\ wpc \in [Ends -> {"idle", "write"}]
+    /\ whops \in [Ends -> Nat]
+    /\ wrongClose \in BOOLEAN
     /\ \A e \in Ends: cur[e] \in Rec /\ moves[e] \in 0..Moves(e)
     /\ committed \subseteq Entries /\ read \subseteq Entries /\ destroyed \subseteq Entries
 
