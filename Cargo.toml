@@ -34,6 +34,7 @@ members = [
     "libs/timebase",
     "libs/tlb-generation",
     "libs/trap-cause",
+    "libs/virtio",
     "libs/vtd",
     "libs/wake-state",
     "libs/world-tree",
@@ -81,6 +82,7 @@ default-members = [
     "libs/timebase",
     "libs/tlb-generation",
     "libs/trap-cause",
+    "libs/virtio",
     "libs/vtd",
     "libs/wake-state",
     "libs/world-tree",
@@ -130,6 +132,7 @@ stack-layout = { path = "libs/stack-layout" }
 timebase = { path = "libs/timebase" }
 tlb-generation = { path = "libs/tlb-generation" }
 trap-cause = { path = "libs/trap-cause" }
+virtio = { path = "libs/virtio" }
 vtd = { path = "libs/vtd" }
 wake-state = { path = "libs/wake-state" }
 world-tree = { path = "libs/world-tree" }

@@ -126,7 +126,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `order-tree` | an intrusive augmented AVL tree over records the caller stores, with a one-descent pick; it requires the keys in one tree to be strictly ordered, so wrapping deadlines must lie within half the ring |
 | `panic-record` | escaped, framed panic records |
 | `path-walk` | paths that cannot name an ancestor |
-| `pci-config` | configuration-space addresses, BARs, claims and topology |
+| `pci-config` | configuration-space addresses, capability lists, BARs, claims and topology |
 | `pixel` | colour and framebuffer offset arithmetic |
 | `port-space` | I/O port reservations, including wide accesses |
 | `ps2-keys` | PS/2 scancode sets 1 and 2 and the US layout |
@@ -137,6 +137,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `timebase` | ticks to nanoseconds by multiply and shift |
 | `tlb-generation` | shootdown generations, CPU sets, PCID slots and acknowledgements |
 | `trap-cause` | exception vector and error-code decoding |
+| `virtio` | VirtIO PCI transport descriptions |
 | `vtd` | VT-d registers, tables and invalidation |
 | `wake-state` | the thread wake word and wake placement |
 | `world-tree` | world and process state machines, paths, descendant sets, budgets and teardown order |

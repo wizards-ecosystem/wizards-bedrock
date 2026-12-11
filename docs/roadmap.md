@@ -241,8 +241,9 @@ Phase 9:
   Per-driver vectors need a sized table and per-device entries.
 - The second-level table arena never returns a table: an unmap clears the leaf and keeps every
   table it carved (`wost/src/arch/x86_64/vtd.rs`).
-- PCI has no capability walk, MSI-X or ECAM, identity is the CF8 word, and `admit_bus_master`
-  accepts only an NVMe proof (`libs/pci-config`, `wost/src/arch/x86_64/pci.rs`).
+- Conventional PCI capabilities, VirtIO transport ranges and MSI-X geometry are discovered
+  through CF8/CFC (D-785). Drivers still need ECAM, MSI-X vector installation and bus-master
+  admission for devices beyond NVMe.
 - Claims are linear tokens never dropped, and uncertain outcomes park in write-only statics
   (`kernel/src/pci.rs`, `kernel/src/iommu.rs`, `kernel/src/nvme.rs`). Restartable drivers need a
   revoke that cannot be refused.

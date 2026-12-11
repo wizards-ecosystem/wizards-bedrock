@@ -1192,6 +1192,13 @@ non-`Copy` token minted from a fresh observation of that device, such as `Contro
 `CC.EN = 0` and `CSTS.RDY = 0`. A device retirement that cannot be verified keeps its authority in
 a bounded quarantine and halts storage selection.
 
+Boot discovery walks conventional capabilities after sealing the PCI topology and before NVMe
+claims the other requesters. It checks capability offsets and rejects loops. For VirtIO block and
+network functions it probes the BARs through a PCI lease, then checks the modern configuration,
+notification and interrupt ranges against those windows. MSI-X table and pending-array bounds
+are checked alongside the transport ranges. Discovery reports the transport after returning
+the lease with bus mastering fenced.
+
 ## 9. Storage and the VFS
 
 `survey_the_bus` tries each NVMe function in turn and keeps the first that passes. Selection holds
@@ -1262,9 +1269,11 @@ exact rustflags list with `--remap-path-prefix`, so shipped debug information na
 
 The QEMU machine is fixed (`xtask/src/qemu.rs`): `pc-q35-9.2` under TCG with
 `-cpu max,hypervisor=on,tcg-cpuid=on`, 512 MiB, an `intel-iommu` with interrupt
-remapping, a PCI bridge, two NVMe controllers, EDK2 firmware from the QEMU install and the `WZDH`
-table. The release self-test and the shipped boot check run with `-smp 2`; the debug self-test
-and the degraded boots run with one processor. QMP drives controlled boots over bounded exchanges.
+remapping, a PCI bridge, two NVMe controllers, an isolated VirtIO network device, a read-only
+VirtIO block device, EDK2 firmware from the QEMU install and the `WZDH` table. The shipped boot
+check requires both VirtIO transports. The release self-test and shipped boot check run with
+`-smp 2`; the debug self-test and degraded boots run with one processor. QMP drives controlled
+boots over bounded exchanges.
 `cargo xtask vmware` generates `vm/self-test/` or `vm/shipped/` with the same devices in VMware form
 and four virtual CPUs.
 

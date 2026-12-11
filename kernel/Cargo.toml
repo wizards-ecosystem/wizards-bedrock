@@ -39,6 +39,7 @@ ps2-keys.workspace = true
 stack-layout.workspace = true
 timebase.workspace = true
 trap-cause.workspace = true
+virtio.workspace = true
 ring-proto.workspace = true
 x86-paging.workspace = true
 wake-state.workspace = true

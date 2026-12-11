@@ -46,6 +46,7 @@ mod timepage;
 mod tmpfs;
 mod user;
 mod vfs;
+mod virtio_pci;
 mod wait;
 mod world;
 

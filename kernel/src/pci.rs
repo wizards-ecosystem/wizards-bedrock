@@ -26,6 +26,12 @@ pub(crate) struct Function {
     pub(crate) header: HeaderType,
 }
 
+impl Function {
+    pub(crate) const fn identity(&self) -> (u16, u16) {
+        (self.identity as u16, (self.identity >> 16) as u16)
+    }
+}
+
 // Each bus is queued once, so a bridge naming a queued bus is ignored, not followed.
 pub(crate) fn enumerate(mut found: impl FnMut(&Function)) -> Option<Survey> {
     if !pci::is_available() {

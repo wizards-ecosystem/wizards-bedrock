@@ -491,6 +491,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtio"
+version = "0.5.0"
+dependencies = [
+ "pci-config",
+]
+
+[[package]]
 name = "vstd"
 version = "0.0.0-2026-11-01-0251"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -626,6 +633,7 @@ dependencies = [
  "stack-layout",
  "timebase",
  "trap-cause",
+ "virtio",
  "wake-state",
  "world-tree",
  "wost",

@@ -90,6 +90,8 @@ pub enum Fact {
     NvmeUp,
     NvmeNone,
     StorageUnisolated,
+    VirtioNetworkTransport,
+    VirtioBlockTransport,
     Fat32Mounted,
     TmpfsListed,
     DevfsResolved,
@@ -103,7 +105,7 @@ pub enum Fact {
 }
 
 impl Fact {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 20] = [
         Self::DmaFenceStrict,
         Self::IsolationShared,
         Self::IsolationPairedForced,
@@ -112,6 +114,8 @@ impl Fact {
         Self::NvmeUp,
         Self::NvmeNone,
         Self::StorageUnisolated,
+        Self::VirtioNetworkTransport,
+        Self::VirtioBlockTransport,
         Self::Fat32Mounted,
         Self::TmpfsListed,
         Self::DevfsResolved,
@@ -134,6 +138,8 @@ impl Fact {
             Self::NvmeUp => "nvme-up",
             Self::NvmeNone => "nvme-none",
             Self::StorageUnisolated => "storage-unisolated",
+            Self::VirtioNetworkTransport => "virtio-network-transport",
+            Self::VirtioBlockTransport => "virtio-block-transport",
             Self::Fat32Mounted => "fat32-mounted",
             Self::TmpfsListed => "tmpfs-listed",
             Self::DevfsResolved => "devfs-resolved",

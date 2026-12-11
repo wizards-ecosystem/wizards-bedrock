@@ -1217,6 +1217,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   `libs/pci-config` (D-187); memory decode follows a `MAXPHYADDR`-checked, page-rounded admitted
   range and a fresh BAR readback, and bus mastering consumes a fresh disabled-controller observation
   (D-278).
+- **D-785** PCI capability discovery uses the conventional list and probes BARs under a temporary
+  function lease. VirtIO selects memory-backed regions for its modern transport and checks them
+  against the probed bounds, including MSI-X ranges in the same BARs. Boot discovery returns the
+  lease before storage selection claims siblings. It reports a transport only after that return.
 - **D-179** `libs/ps2-keys` decodes scancode sets 1 and 2, and the set in use is read off the
   arriving bytes by `SetProbe` (`F0` means set 2, a non-reply byte above `0x83` means set 1),
   because both the configuration byte and the identity reply lie on real machines; bytes are held

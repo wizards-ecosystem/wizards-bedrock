@@ -140,7 +140,11 @@ impl Installation {
                 "-drive",
                 &format!("if=none,id=wizardnvm,format=raw,file={}", paths::NVME_IMAGE_NAME),
             ])
-            .args(["-device", "nvme,serial=wizard0,drive=wizardnvm"]);
+            .args(["-device", "nvme,serial=wizard0,drive=wizardnvm"])
+            .args(["-netdev", "hubport,id=wizardnet,hubid=0"])
+            .args(["-device", "virtio-net-pci,netdev=wizardnet,disable-legacy=on,romfile="])
+            .args(["-blockdev", "driver=null-co,node-name=wizardblk,size=1048576,read-only=on"])
+            .args(["-device", "virtio-blk-pci,drive=wizardblk,disable-legacy=on,bus=behind"]);
         Ok(command)
     }
 }

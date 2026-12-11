@@ -15,7 +15,10 @@ pub(crate) fn survey_the_bus(
     }
 
     match pci::snapshot_topology(dma_non_requester, dma_quiesced) {
-        Ok(()) => info!("pci: complete segment-zero topology sealed"),
+        Ok(()) => {
+            info!("pci: complete segment-zero topology sealed");
+            crate::virtio_pci::discover();
+        }
         Err(reason) => warn!("pci: DMA topology refused: {reason}"),
     }
 
