@@ -39,16 +39,14 @@ impl Queue {
         generation: u64,
         shard: usize,
     ) -> Result<[[u64; 2]; PAIRS], Failure> {
-        let mut addresses = [[0; 2]; PAIRS];
-        for (pair, slot) in addresses.iter_mut().enumerate() {
-            let address = session.submit(Submission {
-                length: shard as u32,
-                offset: pair as u64,
-                ..Submission::simple(Opcode::VirtioBlockQueue, 0, generation)
-            })?;
-            *slot = [address.value, address.extra];
-        }
-        Ok(addresses)
+        let requests = core::array::from_fn(|pair| Submission {
+            length: shard as u32,
+            offset: pair as u64,
+            ..Submission::simple(Opcode::VirtioBlockQueue, 0, generation)
+        });
+        Ok(session
+            .submit_batch(requests)?
+            .map(|answer| [answer.value, answer.extra]))
     }
 
     pub(super) fn new(addresses: [[u64; 2]; PAIRS], generation: u64, shard: usize) -> Self {
@@ -73,14 +71,14 @@ impl Queue {
     }
 
     pub(super) fn complete(&mut self, posted: Posted) -> Result<(), Failure> {
-        let deadline = uptime()?.saturating_add(INTERRUPT_TIMEOUT_NS);
         let memory = Pages(self.shard as usize);
+        let mut ready = || self.queue.poll(&memory, posted.batch).ok_or(Failure::Child);
+        if ready()? {
+            return Ok(());
+        }
+        let deadline = uptime()?.saturating_add(INTERRUPT_TIMEOUT_NS);
         let mut sequence = posted.sequence;
-        while !self
-            .queue
-            .poll(&memory, posted.batch)
-            .ok_or(Failure::Child)?
-        {
+        loop {
             sequence = call(
                 Call::BlockWait,
                 Opcode::VirtioBlockInterrupt,
@@ -92,8 +90,10 @@ impl Queue {
                     0,
                 ],
             )?;
+            if ready()? {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     pub(super) fn read_data(

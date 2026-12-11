@@ -2,7 +2,7 @@ use native_abi::ring::{Opcode, Submission, flags, status};
 use native_abi::witness::behaviour::NETWORK;
 use native_abi::witness::network::{self, BATCH, ROUNDS};
 use native_abi::{Call, PAGE_BYTES, Rights, wait};
-use virtio::net::{Completed, Direction, PAGES, PAIRS, Queue};
+use virtio::net::{Completed, Direction, PAGES, Queue};
 use virtio::split::{self, Memory};
 use witness_rt::{Data, Entry};
 
@@ -70,14 +70,13 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     }
     session.map(0, memory, MAPPED, PAGES as u32, flags::MAP_WRITE)?;
 
-    let mut addresses = [[0; 2]; PAIRS];
-    for (index, pair) in addresses.iter_mut().enumerate() {
-        let address = session.submit(Submission {
-            offset: index as u64,
-            ..Submission::simple(Opcode::VirtioNetworkQueue, 0, generation)
-        })?;
-        *pair = [address.value, address.extra];
-    }
+    let requests = core::array::from_fn(|pair| Submission {
+        offset: pair as u64,
+        ..Submission::simple(Opcode::VirtioNetworkQueue, 0, generation)
+    });
+    let addresses = session
+        .submit_batch(requests)?
+        .map(|answer| [answer.value, answer.extra]);
     let mut rx = Queue::new(Direction::Receive, addresses);
     let mut tx = Queue::new(Direction::Transmit, addresses);
     if witness_rt::call_with(Call::NetworkNotify, [generation - 1, 0, 0, 0, 0]).cast_signed()

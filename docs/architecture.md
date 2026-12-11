@@ -1256,6 +1256,9 @@ The world handle needs `KILL` and the local memory handle needs `READ WRITE MAP`
 returns a connection generation and the queue count. `VirtioBlockQueue` (33) takes the generation
 as `argument`, a zero-based shard as `length` and a zero-based page pair as `offset`. It binds
 the caller's process and returns the pair's device-readable and device-writable DMA addresses.
+The block driver requests all five pairs of a shard with one `RingEnter`. After a
+notification it checks the used ring before reading the clock for an interrupt wait. All waits
+for the same batch share a deadline.
 `VirtioBlockNotify` (34) takes the generation and shard and rings the
 selected queue, returning its interrupt sequence from before the notification. The kernel checks
 the process and generation under the addressed doorbell's lock. Queues with distinct notification
@@ -1282,6 +1285,8 @@ used rings and receive payloads. The root creates the 36-page loan with `NETWORK
 attaches it to a child with `VirtioNetworkAttach` (36). The bound process obtains DMA addresses
 with `VirtioNetworkQueue` (37) and uses `NetworkNotify` and `NetworkWait` for queue numbers
 0 (receive) and 1 (transmit). The used rings identify which buffers have completed.
+The network driver requests the eighteen address pairs in batches of eight, eight and two.
+Both drivers check the completion token and status for every pair.
 
 ## 9. Storage and the VFS
 

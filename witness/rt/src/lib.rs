@@ -411,6 +411,10 @@ impl Ring {
     }
 }
 
+// An array can lower to eight volatile byte loads. A buffer may start at any byte.
+#[repr(C, packed)]
+struct UnalignedWord(u64);
+
 // Buffer 0, mapped where the entry block says; `take` hands out one view.
 #[derive(Debug)]
 pub struct Data {
@@ -425,7 +429,7 @@ impl Data {
     }
 
     // A page the program mapped writable at `base` for its life, such as a registered buffer, or
-    // buffer 0 handed to a thread it created; only volatile byte accesses reach it.
+    // buffer 0 handed to a thread it created. All accesses are volatile.
     pub fn mapped(base: u64) -> Self {
         Self {
             base: base as usize,
@@ -445,30 +449,51 @@ impl Data {
     }
 
     fn word_address(&self, at: usize) -> usize {
-        let Some(address) = self.base.checked_add(at).filter(|address| {
-            at <= DATA_BYTES - size_of::<u16>() && address.is_multiple_of(align_of::<u16>())
-        }) else {
-            panic!("unaligned or out-of-range data word");
-        };
+        let address = self.address(at, size_of::<u16>());
+        assert!(
+            address.is_multiple_of(align_of::<u16>()),
+            "unaligned data word"
+        );
         address
     }
 
+    fn address(&self, at: usize, len: usize) -> usize {
+        assert!(
+            self.base <= usize::MAX - DATA_BYTES && at <= DATA_BYTES && len <= DATA_BYTES - at,
+            "access outside data page"
+        );
+        self.base + at
+    }
+
     pub fn write(&mut self, at: usize, bytes: &[u8]) {
-        assert!(at + bytes.len() <= DATA_BYTES, "a data write left buffer 0");
-        for (offset, byte) in bytes.iter().enumerate() {
-            let target = ptr::with_exposed_provenance_mut::<u8>(self.base + at + offset);
-            // SAFETY: the page is mapped writable for the program's life, and the byte lies
-            // inside it.
-            unsafe { target.write_volatile(*byte) }
+        let mut target = ptr::with_exposed_provenance_mut::<u8>(self.address(at, bytes.len()));
+        let (words, tail) = bytes.as_chunks::<8>();
+        for word in words {
+            // SAFETY: each byte-aligned word lies inside the checked writable page.
+            unsafe { target.cast::<[u8; 8]>().write_volatile(*word) };
+            target = target.wrapping_add(8);
+        }
+        for &byte in tail {
+            // SAFETY: the tail lies inside the same checked range.
+            unsafe { target.write_volatile(byte) };
+            target = target.wrapping_add(1);
         }
     }
 
     pub fn read(&self, at: usize, into: &mut [u8]) {
-        assert!(at + into.len() <= DATA_BYTES, "a data read left buffer 0");
-        for (offset, byte) in into.iter_mut().enumerate() {
-            let source = ptr::with_exposed_provenance::<u8>(self.base + at + offset);
-            // SAFETY: as in `write`.
+        let mut source = ptr::with_exposed_provenance::<u8>(self.address(at, into.len()));
+        let (words, tail) = into.as_chunks_mut::<8>();
+        for word in words {
+            // SAFETY: each byte-aligned word lies inside the checked readable page.
+            *word = unsafe { source.cast::<UnalignedWord>().read_volatile() }
+                .0
+                .to_ne_bytes();
+            source = source.wrapping_add(8);
+        }
+        for byte in tail {
+            // SAFETY: the tail lies inside the same checked range.
             *byte = unsafe { source.read_volatile() };
+            source = source.wrapping_add(1);
         }
     }
 }

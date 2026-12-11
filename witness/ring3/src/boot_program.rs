@@ -460,33 +460,66 @@ impl Session {
     }
 
     pub(super) fn submit(&mut self, submission: Submission) -> Result<Completion, Failure> {
-        let sequence = self.next;
-        self.next = sequence.wrapping_add(1);
-        self.ring.submit(
-            sequence,
-            Submission {
-                token: sequence,
-                ..submission
-            },
-        );
-        self.ring.publish_submission_tail(self.next);
-        witness_rt::call(Call::RingEnter, 0);
-        if self.ring.completion_tail() == sequence {
-            witness_rt::call(Call::RingWait, 0);
-        }
-        if self.ring.completion_tail() != self.next {
+        let [answer] = self.submit_batch([submission])?;
+        Ok(answer)
+    }
+
+    // Only queue address queries complete inline in batches here. A deferred call runs alone.
+    pub(super) fn submit_batch<const N: usize>(
+        &mut self,
+        requests: [Submission; N],
+    ) -> Result<[Completion; N], Failure> {
+        if N > 1
+            && requests.iter().any(|request| {
+                !matches!(
+                    request.opcode,
+                    Opcode::VirtioBlockQueue | Opcode::VirtioNetworkQueue
+                )
+            })
+        {
             return Err(Failure::Ring);
         }
-        let answer = self.ring.completion(sequence);
-        self.ring.release_completion_head(self.next);
-        if answer.token != sequence {
-            return Err(Failure::Ring);
+        let mut answers = [Completion {
+            token: 0,
+            status: 0,
+            value: 0,
+            extra: 0,
+        }; N];
+        let capacity = ring::SUBMISSIONS as usize;
+        for (batch, out) in requests.chunks(capacity).zip(answers.chunks_mut(capacity)) {
+            let first = self.next;
+            for &request in batch {
+                self.ring.submit(
+                    self.next,
+                    Submission {
+                        token: self.next,
+                        ..request
+                    },
+                );
+                self.next = self.next.wrapping_add(1);
+            }
+            self.ring.publish_submission_tail(self.next);
+            witness_rt::call(Call::RingEnter, 0);
+            if N == 1 && self.ring.completion_tail() == first {
+                witness_rt::call(Call::RingWait, 0);
+            }
+            if self.ring.completion_tail() != self.next {
+                return Err(Failure::Ring);
+            }
+            for (index, answer) in out.iter_mut().enumerate() {
+                *answer = self.ring.completion(first.wrapping_add(index as u32));
+            }
+            self.ring.release_completion_head(self.next);
+            for (index, (answer, request)) in out.iter().zip(batch).enumerate() {
+                if answer.token != first.wrapping_add(index as u32) {
+                    return Err(Failure::Ring);
+                }
+                if answer.status != status::OK {
+                    return Err(Failure::Refused(request.opcode, answer.status));
+                }
+            }
         }
-        if answer.status == status::OK {
-            Ok(answer)
-        } else {
-            Err(Failure::Refused(submission.opcode, answer.status))
-        }
+        Ok(answers)
     }
 
     pub(super) fn simple(&mut self, opcode: Opcode, handle: u64) -> Result<Completion, Failure> {

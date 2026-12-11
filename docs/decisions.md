@@ -1267,10 +1267,16 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-813** The ring 3 session batches only inline VirtIO queue address queries. Each query
+  still names a driver generation and has its own token and result. The session consumes the
+  complete batch before reporting a refused query. A deferred operation runs alone so it never
+  needs a reorder buffer or a second owner of the completion head.
+
 - **D-807** VirtIO network uses one remapped completion vector for both queues of a receive and
   transmit pair. Used rings distinguish their completions. The client owns the rings and frame
   buffers, and each page grants either read or write access to the requester. A queue pair uses
-  32 full-size frame slots in each direction. Event-index notification keeps suppression\n  updates write-only for the device on the used-ring pages.
+  32 full-size frame slots in each direction. Event-index notification keeps suppression
+  updates write-only for the device on the used-ring pages.
 
 - **D-806** A bound VirtIO block producer can notify its shard and wait for its interrupt
   through synchronous calls, so producers in one process can work independently. Both calls

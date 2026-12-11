@@ -8,6 +8,10 @@ use super::shared::SharedAllocation;
 use super::{PhysicalAddress, direct_pointer};
 use crate::arch::current::cpu;
 
+// An array can lower to eight volatile byte loads. A buffer may start at any byte.
+#[repr(C, packed)]
+struct UnalignedWord(u64);
+
 #[derive(Debug)]
 pub(super) struct DirectSpan<'authority> {
     base: *mut u8,
@@ -42,17 +46,6 @@ impl<'authority> DirectSpan<'authority> {
         })
     }
 
-    fn write_byte(&self, offset: usize, byte: u8) -> bool {
-        if offset >= self.len {
-            return false;
-        }
-        let destination = self.base.wrapping_add(offset);
-        // SAFETY: the span's authority keeps the run live, and the checked
-        // offset names exactly one byte within it.
-        unsafe { destination.write_volatile(byte) };
-        true
-    }
-
     #[cfg(feature = "selftest")]
     fn read_byte(&self, offset: usize) -> Option<u8> {
         if offset >= self.len {
@@ -65,10 +58,12 @@ impl<'authority> DirectSpan<'authority> {
     }
 
     pub(super) fn fill(&self, byte: u8) -> bool {
-        let Ok(range) = AccessRange::repeated(0, self.len, 1, self.len) else {
-            return false;
-        };
-        range.offsets().all(|offset| self.write_byte(offset, byte))
+        let bytes = [byte; 8];
+        let full = self.len / 8 * 8;
+        (0..full)
+            .step_by(8)
+            .all(|offset| self.write_at(offset, &bytes))
+            && self.write_at(full, &bytes[..self.len - full])
     }
 
     pub(super) fn write_at(&self, offset: usize, bytes: &[u8]) -> bool {
@@ -146,7 +141,9 @@ impl<'authority> DirectSpan<'authority> {
         let mut source = self.base.wrapping_add(range.offset());
         for word in words {
             // SAFETY: each byte-aligned word lies inside the checked live range.
-            *word = unsafe { source.cast::<[u8; 8]>().read_volatile() };
+            *word = unsafe { source.cast::<UnalignedWord>().read_volatile() }
+                .0
+                .to_ne_bytes();
             source = source.wrapping_add(8);
         }
         for byte in tail {
