@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 mod quota;
@@ -201,7 +202,7 @@ pub(crate) struct MemoryObject {
     kind: Kind,
     pages: u32,
     frames: SpinLock<rank::Object, Pages<Block>>,
-    dma: SpinLock<Leaf, Option<[DmaSegment; 2]>>,
+    dma: SpinLock<Leaf, Option<Vec<DmaSegment>>>,
     charged: SpinLock<Leaf, Option<NodeRef>>,
     mappers: SpinLock<Leaf, Mappers>,
 }
@@ -243,9 +244,11 @@ impl MemoryObject {
         }
     }
 
-    pub(crate) fn new_dma(earmark: &mut Earmark, mappers: u32) -> Self {
-        let mut object = Self::new(earmark, Kind::Shareable, 2, mappers);
-        let mut share = |page| {
+    pub(crate) fn new_dma(earmark: &mut Earmark, pages: u32, mappers: u32) -> Option<Self> {
+        let mut segments = Vec::new();
+        segments.try_reserve_exact(pages as usize).ok()?;
+        let mut object = Self::new(earmark, Kind::Shareable, pages, mappers);
+        for page in 0..pages {
             let slot = slot_mut(object.frames.get_mut(), page);
             let Some(Frame::Writable(frame)) = slot.take() else {
                 panic!("a new DMA object lost its writable data page");
@@ -257,10 +260,10 @@ impl MemoryObject {
                 panic!("a new DMA object's writable page was no data frame");
             };
             *slot = Some(Frame::Dma(bytes));
-            segment
-        };
-        *object.dma.get_mut() = Some([share(0), share(1)]);
-        object
+            segments.push(segment);
+        }
+        *object.dma.get_mut() = Some(segments);
+        Some(object)
     }
 
     pub(crate) const fn kind(&self) -> Kind {
@@ -471,38 +474,42 @@ impl MemoryObject {
 pub(crate) struct DmaLoan {
     world: Hold<World>,
     local: Local<MemoryObject>,
-    pair: Option<[DmaSegment; 2]>,
+    segments: Option<Vec<DmaSegment>>,
 }
 
 impl DmaLoan {
     pub(crate) fn take(owner: NodeRef, local: Local<MemoryObject>) -> Option<Self> {
         let world = registry::hold(owner)?;
         world.memories.acquire(local).ok()?;
-        let pair = world
+        let segments = world
             .memories
             .hold(local)
             .and_then(|object| object.dma.lock_leaf().take());
-        let loan = Self { world, local, pair };
-        loan.pair.is_some().then_some(loan)
+        let loan = Self {
+            world,
+            local,
+            segments,
+        };
+        loan.segments.is_some().then_some(loan)
     }
 
-    pub(crate) fn pair(&mut self) -> &mut [DmaSegment; 2] {
-        let Some(pair) = self.pair.as_mut() else {
+    pub(crate) fn segments(&mut self) -> &mut [DmaSegment] {
+        let Some(segments) = self.segments.as_mut() else {
             panic!("a live DMA loan lost its pages");
         };
-        pair
+        segments
     }
 }
 
 impl Drop for DmaLoan {
     fn drop(&mut self) {
-        if let Some(pair) = self.pair.take()
-            && pair
+        if let Some(segments) = self.segments.take()
+            && segments
                 .iter()
                 .all(|page| !page.has_mapping() && !page.is_retained())
             && let Some(object) = self.world.memories.hold(self.local)
         {
-            let previous = object.dma.lock_leaf().replace(pair);
+            let previous = object.dma.lock_leaf().replace(segments);
             assert!(previous.is_none(), "DMA pages returned twice");
         }
         release(&self.world, self.local);

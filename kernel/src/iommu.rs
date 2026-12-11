@@ -569,7 +569,7 @@ pub(crate) fn is_interrupt_boundary_active() -> bool {
     INSTALLED.lock().boundary_active()
 }
 
-pub(crate) fn release_candidate(device: &pci::Device, segments: &mut [&mut DmaSegment]) -> bool {
+pub(crate) fn release_candidate(device: &pci::Device, segments: &mut [DmaSegment]) -> bool {
     let mut fabric = INSTALLED.lock();
     let at = device.at().function_base();
     let Some((slot, unit)) = fabric

@@ -28,7 +28,8 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
         0 => (Kind::Sealable, false),
         flags::SHAREABLE => (Kind::Shareable, false),
         flags::BLOCK_QUEUE
-            if crate::world::root() == Some(process.here.world) && submission.argument == 2 =>
+            if crate::world::root() == Some(process.here.world)
+                && crate::virtio_pci::driver::valid_queue_pages(submission.argument) =>
         {
             if !crate::virtio_pci::driver::available() {
                 return refuse(token, status::UNAVAILABLE);
@@ -64,7 +65,10 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
         return refuse(token, status::NO_MEMORY);
     };
     let object = if dma {
-        MemoryObject::new_dma(&mut earmark, mappers)
+        let Some(object) = MemoryObject::new_dma(&mut earmark, pages, mappers) else {
+            return refuse(token, status::NO_MEMORY);
+        };
+        object
     } else {
         MemoryObject::new(&mut earmark, kind, pages, mappers)
     };

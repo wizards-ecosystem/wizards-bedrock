@@ -21,6 +21,7 @@ pub mod common {
     pub const CONFIG_MSIX_VECTOR: usize = 16;
     pub const NUM_QUEUES: usize = 18;
     pub const DEVICE_STATUS: usize = 20;
+    pub const CONFIG_GENERATION: usize = 21;
     pub const QUEUE_SELECT: usize = 22;
     pub const QUEUE_SIZE: usize = 24;
     pub const QUEUE_MSIX_VECTOR: usize = 26;

@@ -83,6 +83,8 @@ enum PendingKind {
     ReadInput,
     VirtioBlockInterrupt {
         generation: u64,
+        shard: usize,
+        cpu: usize,
         after: u64,
         deadline_ns: u64,
     },
@@ -825,13 +827,14 @@ impl Queue {
         let mut served = 0;
         loop {
             let input_ready = crate::input::ready(here);
-            let interrupts = crate::virtio_pci::driver::interrupt_sequence();
             let Some((index, entry)) = self.begin_settlement(|entry| match entry.kind {
                 PendingKind::ChannelRead { ready, .. } | PendingKind::ChannelCall { ready, .. } => {
                     ready
                 }
                 PendingKind::ReadInput => input_ready,
-                PendingKind::VirtioBlockInterrupt { after, .. } => interrupts != after,
+                PendingKind::VirtioBlockInterrupt { cpu, after, .. } => {
+                    crate::virtio_pci::driver::interrupt_sequence(cpu) != after
+                }
                 _ => false,
             }) else {
                 break;
@@ -845,9 +848,14 @@ impl Queue {
             };
             let outcome = match entry.kind {
                 PendingKind::ChannelCall { .. } => Some(call::serve(self, process, index, entry)),
-                PendingKind::VirtioBlockInterrupt { generation, .. } => {
-                    Some(block::complete_interrupt(process, entry.token, generation))
-                }
+                PendingKind::VirtioBlockInterrupt {
+                    generation, shard, ..
+                } => Some(block::complete_interrupt(
+                    process,
+                    entry.token,
+                    generation,
+                    shard,
+                )),
                 PendingKind::ReadInput => {
                     let outcome = terminal::consume(here, entry.token);
                     if outcome.is_none() {
@@ -916,12 +924,13 @@ impl Fields {
             flags: 0,
         };
         Some(match opcode {
-            Opcode::Echo
-            | Opcode::Timer
-            | Opcode::Cancel
-            | Opcode::VirtioBlockQueue
-            | Opcode::VirtioBlockNotify => Self {
+            Opcode::Echo | Opcode::Timer | Opcode::Cancel => Self {
                 argument: true,
+                ..none
+            },
+            Opcode::VirtioBlockQueue | Opcode::VirtioBlockNotify => Self {
+                argument: true,
+                length: true,
                 ..none
             },
             Opcode::Uptime | Opcode::ChannelCreate | Opcode::SpaceCreate => none,
@@ -934,6 +943,7 @@ impl Fields {
                 argument: true,
                 second: true,
                 offset: true,
+                length: true,
                 ..none
             },
             Opcode::Duplicate | Opcode::BufferRegister => Self {

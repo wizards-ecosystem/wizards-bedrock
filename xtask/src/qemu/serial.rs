@@ -50,7 +50,12 @@ impl Records {
 
     pub(super) fn observe(&mut self, record: Record) {
         for (required, seen) in self.required.iter().zip(&mut self.seen) {
-            *seen |= *required == record;
+            *seen |= match (*required, record) {
+                (Record::Ran(required), Record::Ran(actual)) => {
+                    actual.processors >= required.processors
+                }
+                (required, actual) => required == actual,
+            };
         }
     }
 

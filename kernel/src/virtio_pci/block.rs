@@ -2,7 +2,7 @@ use core::fmt;
 use core::sync::atomic::{Ordering, fence};
 
 use pci_config::EnableError;
-use virtio::block::queue::{AVAILABLE, DEPTH};
+use virtio::block::queue::{AVAILABLE, DEPTH, PAGES};
 use virtio::{Notification, block, common};
 use wost::arch::current::pci::MappedBar;
 use wost::arch::current::vtd;
@@ -21,8 +21,7 @@ pub(super) const REQUIRED_FEATURES: u64 =
 fn retire(
     device: &mut pci::Device,
     registers: &mut Common<'_>,
-    outbound: &mut DmaSegment,
-    inbound: &mut DmaSegment,
+    segments: &mut [DmaSegment],
 ) -> bool {
     let at = device.at();
     let fenced = device.disable_bus_master_for_retirement();
@@ -36,7 +35,7 @@ fn retire(
     if fenced.is_err() {
         return false;
     }
-    if !iommu::release_candidate(device, &mut [outbound, inbound]) {
+    if !iommu::release_candidate(device, segments) {
         warn!("virtio: {at} block DMA retirement was quarantined");
         return false;
     }
@@ -46,17 +45,18 @@ fn retire(
 fn admit(
     device: &mut pci::Device,
     mapping: &MappedBar,
-    outbound: &mut DmaSegment,
-    inbound: &mut DmaSegment,
+    queues: &mut [[DmaSegment; PAGES]],
 ) -> Result<(), Error> {
     let mut installed = iommu::installed();
     let mut isolation = installed.space(device.at()).ok_or(Error::Isolation)?;
-    isolation
-        .map_segment_for_device_read(outbound)
-        .map_err(|_| Error::Isolation)?;
-    isolation
-        .map_segment_for_device_write(inbound)
-        .map_err(|_| Error::Isolation)?;
+    for [outbound, inbound] in queues {
+        isolation
+            .map_segment_for_device_read(outbound)
+            .map_err(|_| Error::Isolation)?;
+        isolation
+            .map_segment_for_device_write(inbound)
+            .map_err(|_| Error::Isolation)?;
+    }
     let domain = isolation.domain().ok_or(Error::Isolation)?;
     let interrupts = isolation.interrupt_isolation().ok_or(Error::Isolation)?;
     iommu::admit_upstream_bus_master(&domain, &interrupts).map_err(Error::Admission)?;
@@ -65,25 +65,23 @@ fn admit(
         .map_err(Error::Admission)
 }
 
-fn activate(
+fn configure_queue(
     registers: &mut Common<'_>,
     notify: Notification,
-    outbound: &DmaSegment,
-    inbound: &DmaSegment,
+    count: u16,
+    index: u16,
+    [outbound, inbound]: &[DmaSegment; PAGES],
 ) -> Result<usize, Error> {
     let outbound = outbound.address().ok_or(Error::Memory)?.get();
     let inbound = inbound.address().ok_or(Error::Memory)?.get();
-    registers.negotiate(REQUIRED_FEATURES, 0)?;
     let base = registers.base;
-    let count = registers.mapping.read_u16(base + common::NUM_QUEUES)?;
-    let queue = registers.queue(0, count, notify)?;
+    let queue = registers.queue(index, count, notify)?;
     if queue.depth < DEPTH {
         return Err(Error::Queue);
     }
     let mapping = &mut *registers.mapping;
     mapping.write_u16(base + common::QUEUE_SIZE, DEPTH)?;
-    mapping.write_u16(base + common::CONFIG_MSIX_VECTOR, common::NO_VECTOR)?;
-    mapping.write_u16(base + common::QUEUE_MSIX_VECTOR, 0)?;
+    mapping.write_u16(base + common::QUEUE_MSIX_VECTOR, index)?;
     write_address(mapping, base + common::QUEUE_DESCRIPTORS, outbound)?;
     write_address(
         mapping,
@@ -94,20 +92,24 @@ fn activate(
     fence(Ordering::Release);
     mapping.write_u16(base + common::QUEUE_ENABLE, 1)?;
     if mapping.read_u16(base + common::QUEUE_SIZE)? != DEPTH
-        || mapping.read_u16(base + common::CONFIG_MSIX_VECTOR)? != common::NO_VECTOR
-        || mapping.read_u16(base + common::QUEUE_MSIX_VECTOR)? != 0
+        || mapping.read_u16(base + common::QUEUE_MSIX_VECTOR)? != index
         || mapping.read_u16(base + common::QUEUE_ENABLE)? != 1
     {
         return Err(Error::Queue);
     }
-    let status_register = base + common::DEVICE_STATUS;
+    Ok(queue.notify_offset)
+}
+
+fn activate(registers: &mut Common<'_>) -> Result<(), Error> {
+    let mapping = &mut *registers.mapping;
+    let status_register = registers.base + common::DEVICE_STATUS;
     let ready = common::ACKNOWLEDGE | common::DRIVER | common::FEATURES_OK | common::DRIVER_OK;
     mapping.write_u8(status_register, ready)?;
     let status = mapping.read_u8(status_register)?;
     if status & (ready | common::NEEDS_RESET | common::FAILED) != ready {
         return Err(Error::Probe(ProbeError::Status(status)));
     }
-    Ok(queue.notify_offset)
+    Ok(())
 }
 
 fn write_address(mapping: &mut MappedBar, offset: usize, value: u64) -> Result<(), MmioError> {

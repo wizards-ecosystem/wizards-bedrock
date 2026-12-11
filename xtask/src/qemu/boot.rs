@@ -27,6 +27,7 @@ const SHIPPED_REQUIRED: &[Record] = &[
     FULL_PROTECTIONS,
     Record::Fact(Fact::VirtioNetworkTransport),
     Record::Fact(Fact::VirtioBlockTransport),
+    Record::Fact(Fact::VirtioBlockShards),
     Record::Fact(Fact::ConcurrentDmaDomains),
     Record::Fact(Fact::NvmeCandidateRetired),
     Record::Fact(Fact::IommuTranslating),
@@ -44,7 +45,7 @@ const SHIPPED_REQUIRED: &[Record] = &[
         status: witness::LOADER_AGREED,
     }),
     Record::Processors(Online {
-        online: Processors::Two.count(),
+        online: Processors::Four.count(),
     }),
     Record::Ran(Ran {
         processors: Processors::Two.count(),
@@ -160,7 +161,7 @@ impl Boot {
 }
 
 pub(crate) fn boot_check(run: &RunDirectory) -> Result<()> {
-    let command = Installation::locate()?.command(run, Remapping::Present, Processors::Two)?;
+    let command = Installation::locate()?.command(run, Remapping::Present, Processors::Four)?;
     println!("[xtask] booting the shipped kernel");
     let mut boot = Boot::launch(command, Control::Qmp, "shipped", SHIPPED_REQUIRED)?;
     boot.until_settled()?;

@@ -1241,6 +1241,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-799** VirtIO block configures one split queue per available processor up to the device's
+  negotiated queue limit, its MSI-X entries and the client's loan. Each queue uses separate pages
+  and a requester-validated MSI-X entry addressed to that processor. Completion sequences are
+  per processor. One bound process owns the shard set, and retirement drains all of it before
+  returning the pages or admitting a replacement (amends D-794 and D-798).
+
 - **D-798** Each live VT-d domain can publish one fixed x2APIC interrupt route with exact
   requester-ID validation. The kernel programs and masks MSI-X through the PCI lease. Retirement
   masks the device and invalidates the route before reusing the slot. VirtIO block sends ring

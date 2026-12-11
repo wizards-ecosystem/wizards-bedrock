@@ -45,11 +45,11 @@ enum Remapping {
     Absent,
 }
 
-// The release self-test and the shipped boot run on two; the debug self-test and degraded runs on one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Processors {
     One,
     Two,
+    Four,
 }
 
 impl Processors {
@@ -57,6 +57,7 @@ impl Processors {
         match self {
             Self::One => 1,
             Self::Two => 2,
+            Self::Four => 4,
         }
     }
 }
@@ -145,7 +146,7 @@ impl Installation {
             .args(["-netdev", "hubport,id=wizardnet,hubid=0"])
             .args(["-device", "virtio-net-pci,netdev=wizardnet,disable-legacy=on,romfile="])
             .args(["-blockdev", "driver=null-co,node-name=wizardblk,size=1048576,read-only=on,read-zeroes=on"])
-            .args(["-device", "virtio-blk-pci,drive=wizardblk,disable-legacy=on,iommu_platform=on,bus=blockport"]);
+            .args(["-device", "virtio-blk-pci,drive=wizardblk,disable-legacy=on,iommu_platform=on,bus=blockport,num-queues=4"]);
         Ok(command)
     }
 }

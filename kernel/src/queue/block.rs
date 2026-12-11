@@ -22,7 +22,10 @@ pub(super) fn attach(mut process: Process<'_, '_>, submission: Submission) -> Co
         Err(code) => return refuse(token, code),
     };
     match driver::attach(owner, child, local) {
-        Ok(generation) => answer(token, generation),
+        Ok((generation, count)) => Completion {
+            extra: count as u64,
+            ..answer(token, generation)
+        },
         Err(code) => refuse(token, code),
     }
 }
@@ -32,7 +35,12 @@ pub(super) fn queue(process: Process<'_, '_>, submission: Submission) -> Complet
     let Some(caller) = caller(&process) else {
         return refuse(token, status::DENIED);
     };
-    match driver::addresses(caller, process.here, submission.argument) {
+    match driver::addresses(
+        caller,
+        process.here,
+        submission.argument,
+        submission.length as usize,
+    ) {
         Ok((outbound, inbound)) => Completion {
             extra: inbound,
             ..answer(token, outbound)
@@ -46,7 +54,7 @@ pub(super) fn notify(process: Process<'_, '_>, submission: Submission) -> Comple
     let Some(caller) = caller(&process) else {
         return refuse(token, status::DENIED);
     };
-    match driver::notify(caller, submission.argument) {
+    match driver::notify(caller, submission.argument, submission.length as usize) {
         Ok(sequence) => answer(token, sequence),
         Err(code) => refuse(token, code),
     }
@@ -63,7 +71,8 @@ pub(super) fn wait(
     };
     let generation = submission.argument;
     let after = submission.second;
-    let seen = match driver::authorized_sequence(caller, generation) {
+    let shard = submission.length as usize;
+    let (cpu, seen) = match driver::authorized_sequence(caller, generation, shard) {
         Ok(seen) => seen,
         Err(code) => return Some(refuse(token, code)),
     };
@@ -80,6 +89,8 @@ pub(super) fn wait(
     let deadline_ns = clock.to_host_ns(clock.now_ns().saturating_add(submission.offset));
     let pending = PendingKind::VirtioBlockInterrupt {
         generation,
+        shard,
+        cpu,
         after,
         deadline_ns,
     };
@@ -93,12 +104,13 @@ pub(super) fn complete_interrupt(
     process: Process<'_, '_>,
     token: u32,
     generation: u64,
+    shard: usize,
 ) -> Completion {
     let Some(caller) = caller(&process) else {
         return refuse(token, status::DENIED);
     };
-    match driver::authorized_sequence(caller, generation) {
-        Ok(sequence) => answer(token, sequence),
+    match driver::authorized_sequence(caller, generation, shard) {
+        Ok((_, sequence)) => answer(token, sequence),
         Err(code) => refuse(token, code),
     }
 }

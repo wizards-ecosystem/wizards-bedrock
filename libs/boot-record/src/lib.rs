@@ -97,6 +97,7 @@ pub enum Fact {
     VirtioNetworkTransport,
     VirtioBlockTransport,
     VirtioBlockRead,
+    VirtioBlockShards,
     ConcurrentDmaDomains,
     Fat32Mounted,
     TmpfsListed,
@@ -111,7 +112,7 @@ pub enum Fact {
 }
 
 impl Fact {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::DmaFenceStrict,
         Self::PciEcam,
         Self::IsolationShared,
@@ -124,6 +125,7 @@ impl Fact {
         Self::VirtioNetworkTransport,
         Self::VirtioBlockTransport,
         Self::VirtioBlockRead,
+        Self::VirtioBlockShards,
         Self::ConcurrentDmaDomains,
         Self::Fat32Mounted,
         Self::TmpfsListed,
@@ -151,6 +153,7 @@ impl Fact {
             Self::VirtioNetworkTransport => "virtio-network-transport",
             Self::VirtioBlockTransport => "virtio-block-transport",
             Self::VirtioBlockRead => "virtio-block-read",
+            Self::VirtioBlockShards => "virtio-block-shards",
             Self::ConcurrentDmaDomains => "concurrent-dma-domains",
             Self::Fat32Mounted => "fat32-mounted",
             Self::TmpfsListed => "tmpfs-listed",

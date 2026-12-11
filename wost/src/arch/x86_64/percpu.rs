@@ -595,6 +595,10 @@ pub fn online_set() -> u64 {
     online().fold(0, |set, block| set | bit(block))
 }
 
+pub fn online_targets() -> impl Iterator<Item = (usize, u32)> {
+    online().map(|block| (block.index, block.apic_id.load(Ordering::Relaxed)))
+}
+
 pub fn send_reschedule(processor: usize) {
     if let Some(block) = online().find(|block| block.index == processor) {
         apic::send_reschedule(block.apic_id.load(Ordering::Relaxed));

@@ -1189,8 +1189,8 @@ domain ID. A queue fault, timeout or failed readback prevents further submission
 A mapping whose publication or revocation is uncertain keeps its frames reserved.
 
 Interrupt remapping is mandatory and starts with an empty table. The first `sti` and bus-master
-admission both need a non-duplicable isolation proof. A live domain can route one fixed MSI-X
-vector, and its entry checks the complete PCI requester ID. Every I/O APIC
+admission both need a non-duplicable isolation proof. A live domain can route up to sixteen
+MSI-X entries to physical x2APIC destinations. Each checks the complete PCI requester ID. Every I/O APIC
 line stays masked, and NVMe and the keyboard are polled. Without a usable unit, storage does not
 start and the log says `storage: no DMA isolation`.
 
@@ -1217,19 +1217,23 @@ It checks the required queue limits and notification addresses. A read-only bloc
 Once attached, the requester can read the descriptor, request and available-ring page and write
 the separate completion and data page.
 
-The root attaches its two-page memory object to a child world using `VirtioBlockAttach` (32).
+The root attaches a memory object with two pages per requested queue to a child world using
+`VirtioBlockAttach` (32). The device's negotiated queue count, available MSI-X entries and online
+processors limit how many queues are admitted.
 The world handle needs `KILL` and the local memory handle needs `READ WRITE MAP`. The kernel
-returns a connection generation. `VirtioBlockQueue` (33) takes that generation as `argument`,
-binds the caller's process and returns the two DMA addresses. `VirtioBlockNotify` (34) accepts
-the same generation from the bound process and rings queue zero, returning the interrupt sequence
+returns a connection generation and the queue count. `VirtioBlockQueue` (33) takes the generation
+as `argument` and a zero-based shard as `length`, binds the caller's process and returns the two
+DMA addresses for that shard. `VirtioBlockNotify` (34) accepts the same fields and rings the
+selected queue, returning its interrupt sequence
 from before the notification. `VirtioBlockInterrupt` (35) takes the generation as `argument`, the
-last sequence as `second` and a world-time timeout in nanoseconds as `offset`. Its ring completion
+last sequence as `second`, the shard as `length`, and a world-time timeout in nanoseconds as
+`offset`. Its ring completion
 reports a newer sequence. The process checks the shared used ring to confirm the I/O result.
 Exit or world teardown closes the generation, masks MSI-X, fences bus mastering and resets the
 device. The unit drains cached interrupt requests and DMA before reusing the slot or returning the
 pages to the client.
 The shipped QEMU boot requires the supervisor to kill a driver with an outstanding read and
-verify its replay through a replacement process while NVMe retains its domain.
+verify interrupt-driven reads on each shard through a replacement process while NVMe retains its domain.
 
 ## 9. Storage and the VFS
 

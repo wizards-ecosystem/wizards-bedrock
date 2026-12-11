@@ -54,7 +54,7 @@ fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, dma_r
     match probe(context, &mut device, kind, transport, dma_ready) {
         Discovery::Ready { queues, driver_bar } => {
             if let Some((mapping, base)) = driver_bar {
-                driver::register(context, device, mapping, transport, base);
+                driver::register(context, device, mapping, transport, base, queues);
             } else if !release(device) {
                 return;
             }

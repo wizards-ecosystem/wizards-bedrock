@@ -20,6 +20,8 @@ use crate::arch::x86_64::paging::ReleasableDevice;
 use crate::mm::{DmaMappingOwner, DmaSegment, IommuTable, PublishedIommuTable, TableWalks};
 
 const DOMAINS: usize = 8;
+pub const INTERRUPTS_PER_DOMAIN: usize = 16;
+const INTERRUPT_ENTRIES: usize = DOMAINS * INTERRUPTS_PER_DOMAIN;
 
 const WAIT_NS: u64 = 1_000_000_000;
 
@@ -58,6 +60,7 @@ pub enum Error {
     FaultInterruptMaskRefused,
     InterruptBoundaryLost,
     InterruptAlreadyRouted,
+    InterruptRouteCount,
     NoActiveDomain,
     DomainStillActive,
     MappingSetMismatch,
@@ -133,6 +136,7 @@ impl fmt::Display for Error {
             Self::InterruptAlreadyRouted => {
                 formatter.write_str("the domain already owns an interrupt")
             }
+            Self::InterruptRouteCount => formatter.write_str("invalid number of interrupt routes"),
             Self::NoActiveDomain => formatter.write_str("the unit has no active DMA domain"),
             Self::DomainStillActive => formatter.write_str("the prior DMA domain is still active"),
             Self::MappingSetMismatch => {
@@ -221,9 +225,26 @@ struct ActiveDomain {
     owner: DmaMappingOwner,
     tables: u32,
     mappings: usize,
-    interrupt: InterruptEntry,
+    interrupts: Option<InterruptRoutes>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct InterruptRoutes {
+    vector: InterruptVector,
+    destinations: [u32; INTERRUPTS_PER_DOMAIN],
+    count: usize,
+}
+
+impl InterruptRoutes {
+    fn entries(&self, function: Address) -> impl Iterator<Item = InterruptEntry> + '_ {
+        let requester = u16::from(function.bus()) << 8 | u16::from(Vtd::device_function(function));
+        self.destinations[..self.count]
+            .iter()
+            .map(move |&destination| {
+                InterruptEntry::fixed_edge(self.vector.get(), destination, requester)
+            })
+    }
+}
 #[derive(Debug)]
 pub struct DmaSpace<'unit> {
     unit: &'unit mut Vtd,
@@ -667,7 +688,8 @@ impl Vtd {
         {
             return false;
         }
-        let Some(expected) = interrupt_table_address(self.interrupts.address().get(), DOMAINS)
+        let Some(expected) =
+            interrupt_table_address(self.interrupts.address().get(), INTERRUPT_ENTRIES)
         else {
             return false;
         };
@@ -681,34 +703,54 @@ impl Vtd {
             return false;
         }
         self.domains.iter().enumerate().all(|(slot, domain)| {
-            let entry = domain.map_or(InterruptEntry::ABSENT, |domain| domain.interrupt);
-            self.interrupts.read_u64(slot * 2) == Some(entry.lo)
-                && self.interrupts.read_u64(slot * 2 + 1) == Some(entry.hi)
+            let routes = domain
+                .as_ref()
+                .and_then(|domain| Some(domain.interrupts.as_ref()?.entries(domain.function)));
+            routes
+                .into_iter()
+                .flatten()
+                .chain(core::iter::repeat(InterruptEntry::ABSENT))
+                .take(INTERRUPTS_PER_DOMAIN)
+                .enumerate()
+                .all(|(route, entry)| {
+                    let word = (slot * INTERRUPTS_PER_DOMAIN + route) * 2;
+                    self.interrupts.read_u64(word) == Some(entry.lo)
+                        && self.interrupts.read_u64(word + 1) == Some(entry.hi)
+                })
         })
     }
 
-    fn route_interrupt(
+    fn route_interrupts(
         &mut self,
         slot: usize,
         vector: InterruptVector,
-        destination: u32,
-    ) -> Result<RemappedMsi, Error> {
+        destinations: &[u32],
+    ) -> Result<impl Iterator<Item = RemappedMsi> + use<>, Error> {
+        if destinations.is_empty() || destinations.len() > INTERRUPTS_PER_DOMAIN {
+            return Err(Error::InterruptRouteCount);
+        }
         if !self.is_boundary_active() {
             return Err(Error::InterruptBoundaryLost);
         }
         let domain = self.active_mut(slot);
-        if domain.interrupt != InterruptEntry::ABSENT {
+        if domain.interrupts.is_some() {
             return Err(Error::InterruptAlreadyRouted);
         }
         let function = domain.function;
-        let requester =
-            (u16::from(function.bus()) << 8) | u16::from(Self::device_function(function));
-        let entry = InterruptEntry::fixed_edge(vector.get(), destination, requester);
-        publish_entry(&mut self.interrupts, slot, entry.lo, entry.hi)?;
-        self.active_mut(slot).interrupt = entry;
+        let mut routes = InterruptRoutes {
+            vector,
+            destinations: [0; INTERRUPTS_PER_DOMAIN],
+            count: destinations.len(),
+        };
+        routes.destinations[..routes.count].copy_from_slice(destinations);
+        domain.interrupts = Some(routes);
+        let first = slot * INTERRUPTS_PER_DOMAIN;
+        for (route, entry) in routes.entries(function).enumerate() {
+            publish_entry(&mut self.interrupts, first + route, entry.lo, entry.hi)?;
+        }
         self.invalidate(Invalidation::InterruptEntries)?;
         self.is_boundary_active()
-            .then_some(RemappedMsi::new(slot as u16))
+            .then_some((first as u16..(first + routes.count) as u16).map(RemappedMsi::new))
             .ok_or(Error::InterruptBoundaryLost)
     }
 
@@ -758,11 +800,7 @@ impl Vtd {
         })
     }
 
-    pub fn park(
-        &mut self,
-        function: Address,
-        segments: &mut [&mut DmaSegment],
-    ) -> Result<(), Error> {
+    pub fn park(&mut self, function: Address, segments: &mut [DmaSegment]) -> Result<(), Error> {
         if !self.is_boundary_active() {
             return Err(Error::InterruptBoundaryLost);
         }
@@ -778,10 +816,13 @@ impl Vtd {
         if mapped != domain.mappings {
             return Err(Error::MappingSetMismatch);
         }
-        if domain.interrupt != InterruptEntry::ABSENT {
-            clear_entry(&mut self.interrupts, slot)?;
+        if let Some(routes) = domain.interrupts {
+            let first = slot * INTERRUPTS_PER_DOMAIN;
+            for route in first..first + routes.count {
+                clear_entry(&mut self.interrupts, route)?;
+            }
             self.invalidate(Invalidation::InterruptEntries)?;
-            self.active_mut(slot).interrupt = InterruptEntry::ABSENT;
+            self.active_mut(slot).interrupts = None;
         }
         let bus = function.bus();
         let context = self.context_slot(bus).ok_or(Error::NoActiveDomain)?;
@@ -847,7 +888,7 @@ impl Vtd {
             owner,
             tables: 1,
             mappings: 0,
-            interrupt: InterruptEntry::ABSENT,
+            interrupts: None,
         });
         self.buses[context] = Some(bus);
         if let Err(reason) = publish_entry(
@@ -951,7 +992,7 @@ impl Vtd {
     }
 
     fn set_interrupt_table(&mut self) -> Result<(), Error> {
-        let pointer = interrupt_table_address(self.interrupts.address().get(), DOMAINS)
+        let pointer = interrupt_table_address(self.interrupts.address().get(), INTERRUPT_ENTRIES)
             .ok_or(Error::InterruptTableRefused)?;
         write_u64(
             &mut self.registers,
@@ -1197,12 +1238,12 @@ impl DmaSpace<'_> {
         self.unit.interrupt_isolation(self.slot)
     }
 
-    pub fn route_interrupt(
+    pub fn route_interrupts(
         &mut self,
         vector: InterruptVector,
-        destination: u32,
-    ) -> Result<RemappedMsi, Error> {
-        self.unit.route_interrupt(self.slot, vector, destination)
+        destinations: &[u32],
+    ) -> Result<impl Iterator<Item = RemappedMsi> + use<>, Error> {
+        self.unit.route_interrupts(self.slot, vector, destinations)
     }
 }
 
