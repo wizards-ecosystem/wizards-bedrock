@@ -89,6 +89,13 @@ impl<'authority> DirectSpan<'authority> {
         true
     }
 
+    pub(super) fn read_u64(&self, offset: usize) -> Option<u64> {
+        let word = self.word::<u64>(offset)?;
+        // SAFETY: the span keeps this checked, aligned qword live without Rust references.
+        let value = unsafe { word.read_volatile() };
+        Some(u64::from_le(value))
+    }
+
     pub(super) fn read_u32(&self, offset: usize) -> Option<u32> {
         let word = self.word::<u32>(offset)?;
         // SAFETY: the span keeps this checked, aligned dword live without Rust references.

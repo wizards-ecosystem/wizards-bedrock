@@ -237,8 +237,8 @@ Phase 9:
 - Each VT-d unit uses a persistent invalidation queue for translation caches, interrupt entries
   and DMA drains (D-791). Interrupt remapping is deny-all and every device is polled. Per-driver vectors
   need a sized table and per-device entries.
-- The second-level table arena never returns a table: an unmap clears the leaf and keeps every
-  table it carved (`wost/src/arch/x86_64/vtd.rs`).
+- Unmap and mapping rollback reclaim empty second-level tables after a DMA drain (D-797).
+  A live domain reuses those slots in its own table arena.
 - Segment-zero PCI configuration uses verified MCFG windows after early takeover (D-795).
   VirtIO transport and MSI-X geometry are discovered through conventional capabilities.
   Drivers still need MSI-X vector installation.

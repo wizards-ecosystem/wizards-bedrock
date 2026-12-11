@@ -38,6 +38,7 @@ const INTERRUPT_TABLE_WORDS: usize = 4;
 
 // Allocated whole, so mapping never allocates; each 2 MiB region costs a leaf.
 const TABLE_LIMIT: usize = 24;
+const TABLE_MASK: u32 = (1 << TABLE_LIMIT) - 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -61,6 +62,7 @@ pub enum Error {
     NoActiveDomain,
     DomainStillActive,
     MappingSetMismatch,
+    MappingOverlap,
     InvalidationQueueRefused,
     InvalidationQueueUnavailable,
     InvalidationQueueFault { status: u32 },
@@ -134,6 +136,7 @@ impl fmt::Display for Error {
             Self::MappingSetMismatch => {
                 formatter.write_str("the supplied segments do not cover the DMA domain's mappings")
             }
+            Self::MappingOverlap => formatter.write_str("a DMA mapping would replace a live leaf"),
             Self::InvalidationQueueRefused => {
                 formatter.write_str("the invalidation queue did not read back as configured")
             }
@@ -205,7 +208,6 @@ pub struct Vtd {
     invalidation_queue: PublishedIommuTable,
     invalidation_status: PublishedIommuTable,
     invalidation_tail: Cell<Option<InvalidationQueueSlot>>,
-    // Table 0 is the domain's top level; only the first `table_count` are carved.
     tables: PublishedIommuTable,
     domains: [Option<ActiveDomain>; DOMAINS],
     buses: [Option<u8>; DOMAINS],
@@ -215,7 +217,7 @@ pub struct Vtd {
 struct ActiveDomain {
     function: Address,
     owner: DmaMappingOwner,
-    tables: usize,
+    tables: u32,
     mappings: usize,
 }
 
@@ -386,7 +388,11 @@ impl Vtd {
         let offset = second_level::address(entry).checked_sub(self.table_address(slot, 0))?;
         let index = usize::try_from(offset / PAGE).ok()?;
         let domain = self.domains[slot]?;
-        (offset % PAGE == 0 && index < domain.tables).then_some(index)
+        (offset % PAGE == 0
+            && index != 0
+            && index < TABLE_LIMIT
+            && domain.tables & (1 << index) != 0)
+            .then_some(index)
     }
 
     fn slot(&self, function: Address) -> Option<usize> {
@@ -484,10 +490,12 @@ impl Vtd {
         let mut page = start;
         while page <= last {
             if let Err(reason) = self.map_page::<DEVICE_READS, DEVICE_WRITES>(slot, page) {
-                if page == start {
-                    return Err(SegmentChangeError::Refused(reason));
-                }
-                return match self.revoke_range(slot, start, page - PAGE) {
+                let cleared = if page == start {
+                    Ok(())
+                } else {
+                    self.clear_range(slot, start, page - PAGE)
+                };
+                return match self.finish_revocation(slot, cleared) {
                     Ok(()) => Err(SegmentChangeError::Refused(reason)),
                     Err(rollback) => Err(SegmentChangeError::Retained(rollback)),
                 };
@@ -531,8 +539,53 @@ impl Vtd {
 
     fn revoke_range(&mut self, slot: usize, start: u64, last: u64) -> Result<(), Error> {
         let cleared = self.clear_range(slot, start, last);
+        self.finish_revocation(slot, cleared)
+    }
+
+    fn finish_revocation(&mut self, slot: usize, cleared: Result<(), Error>) -> Result<(), Error> {
+        let mut retired = 0;
+        let unlinked = self.unlink_empty_tables(slot, 0, self.width.levels() - 1, &mut retired);
         let drained = self.invalidate(Invalidation::DrainDma);
-        cleared.and(drained)
+        cleared.and(unlinked).and(drained)?;
+        self.active_mut(slot).tables &= !retired;
+        Ok(())
+    }
+
+    fn unlink_empty_tables(
+        &mut self,
+        domain: usize,
+        table: usize,
+        level: u8,
+        retired: &mut u32,
+    ) -> Result<bool, Error> {
+        let first = (domain * TABLE_LIMIT + table) * ENTRIES;
+        let mut empty = true;
+        for slot in first..first + ENTRIES {
+            let entry = self.tables.read_u64(slot).ok_or(Error::OutOfTables)?;
+            if entry == second_level::NOT_PRESENT {
+                continue;
+            }
+            if level == 0 {
+                return Ok(false);
+            }
+            if !second_level::is_present(entry) {
+                empty = false;
+                continue;
+            }
+            let child = self.table_index(domain, entry).ok_or(Error::OutOfTables)?;
+            if *retired & (1 << child) != 0 {
+                return Err(Error::MappingSetMismatch);
+            }
+            if self.unlink_empty_tables(domain, child, level - 1, retired)? {
+                if !self.tables.write_u64(slot, second_level::NOT_PRESENT) {
+                    return Err(Error::OutOfTables);
+                }
+                *retired |= 1 << child;
+            } else {
+                empty = false;
+            }
+        }
+        Ok(empty)
     }
 
     fn clear_range(&mut self, slot: usize, start: u64, last: u64) -> Result<(), Error> {
@@ -802,20 +855,23 @@ impl Vtd {
             table = if second_level::is_present(entry) {
                 self.table_index(domain, entry).ok_or(Error::OutOfTables)?
             } else {
-                let child = self.active_mut(domain).tables;
-                if child >= TABLE_LIMIT {
+                let available = TABLE_MASK & !self.active_mut(domain).tables;
+                if available == 0 {
                     return Err(Error::OutOfTables);
                 }
-                // The arena is zeroed at establishment and on retarget, so a carved table is empty.
+                let child = available.trailing_zeros() as usize;
                 let pointer = second_level::table_pointer(self.table_address(domain, child));
                 if !self.tables.write_u64(slot, pointer) {
                     return Err(Error::OutOfTables);
                 }
-                self.active_mut(domain).tables = child + 1;
+                self.active_mut(domain).tables |= 1 << child;
                 child
             };
         }
         let slot = (first + table) * ENTRIES + usize::from(self.width.index(page, 0));
+        if second_level::is_present(self.tables.read_u64(slot).ok_or(Error::OutOfTables)?) {
+            return Err(Error::MappingOverlap);
+        }
         if self
             .tables
             .write_u64(slot, second_level::pte(page, DEVICE_READS, DEVICE_WRITES))

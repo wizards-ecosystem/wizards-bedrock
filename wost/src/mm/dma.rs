@@ -207,9 +207,7 @@ impl IommuTable {
 
     pub(crate) fn read_u64(&self, index: usize) -> Option<u64> {
         let span = DirectSpan::from_segment(&self.frames)?;
-        let mut bytes = [0u8; 8];
-        span.read_at(index.checked_mul(8)?, &mut bytes)
-            .then(|| u64::from_le_bytes(bytes))
+        span.read_u64(index.checked_mul(size_of::<u64>())?)
     }
 }
 

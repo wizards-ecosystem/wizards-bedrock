@@ -1241,6 +1241,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-797** Unmap and mapping rollback unlink empty second-level tables from the domain tree.
+  Their slots are reusable only after the unit invalidates its paging-structure caches and drains
+  DMA through queued invalidation. The root stays allocated until the requester is retired.
+
 - **D-796** Bedrock installs an empty DMA root and deny-all interrupt table per DRHD before
   discovering PCI topology. A single default unit proves segment-zero coverage alongside the
   explicitly scoped units. The single-unit platform attestation remains accepted. The sealed

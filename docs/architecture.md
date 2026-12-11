@@ -1176,8 +1176,9 @@ Each VT-d unit provides eight DMA domains. Requesters on the same unit and bus s
 table. Each requester gets its own second-level tables and domain ID. A mapping binds its frames to a
 non-repeating owner identity. A failed map, unmap or invalidation retains the affected frames.
 Retirement checks the complete set of live mappings, clears the requester's context and drains
-DMA before releasing those frames or reusing the domain ID. Other requesters keep their contexts.
-Admission spends the function's `DmaDomain` proof and enables the upstream bridges. A bridge
+DMA before releasing those frames or reusing the domain ID. Within a live domain, unmap and
+mapping rollback unlink empty second-level tables. The slots return to the arena after the drain
+completes. Other requesters keep their contexts. Admission spends the function's `DmaDomain` proof and enables the upstream bridges. A bridge
 lease lasts while a live domain on any unit depends on it.
 
 Each remapping unit keeps queued invalidation enabled from takeover. Context, IOTLB and interrupt

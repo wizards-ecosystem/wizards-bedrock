@@ -1,3 +1,7 @@
+use alloc::vec::Vec;
+
+use pci_config::Address;
+use wost::mm::{self, DmaSegment};
 use x86_paging::PAGE_SIZE;
 
 use super::{BringUpError, CONTROLLER};
@@ -39,11 +43,28 @@ pub(crate) struct FenceWitness {
     pub(crate) faulted: bool,
 }
 
+fn cycle_dma_windows(function: Address) -> Option<()> {
+    const WINDOWS: usize = 32;
+    const WINDOW_PAGES: usize = 512;
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(WINDOWS).ok()?;
+    let mut installed = crate::iommu::installed();
+    let mut space = installed.space(function)?;
+    for _ in 0..WINDOWS {
+        let mut page = DmaSegment::zeroed(mm::allocate_contiguous(1, WINDOW_PAGES)?)?;
+        space.map_segment_for_device_write(&mut page).ok()?;
+        space.unmap_segment(&mut page).ok()?;
+        scratch.push(page);
+    }
+    Some(())
+}
+
 pub(crate) fn unmapped_write_is_fenced_for_test() -> Option<FenceWitness> {
     const PATTERN: u8 = 0xA5;
 
     let mut held = CONTROLLER.lock();
     let controller = held.as_mut()?;
+    cycle_dma_windows(controller.function)?;
     controller.read_blocks(0, 1).ok()?;
     if !controller.data.fill(PATTERN) {
         return None;
