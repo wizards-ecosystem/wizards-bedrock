@@ -11,6 +11,7 @@ use super::ring::buffer_bounds;
 use super::{PendingKind, Process, Queue, QueueRef, WorkPhase, refuse, unresolved};
 use crate::handle::SlotReservation;
 use crate::thread::ThreadContext;
+use crate::time::{self, NANOSECONDS_PER_MS};
 use crate::wait::WaitQueue;
 use crate::world::{World, registry};
 use crate::{rank, vfs};
@@ -507,13 +508,6 @@ fn work_forever(context: &mut ThreadContext, _: usize) {
     let mut retry_reap = false;
     loop {
         crate::thread::report();
-        if retry_reap {
-            if crate::time::is_calibrated() {
-                crate::thread::sleep_ms(context, 1);
-            } else {
-                crate::thread::yield_now(context);
-            }
-        }
         if REAP_REQUESTED.swap(false, Ordering::Acquire) || retry_reap {
             retry_reap = crate::reaper::run(context);
         }
@@ -535,9 +529,13 @@ fn work_forever(context: &mut ThreadContext, _: usize) {
             }
             continue;
         }
-        WORKER.wait_unless(context, || {
-            retry_reap
-                || ready_worlds().next().is_some()
+        if retry_reap && !time::is_calibrated() {
+            crate::thread::yield_now(context);
+            continue;
+        }
+        let until = retry_reap.then(|| time::now_ns().saturating_add(NANOSECONDS_PER_MS));
+        WORKER.wait_until(context, until, || {
+            ready_worlds().next().is_some()
                 || REAP_REQUESTED.load(Ordering::Acquire)
                 || crate::thread::reports_pending()
         });

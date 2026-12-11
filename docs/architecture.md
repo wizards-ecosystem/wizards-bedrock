@@ -1161,6 +1161,8 @@ linker fixup that only the trap adapter writes.
 
 The service worker clears a shared wake flag before each round of the reaper. One round takes
 all work pending at its start. A submission during the round sets the flag for another pass.
+The worker advances each teardown until it finishes or a step must wait. Only an idle
+worker with unfinished cleanup arms a one-millisecond retry. New work can wake it sooner.
 Every exiting thread joins the reaper's list (`kernel/src/reaper.rs`), which the service worker
 serves in order with the world teardowns, so no path running on that stack frees or reuses it. The
 reaper waits until the thread is dead and `on_cpu` is clear, then gives the thread's binding back

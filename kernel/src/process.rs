@@ -4,7 +4,7 @@ mod spawn;
 mod teardown;
 
 use boot_record::{Exit, Record};
-use world_tree::{NodeRef, ProcessState, ProcessStep, Progress, Status};
+use world_tree::{NodeRef, ProcessState, ProcessStep, Status};
 use wost::arch::current::task::Released;
 use wost::mm::pool::Earmark;
 use wost::mm::slab::{Hold, Refusal, Removal};
@@ -25,7 +25,6 @@ pub(crate) use observation::{
     Observation, ObservationRef, Observer, Waiter, Watched, ending, release,
 };
 pub(crate) use spawn::{Begin, Refusal as SpawnRefusal, spawn};
-pub(crate) use teardown::step;
 
 // A process's table and queue in its world; each goes when its last reference does.
 #[derive(Debug)]
@@ -327,13 +326,7 @@ impl ProcessRef {
             return true;
         }
         drop(process);
-        loop {
-            match step(self, context) {
-                Progress::Done if self.hold().is_none() => return true,
-                Progress::Done => {}
-                Progress::Pending => return false,
-            }
-        }
+        teardown::finish(self, context)
     }
 
     // `false` while a hold still borrows the record; a record already gone counts as destroyed.

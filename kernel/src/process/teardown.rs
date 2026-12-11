@@ -8,38 +8,35 @@ use crate::thread::ThreadContext;
 use crate::world::{World, registry};
 use crate::{info, warn};
 
-// One step of the process teardown; `Pending` leaves the process for the reaper's next round.
-pub(crate) fn step(here: ProcessRef, context: &mut ThreadContext) -> Progress {
+pub(super) fn finish(here: ProcessRef, context: &mut ThreadContext) -> bool {
     let Some((world, process)) = here.hold() else {
-        return Progress::Done;
+        return true;
     };
-    let step = process.life.lock_leaf().step;
-    let progress = match step {
-        ProcessStep::Exit => {
-            crate::virtio_pci::driver::BLOCK.stop_process(here);
-            crate::virtio_pci::driver::NETWORK.stop_process(here);
-            exit(&process)
+    loop {
+        let step = process.life.lock_leaf().step;
+        let progress = match step {
+            ProcessStep::Exit => {
+                crate::virtio_pci::driver::BLOCK.stop_process(here);
+                crate::virtio_pci::driver::NETWORK.stop_process(here);
+                exit(&process)
+            }
+            ProcessStep::Quiesce => quiesce(&process),
+            ProcessStep::AbandonQueue => abandon(&process),
+            ProcessStep::DrainTable => drain(&world, &process),
+            ProcessStep::ClearSpace => clear(context, &world, &process),
+            ProcessStep::ReleaseRecords => release(&process),
+            ProcessStep::Released => break,
+        };
+        if progress == Progress::Pending {
+            return false;
         }
-        ProcessStep::Quiesce => quiesce(&process),
-        ProcessStep::AbandonQueue => abandon(&process),
-        ProcessStep::DrainTable => drain(&world, &process),
-        ProcessStep::ClearSpace => clear(context, &world, &process),
-        ProcessStep::ReleaseRecords => release(&process),
-        ProcessStep::Released => Progress::Done,
-    };
-    let finished = {
-        let mut life = process.life.lock_leaf();
-        life.step = life.step.next(progress);
-        life.step == ProcessStep::Released
-    };
-    if !finished {
-        return Progress::Pending;
+        process.life.lock_leaf().step = step.next(progress);
     }
     #[cfg(feature = "selftest")]
     let rites = (process.observer, process.life.lock_leaf().rites);
     drop(process);
     if !here.destroy() {
-        return Progress::Pending;
+        return false;
     }
     #[cfg(feature = "selftest")]
     if let (observer, Some(rites)) = rites {
@@ -47,7 +44,7 @@ pub(crate) fn step(here: ProcessRef, context: &mut ThreadContext) -> Progress {
             observation.keep_rites(rites);
         });
     }
-    Progress::Done
+    true
 }
 
 // P0: the status is fixed once, then written where the spawner observes it.
