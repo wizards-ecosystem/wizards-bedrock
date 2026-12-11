@@ -51,10 +51,10 @@ pub(crate) fn unmapped_write_is_fenced_for_test() -> Option<FenceWitness> {
     let page = controller.data.address()?.get() & !(PAGE_SIZE - 1);
     let source = {
         let mut installed = crate::iommu::installed();
-        let unit = installed.as_mut()?;
-        unit.drain_faults(|_| {});
         let function = controller.function;
-        unit.space(function)?
+        installed.drain_requester_faults(function, |_| {})?;
+        installed
+            .space(function)?
             .unmap_segment(&mut controller.data)
             .ok()?;
         (u16::from(function.bus()) << 8)
@@ -70,12 +70,12 @@ pub(crate) fn unmapped_write_is_fenced_for_test() -> Option<FenceWitness> {
     let mut faulted = false;
     {
         let mut installed = crate::iommu::installed();
-        let unit = installed.as_mut()?;
-        unit.drain_faults(|fault| {
+        installed.drain_requester_faults(controller.function, |fault| {
             faulted |= fault.source == source && fault.address == page && fault.write;
-        });
+        })?;
         if !controller.dma.is_settled() {
-            unit.space(controller.function)?
+            installed
+                .space(controller.function)?
                 .map_segment_for_device_write(&mut controller.data)
                 .ok()?;
         }

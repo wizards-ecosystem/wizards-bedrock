@@ -489,8 +489,7 @@ impl DisabledController {
     // Separate so each refusal builds a small error: debug builds give temporaries a slot each.
     fn admit(&mut self, device: &mut crate::pci::Device) -> Result<(), BusMasterAdmissionError> {
         let mut installed = crate::iommu::installed();
-        let Some(mut isolation) = installed.as_mut().and_then(|unit| unit.space(device.at()))
-        else {
+        let Some(mut isolation) = installed.space(device.at()) else {
             return Err(BusMasterAdmissionError::Unisolated);
         };
         if !self.controller.admin.map_into(&mut isolation) {

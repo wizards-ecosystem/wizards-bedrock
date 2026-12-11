@@ -61,8 +61,7 @@ impl Controller {
         {
             let mut installed = crate::iommu::installed();
             let mut isolation = installed
-                .as_mut()
-                .and_then(|unit| unit.space(self.function))
+                .space(self.function)
                 .ok_or(BringUpError::Isolation)?;
             let pair = self.io.as_mut().ok_or(BringUpError::Isolation)?;
             if !pair.map_into(&mut isolation) {
@@ -338,10 +337,7 @@ impl Controller {
             return true;
         }
         let mut installed = crate::iommu::installed();
-        let Some(mut isolation) = installed
-            .as_mut()
-            .and_then(|unit| unit.space(self.function))
-        else {
+        let Some(mut isolation) = installed.space(self.function) else {
             return false;
         };
         let admin = self.admin.unmap_from(&mut isolation);

@@ -17,9 +17,7 @@ pub use madt::{
     ProcessorState,
 };
 pub use mcfg::{Mcfg, McfgAllocation};
-pub use requesters::{
-    Dmar, DmarError, GoverningUnit, RequesterInventory, RequesterInventoryError, ReservedRegions,
-};
+pub use requesters::{Dmar, DmarError, RequesterRouting, RoutingError};
 
 use core::fmt;
 

@@ -9,10 +9,8 @@ pub(crate) enum DmarStructure<'table> {
         scopes: &'table [u8],
     },
     Rmrr {
-        segment: u16,
         base: u64,
         limit: u64,
-        scopes: &'table [u8],
     },
     Other,
 }
@@ -145,10 +143,8 @@ impl<'table> Iterator for DmarEntries<'table> {
                 scopes: &entry[16..],
             },
             1 => DmarStructure::Rmrr {
-                segment: u16_at(entry, 6).unwrap_or(0),
                 base: u64_at(entry, 8).unwrap_or(0),
                 limit: u64_at(entry, 16).unwrap_or(0),
-                scopes: &entry[24..],
             },
             _ => DmarStructure::Other,
         })

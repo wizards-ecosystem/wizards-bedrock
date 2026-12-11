@@ -29,6 +29,7 @@ pub(crate) fn survey_the_bus(
         }
     };
 
+    let dma_ready = dma_ready && topology_ready && iommu::seal_requesters();
     let mut selection = Selection::Seeking;
     let mut storage = 0;
     let surveyed = pci::enumerate(|function| {
@@ -55,7 +56,7 @@ pub(crate) fn survey_the_bus(
             dma_ready && !matches!(selection, Selection::Halted),
         );
     }
-    let interrupt_boundary = iommu::ensure_interrupt_boundary();
+    let interrupt_boundary = iommu::is_interrupt_boundary_active();
     if !interrupt_boundary {
         warn!("iommu: PCI interrupt isolation is incomplete; maskable interrupts stay off");
     }

@@ -1,10 +1,7 @@
+use alloc::vec::Vec;
 use core::fmt;
-use core::ops::{Deref, DerefMut};
 
-use acpi_tables::{
-    Bdf, BusRange, DmaCoverage, DmaHandoff, DmaHandoffError, Dmar, RequesterInventory,
-    RequesterInventoryError, Sdt,
-};
+use acpi_tables::{Bdf, BusRange, DmaCoverage, DmaHandoff, DmaHandoffError, Dmar, Sdt};
 use boot_record::{Fact, Record};
 use pci_config::{
     Address, EnableError, HandoffFencePolicy, QualifiedNonRequester, QuiescedIsaRequester,
@@ -138,7 +135,11 @@ static DMAR: SpinLock<Leaf, Option<&'static [u8]>> = SpinLock::new(None);
 static DMA_COVERAGE: SpinLock<Leaf, Option<&'static [u8]>> = SpinLock::new(None);
 
 // A thread lock, because commands run under the guard, which a leaf guard forbids.
-static INSTALLED: ThreadLock<rank::Iommu, Option<InstalledUnit>> = ThreadLock::new(None);
+static INSTALLED: ThreadLock<rank::Iommu, Fabric> = ThreadLock::new(Fabric {
+    units: Vec::new(),
+    ready: false,
+    routes: None,
+});
 
 static RETAINED_REGISTERS: SpinLock<Leaf, Option<ReleasableDevice>> = SpinLock::new(None);
 
@@ -189,7 +190,8 @@ pub(crate) fn discover(rsdp: u64) {
 }
 
 pub(crate) fn establish_fabric_boundary(context: &mut ThreadContext) -> bool {
-    if INSTALLED.lock().is_some() {
+    let mut fabric = INSTALLED.lock();
+    if !fabric.units.is_empty() {
         return false;
     }
     let Some(table) = *DMAR.lock_leaf() else {
@@ -203,21 +205,43 @@ pub(crate) fn establish_fabric_boundary(context: &mut ThreadContext) -> bool {
         warn!("iommu: platform interrupt remapping is unavailable or opts out of x2apic");
         return false;
     }
-    let Some(register_base) = early_register_base(&dmar) else {
-        warn!(
-            "iommu: early ownership requires one RMRR-free segment-zero unit with complete static coverage"
-        );
+    let table = *DMA_COVERAGE.lock_leaf();
+    let coverage = table
+        .and_then(|table| DmaCoverage::new(table).ok())
+        .filter(|coverage| coverage.segment() == SEGMENT)
+        .map(DmaCoverage::register_base);
+    if !dmar.segment_is_covered(SEGMENT, coverage) {
+        warn!("iommu: early ownership requires complete RMRR-free segment-zero coverage");
         return false;
-    };
+    }
+    if fabric.units.try_reserve_exact(dmar.unit_count()).is_err() {
+        warn!("iommu: cannot hold every remapping unit");
+        return false;
+    }
+    for register_base in dmar.register_bases() {
+        let Some(unit) = establish_unit(context, register_base) else {
+            return false;
+        };
+        let ready = unit.state == InstalledState::Ready;
+        fabric.units.push(unit);
+        if !ready {
+            return false;
+        }
+    }
+    fabric.ready = true;
+    true
+}
+
+fn establish_unit(context: &mut ThreadContext, register_base: u64) -> Option<InstalledUnit> {
     let mapping = match mem::map_device(context, register_base, REGISTER_WINDOW) {
         Some(Ok(mapping)) => mapping,
         Some(Err(reason)) => {
             warn!("iommu: registers at {register_base:#x} not mapped: {reason}");
-            return false;
+            return None;
         }
         None => {
             warn!("iommu: no active address space for the early DMA boundary");
-            return false;
+            return None;
         }
     };
     let registers = match mapping.claim_releasable() {
@@ -225,7 +249,7 @@ pub(crate) fn establish_fabric_boundary(context: &mut ThreadContext) -> bool {
         Err(mapping) => {
             warn!("iommu: the early unit mapping is absent from the active root");
             retain_mapping(mapping);
-            return false;
+            return None;
         }
     };
     let establishment = Vtd::establish_deny_all(registers, nvme::clock_ns, REGISTER_WINDOW);
@@ -238,55 +262,35 @@ pub(crate) fn establish_fabric_boundary(context: &mut ThreadContext) -> bool {
             {
                 retain_registers(registers);
             }
-            return false;
+            return None;
         }
         Establishment::Retained { reason, isolation } => {
             warn!("iommu: the early default-deny takeover is uncertain: {reason}");
-            install(InstalledUnit {
+            return Some(InstalledUnit {
                 register_base,
                 isolation,
                 state: InstalledState::Quarantined,
             });
-            return false;
         }
     };
     if !isolation.is_boundary_active() {
         warn!("iommu: the early default-deny boundary did not read back intact");
-        install(InstalledUnit {
+        return Some(InstalledUnit {
             register_base,
             isolation,
             state: InstalledState::Quarantined,
         });
-        return false;
     }
     let facts = isolation.facts();
     info!(
         "iommu: early default-deny DMA and interrupt boundary active at {register_base:#x}: {}-level walks, cap {:#x}, ecap {:#x}",
         facts.levels, facts.capability, facts.extended
     );
-    install(InstalledUnit {
+    Some(InstalledUnit {
         register_base,
         isolation,
         state: InstalledState::Ready,
-    });
-    true
-}
-
-fn early_register_base(dmar: &Dmar<'_>) -> Option<u64> {
-    if let Some(register_base) = dmar.sole_complete_unit_register_base(SEGMENT) {
-        return Some(register_base);
-    }
-    let table = *DMA_COVERAGE.lock_leaf();
-    let coverage = DmaCoverage::new(table?).ok()?;
-    let register_base = dmar.sole_rmrr_free_unit_register_base(SEGMENT)?;
-    (coverage.segment() == SEGMENT && coverage.register_base() == register_base)
-        .then_some(register_base)
-}
-
-#[derive(Debug)]
-struct Unit {
-    register_base: u64,
-    requesters: RequesterInventory<{ pci::FUNCTION_AUTHORITY_LIMIT }>,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -296,108 +300,118 @@ enum InstalledState {
 }
 
 #[derive(Debug)]
-pub(crate) struct InstalledUnit {
+struct InstalledUnit {
     register_base: u64,
     isolation: Vtd,
     state: InstalledState,
 }
 
-impl InstalledUnit {
-    pub(crate) fn space(&mut self, function: Address) -> Option<DmaSpace<'_>> {
-        if self.state != InstalledState::Ready {
-            return None;
-        }
-        self.isolation.space(function)
-    }
-}
-
-impl Deref for InstalledUnit {
-    type Target = Vtd;
-
-    fn deref(&self) -> &Self::Target {
-        &self.isolation
-    }
-}
-
-impl DerefMut for InstalledUnit {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.isolation
-    }
+#[derive(Clone, Copy, Debug)]
+struct RequesterRoute {
+    function: Address,
+    unit: usize,
 }
 
 #[derive(Debug)]
-enum LookupError {
-    NoTable,
-    UnsafeTopology,
-    UnsafeInventory(RequesterInventoryError),
-    NoInterruptRemapping,
-    IncompleteInterruptBoundary,
-    UnsupportedReservedRegion,
+pub(crate) struct Fabric {
+    units: Vec<InstalledUnit>,
+    ready: bool,
+    routes: Option<Vec<RequesterRoute>>,
 }
 
-fn look_up(bdf: Bdf) -> Result<Unit, LookupError> {
-    if !pci::topology_is_sealed() {
-        return Err(LookupError::UnsafeTopology);
+impl Fabric {
+    fn owner(&self, function: Address) -> Option<usize> {
+        let routes = self.routes.as_ref()?;
+        let at = function.function_base().bits();
+        let slot = routes
+            .binary_search_by_key(&at, |route| route.function.bits())
+            .ok()?;
+        Some(routes[slot].unit)
     }
-    // Copied out so topology queries below run with no DMAR guard held.
-    let table = *DMAR.lock_leaf();
-    let Some(table) = table else {
-        return Err(LookupError::NoTable);
+
+    pub(crate) fn space(&mut self, function: Address) -> Option<DmaSpace<'_>> {
+        let slot = self.owner(function)?;
+        let unit = self.units.get_mut(slot)?;
+        if unit.state != InstalledState::Ready {
+            return None;
+        }
+        unit.isolation.space(function)
+    }
+
+    #[cfg(feature = "selftest")]
+    pub(crate) fn drain_requester_faults(
+        &mut self,
+        function: Address,
+        observe: impl FnMut(wost::arch::current::vtd::Fault),
+    ) -> Option<usize> {
+        let slot = self.owner(function)?;
+        Some(self.units.get_mut(slot)?.isolation.drain_faults(observe))
+    }
+
+    fn boundary_active(&self) -> bool {
+        self.ready
+            && self.routes.is_some()
+            && self.units.iter().all(|unit| {
+                unit.state == InstalledState::Ready && unit.isolation.is_boundary_active()
+            })
+    }
+}
+
+pub(crate) fn seal_requesters() -> bool {
+    let mut fabric = INSTALLED.lock();
+    if !fabric.ready || fabric.routes.is_some() || !pci::topology_is_sealed() {
+        return false;
+    }
+    let Some(table) = *DMAR.lock_leaf() else {
+        return false;
     };
     let Ok(dmar) = Dmar::new(table) else {
-        return Err(LookupError::NoTable);
+        return false;
     };
-    if !dmar.interrupt_remapping() || dmar.x2apic_opt_out() {
-        return Err(LookupError::NoInterruptRemapping);
-    }
-    if dmar.sole_unit_segment() != Some(SEGMENT) {
-        return Err(LookupError::IncompleteInterruptBoundary);
-    }
-    let requesters = match dmar.requester_inventory::<{ pci::FUNCTION_AUTHORITY_LIMIT }>(
-        bdf,
-        bridge_buses,
-        hierarchy_contains,
-        requester_is_present,
-    ) {
-        Ok(requesters) => requesters,
-        Err(reason) => return Err(LookupError::UnsafeInventory(reason)),
-    };
-    if !covers_every_present_requester(&requesters) {
-        return Err(LookupError::IncompleteInterruptBoundary);
-    }
-    if dmar
-        .reserved_regions_for(bdf, bridge_buses, hierarchy_contains)
-        .next()
-        .is_some()
-    {
-        return Err(LookupError::UnsupportedReservedRegion);
-    }
-    let governing = requesters.unit();
-    Ok(Unit {
-        register_base: governing.register_base,
-        requesters,
-    })
-}
-
-fn covers_every_present_requester(
-    requesters: &RequesterInventory<{ pci::FUNCTION_AUTHORITY_LIMIT }>,
-) -> bool {
-    for bus in 0..=u8::MAX {
-        for device in 0..32 {
-            for function in 0..8 {
-                let Some(at) = Address::new(bus, device, function, 0) else {
-                    return false;
-                };
-                if !pci::topology_contains_requester(at) {
-                    continue;
-                }
-                let requester = Bdf::new(SEGMENT, bus, device, function);
-                if !requesters.iter().any(|covered| covered == requester) {
-                    return false;
-                }
-            }
+    let routing = match dmar.routing(SEGMENT, bridge_buses) {
+        Ok(routing) => routing,
+        Err(reason) => {
+            warn!("iommu: requester routing refused: {reason}");
+            return false;
         }
+    };
+    let mut routes = Vec::new();
+    for function in pci::topology_requesters() {
+        let bdf = Bdf::new(
+            SEGMENT,
+            function.bus(),
+            function.device(),
+            function.function(),
+        );
+        let register_base = match routing.unit_for(bdf, hierarchy_contains) {
+            Ok(base) => base,
+            Err(reason) => {
+                warn!("iommu: requester {function} refused: {reason}");
+                return false;
+            }
+        };
+        let Some(unit) = fabric
+            .units
+            .iter()
+            .position(|unit| unit.register_base == register_base)
+        else {
+            warn!(
+                "iommu: requester {function} names an unowned remapping unit at {register_base:#x}"
+            );
+            return false;
+        };
+        if routes.try_reserve(1).is_err() {
+            warn!("iommu: no memory for requester routing");
+            return false;
+        }
+        routes.push(RequesterRoute { function, unit });
     }
+    info!(
+        "iommu: sealed {} live PCI requester(s) across {} remapping unit(s)",
+        routes.len(),
+        fabric.units.len()
+    );
+    fabric.routes = Some(routes);
     true
 }
 
@@ -426,54 +440,6 @@ fn hierarchy_contains(root: Bdf, target: Bdf) -> bool {
     pci::topology_hierarchy_contains(root, target)
 }
 
-fn requester_is_present(at: Bdf) -> bool {
-    if at.segment() != SEGMENT {
-        return false;
-    }
-    Address::new(at.bus(), at.device(), at.function(), 0)
-        .is_some_and(pci::topology_contains_requester)
-}
-
-fn unit_for(at: Address) -> Option<Unit> {
-    let bdf = Bdf::new(SEGMENT, at.bus(), at.device(), at.function());
-    match look_up(bdf) {
-        Ok(unit) => {
-            info!(
-                "iommu: {at} is one of {} live PCI requester(s) governed by the unit at {:#x}",
-                unit.requesters.len(),
-                unit.register_base
-            );
-            Some(unit)
-        }
-        Err(LookupError::NoTable) => {
-            warn!("iommu: no validated dmar; every candidate stays unisolated");
-            None
-        }
-        Err(LookupError::UnsafeTopology) => {
-            warn!("iommu: no sealed PCI topology; every candidate stays unisolated");
-            None
-        }
-        Err(LookupError::UnsafeInventory(reason)) => {
-            warn!("iommu: no complete requester inventory governs {at}: {reason}");
-            None
-        }
-        Err(LookupError::NoInterruptRemapping) => {
-            warn!("iommu: platform interrupt remapping is unavailable or opts out of x2apic");
-            None
-        }
-        Err(LookupError::IncompleteInterruptBoundary) => {
-            warn!("iommu: one remapping unit does not cover every present PCI requester");
-            None
-        }
-        Err(LookupError::UnsupportedReservedRegion) => {
-            warn!(
-                "iommu: firmware-reserved DMA regions are unsupported without a trusted physical classification"
-            );
-            None
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum EstablishOutcome {
     Established,
@@ -481,7 +447,7 @@ pub(crate) enum EstablishOutcome {
     Quarantined,
 }
 
-// The caller holds the installed unit while it updates the bridge vault.
+// The caller holds the fabric lock while it updates the bridge vault.
 pub(crate) fn admit_upstream_bus_master(
     domain: &DmaDomain<'_>,
     interrupts: &InterruptIsolation<'_>,
@@ -545,27 +511,24 @@ fn admit_bridge(
     }
 }
 
-pub(crate) fn installed() -> ThreadLockGuard<'static, rank::Iommu, Option<InstalledUnit>> {
+pub(crate) fn installed() -> ThreadLockGuard<'static, rank::Iommu, Fabric> {
     INSTALLED.lock()
 }
 
 pub(crate) fn establish(device: &pci::Device) -> EstablishOutcome {
     let at = device.at();
-    let Some(unit) = unit_for(at) else {
+    let mut fabric = INSTALLED.lock();
+    let Some(slot) = fabric.owner(at) else {
         return EstablishOutcome::Unavailable;
     };
-    let register_base = unit.register_base;
-    let mut installed = INSTALLED.lock();
-    let Some(owner) = installed
-        .as_mut()
-        .filter(|owner| owner.register_base == register_base)
-    else {
-        return EstablishOutcome::Unavailable;
-    };
-    if owner.state != InstalledState::Ready {
-        warn!("iommu: the remapping unit is quarantined");
+    if !fabric.boundary_active() {
+        warn!("iommu: the DMA or interrupt boundary could not be confirmed");
         return EstablishOutcome::Quarantined;
     }
+    let Some(owner) = fabric.units.get_mut(slot) else {
+        return EstablishOutcome::Unavailable;
+    };
+    let register_base = owner.register_base;
     if let Err(reason) = device.verify_bus_master_fence() {
         warn!("iommu: requester {at} could not prove its bus-master fence: {reason}");
         return EstablishOutcome::Quarantined;
@@ -596,59 +559,23 @@ pub(crate) fn establish(device: &pci::Device) -> EstablishOutcome {
 pub(crate) fn domain_count() -> usize {
     INSTALLED
         .lock()
-        .as_ref()
-        .map_or(0, |unit| unit.isolation.functions().count())
-}
-
-pub(crate) fn ensure_interrupt_boundary() -> bool {
-    match pci::topology_presence() {
-        pci::TopologyPresence::Unsealed => return false,
-        pci::TopologyPresence::Empty | pci::TopologyPresence::Present => {}
-    }
-    let installed = INSTALLED.lock();
-    let Some(owner) = installed
-        .as_ref()
-        .filter(|owner| owner.state == InstalledState::Ready && owner.is_boundary_active())
-    else {
-        return false;
-    };
-    if matches!(pci::topology_presence(), pci::TopologyPresence::Empty) {
-        return true;
-    }
-    if owner.isolation.functions().next().is_some() {
-        return true;
-    }
-    let Some(anchor) = pci::first_topology_function() else {
-        return false;
-    };
-    unit_for(anchor).is_some_and(|unit| unit.register_base == owner.register_base)
+        .units
+        .iter()
+        .map(|unit| unit.isolation.functions().count())
+        .sum()
 }
 
 pub(crate) fn is_interrupt_boundary_active() -> bool {
-    if matches!(pci::topology_presence(), pci::TopologyPresence::Unsealed) {
-        return false;
-    }
-    INSTALLED
-        .lock()
-        .as_ref()
-        .is_some_and(|unit| unit.state == InstalledState::Ready && unit.is_boundary_active())
-}
-
-fn install(unit: InstalledUnit) {
-    let mut installed = INSTALLED.lock();
-    assert!(
-        installed.is_none(),
-        "a storage candidate began while a DMA domain was installed"
-    );
-    *installed = Some(unit);
+    INSTALLED.lock().boundary_active()
 }
 
 pub(crate) fn release_candidate(device: &pci::Device, segments: &mut [&mut DmaSegment]) -> bool {
-    let mut installed = INSTALLED.lock();
+    let mut fabric = INSTALLED.lock();
     let at = device.at().function_base();
-    let Some(unit) = installed
-        .as_mut()
-        .filter(|unit| unit.isolation.functions().any(|function| function == at))
+    let Some((slot, unit)) = fabric
+        .owner(at)
+        .and_then(|slot| fabric.units.get_mut(slot).map(|unit| (slot, unit)))
+        .filter(|(_, unit)| unit.isolation.functions().any(|function| function == at))
     else {
         return segments.iter().all(|segment| !segment.has_mapping());
     };
@@ -664,22 +591,23 @@ pub(crate) fn release_candidate(device: &pci::Device, segments: &mut [&mut DmaSe
         unit.state = InstalledState::Quarantined;
         return false;
     }
-    let released = release_unused_bridges(&unit.isolation);
+    let released = release_unused_bridges(&fabric.units);
     if !released {
-        unit.state = InstalledState::Quarantined;
+        fabric.units[slot].state = InstalledState::Quarantined;
     }
     released
 }
 
-fn release_unused_bridges(unit: &Vtd) -> bool {
+fn release_unused_bridges(units: &[InstalledUnit]) -> bool {
     let mut released = true;
     for index in 0..pci::FUNCTION_AUTHORITY_LIMIT {
         let bridge = BRIDGE_FENCES.lock_leaf()[index]
             .as_ref()
             .map(|entry| entry.fence.address());
         let Some(bridge) = bridge else { continue };
-        if unit
-            .functions()
+        if units
+            .iter()
+            .flat_map(|unit| unit.isolation.functions())
             .any(|function| pci::topology_hierarchy_contains(bridge, function))
         {
             continue;
@@ -703,11 +631,12 @@ fn release_unused_bridges(unit: &Vtd) -> bool {
 
 pub(crate) fn report_faults() {
     let drained = {
-        let mut installed = INSTALLED.lock();
-        let Some(isolation) = installed.as_mut() else {
-            return;
-        };
-        isolation.drain_faults(|_| {})
+        INSTALLED
+            .lock()
+            .units
+            .iter_mut()
+            .map(|unit| unit.isolation.drain_faults(|_| {}))
+            .sum::<usize>()
     };
     if drained != 0 {
         warn!("iommu: cleared a bounded batch of {drained} translation fault(s)");

@@ -1160,25 +1160,27 @@ its PIIX4 ISA bridge is fenced by masking both 8237 controllers. Any other refus
 machine without CF8/CFC configuration access does not boot.
 
 `iommu::discover` validates the DMAR. Before the first topology read, `survey_the_bus` takes over
-the sole segment-zero VT-d unit with an empty root and an empty interrupt-remapping table, so every
-DMA request and every device interrupt faults. Takeover needs whole-segment coverage proved
-statically (an `INCLUDE_PCI_ALL` unit, or a platform `WZDM` table naming the unit) and no reserved
-memory region, and refuses firmware that left translation, queued invalidation or interrupt
-remapping on. Translation is never turned off afterwards. `kernel/src/iommu.rs` holds the policy
-and `wost/src/arch/x86_64/vtd.rs` the registers, over the encodings in `libs/vtd`.
-`pci::snapshot_topology` then seals every bus, device and function into one `PciTopology`, whose
-bridges form a single-parent tree with nested bus intervals; a malformed DMAR scope invalidates
-the whole DMAR.
+every segment-zero VT-d unit with an empty root and an empty interrupt-remapping table. Takeover
+needs whole-segment coverage proved statically by one `INCLUDE_PCI_ALL` unit or by the existing
+single-unit platform `WZDM` attestation. Reserved regions and inherited translation, queued
+invalidation or interrupt remapping refuse takeover. Translation stays enabled after takeover.
+`kernel/src/iommu.rs` holds the policy and `wost/src/arch/x86_64/vtd.rs` operates the registers
+over the encodings in `libs/vtd`.
 
-The VT-d unit provides eight DMA domains. Requesters on one bus share its context table, and
-each requester gets its own second-level tables and domain ID. A mapping binds its frames to a
+`pci::snapshot_topology` seals every bus, device and function into one `PciTopology`. Bridges form
+a single-parent tree with nested bus intervals. Bedrock resolves each PCI requester to the one
+explicitly scoped DRHD or to the default unit. Every live requester must resolve before a device
+can be admitted or interrupts enabled.
+
+Each VT-d unit provides eight DMA domains. Requesters on the same unit and bus share a context
+table. Each requester gets its own second-level tables and domain ID. A mapping binds its frames to a
 non-repeating owner identity. A failed map, unmap or invalidation retains the affected frames.
 Retirement checks the complete set of live mappings, clears the requester's context and drains
 DMA before releasing those frames or reusing the domain ID. Other requesters keep their contexts.
 Admission spends the function's `DmaDomain` proof and enables the upstream bridges. A bridge
-lease lasts while a live domain depends on it.
+lease lasts while a live domain on any unit depends on it.
 
-The remapping unit keeps queued invalidation enabled from takeover. Context, IOTLB and interrupt
+Each remapping unit keeps queued invalidation enabled from takeover. Context, IOTLB and interrupt
 entry invalidations share a 4 KiB descriptor ring with a completion word in separate memory.
 The IOMMU lock serializes submissions. Each submission waits for the completion write and for the
 head to reach the submitted tail. Revocation drains reads and writes before releasing a frame or

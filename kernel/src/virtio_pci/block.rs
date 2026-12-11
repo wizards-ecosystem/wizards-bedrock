@@ -49,10 +49,7 @@ fn admit(
     inbound: &mut DmaSegment,
 ) -> Result<(), Error> {
     let mut installed = iommu::installed();
-    let mut isolation = installed
-        .as_mut()
-        .and_then(|unit| unit.space(device.at()))
-        .ok_or(Error::Isolation)?;
+    let mut isolation = installed.space(device.at()).ok_or(Error::Isolation)?;
     isolation
         .map_segment_for_device_read(outbound)
         .map_err(|_| Error::Isolation)?;

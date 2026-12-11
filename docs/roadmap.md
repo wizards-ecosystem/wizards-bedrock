@@ -230,10 +230,12 @@ Phase 8:
   processors and the mask sampled by senders. Use `-- -smp 4` to run any of the modes in QEMU.
 
 Phase 9:
-- One VT-d unit holds eight requester domains and supports concurrent VirtIO and NVMe DMA
-  (D-789). Phase 9 still needs a unit per DRHD and a driver-world owner for each device.
-- VT-d uses one persistent invalidation queue for translation caches, interrupt entries and DMA
-  drains (D-791). Interrupt remapping is deny-all and every device is polled. Per-driver vectors
+- VT-d installs a deny-all boundary per segment-zero DRHD and routes requesters against
+  the sealed PCI topology (D-796). Each unit holds eight domains. The boot gates exercise
+  concurrent VirtIO and NVMe DMA on one unit. Driver-world ownership remains open for the
+  other devices.
+- Each VT-d unit uses a persistent invalidation queue for translation caches, interrupt entries
+  and DMA drains (D-791). Interrupt remapping is deny-all and every device is polled. Per-driver vectors
   need a sized table and per-device entries.
 - The second-level table arena never returns a table: an unmap clears the leaf and keeps every
   table it carved (`wost/src/arch/x86_64/vtd.rs`).

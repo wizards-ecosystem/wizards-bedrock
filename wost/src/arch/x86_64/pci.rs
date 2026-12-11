@@ -541,7 +541,7 @@ fn admit_reset_device(
     interrupts: InterruptIsolation<'_>,
     state: &mut CommandState,
 ) -> Result<(), EnableError> {
-    if interrupts.function() != domain.function() {
+    if !interrupts.covers(&domain) {
         return Err(EnableError::Stale);
     }
     let mut configuration = CONFIGURATION.lock_leaf();
@@ -562,7 +562,7 @@ pub fn admit_bridge_bus_master(
     interrupts: &InterruptIsolation<'_>,
     state: &mut CommandState,
 ) -> Result<(), EnableError> {
-    if interrupts.function() != domain.function() {
+    if !interrupts.covers(domain) {
         return Err(EnableError::Stale);
     }
     let mut configuration = CONFIGURATION.lock_leaf();

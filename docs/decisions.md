@@ -1241,6 +1241,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-796** Bedrock installs an empty DMA root and deny-all interrupt table per DRHD before
+  discovering PCI topology. A single default unit proves segment-zero coverage alongside the
+  explicitly scoped units. The single-unit platform attestation remains accepted. The sealed
+  topology binds each live requester to its explicit unit or to the default. Unresolved or
+  ambiguous routes close admission, and every unit must attest its boundary before interrupts
+  start. A bridge lease remains live while any unit has a domain below it (amends D-372 and D-389).
+
 - **D-795** PCI configuration switches to ECAM on admitted segment-zero MCFG windows before any
   function claims exist. The kernel compares requester identity, command and bridge topology
   against CF8/CFC, which established the early DMA fence. One PCI registry serializes both

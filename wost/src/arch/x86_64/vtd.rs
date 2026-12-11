@@ -229,19 +229,20 @@ pub struct DmaSpace<'unit> {
 #[must_use = "a DMA domain proof is required to admit bus mastering"]
 pub struct DmaDomain<'unit> {
     function: Address,
+    owner: DmaMappingOwner,
     _unit: PhantomData<&'unit Vtd>,
 }
 
 #[derive(Debug)]
 #[must_use = "interrupt isolation proof is required to admit bus mastering"]
 pub struct InterruptIsolation<'unit> {
-    function: Address,
+    owner: DmaMappingOwner,
     _unit: PhantomData<&'unit Vtd>,
 }
 
 impl InterruptIsolation<'_> {
-    pub const fn function(&self) -> Address {
-        self.function
+    pub(crate) fn covers(&self, domain: &DmaDomain<'_>) -> bool {
+        self.owner == domain.owner
     }
 }
 
@@ -548,7 +549,8 @@ impl Vtd {
 
     fn domain(&self, slot: usize) -> Option<DmaDomain<'_>> {
         self.invalidation_tail.get()?;
-        let function = self.domains[slot]?.function;
+        let domain = self.domains[slot]?;
+        let function = domain.function;
         let context = self.context_slot(function.bus())?;
         let status = read_u32(&self.registers, vtd::register::GLOBAL_STATUS).ok()?;
         if !translation_enabled(status) {
@@ -573,14 +575,15 @@ impl Vtd {
             && entry.domain_id() == (slot + 1) as u16;
         names_this_domain.then_some(DmaDomain {
             function,
+            owner: domain.owner,
             _unit: PhantomData,
         })
     }
 
     fn interrupt_isolation(&self, slot: usize) -> Option<InterruptIsolation<'_>> {
-        let function = self.domains[slot]?.function;
+        let domain = self.domains[slot]?;
         self.is_boundary_active().then_some(InterruptIsolation {
-            function,
+            owner: domain.owner,
             _unit: PhantomData,
         })
     }

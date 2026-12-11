@@ -210,51 +210,19 @@ pub(crate) fn topology_is_sealed() -> bool {
     TOPOLOGY.lock_leaf().is_sealed()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum TopologyPresence {
-    Unsealed,
-    Empty,
-    Present,
-}
-
 pub(crate) fn topology_bridge_range(at: Address) -> Option<pci_config::BridgeRange> {
     TOPOLOGY.lock_leaf().bridge_range(at)
 }
 
-pub(crate) fn topology_contains_function(at: Address) -> bool {
-    TOPOLOGY.lock_leaf().contains_function(at)
-}
-
-pub(crate) fn topology_contains_requester(at: Address) -> bool {
-    topology_contains_function(at) && TOPOLOGY.lock_leaf().contains_requester(at)
-}
-
-pub(crate) fn first_topology_function() -> Option<Address> {
-    if !topology_is_sealed() {
-        return None;
-    }
-    for bus in 0..=u8::MAX {
-        for device in 0..pci_config::DEVICES {
-            for function in 0..pci_config::FUNCTIONS {
-                let at = Address::new(bus, device, function, 0)?;
-                if topology_contains_requester(at) {
-                    return Some(at);
-                }
-            }
-        }
-    }
-    None
-}
-
-pub(crate) fn topology_presence() -> TopologyPresence {
-    if !topology_is_sealed() {
-        return TopologyPresence::Unsealed;
-    }
-    if first_topology_function().is_some() {
-        TopologyPresence::Present
-    } else {
-        TopologyPresence::Empty
-    }
+pub(crate) fn topology_requesters() -> impl Iterator<Item = Address> {
+    (0..=u8::MAX)
+        .flat_map(|bus| {
+            (0..pci_config::DEVICES).flat_map(move |device| {
+                (0..pci_config::FUNCTIONS)
+                    .filter_map(move |function| Address::new(bus, device, function, 0))
+            })
+        })
+        .filter(|&at| TOPOLOGY.lock_leaf().contains_requester(at))
 }
 
 pub(crate) fn topology_hierarchy_contains(root: Address, target: Address) -> bool {
