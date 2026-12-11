@@ -189,7 +189,7 @@ Phase 7:
   A shareable object moves to another world as a weak name and maps there through a mapper slot
   its creator prepaid; the owner takes every such mapping down before its frames go, and a dying
   world takes its own down before any of its processes releases its handles.
-- The kernel parses ELF and loads one borrowed Limine module (`kernel/src/user/load.rs`,
+- The kernel parses ELF and loads the named `witness.elf` module (`kernel/src/user/load.rs`,
   `wost/src/boot/limine_glue.rs`) until the user-space loader replaces it; the kernel keeps its
   mapper checks.
 - A process runs many threads, each holding a binding its space counts
@@ -210,8 +210,9 @@ Phase 7:
   past its checks: thread records, kernel stacks and task slots are not earmarked with the world's
   frames, so a thread that cannot start unwinds the spawn. The kernel can start the loader with
   its bootstrap message (`kernel/src/process/loader.rs`) but boots `witness.elf` through its own
-  ELF loader, from the one module Limine hands over, borrowed; the loader needs every module, and
-  adopting their frames needs them as owned frames.
+  ELF loader. Boot finds the witness by filename in Limine's module list. The user-space loader
+  still needs its own module and the rest of the image set. The kernel copies their bytes under
+  D-775.
 
 Phase 8:
 - An `Unmapped` from a generic `unmap` settles its shootdown when dropped, so one dropped under a

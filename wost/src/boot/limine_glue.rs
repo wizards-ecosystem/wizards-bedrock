@@ -1,6 +1,7 @@
 use core::fmt;
 
 use limine::BaseRevision;
+use limine::file::File;
 use limine::framebuffer::MemoryModel;
 use limine::memory_map::EntryType;
 use limine::mp::{Cpu, ResponseFlags};
@@ -8,7 +9,7 @@ use limine::request::{
     ExecutableAddressRequest, FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest,
     MpRequest, RsdpRequest,
 };
-use limine::response::MpResponse;
+use limine::response::{ModuleResponse, MpResponse};
 
 use pixel::{Channel, FramebufferLayout, PixelFormat};
 
@@ -49,7 +50,10 @@ pub fn enter(requests: Requests, kernel_main: fn(BootInfo, ThreadContext) -> !) 
             memory: take_memory(memory_map, direct_map),
             image: take_image(image),
             rsdp: take_rsdp(rsdp),
-            module: take_module(modules),
+            modules: modules
+                .get_response()
+                .map(|response| Modules { response })
+                .ok_or(HandoffError::NoResponse),
             processors: processors
                 .get_response()
                 .map(|response| Processors { response })
@@ -67,9 +71,33 @@ fn take_image(request: &'static ExecutableAddressRequest) -> Result<ImageAddress
     ))
 }
 
-fn take_module(request: &'static ModuleRequest) -> Result<&'static [u8], HandoffError> {
-    let response = request.get_response().ok_or(HandoffError::NoResponse)?;
-    let module = response.modules().first().ok_or(HandoffError::Empty)?;
+pub struct Modules {
+    response: &'static ModuleResponse,
+}
+
+impl fmt::Debug for Modules {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Modules")
+            .field("count", &self.response.modules().len())
+            .finish()
+    }
+}
+
+impl Modules {
+    pub fn named(&self, name: &[u8]) -> Result<&'static [u8], HandoffError> {
+        let mut matching = self.response.modules().iter().copied().filter(|module| {
+            module.path().to_bytes().rsplit(|byte| *byte == b'/').next() == Some(name)
+        });
+        let module = matching.next().ok_or(HandoffError::MissingModule)?;
+        if matching.next().is_some() {
+            return Err(HandoffError::DuplicateModule);
+        }
+        module_bytes(module)
+    }
+}
+
+fn module_bytes(module: &'static File) -> Result<&'static [u8], HandoffError> {
     let address = module.addr();
     let size = module.size();
     if address.is_null() || size == 0 {

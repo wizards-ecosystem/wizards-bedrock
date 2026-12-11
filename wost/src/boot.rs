@@ -3,7 +3,7 @@ mod limine_glue;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-pub use limine_glue::{Processors, Waiting, enter};
+pub use limine_glue::{Modules, Processors, Waiting, enter};
 pub use memory_map::{DirectMapCache, MemoryKind, MemoryMap, MemoryMapError, MemoryRegion};
 use pixel::FramebufferLayout;
 pub use pixel::{FramebufferLayoutError, PixelFormat, PixelFormatError, Rgb};
@@ -386,7 +386,7 @@ pub struct BootInfo {
     pub image: Result<ImageAddress, HandoffError>,
     // Virtual from base revision 4.
     pub rsdp: Result<u64, HandoffError>,
-    pub module: Result<&'static [u8], HandoffError>,
+    pub modules: Result<Modules, HandoffError>,
     pub processors: Result<Processors, HandoffError>,
 }
 
@@ -395,6 +395,8 @@ pub struct BootInfo {
 pub enum HandoffError {
     NoResponse,
     Empty,
+    MissingModule,
+    DuplicateModule,
     MemoryMap(MemoryMapError),
     DirectMapOffset(u64),
 }
@@ -404,6 +406,8 @@ impl fmt::Display for HandoffError {
         match self {
             Self::NoResponse => formatter.write_str("bootloader ignored the request"),
             Self::Empty => formatter.write_str("bootloader answered with nothing"),
+            Self::MissingModule => formatter.write_str("boot module is missing"),
+            Self::DuplicateModule => formatter.write_str("boot module name is ambiguous"),
             Self::MemoryMap(reason) => write!(formatter, "invalid memory map: {reason}"),
             Self::DirectMapOffset(offset) => write!(
                 formatter,

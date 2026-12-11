@@ -1061,7 +1061,9 @@ takes a strong reference of its own for each write, so whichever of it and the s
 removes the observation. The status lands there once: an exit becomes `Exited(status)`, a fault
 `Faulted(vector)`, and an end with no recorded reason `Killed`. A second write is refused.
 
-The loader (`kernel/src/user/load.rs`, over `libs/elf64`) maps the Limine module. It refuses a
+The loader (`kernel/src/user/load.rs`, over `libs/elf64`) maps the module named `witness.elf`.
+Boot finds it by filename regardless of its position and refuses an ambiguous name.
+The loader refuses a
 segment that is writable and executable, runs past the file, overlaps another, is misaligned or
 reaches the kernel half, and checks that the entry lies in an executable segment. Pages are filled
 before they are mapped read-only or executable. This in-kernel ELF loader is temporary until the
