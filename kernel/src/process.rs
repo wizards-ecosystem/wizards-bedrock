@@ -312,11 +312,12 @@ impl ProcessRef {
             Unbinding::Waiting => return false,
             Unbinding::Already => {}
             Unbinding::Done => {
+                let status = thread::exit_status(exited);
                 let mut life = process.life.lock_leaf();
                 life.threads -= 1;
                 if life.threads == 0
                     && life.ending.is_none()
-                    && let Some(status) = thread::exit_status(exited)
+                    && let Some(status) = status
                 {
                     life.ending = Some(Record::Exit(Exit { status }));
                 }

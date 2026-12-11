@@ -163,6 +163,10 @@ impl Plan<'_> {
         placement: &Placement,
     ) -> Result<(), LoadError> {
         let at = placement.at;
+        let pages = u64::from(placement.pages);
+        if placement.access == UserAccess::Execute && !space.reserve_at(at, pages) {
+            return Err(LoadError::Overlapping(at));
+        }
         let contents = self
             .bytes
             .get(placement.from..placement.from + placement.len)
@@ -201,7 +205,6 @@ impl Plan<'_> {
         let Some(held) = world.memories.hold(memory) else {
             panic!("a segment object went before its record was made");
         };
-        let pages = u64::from(placement.pages);
         let mapped = space.map(context, &held, earmark, at, pages, mapping);
         if mapped.is_err() {
             if placement.access == UserAccess::Write {
