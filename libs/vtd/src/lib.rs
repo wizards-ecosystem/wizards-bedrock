@@ -14,9 +14,9 @@ pub mod register {
     pub const GLOBAL_COMMAND: u64 = 0x18;
     pub const GLOBAL_STATUS: u64 = 0x1C;
     pub const ROOT_TABLE_ADDRESS: u64 = 0x20;
-    pub const CONTEXT_COMMAND: u64 = 0x28;
     pub const FAULT_STATUS: u64 = 0x34;
     pub const FAULT_EVENT_CONTROL: u64 = 0x38;
+    pub const INVALIDATION_QUEUE_HEAD: u64 = 0x80;
     pub const INVALIDATION_QUEUE_TAIL: u64 = 0x88;
     pub const INVALIDATION_QUEUE_ADDRESS: u64 = 0x90;
     pub const INTERRUPT_REMAPPING_TABLE_ADDRESS: u64 = 0xB8;
@@ -41,11 +41,6 @@ impl Version {
     pub const fn minor(self) -> u8 {
         (self.0 & 0xF) as u8
     }
-
-    // Majors six and up ignore register invalidation; zero is malformed.
-    pub const fn register_invalidation_supported(self) -> bool {
-        matches!(self.major(), 1..=5)
-    }
 }
 
 // Fault events bypass interrupt remapping, so the owner keeps them masked.
@@ -57,16 +52,10 @@ pub mod fault_event_control {
     }
 }
 
-// Bits 11:10 of RTADDR select the translation mode, left at legacy.
-pub const fn root_table_address(pointer: u64) -> u64 {
-    pointer & ADDRESS_MASK
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Capability(u64);
 
 impl Capability {
-    const RWBF: u64 = 1 << 4;
     const SAGAW_SHIFT: u32 = 8;
     const SAGAW_MASK: u64 = 0x1F;
     const MGAW_SHIFT: u32 = 16;
@@ -84,10 +73,6 @@ impl Capability {
 
     pub const fn bits(self) -> u64 {
         self.0
-    }
-
-    pub const fn requires_write_buffer_flush(self) -> bool {
-        (self.0 & Self::RWBF) != 0
     }
 
     const fn sagaw_supports(self, levels: u8) -> bool {
@@ -135,8 +120,6 @@ impl ExtendedCapability {
     const QI: u64 = 1 << 1;
     const IR: u64 = 1 << 3;
     const EIM: u64 = 1 << 4;
-    const IRO_SHIFT: u32 = 8;
-    const IRO_MASK: u64 = 0x3FF;
 
     pub const fn from_bits(bits: u64) -> Self {
         Self(bits)
@@ -162,17 +145,12 @@ impl ExtendedCapability {
     pub const fn extended_interrupt_mode(self) -> bool {
         (self.0 & Self::EIM) != 0
     }
-
-    pub const fn iotlb_register_offset_bytes(self) -> u64 {
-        ((self.0 >> Self::IRO_SHIFT) & Self::IRO_MASK) * 16
-    }
 }
 
 // Each command is written over a software-preserved shadow of the enable bits.
 pub mod global_command {
     pub(crate) const TE: u32 = 1 << 31;
     pub(crate) const SRTP: u32 = 1 << 30;
-    pub const WBF: u32 = 1 << 27;
     pub const QIE: u32 = 1 << 26;
     pub(crate) const IRE: u32 = 1 << 25;
     pub(crate) const SIRTP: u32 = 1 << 24;
@@ -182,7 +160,6 @@ pub mod global_command {
 pub mod global_status {
     pub(crate) const TES: u32 = 1 << 31;
     pub(crate) const RTPS: u32 = 1 << 30;
-    pub const WBFS: u32 = 1 << 27;
     pub const QIES: u32 = 1 << 26;
     pub(crate) const IRES: u32 = 1 << 25;
     pub(crate) const IRTPS: u32 = 1 << 24;
@@ -256,12 +233,57 @@ pub const fn invalidation_queue_address(address: u64) -> Option<u64> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct InvalidationQueueSlot(u8);
+
+impl InvalidationQueueSlot {
+    pub const FIRST: Self = Self(0);
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+
+    pub const fn word_index(self) -> usize {
+        self.0 as usize * 2
+    }
+
+    pub const fn byte_offset(self) -> u64 {
+        self.0 as u64 * 16
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct InvalidationDescriptor {
     pub lo: u64,
     pub hi: u64,
 }
 
 impl InvalidationDescriptor {
+    const GLOBAL: u64 = 1 << 4;
+    const DRAIN_READS: u64 = 1 << 7;
+    const DRAIN_WRITES: u64 = 1 << 6;
+
+    pub const fn global_context() -> Self {
+        Self {
+            lo: 1 | Self::GLOBAL,
+            hi: 0,
+        }
+    }
+
+    pub const fn global_iotlb() -> Self {
+        Self {
+            lo: 2 | Self::GLOBAL,
+            hi: 0,
+        }
+    }
+
+    pub const fn global_iotlb_with_drain() -> Self {
+        Self {
+            lo: Self::global_iotlb().lo | Self::DRAIN_READS | Self::DRAIN_WRITES,
+            hi: 0,
+        }
+    }
+
     pub const fn global_interrupt_entry_cache() -> Self {
         Self { lo: 4, hi: 0 }
     }
@@ -456,65 +478,15 @@ pub mod second_level {
     }
 }
 
-// CCMD is reserved while queued invalidation is enabled.
-pub mod context_command {
-    const ICC: u64 = 1 << 63;
-    const CIRG_SHIFT: u32 = 61;
-    const GLOBAL: u64 = 1 << CIRG_SHIFT;
-    const CAIG_SHIFT: u32 = 59;
-    const CAIG_MASK: u64 = 0b11;
-    const ACTUAL_GLOBAL: u64 = 0b01;
-
-    pub const fn global() -> u64 {
-        ICC | GLOBAL
-    }
-
-    const fn completed(value: u64) -> bool {
-        (value & ICC) == 0
-    }
-
-    pub const fn global_completed(value: u64) -> bool {
-        completed(value) && ((value >> CAIG_SHIFT) & CAIG_MASK) == ACTUAL_GLOBAL
-    }
-}
-
-// The IOTLB register is reserved while queued invalidation is enabled.
-pub mod iotlb_command {
-    pub const COMMAND: u64 = 0x08;
-
-    const IVT: u64 = 1 << 63;
-    const IIRG_SHIFT: u32 = 60;
-    const GLOBAL: u64 = 1 << IIRG_SHIFT;
-    const DRAIN_READS: u64 = 1 << 49;
-    const DRAIN_WRITES: u64 = 1 << 48;
-    const IAIG_SHIFT: u32 = 57;
-    const IAIG_MASK: u64 = 0b11;
-    const ACTUAL_GLOBAL: u64 = 0b01;
-
-    pub const fn global() -> u64 {
-        IVT | GLOBAL
-    }
-
-    // The caller must first require DRD and DWD.
-    pub const fn global_with_drain() -> u64 {
-        global() | DRAIN_READS | DRAIN_WRITES
-    }
-
-    const fn completed(value: u64) -> bool {
-        (value & IVT) == 0
-    }
-
-    pub const fn global_completed(value: u64) -> bool {
-        completed(value) && ((value >> IAIG_SHIFT) & IAIG_MASK) == ACTUAL_GLOBAL
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct FaultStatus(u32);
 
 impl FaultStatus {
     const PFO: u32 = 1 << 0;
     const PPF: u32 = 1 << 1;
+    const IQE: u32 = 1 << 4;
+    const ICE: u32 = 1 << 5;
+    const ITE: u32 = 1 << 6;
     const FRI_SHIFT: u32 = 8;
     const FRI_MASK: u32 = 0xFF;
 
@@ -524,6 +496,10 @@ impl FaultStatus {
 
     pub const fn primary_pending(self) -> bool {
         (self.0 & Self::PPF) != 0
+    }
+
+    pub const fn invalidation_error(self) -> bool {
+        (self.0 & (Self::IQE | Self::ICE | Self::ITE)) != 0
     }
 
     // An overflow stops recording until it is acknowledged.

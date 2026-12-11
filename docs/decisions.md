@@ -1241,6 +1241,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-791** A remapping unit enables queued invalidation during takeover and keeps it enabled.
+  One synchronous queue serves context, IOTLB and interrupt-entry invalidations. A submission
+  completes when its wait descriptor writes status and the head reaches its tail. Revocation
+  drains DMA reads and writes before frames or domain IDs return. Queue uncertainty closes new
+  admission and retains the affected allocations (amends D-357).
 - **D-357** The storage controller runs behind a kernel-owned Intel VT-d domain that identity-maps
   only frames a live `DmaSegment` owns, and `admit_bus_master` requires that function's `DmaDomain`
   proof, which the admission spends (D-360), and first enables bus mastering on each bridge above

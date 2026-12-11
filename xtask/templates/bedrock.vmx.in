@@ -11,7 +11,7 @@ acpi.addtable.filename = "{{DMA_HANDOFF_FILE}}"
 # The hypervisor backdoor answers only where IOPL is at least CPL, so ring 3 cannot reach it.
 monitor_control.restrict_backdoor = "TRUE"
 memsize = "512"
-numvcpus = "4"
+numvcpus = "{{PROCESSORS}}"
 sata0.present = "TRUE"
 sata0:0.present = "TRUE"
 sata0:0.fileName = "{{VMDK_NAME}}"

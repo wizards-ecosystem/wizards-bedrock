@@ -1,15 +1,17 @@
+use core::cell::Cell;
 use core::fmt;
 use core::marker::PhantomData;
+use core::sync::atomic::{Ordering, fence};
 
 use pci_config::Address;
-use register_bits::{low_u32, u32_halves, usize_from_u64};
+use register_bits::{u32_halves, usize_from_u64};
 use vtd::{
     AddressWidth, Capability, ContextEntry, ExtendedCapability, FaultRecording, FaultStatus,
-    InvalidationDescriptor, RootEntry, Version, compatibility_interrupts_enabled, context_command,
-    enable_interrupt_remapping, enable_translation, fault_event_control, global_command,
-    global_status, interrupt_remapping_enabled, interrupt_table_address, interrupt_table_base,
-    interrupt_table_has_two_entries, interrupt_table_pointer_set, invalidation_queue_address,
-    iotlb_command, root_table_address, root_table_pointer_set, second_level,
+    InvalidationDescriptor, InvalidationQueueSlot, RootEntry, Version,
+    compatibility_interrupts_enabled, enable_interrupt_remapping, enable_translation,
+    fault_event_control, global_command, global_status, interrupt_remapping_enabled,
+    interrupt_table_address, interrupt_table_base, interrupt_table_has_two_entries,
+    interrupt_table_pointer_set, invalidation_queue_address, root_table_pointer_set, second_level,
     set_interrupt_table_pointer, set_root_table_pointer, takeover_ready, translation_enabled,
 };
 
@@ -29,14 +31,6 @@ const ENTRIES: usize = (PAGE / 8) as usize;
 
 const ENTRY_BYTES: u64 = 16;
 
-const IOTLB_BYTES: u64 = 16;
-
-// Two 128-bit descriptors.
-const INVALIDATION_TAIL: u64 = 32;
-
-// The completion word sits past the two submitted descriptors.
-const INVALIDATION_STATUS_INDEX: usize = 8;
-
 const INVALIDATION_COMPLETE: u32 = 1;
 
 // Two 128-bit entries, both kept not-present.
@@ -51,7 +45,7 @@ pub enum Error {
     OutsideAddressWidth,
     Register(usize),
     RegistersOutsideWindow(u64),
-    UnsupportedRegisterInvalidationVersion { version: u32 },
+    UnsupportedVersion { version: u32 },
     NoAddressWidth { capability: u64 },
     NoDmaDraining,
     NoInterruptRemapping,
@@ -68,11 +62,11 @@ pub enum Error {
     DomainStillActive,
     DomainHasMappings,
     InvalidationQueueRefused,
+    InvalidationQueueUnavailable,
+    InvalidationQueueFault { status: u32 },
     QueuedInvalidationEnableTimeout,
     QueuedInvalidationIncomplete,
-    QueuedInvalidationDisableTimeout,
     TranslationTimeout,
-    InvalidationTimeout,
 }
 
 impl fmt::Display for Error {
@@ -90,11 +84,11 @@ impl fmt::Display for Error {
             Self::RegistersOutsideWindow(end) => {
                 write!(formatter, "unit registers end at {end:#x}, past the window")
             }
-            Self::UnsupportedRegisterInvalidationVersion { version } => {
+            Self::UnsupportedVersion { version } => {
                 let version = Version::from_bits(*version);
                 write!(
                     formatter,
-                    "VT-d version {}.{} does not support register invalidation",
+                    "VT-d version {}.{} is outside the supported range",
                     version.major(),
                     version.minor()
                 )
@@ -141,7 +135,16 @@ impl fmt::Display for Error {
                 formatter.write_str("the DMA domain still owns mapped frames")
             }
             Self::InvalidationQueueRefused => {
-                formatter.write_str("the invalidation-queue address was not accepted")
+                formatter.write_str("the invalidation queue did not read back as configured")
+            }
+            Self::InvalidationQueueUnavailable => {
+                formatter.write_str("queued invalidation is unavailable")
+            }
+            Self::InvalidationQueueFault { status } => {
+                write!(
+                    formatter,
+                    "queued invalidation faulted with status {status:#x}"
+                )
             }
             Self::QueuedInvalidationEnableTimeout => {
                 formatter.write_str("queued invalidation did not enable")
@@ -149,11 +152,7 @@ impl fmt::Display for Error {
             Self::QueuedInvalidationIncomplete => {
                 formatter.write_str("queued invalidation descriptors did not complete")
             }
-            Self::QueuedInvalidationDisableTimeout => {
-                formatter.write_str("queued invalidation did not disable")
-            }
             Self::TranslationTimeout => formatter.write_str("translation did not switch"),
-            Self::InvalidationTimeout => formatter.write_str("an invalidation did not complete"),
         }
     }
 }
@@ -204,6 +203,8 @@ pub struct Vtd {
     context: PublishedIommuTable,
     interrupts: PublishedIommuTable,
     invalidation_queue: PublishedIommuTable,
+    invalidation_status: PublishedIommuTable,
+    invalidation_tail: Cell<Option<InvalidationQueueSlot>>,
     // Table 0 is the domain's top level; only the first `table_count` are carved.
     tables: PublishedIommuTable,
     domains: [Option<ActiveDomain>; DOMAINS],
@@ -286,16 +287,12 @@ struct Plan {
     width: AddressWidth,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Switch {
-    On,
-    Off,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Caches {
+enum Invalidation {
     ContextAndIotlb,
     Iotlb,
+    DrainDma,
+    ContextAndDrainDma,
+    InterruptEntries,
 }
 
 impl Vtd {
@@ -313,13 +310,22 @@ impl Vtd {
         } else {
             TableWalks::Uncached
         };
-        let (Some(root), Some(context), Some(interrupts), Some(invalidation_queue), Some(tables)) = (
+        let (
+            Some(root),
+            Some(context),
+            Some(interrupts),
+            Some(invalidation_queue),
+            Some(invalidation_status),
+            Some(tables),
+        ) = (
             IommuTable::new(1, walks),
             IommuTable::new(DOMAINS, walks),
             IommuTable::new(1, walks),
-            IommuTable::new(1, walks),
+            IommuTable::new(1, TableWalks::Coherent),
+            IommuTable::new(1, TableWalks::Coherent),
             IommuTable::new(TABLE_LIMIT * DOMAINS, walks),
-        ) else {
+        )
+        else {
             return Establishment::Refused {
                 reason: Error::OutOfTables,
                 registers,
@@ -336,6 +342,8 @@ impl Vtd {
             context: PublishedIommuTable::new(context),
             interrupts: PublishedIommuTable::new(interrupts),
             invalidation_queue: PublishedIommuTable::new(invalidation_queue),
+            invalidation_status: PublishedIommuTable::new(invalidation_status),
+            invalidation_tail: Cell::new(None),
             tables: PublishedIommuTable::new(tables),
             domains: [None; DOMAINS],
             buses: [None; DOMAINS],
@@ -353,12 +361,13 @@ impl Vtd {
     fn transition(&mut self) -> Result<(), Error> {
         self.mask_fault_interrupt()?;
         self.set_root_table()?;
-        self.invalidate(Caches::ContextAndIotlb)?;
+        self.enable_queued_invalidation()?;
+        self.invalidate(Invalidation::ContextAndIotlb)?;
         self.set_interrupt_table()?;
-        self.invalidate_interrupt_cache()?;
+        self.invalidate(Invalidation::InterruptEntries)?;
         self.enable_interrupt_remapping()?;
         self.enable_translation()?;
-        self.drain_dma()?;
+        self.invalidate(Invalidation::DrainDma)?;
         self.is_boundary_active()
             .then_some(())
             .ok_or(Error::InterruptBoundaryLost)
@@ -419,6 +428,8 @@ impl Vtd {
         slot: usize,
         segment: &mut DmaSegment,
     ) -> Result<(), SegmentChangeError> {
+        self.verify_idle_queue()
+            .map_err(SegmentChangeError::Refused)?;
         let Some((physical, length)) = segment.address().zip(segment.len()) else {
             return Err(SegmentChangeError::Refused(Error::InvalidRange));
         };
@@ -475,20 +486,18 @@ impl Vtd {
                 if page == start {
                     return Err(SegmentChangeError::Refused(reason));
                 }
-                return match self.rollback_range(slot, start, page - PAGE) {
+                return match self.revoke_range(slot, start, page - PAGE) {
                     Ok(()) => Err(SegmentChangeError::Refused(reason)),
                     Err(rollback) => Err(SegmentChangeError::Retained(rollback)),
                 };
             }
             page += PAGE;
         }
-        match self.invalidate(Caches::Iotlb) {
-            Ok(()) => Ok(()),
-            Err(reason) => match self.rollback_range(slot, start, last) {
-                Ok(()) => Err(SegmentChangeError::Refused(reason)),
-                Err(rollback) => Err(SegmentChangeError::Retained(rollback)),
-            },
+        if let Err(reason) = self.invalidate(Invalidation::Iotlb) {
+            let _ = self.clear_range(slot, start, last);
+            return Err(SegmentChangeError::Retained(reason));
         }
+        Ok(())
     }
 
     fn unmap(&mut self, slot: usize, segment: &mut DmaSegment) -> Result<(), SegmentChangeError> {
@@ -505,18 +514,8 @@ impl Vtd {
         else {
             return Err(SegmentChangeError::Refused(Error::InvalidRange));
         };
-        let mut page = physical.get() & !(PAGE - 1);
-        let mut failure = None;
-        while page <= last {
-            if let Err(reason) = self.unmap_page(slot, page) {
-                failure.get_or_insert(reason);
-            }
-            page += PAGE;
-        }
-        if let Err(reason) = self.drain_dma() {
-            failure.get_or_insert(reason);
-        }
-        if let Some(reason) = failure {
+        let start = physical.get() & !(PAGE - 1);
+        if let Err(reason) = self.revoke_range(slot, start, last) {
             segment.retain();
             Err(SegmentChangeError::Retained(reason))
         } else {
@@ -529,7 +528,13 @@ impl Vtd {
         }
     }
 
-    fn rollback_range(&mut self, slot: usize, start: u64, last: u64) -> Result<(), Error> {
+    fn revoke_range(&mut self, slot: usize, start: u64, last: u64) -> Result<(), Error> {
+        let cleared = self.clear_range(slot, start, last);
+        let drained = self.invalidate(Invalidation::DrainDma);
+        cleared.and(drained)
+    }
+
+    fn clear_range(&mut self, slot: usize, start: u64, last: u64) -> Result<(), Error> {
         let mut page = start;
         let mut failure = None;
         while page <= last {
@@ -538,13 +543,11 @@ impl Vtd {
             }
             page += PAGE;
         }
-        if let Err(reason) = self.drain_dma() {
-            failure.get_or_insert(reason);
-        }
         failure.map_or(Ok(()), Err)
     }
 
     fn domain(&self, slot: usize) -> Option<DmaDomain<'_>> {
+        self.invalidation_tail.get()?;
         let function = self.domains[slot]?.function;
         let context = self.context_slot(function.bus())?;
         let status = read_u32(&self.registers, vtd::register::GLOBAL_STATUS).ok()?;
@@ -584,6 +587,9 @@ impl Vtd {
 
     #[must_use]
     pub fn is_boundary_active(&self) -> bool {
+        if self.verify_idle_queue().is_err() {
+            return false;
+        }
         let Ok(pointer) = read_u64(&self.registers, vtd::register::ROOT_TABLE_ADDRESS) else {
             return false;
         };
@@ -597,9 +603,8 @@ impl Vtd {
         if !translation_enabled(status)
             || !interrupt_remapping_enabled(status)
             || compatibility_interrupts_enabled(status)
-            || status & global_status::QIES != 0
             || !fault_event_control::masked(fault_control)
-            || root_table_address(pointer) != self.root.address().get()
+            || pointer != self.root.address().get()
         {
             return false;
         }
@@ -689,15 +694,15 @@ impl Vtd {
         if !shared {
             clear_entry(&mut self.root, usize::from(bus))?;
         }
-        self.invalidate(Caches::ContextAndIotlb)?;
-        self.drain_dma()?;
+        self.invalidate(Invalidation::ContextAndDrainDma)?;
+        if !self.is_boundary_active() {
+            return Err(Error::InterruptBoundaryLost);
+        }
         self.domains[slot] = None;
         if !shared {
             self.buses[context] = None;
         }
-        self.is_boundary_active()
-            .then_some(())
-            .ok_or(Error::InterruptBoundaryLost)
+        Ok(())
     }
 
     pub fn retarget(&mut self, function: Address) -> Retargeting {
@@ -753,7 +758,7 @@ impl Vtd {
         {
             return Retargeting::Retained(reason);
         }
-        if let Err(reason) = self.invalidate(Caches::ContextAndIotlb) {
+        if let Err(reason) = self.invalidate(Invalidation::ContextAndIotlb) {
             return Retargeting::Retained(reason);
         }
         if self.domain(slot).is_none() || self.interrupt_isolation(slot).is_none() {
@@ -830,7 +835,7 @@ impl Vtd {
         write_u32(&mut self.registers, vtd::register::GLOBAL_COMMAND, command)?;
         self.poll_status(root_table_pointer_set, Error::RootTableRefused)?;
         let pointer = read_u64(&self.registers, vtd::register::ROOT_TABLE_ADDRESS)?;
-        if root_table_address(pointer) == self.root.address().get() {
+        if pointer == self.root.address().get() {
             Ok(())
         } else {
             Err(Error::RootTableRefused)
@@ -862,23 +867,7 @@ impl Vtd {
         }
     }
 
-    // SIRTP does not invalidate the interrupt-entry cache on baseline hardware.
-    fn invalidate_interrupt_cache(&mut self) -> Result<(), Error> {
-        let invalidate = InvalidationDescriptor::global_interrupt_entry_cache();
-        let status_address =
-            self.invalidation_queue.address().get() + 8 * INVALIDATION_STATUS_INDEX as u64;
-        let wait = InvalidationDescriptor::wait_status(status_address, INVALIDATION_COMPLETE)
-            .ok_or(Error::Misaligned)?;
-        if !self
-            .invalidation_queue
-            .write_u64(INVALIDATION_STATUS_INDEX, 0)
-            || !self.invalidation_queue.write_u64(0, invalidate.lo)
-            || !self.invalidation_queue.write_u64(1, invalidate.hi)
-            || !self.invalidation_queue.write_u64(2, wait.lo)
-            || !self.invalidation_queue.write_u64(3, wait.hi)
-        {
-            return Err(Error::OutOfTables);
-        }
+    fn enable_queued_invalidation(&mut self) -> Result<(), Error> {
         let queue = invalidation_queue_address(self.invalidation_queue.address().get())
             .ok_or(Error::Misaligned)?;
         write_u64(
@@ -891,61 +880,118 @@ impl Vtd {
             vtd::register::INVALIDATION_QUEUE_ADDRESS,
             queue,
         )?;
-        self.switch_queued_invalidation(Switch::On)?;
-        let observed_queue = read_u64(&self.registers, vtd::register::INVALIDATION_QUEUE_ADDRESS)?;
-        if observed_queue != queue {
-            return Err(Error::InvalidationQueueRefused);
-        }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        write_u64(
-            &mut self.registers,
-            vtd::register::INVALIDATION_QUEUE_TAIL,
-            INVALIDATION_TAIL,
-        )?;
-        let completed = self.wait(|unit| {
-            if unit
-                .invalidation_queue
-                .read_u64(INVALIDATION_STATUS_INDEX)
-                .is_some_and(|value| low_u32(value) == INVALIDATION_COMPLETE)
-            {
-                return Ok(true);
-            }
-            // The status read also paces the fallback count like every register poll.
-            let status = read_u32(&unit.registers, vtd::register::GLOBAL_STATUS)?;
-            if status & global_status::QIES == 0 {
-                return Err(Error::QueuedInvalidationIncomplete);
-            }
-            Ok(false)
-        });
-        // Register invalidation is unusable while QI is enabled, so QI goes off again.
-        let disabled = self.switch_queued_invalidation(Switch::Off);
-        match completed {
-            Ok(true) => disabled,
-            Ok(false) => Err(Error::QueuedInvalidationIncomplete),
-            Err(reason) => Err(reason),
-        }
-    }
-
-    fn switch_queued_invalidation(&mut self, state: Switch) -> Result<(), Error> {
-        let on = state == Switch::On;
-        self.global_command = if on {
-            self.global_command | global_command::QIE
-        } else {
-            self.global_command & !global_command::QIE
-        };
+        self.global_command |= global_command::QIE;
         write_u32(
             &mut self.registers,
             vtd::register::GLOBAL_COMMAND,
             self.global_command,
         )?;
         self.poll_status(
-            |status| (status & global_status::QIES != 0) == on,
-            if on {
-                Error::QueuedInvalidationEnableTimeout
-            } else {
-                Error::QueuedInvalidationDisableTimeout
-            },
+            |status| status & global_status::QIES != 0,
+            Error::QueuedInvalidationEnableTimeout,
+        )?;
+        self.check_queue_at(InvalidationQueueSlot::FIRST)?;
+        self.invalidation_tail
+            .set(Some(InvalidationQueueSlot::FIRST));
+        Ok(())
+    }
+
+    fn check_queue_status(&self) -> Result<(), Error> {
+        let status = read_u32(&self.registers, vtd::register::FAULT_STATUS)?;
+        if FaultStatus::from_bits(status).invalidation_error() {
+            return Err(Error::InvalidationQueueFault { status });
+        }
+        let status = read_u32(&self.registers, vtd::register::GLOBAL_STATUS)?;
+        if status & global_status::QIES == 0 {
+            return Err(Error::InvalidationQueueUnavailable);
+        }
+        Ok(())
+    }
+
+    fn check_queue_at(&self, tail: InvalidationQueueSlot) -> Result<(), Error> {
+        self.check_queue_status()?;
+        let base = read_u64(&self.registers, vtd::register::INVALIDATION_QUEUE_ADDRESS)?;
+        let head = read_u64(&self.registers, vtd::register::INVALIDATION_QUEUE_HEAD)?;
+        let hardware_tail = read_u64(&self.registers, vtd::register::INVALIDATION_QUEUE_TAIL)?;
+        if base != self.invalidation_queue.address().get()
+            || head != tail.byte_offset()
+            || hardware_tail != head
+        {
+            return Err(Error::InvalidationQueueRefused);
+        }
+        Ok(())
+    }
+
+    fn verify_idle_queue(&self) -> Result<(), Error> {
+        let tail = self
+            .invalidation_tail
+            .get()
+            .ok_or(Error::InvalidationQueueUnavailable)?;
+        self.check_queue_at(tail)
+            .inspect_err(|_| self.invalidation_tail.set(None))
+    }
+
+    fn invalidate(&mut self, invalidation: Invalidation) -> Result<(), Error> {
+        let mut tail = self
+            .invalidation_tail
+            .take()
+            .ok_or(Error::InvalidationQueueUnavailable)?;
+        self.check_queue_at(tail)?;
+        let wait = InvalidationDescriptor::wait_status(
+            self.invalidation_status.address().get(),
+            INVALIDATION_COMPLETE,
         )
+        .ok_or(Error::Misaligned)?;
+        let (first, second) = match invalidation {
+            Invalidation::ContextAndIotlb => (
+                InvalidationDescriptor::global_context(),
+                Some(InvalidationDescriptor::global_iotlb()),
+            ),
+            Invalidation::Iotlb => (InvalidationDescriptor::global_iotlb(), None),
+            Invalidation::DrainDma => (InvalidationDescriptor::global_iotlb_with_drain(), None),
+            Invalidation::ContextAndDrainDma => (
+                InvalidationDescriptor::global_context(),
+                Some(InvalidationDescriptor::global_iotlb_with_drain()),
+            ),
+            Invalidation::InterruptEntries => {
+                (InvalidationDescriptor::global_interrupt_entry_cache(), None)
+            }
+        };
+        if !self.invalidation_status.write_u64(0, 0) {
+            return Err(Error::OutOfTables);
+        }
+        for descriptor in [Some(first), second, Some(wait)].into_iter().flatten() {
+            let word = tail.word_index();
+            if !self.invalidation_queue.write_u64(word, descriptor.lo)
+                || !self.invalidation_queue.write_u64(word + 1, descriptor.hi)
+            {
+                return Err(Error::OutOfTables);
+            }
+            tail = tail.next();
+        }
+        fence(Ordering::SeqCst);
+        write_u64(
+            &mut self.registers,
+            vtd::register::INVALIDATION_QUEUE_TAIL,
+            tail.byte_offset(),
+        )?;
+        let completed = self.wait(|unit| {
+            unit.check_queue_status()?;
+            let status = unit
+                .invalidation_status
+                .read_u32_at(0)
+                .ok_or(Error::OutOfTables)?;
+            Ok(status == INVALIDATION_COMPLETE
+                && read_u64(&unit.registers, vtd::register::INVALIDATION_QUEUE_HEAD)?
+                    == tail.byte_offset())
+        })?;
+        if !completed {
+            return Err(Error::QueuedInvalidationIncomplete);
+        }
+        fence(Ordering::Acquire);
+        self.check_queue_at(tail)?;
+        self.invalidation_tail.set(Some(tail));
+        Ok(())
     }
 
     fn enable_interrupt_remapping(&mut self) -> Result<(), Error> {
@@ -989,63 +1035,11 @@ impl Vtd {
         self.poll_status(translation_enabled, Error::TranslationTimeout)
     }
 
-    // Callers drain only once every requester is translated or unmapped, so later DMA faults.
-    fn drain_dma(&mut self) -> Result<(), Error> {
-        self.flush_write_buffer()?;
-        let command_register = self.extended.iotlb_register_offset_bytes() + iotlb_command::COMMAND;
-        write_u64(
-            &mut self.registers,
-            command_register,
-            iotlb_command::global_with_drain(),
-        )?;
-        self.poll_u64(command_register, iotlb_command::global_completed)
-    }
-
-    fn invalidate(&mut self, caches: Caches) -> Result<(), Error> {
-        self.flush_write_buffer()?;
-        if caches == Caches::ContextAndIotlb {
-            write_u64(
-                &mut self.registers,
-                vtd::register::CONTEXT_COMMAND,
-                context_command::global(),
-            )?;
-            self.poll_u64(
-                vtd::register::CONTEXT_COMMAND,
-                context_command::global_completed,
-            )?;
-        }
-        let command_register = self.extended.iotlb_register_offset_bytes() + iotlb_command::COMMAND;
-        write_u64(
-            &mut self.registers,
-            command_register,
-            iotlb_command::global(),
-        )?;
-        self.poll_u64(command_register, iotlb_command::global_completed)
-    }
-
-    fn flush_write_buffer(&mut self) -> Result<(), Error> {
-        if self.capability.requires_write_buffer_flush() {
-            let command = self.global_command | global_command::WBF;
-            write_u32(&mut self.registers, vtd::register::GLOBAL_COMMAND, command)?;
-            self.poll_status(
-                |status| (status & global_status::WBFS) == 0,
-                Error::InvalidationTimeout,
-            )?;
-        }
-        Ok(())
-    }
-
     fn poll_status(&self, ready: impl Fn(u32) -> bool, timeout: Error) -> Result<(), Error> {
         let register = vtd::register::GLOBAL_STATUS;
         self.wait(|unit| Ok(ready(read_u32(&unit.registers, register)?)))?
             .then_some(())
             .ok_or(timeout)
-    }
-
-    fn poll_u64(&self, register: u64, done: impl Fn(u64) -> bool) -> Result<(), Error> {
-        self.wait(|unit| Ok(done(read_u64(&unit.registers, register)?)))?
-            .then_some(())
-            .ok_or(Error::InvalidationTimeout)
     }
 
     fn wait(&self, mut done: impl FnMut(&Self) -> Result<bool, Error>) -> Result<bool, Error> {
@@ -1102,8 +1096,8 @@ impl DmaSpace<'_> {
 impl Plan {
     fn read(registers: &ReleasableDevice, window: u64) -> Result<Self, Error> {
         let version = Version::from_bits(read_u32(registers, vtd::register::VERSION)?);
-        if !version.register_invalidation_supported() {
-            return Err(Error::UnsupportedRegisterInvalidationVersion {
+        if !matches!(version.major(), 1..=5) {
+            return Err(Error::UnsupportedVersion {
                 version: version.bits(),
             });
         }
@@ -1123,7 +1117,7 @@ impl Plan {
         if !extended.extended_interrupt_mode() {
             return Err(Error::NoExtendedInterruptMode);
         }
-        let end = (extended.iotlb_register_offset_bytes() + IOTLB_BYTES).max(
+        let end = (vtd::register::INTERRUPT_REMAPPING_TABLE_ADDRESS + 8).max(
             capability.fault_recording_offset_bytes()
                 + u64::from(capability.number_of_fault_recording_registers()) * ENTRY_BYTES,
         );

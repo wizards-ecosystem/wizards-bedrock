@@ -232,10 +232,9 @@ Phase 8:
 Phase 9:
 - One VT-d unit holds eight requester domains and supports concurrent VirtIO and NVMe DMA
   (D-789). Phase 9 still needs a unit per DRHD and a driver-world owner for each device.
-- Interrupt remapping is deny-all, with no entry allocator and queued invalidation torn down after
-  one use, so every device is polled (`wost/src/arch/x86_64/vtd.rs`). Remapping stays enabled after
-  queued invalidation is switched off, a state the VT-d specification does not describe.
-  Per-driver vectors need a sized table and per-device entries.
+- VT-d uses one persistent invalidation queue for translation caches, interrupt entries and DMA
+  drains (D-791). Interrupt remapping is deny-all and every device is polled. Per-driver vectors
+  need a sized table and per-device entries.
 - The second-level table arena never returns a table: an unmap clears the leaf and keeps every
   table it carved (`wost/src/arch/x86_64/vtd.rs`).
 - Conventional PCI capabilities, VirtIO transport ranges and MSI-X geometry are discovered

@@ -1178,6 +1178,13 @@ before reusing its domain ID. Other requesters keep their contexts. Admission sp
 function's `DmaDomain` proof and enables the upstream bridges, whose leases last while a live
 domain depends on them.
 
+The remapping unit keeps queued invalidation enabled from takeover. Context, IOTLB and interrupt
+entry invalidations share a 4 KiB descriptor ring with a completion word in separate memory.
+The IOMMU lock serializes submissions. Each submission waits for the completion write and for the
+head to reach the submitted tail. Revocation drains reads and writes before releasing a frame or
+domain ID. A queue fault, timeout or failed readback prevents further submissions and admission.
+A mapping whose publication or revocation is uncertain keeps its frames reserved.
+
 Interrupt remapping is mandatory and denies everything. The first `sti` and bus-master admission
 both need a non-duplicable isolation proof, so a hostile MSI cannot inject a vector. Every I/O APIC
 line stays masked, and NVMe and the keyboard are polled. Without a usable unit, storage does not

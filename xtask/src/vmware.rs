@@ -2,7 +2,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use boot_record::{Exit, Fact, Record};
+use boot_record::{Exit, Fact, Processors, Ran, Record};
 use native_abi::witness;
 use panic_record::OPEN_PREFIX;
 
@@ -23,6 +23,7 @@ const VMX_NAME: &str = "bedrock.vmx";
 const DISPLAY_NAME: &str = "The Wizard's Bedrock";
 const SERIAL_PREFIX: &str = "serial-";
 const SERIAL_SUFFIX: &str = ".log";
+const PROCESSORS: usize = 4;
 const HEADS: u64 = 255;
 const SECTORS_PER_TRACK: u64 = 63;
 
@@ -63,6 +64,7 @@ pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
         VMX_TEMPLATE,
         &[
             ("DISPLAY_NAME", display_name),
+            ("PROCESSORS", PROCESSORS.to_string()),
             ("VMDK_NAME", VMDK_NAME.to_string()),
             ("NVME_VMDK_NAME", NVME_VMDK_NAME.to_string()),
             (
@@ -150,31 +152,52 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
             );
         }
         Kernel::Shipped => {
-            for record in [
-                Record::Fact(Fact::Settled),
-                Record::Exit(Exit {
-                    status: witness::AGREED,
-                }),
-                Record::Exit(Exit {
-                    status: witness::SUPERVISOR_AGREED,
-                }),
-                Record::Exit(Exit {
-                    status: witness::LOADER_AGREED,
-                }),
-            ] {
-                ensure!(
-                    records.contains(&record),
-                    "the VMware transcript never writes `{record}`"
-                );
-            }
+            require_records(
+                &records,
+                &[
+                    Record::Fact(Fact::Settled),
+                    Record::Exit(Exit {
+                        status: witness::AGREED,
+                    }),
+                    Record::Exit(Exit {
+                        status: witness::SUPERVISOR_AGREED,
+                    }),
+                    Record::Exit(Exit {
+                        status: witness::LOADER_AGREED,
+                    }),
+                ],
+            )?;
         }
         Kernel::IpcBench(_) => bail!("IPC benchmarks are outside VMware release qualification"),
     }
+    require_records(
+        &records,
+        &[
+            Record::Processors(Processors { online: PROCESSORS }),
+            Record::Ran(Ran {
+                processors: PROCESSORS,
+            }),
+            Record::Fact(Fact::IommuTranslating),
+            Record::Fact(Fact::NvmeCandidateRetired),
+            Record::Fact(Fact::NvmeUp),
+            Record::Fact(Fact::Fat32Mounted),
+        ],
+    )?;
     println!(
         "[xtask] VMware {} transcript {} verifies",
         kernel.label(),
         transcript.display()
     );
+    Ok(())
+}
+
+fn require_records(records: &[Record], required: &[Record]) -> Result<()> {
+    for record in required {
+        ensure!(
+            records.contains(record),
+            "the VMware transcript never writes `{record}`"
+        );
+    }
     Ok(())
 }
 

@@ -95,6 +95,18 @@ impl<'authority> DirectSpan<'authority> {
         true
     }
 
+    pub(super) fn read_u32(&self, offset: usize) -> Option<u32> {
+        let end = offset.checked_add(size_of::<u32>())?;
+        let source = self.base.wrapping_add(offset);
+        if end > self.len || !(source as usize).is_multiple_of(align_of::<u32>()) {
+            return None;
+        }
+        let word = source.cast::<u32>();
+        // SAFETY: the live span covers this aligned dword and no Rust reference aliases it.
+        let value = unsafe { word.read_volatile() };
+        Some(u32::from_le(value))
+    }
+
     pub(super) fn read_at(&self, offset: usize, into: &mut [u8]) -> bool {
         let Ok(range) = AccessRange::repeated(offset, into.len(), 1, self.len) else {
             return false;

@@ -85,6 +85,7 @@ a subset of the gate when started from the Actions tab. Set `quickstart_only` to
 GNU fetch and release build with empty Cargo and rustup homes.
 
 `cargo xtask qualify-vmware` checks the transcript against the identity in the generated image.
+Qualification requires threads to run on all four processors and the NVMe boot volume to mount.
 
 ## Layout
 

@@ -230,4 +230,8 @@ impl PublishedIommuTable {
     pub(crate) fn read_u64(&self, index: usize) -> Option<u64> {
         self.table.read_u64(index)
     }
+
+    pub(crate) fn read_u32_at(&self, offset: usize) -> Option<u32> {
+        DirectSpan::from_segment(&self.table.frames)?.read_u32(offset)
+    }
 }
