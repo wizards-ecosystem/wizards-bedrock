@@ -1,4 +1,4 @@
-use wost::arch::current::paging::{self, ActivateError, AddressSpace, MapError, ReclaimError};
+use wost::arch::current::paging::{self, AddressSpace, MapError, ReclaimError};
 use wost::arch::current::task;
 use wost::arch::current::usercopy::{self, UserCopyError};
 use wost::boot;
@@ -288,13 +288,9 @@ pub(super) fn a_bound_space_is_not_reclaimed(context: &mut ThreadContext) -> boo
         return false;
     };
 
-    let bound_once = match space.bind() {
-        Err(ActivateError::AlreadyActive) => true,
-        Err(_) => false,
-        Ok(duplicate) => {
-            let _duplicate_release = task::release_uninstalled(duplicate);
-            false
-        }
+    let Ok(second) = space.bind() else {
+        let _cleanup = space.reclaim(Some(task::release_uninstalled(binding)));
+        return false;
     };
 
     let tables = space.table_frames();
@@ -307,6 +303,14 @@ pub(super) fn a_bound_space_is_not_reclaimed(context: &mut ThreadContext) -> boo
     ) && !space.is_reclaimed()
         && space.table_frames() == tables;
 
+    let second_returned = space.unbind(task::release_uninstalled(second)).is_ok();
+    let still_bound = matches!(
+        space.reclaim(None),
+        Err(paging::ReclaimFailure {
+            reason: ReclaimError::StillBound(found),
+            ..
+        }) if found == root
+    );
     let released = task::release_uninstalled(binding);
     let reclaimed = tables > 0
         && space
@@ -322,7 +326,7 @@ pub(super) fn a_bound_space_is_not_reclaimed(context: &mut ThreadContext) -> boo
     );
     drop(space);
 
-    bound_once && refused && reclaimed && once_only
+    refused && second_returned && still_bound && reclaimed && once_only
 }
 
 // The blocker sits on the second page, so a refusal that kept the first page would show.

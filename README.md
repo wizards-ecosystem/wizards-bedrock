@@ -8,9 +8,9 @@
 Bedrock is an experimental Rust kernel for x86_64 and UEFI, run in disposable virtual machines.
 [Limine](https://github.com/limine-bootloader/limine) enters it in long mode; the kernel then
 installs its own descriptor and page tables, turns on the CPU's supervisor protections, schedules
-threads, fences PCI DMA behind VT-d, reads an NVMe disk and runs a ring 3 program whose only
-authority is a handle table. The workspace version is in `Cargo.toml`, and `CHANGELOG.md` says
-what each version changed.
+threads, fences PCI DMA behind VT-d and reads an NVMe disk. A ring 3 loader starts the boot
+supervisor and terminal. Their access to kernel objects comes through capability handles.
+The workspace version is in `Cargo.toml`.
 
 This repository holds everything Bedrock needs to boot, run Linux in a world and be tested: the
 kernel, its drivers, the native capability ABI and its Rust ring 3 programs.
@@ -27,6 +27,8 @@ cargo fetch --locked
 cargo xtask build --release
 cargo xtask run
 ```
+
+At the `bedrock>` prompt, type `help` for commands or `ls` to list the mounted boot volume.
 
 On Windows, install rustup with the GNU host (`rustup-init -y --default-host
 x86_64-pc-windows-gnu`) and QEMU with `winget install SoftwareFreedomConservancy.QEMU`, then open

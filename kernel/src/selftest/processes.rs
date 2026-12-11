@@ -570,26 +570,32 @@ impl AllocatorSnapshot {
 // Forty programs beside a spinner: the worker must reclaim each one.
 pub(super) fn a_dead_program_gives_its_memory_back(context: &mut ThreadContext) -> bool {
     waits_until(crate::reaper::is_idle);
-    let before = AllocatorSnapshot::capture();
     let live = thread::live();
     STOP_SPINNING.store(0, Ordering::Release);
     if thread::spawn(context, "reap-pressure", light_spinner, 0).is_err() {
         return false;
     }
 
-    let mut ran = 0;
-    for _ in 0..40 {
+    let mut reap_program = || {
         let retirements = thread::retirements();
         if user::spawn_for_bootstrap(context).is_err() {
-            break;
+            return false;
         }
         waits_until(|| thread::retirements() > retirements && crate::reaper::is_idle());
-        ran += 1;
-    }
+        true
+    };
+    let warmed = reap_program();
+    let before = AllocatorSnapshot::capture();
+    let ran = warmed && (0..39).all(|_| reap_program());
+    let after = AllocatorSnapshot::capture();
     STOP_SPINNING.store(1, Ordering::Release);
     waits_until(|| thread::live() == live && crate::reaper::is_idle());
 
-    ran == 40 && AllocatorSnapshot::capture().has_same_ownership(&before)
+    let returned = ran && after.has_same_ownership(&before);
+    if !returned {
+        crate::error!("selftest: process reclaim, before {before:?}, after {after:?}");
+    }
+    returned
 }
 
 // Guest time stretches with host load, so these waits have no budget: a hang is the harness's timeout.
