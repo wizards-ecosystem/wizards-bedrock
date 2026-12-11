@@ -1241,6 +1241,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-803** A VirtIO block shard posts up to 32 requests in a 128-descriptor split queue. Two
+  control pages hold the rings, request headers and statuses. Four device-readable and four
+  device-writable payload pages keep the DMA directions disjoint. One doorbell signals each
+  published batch. The driver validates every used descriptor head and status before reusing batch slots
+  (amends D-794 and D-799).
+
 - **D-802** The scratch client keeps the latest acknowledged batch and the pending batch in two
   alternating journal pages. It prepares the replacement address space while the current driver
   runs, and starts the replacement after killing the driver with a batch outstanding. The client

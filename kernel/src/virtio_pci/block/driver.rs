@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use boot_record::{Fact, Record};
 use native_abi::ring::status;
 use pci_config::{BARS, Msix, MsixControl};
-use virtio::block::queue::PAGES;
+use virtio::block::queue::{PAGES, PAIRS};
 use virtio::{Transport, block, common};
 use world_tree::{NodeRef, WorldState};
 use wost::arch::current::{
@@ -243,14 +243,19 @@ pub(crate) fn addresses(
     queue: QueueRef,
     generation: u64,
     shard: usize,
+    pair: u64,
 ) -> Result<(u64, u64), u32> {
     let mut critical = DRIVER.lock();
     let active = live(&mut critical, process, generation)?;
-    if shard >= active.count {
+    if shard >= active.count || pair >= PAIRS as u64 {
         return Err(status::BAD_HANDLE);
     }
     let (queues, _) = active.loan.segments().as_chunks::<PAGES>();
-    let [outbound, inbound] = queues.get(shard).ok_or(status::IO)?;
+    let queue_pages = queues.get(shard).ok_or(status::IO)?;
+    let offset = pair as usize * 2;
+    let [outbound, inbound, ..] = &queue_pages[offset..] else {
+        return Err(status::IO);
+    };
     let (Some(outbound), Some(inbound)) = (outbound.address(), inbound.address()) else {
         return Err(status::IO);
     };

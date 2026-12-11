@@ -45,6 +45,7 @@ pub(super) fn queue(process: Process<'_, '_>, submission: Submission) -> Complet
         process.here,
         submission.argument,
         submission.length as usize,
+        submission.offset,
     ) {
         Ok((outbound, inbound)) => Completion {
             extra: inbound,

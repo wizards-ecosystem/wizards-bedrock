@@ -6,7 +6,7 @@ use native_abi::witness::block_write::{
     BATCH, MAX_SAMPLE_MS, RECOVERIES, Recovery, payload, sector,
 };
 use native_abi::{PAGE_BYTES, Rights, wait, witness};
-use virtio::block::queue::{COMPLETION_BYTES, PAGES};
+use virtio::block::queue::{PAGES, REQUESTS};
 use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, PreparedChild, STACK_PAGES, Session};
@@ -15,12 +15,12 @@ use crate::supervisor::{CHILD_FRAMES_PER_COLOUR, with_world};
 
 mod queue;
 
-use queue::{Operation, Queue, SECTOR_BYTES, verify_completion, verify_data};
+use queue::{Operation, Queue, SECTOR_BYTES};
 
 const QUEUE: u64 = 0x4000_0000;
-const JOURNAL: u64 = 0x4001_0000;
 const SHARDS: usize = 4;
 const QUEUE_PAGES: u32 = (SHARDS * PAGES) as u32;
+const JOURNAL: u64 = QUEUE + QUEUE_PAGES as u64 * PAGE_BYTES as u64;
 const JOURNAL_PAGES: u32 = 2;
 const WRITE_MODE: u64 = 1 << 32;
 const SUBMITTED: u64 = 1;
@@ -160,9 +160,7 @@ fn exercise_reads(program: &mut BootProgram, memory: u64) -> Result<(), Failure>
             return Err(Failure::Child);
         }
         for shard in 0..replacement.queues {
-            let inbound = inbound(shard);
-            verify_completion(&inbound, 1, COMPLETION_BYTES)?;
-            verify_data(&inbound, &[0; SECTOR_BYTES])?;
+            queue::verify_read_batch(shard)?;
         }
         Ok(())
     })
@@ -441,26 +439,26 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
         return run_writes(&mut session, &mut data, queues, channel, acknowledged);
     }
     if replay {
-        for index in 0..count {
-            let queue = shard(queues, index)?;
-            let posted = queue.submit(&mut session, Operation::Read(index as u64), true)?;
-            queue.complete(&mut session, posted)?;
-            queue.read_data(&[0; SECTOR_BYTES])?;
+        let mut posted = [None; SHARDS];
+        for (index, pending) in posted[..count].iter_mut().enumerate() {
+            let requests = read_requests(index);
+            *pending = Some(shard(queues, index)?.submit(&mut session, &requests, true)?);
         }
-    } else {
-        shard(queues, count - 1)?.submit(
-            &mut session,
-            Operation::Read((count - 1) as u64),
-            false,
-        )?;
-    }
-    if replay {
+        for (index, pending) in posted.into_iter().take(count).enumerate() {
+            shard(queues, index)?.complete(&mut session, pending.ok_or(Failure::Child)?)?;
+        }
         handoff::send(&mut session, &mut data, channel, COMPLETED, &[])
     } else {
+        let index = count - 1;
+        shard(queues, index)?.submit(&mut session, &read_requests(index), false)?;
         handoff::send(&mut session, &mut data, channel, SUBMITTED, &[])?;
         handoff::read::<0>(&mut session, &mut data, channel)?;
         Err(Failure::Child)
     }
+}
+
+fn read_requests(shard: usize) -> [Operation<'static>; REQUESTS] {
+    core::array::from_fn(|member| Operation::Read((shard * REQUESTS + member) as u64))
 }
 
 fn run_writes(
@@ -506,11 +504,11 @@ fn write_batch(
     for first in (0..BATCH).step_by(queues.len()) {
         let count = queues.len().min(BATCH - first);
         let wait = commit || first + count < BATCH;
-        let mut posted: [Option<queue::Posted>; SHARDS] = core::array::from_fn(|_| None);
+        let mut posted = [None; SHARDS];
         for (index, slot) in posted[..count].iter_mut().enumerate() {
             let (sector, payload) = read_intent(&page, first + index);
             let queue = shard(queues, index)?;
-            *slot = Some(queue.submit(session, Operation::Write(sector, &payload), wait)?);
+            *slot = Some(queue.submit(session, &[Operation::Write(sector, &payload)], wait)?);
         }
         if wait {
             for (index, posted) in posted.into_iter().take(count).enumerate() {
@@ -520,7 +518,7 @@ fn write_batch(
     }
     if commit {
         let queue = shard(queues, 0)?;
-        let posted = queue.submit(session, Operation::Flush, true)?;
+        let posted = queue.submit(session, &[Operation::Flush], true)?;
         queue.complete(session, posted)?;
     }
     Ok(())
@@ -535,9 +533,9 @@ fn read_committed(
     for index in 0..BATCH {
         let (sector, expected) = read_intent(&page, index);
         let queue = shard(queues, index)?;
-        let posted = queue.submit(session, Operation::Read(sector), true)?;
+        let posted = queue.submit(session, &[Operation::Read(sector)], true)?;
         queue.complete(session, posted)?;
-        queue.read_data(&expected)?;
+        queue.read_data(posted, 0, &expected)?;
     }
     Ok(())
 }
@@ -577,8 +575,4 @@ fn shard(queues: &mut [Option<Queue>], index: usize) -> Result<&mut Queue, Failu
 
 fn queue_base(shard: usize) -> u64 {
     QUEUE + (shard * PAGES * PAGE_BYTES) as u64
-}
-
-fn inbound(shard: usize) -> Data {
-    Data::mapped(queue_base(shard) + PAGE_BYTES as u64)
 }

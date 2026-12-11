@@ -61,13 +61,16 @@ fn admit(
 ) -> Result<(), Error> {
     let mut installed = iommu::installed();
     let mut isolation = installed.space(device.at()).ok_or(Error::Isolation)?;
-    for [outbound, inbound] in queues {
-        isolation
-            .map_segment_for_device_read(outbound)
-            .map_err(|_| Error::Isolation)?;
-        isolation
-            .map_segment_for_device_write(inbound)
-            .map_err(|_| Error::Isolation)?;
+    for queue in queues {
+        let (pairs, _) = queue.as_chunks_mut::<2>();
+        for [outbound, inbound] in pairs {
+            isolation
+                .map_segment_for_device_read(outbound)
+                .map_err(|_| Error::Isolation)?;
+            isolation
+                .map_segment_for_device_write(inbound)
+                .map_err(|_| Error::Isolation)?;
+        }
     }
     let domain = isolation.domain().ok_or(Error::Isolation)?;
     let interrupts = isolation.interrupt_isolation().ok_or(Error::Isolation)?;
@@ -82,10 +85,10 @@ fn configure_queue(
     notify: Notification,
     count: u16,
     index: u16,
-    [outbound, inbound]: &[DmaSegment; PAGES],
+    queue_pages: &[DmaSegment; PAGES],
 ) -> Result<usize, Error> {
-    let outbound = outbound.address().ok_or(Error::Memory)?.get();
-    let inbound = inbound.address().ok_or(Error::Memory)?.get();
+    let outbound = queue_pages[0].address().ok_or(Error::Memory)?.get();
+    let inbound = queue_pages[1].address().ok_or(Error::Memory)?.get();
     let base = registers.base;
     let queue = registers.queue(index, count, notify)?;
     if queue.depth < DEPTH {

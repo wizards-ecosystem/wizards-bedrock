@@ -795,22 +795,22 @@ impl Queue {
         table: TableRef,
     ) -> usize {
         let before = self.served_count();
-        let readied = self.readied.load(Ordering::Acquire);
-        let due = self.expire(crate::time::now_ns()) + self.serve_ready(context, here, table);
-        if due > 0 || self.is_quiet() {
-            return self.served_since(before);
+        loop {
+            let readied = self.readied.load(Ordering::Acquire);
+            self.expire(crate::time::now_ns());
+            self.serve_ready(context, here, table);
+            if self.passed_on.swap(false, Ordering::AcqRel) {
+                self.waiters.wake_all();
+            }
+            if self.served_count() != before || self.is_quiet() || crate::world::current_is_dying()
+            {
+                return self.served_since(before);
+            }
+            self.waiters
+                .wait_until(context, self.earliest_deadline(), || {
+                    self.served_count() != before || self.readied.load(Ordering::Acquire) != readied
+                });
         }
-
-        self.waiters
-            .wait_until(context, self.earliest_deadline(), || {
-                self.served_count() != before || self.readied.load(Ordering::Acquire) != readied
-            });
-        self.expire(crate::time::now_ns());
-        self.serve_ready(context, here, table);
-        if self.passed_on.swap(false, Ordering::AcqRel) {
-            self.waiters.wake_all();
-        }
-        self.served_since(before)
     }
 
     // A waker outside the process wakes one waiter, which wakes the rest in its own context.
@@ -928,7 +928,13 @@ impl Fields {
                 argument: true,
                 ..none
             },
-            Opcode::VirtioBlockQueue | Opcode::VirtioBlockNotify => Self {
+            Opcode::VirtioBlockQueue => Self {
+                argument: true,
+                length: true,
+                offset: true,
+                ..none
+            },
+            Opcode::VirtioBlockNotify => Self {
                 argument: true,
                 length: true,
                 ..none

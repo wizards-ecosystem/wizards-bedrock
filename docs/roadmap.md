@@ -241,8 +241,9 @@ Phase 9:
   A live domain reuses those slots in its own table arena.
 - Segment-zero PCI configuration uses verified MCFG windows after early takeover (D-795).
   VirtIO transport and MSI-X geometry are discovered through conventional capabilities.
-- VirtIO block runs per-core queues in one driver process (D-799). The QEMU scratch witness
-  streams writes and measures three recoveries with kills a second apart. It keeps a client-owned
+- VirtIO block runs per-core queues in one driver process (D-799). The read-only restart
+  witness fills all 32 request slots on each active queue after reconnect (D-803). The QEMU
+  scratch witness streams writes and measures three recoveries with kills a second apart. It keeps a client-owned
   journal and checks acknowledged data after reconnect (D-802). NVMe retains its domain. VirtIO
   network still probes queue limits at boot.
 - Claims are linear tokens never dropped, and uncertain outcomes park in write-only statics
