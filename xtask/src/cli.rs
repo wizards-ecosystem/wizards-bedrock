@@ -45,6 +45,7 @@ OPTIONS:
     --check           fmt only: do not rewrite
     --all             clean only: also remove the generated vm/ directory
     --shipped         vmware tasks: select the image users boot, not self-test
+    --per-cpu-pins    ipc-bench: use one world pin publication slot per processor
     --message-format=<FMT>
                       check only: forwarded to cargo
     -h, --help        print this help
@@ -67,7 +68,10 @@ pub enum Task {
         profile: Profile,
         qemu_args: Vec<OsString>,
     },
-    IpcBench(Option<Vec<OsString>>),
+    IpcBench {
+        kernel: Kernel,
+        qemu_args: Option<Vec<OsString>>,
+    },
     Vmware {
         kernel: Kernel,
     },
@@ -111,6 +115,7 @@ struct Options {
     check: bool,
     all: bool,
     shipped: bool,
+    per_cpu_pins: bool,
     passthrough: Option<Vec<OsString>>,
 }
 
@@ -133,6 +138,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
             "--check" => options.check = true,
             "--all" => options.all = true,
             "--shipped" => options.shipped = true,
+            "--per-cpu-pins" => options.per_cpu_pins = true,
             "-h" | "--help" => return Ok(Task::Help),
             "--" => {
                 options.passthrough = Some(args.by_ref().collect());
@@ -165,6 +171,9 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     if options.shipped && !matches!(name, "vmware" | "qualify-vmware") {
         bail!("`--shipped` does not apply to `{name}`");
     }
+    if options.per_cpu_pins && name != "ipc-bench" {
+        bail!("`--per-cpu-pins` does not apply to `{name}`");
+    }
     if options.message_format.is_some() && name != "check" {
         bail!("`--message-format` does not apply to `{name}`");
     }
@@ -188,7 +197,12 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
             profile,
             qemu_args: options.passthrough.unwrap_or_default(),
         },
-        "ipc-bench" => Task::IpcBench(options.passthrough),
+        "ipc-bench" => Task::IpcBench {
+            kernel: Kernel::IpcBench {
+                per_cpu: options.per_cpu_pins,
+            },
+            qemu_args: options.passthrough,
+        },
         "vmware" => Task::Vmware { kernel },
         "qualify-vmware" => Task::QualifyVmware { kernel },
         "check" => Task::Check {

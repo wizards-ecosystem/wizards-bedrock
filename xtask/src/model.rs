@@ -45,6 +45,22 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("Pin.tla", "Pin.cfg", None),
     ("Pin.tla", "Pin.no-reload.cfg", Some("NoReuseWhilePinned")),
+    ("PinPerCpu.tla", "PinPerCpu.cfg", None),
+    (
+        "PinPerCpu.tla",
+        "PinPerCpu.no-state-check.cfg",
+        Some("NoLatePins"),
+    ),
+    (
+        "PinPerCpu.tla",
+        "PinPerCpu.no-generation-check.cfg",
+        Some("NoReuseWhilePinned"),
+    ),
+    (
+        "PinPerCpu.tla",
+        "PinPerCpu.skip-slot.cfg",
+        Some("NoReuseWhilePinned"),
+    ),
     ("Call.tla", "Call.cfg", None),
     ("Call.tla", "Call.unchecked-reply.cfg", Some("ReplyOnce")),
 ];

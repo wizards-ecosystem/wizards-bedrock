@@ -17,12 +17,13 @@ use crate::paths::{self, Paths};
 // Only a self-test kernel prints it, as one literal that the optimiser cannot split.
 const SELFTEST_IMAGE_MARKER: &str = "selftest: image marker v1";
 const IPC_BENCH_IMAGE_MARKER: &str = "ipc-bench: image marker v1";
+const IPC_PER_CPU_IMAGE_MARKER: &str = "ipc-bench: per-cpu image marker v1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kernel {
     Shipped,
     SelfTest,
-    IpcBench,
+    IpcBench { per_cpu: bool },
 }
 
 impl Kernel {
@@ -30,13 +31,15 @@ impl Kernel {
         match self {
             Self::Shipped => &[],
             Self::SelfTest => &[paths::SELFTEST_FEATURE],
-            Self::IpcBench => &["ipc-bench"],
+            Self::IpcBench { per_cpu: false } => &["ipc-bench"],
+            Self::IpcBench { per_cpu: true } => &["ipc-per-cpu-pins"],
         }
     }
 
     fn identify(bytes: &[u8]) -> Self {
         for (marker, kernel) in [
-            (IPC_BENCH_IMAGE_MARKER, Self::IpcBench),
+            (IPC_BENCH_IMAGE_MARKER, Self::IpcBench { per_cpu: false }),
+            (IPC_PER_CPU_IMAGE_MARKER, Self::IpcBench { per_cpu: true }),
             (SELFTEST_IMAGE_MARKER, Self::SelfTest),
         ] {
             let marker = marker.as_bytes();
@@ -51,7 +54,8 @@ impl Kernel {
         match self {
             Self::Shipped => "shipped",
             Self::SelfTest => "self-test",
-            Self::IpcBench => "ipc-bench",
+            Self::IpcBench { per_cpu: false } => "ipc-bench",
+            Self::IpcBench { per_cpu: true } => "ipc-bench-per-cpu",
         }
     }
 }

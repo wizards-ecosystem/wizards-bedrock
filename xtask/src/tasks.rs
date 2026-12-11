@@ -46,6 +46,11 @@ const CARGO_PASSES: &[CargoPass] = &[
         packages: Packages::Kernel,
         features: Some("wizard-kernel/ipc-bench"),
     },
+    CargoPass {
+        name: "kernel IPC benchmark with per-processor pins",
+        packages: Packages::Kernel,
+        features: Some("wizard-kernel/ipc-per-cpu-pins"),
+    },
 ];
 
 pub(crate) fn ci(paths: &Paths) -> Result<()> {

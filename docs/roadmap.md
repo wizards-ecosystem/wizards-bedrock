@@ -226,8 +226,9 @@ Phase 8:
   line even without a shared lock. `cargo xtask ipc-bench` builds a separate machine that measures
   messages from separate sender worlds into one receiving world. Its serial output records
   throughput, the number of online processors and the mask sampled by senders. Use
-  `cargo xtask ipc-bench -- -smp 4` for the QEMU equivalent. Use hardware-backed runs for the
-  decision on replacing the shared pin.
+  `cargo xtask ipc-bench -- -smp 4` for the QEMU equivalent. Add `--per-cpu-pins` before `--`
+  to measure one publication slot per processor under D-780. Compare the two images on the same
+  hardware and check the sender masks before using the results to choose a pin implementation.
 
 Phase 9:
 - One VT-d unit, one domain and one function (`wost/src/arch/x86_64/vtd.rs`, `kernel/src/iommu.rs`).
@@ -299,7 +300,7 @@ Later phases:
 | The reference image (D-746): which small Linux, which container runtime inside it, and how a standard container image reaches the world | At Phase 12 | Image size and boot-then-clone time |
 | Cloud NICs (virtio-net, ENA, gVNIC) | At a named deployment | That deployment |
 | Per-world groups in each processor's run queue, so one world's thread count cannot take processor time or sleeper turns from another | Before worlds of different owners share a processor | How group weights derive from world budgets, and the lag rule when a group empties and refills |
-| World lifetime pins on the cross-world IPC path | During Phase 8, after measuring contention | Compare per-processor counts with reclamation after all processors reach a quiescent point. Model pin, close and reclaim together before replacing the shared count |
+| World lifetime pins on the cross-world IPC path | During Phase 8, after measuring contention | Compare D-780's modeled publication slots with reclamation after all processors reach a quiescent point before replacing the shared count |
 | Ring version 2: unsolicited records for signals and scheduler notices (D-80, D-181) | At Phase 17 | Coalescing and overflow rules |
 | A bounded runner for static Linux binaries, at most about eighty system calls, with fork, control groups, ptrace and io_uring never offered | Late, after the planned phases | Phase 12's clone measurements: whether a cloned box is too heavy for small static servers |
 | Hardware for the user-interrupt and protection-key checks | When a phase needs them | Cost at that time |

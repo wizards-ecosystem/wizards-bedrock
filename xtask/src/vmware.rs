@@ -157,7 +157,7 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
                 );
             }
         }
-        Kernel::IpcBench => bail!("IPC benchmarks are outside VMware release qualification"),
+        Kernel::IpcBench { .. } => bail!("IPC benchmarks are outside VMware release qualification"),
     }
     println!(
         "[xtask] VMware {} transcript {} verifies",
@@ -220,7 +220,7 @@ fn print_checklist(kernel: Kernel) {
             println!("        3. ring 3 launches and `kernel: reading the keyboard` settles");
             println!("        4. no `KERNEL PANIC` appears");
         }
-        Kernel::IpcBench => {
+        Kernel::IpcBench { .. } => {
             println!("[xtask] look for `ipc-bench: online=` samples in the fresh serial log");
         }
     }

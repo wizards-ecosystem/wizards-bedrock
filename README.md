@@ -52,6 +52,9 @@ cargo xtask help               every task
 
 `cargo xtask run -- ARGS` passes `ARGS` through to QEMU.
 
+`cargo xtask ipc-bench --per-cpu-pins` generates `vm/ipc-bench-per-cpu/` to compare with
+`vm/ipc-bench/` on the same host.
+
 Never set `RUSTFLAGS`. It replaces the `[target.x86_64-unknown-none]` rustflags in
 `.cargo/config.toml`, and the kernel then links without `code-model=kernel` and no error. Pass
 lint flags after `--` instead.

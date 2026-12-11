@@ -15,6 +15,7 @@ workspace = true
 # Enabled only by `cargo xtask test-boot`; never in a shipped image.
 selftest = ["wost/selftest"]
 ipc-bench = []
+ipc-per-cpu-pins = ["ipc-bench"]
 
 [dependencies]
 noto-sans-mono-bitmap.workspace = true

@@ -48,6 +48,9 @@ struct Lane {
 }
 
 pub(crate) fn run(context: &mut ThreadContext) {
+    #[cfg(feature = "ipc-per-cpu-pins")]
+    info!("ipc-bench: per-cpu image marker v1");
+    #[cfg(not(feature = "ipc-per-cpu-pins"))]
     info!("ipc-bench: image marker v1");
     let Some(root) = world::root().filter(|_| time::is_calibrated()) else {
         warn!("ipc-bench: needs a root world and a calibrated clock");

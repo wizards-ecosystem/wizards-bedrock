@@ -235,6 +235,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
   with a whole flush, so a `Flush` completes when every target recorded its generation. One
   generation and a published root suffice while PCID is off; per-space generations and slots come
   with PCID (U8).
+- **D-780** The IPC benchmark can use one pin publication slot per processor. The pin guard
+  admits one pin on that processor and keeps the processor fixed. A pin publishes the world
+  node and generation to its slot, then rechecks the state and generation before borrowing
+  the record. Teardown publishes Closed and waits for no slot to name that generation. It
+  needs no interrupt from a processor with an unrelated pin. The slot survives world reuse
+  and clears after the record hold drops. These loads and stores are sequentially consistent.
+  The shared count remains the shipped path pending comparison.
 - **D-577** A direct-map upgrade to writable sends no shootdown; a write through the stale entry
   faults and the kernel's fault path resumes it when the live leaf is writable. A wait for a
   shootdown happens only with interrupts on and no spin lock held, and a drop that cannot wait

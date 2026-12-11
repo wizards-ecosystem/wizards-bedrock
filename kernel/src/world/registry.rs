@@ -12,6 +12,11 @@ use crate::rank;
 use crate::thread::ThreadContext;
 use crate::timepage::WorldClock;
 
+#[cfg(feature = "ipc-per-cpu-pins")]
+mod cpu_pins;
+#[cfg(feature = "ipc-per-cpu-pins")]
+use cpu_pins::Registration;
+
 const CAPACITY: usize = pool::capacity() as usize;
 
 const STATE_SHIFT: u32 = 32;
@@ -275,7 +280,14 @@ pub(super) fn close(node: NodeRef) -> u64 {
         );
     };
     entry.turn(WorldState::Dying, WorldState::Closed);
-    entry.word.load(Ordering::SeqCst) & PINS
+    #[cfg(feature = "ipc-per-cpu-pins")]
+    {
+        cpu_pins::count(node)
+    }
+    #[cfg(not(feature = "ipc-per-cpu-pins"))]
+    {
+        entry.word.load(Ordering::SeqCst) & PINS
+    }
 }
 
 // `leave` reads a closed world's record held alone, then it drops in its slot; `false` while
@@ -341,11 +353,36 @@ pub(super) fn remains(node: NodeRef) -> Option<Remains> {
     *entry(node)?.remains.lock_leaf()
 }
 
-// A counted pin of one world for one bounded step, interrupts off; `None` answers `DEAD`.
+// The record hold drops before the pin registration and the interrupt guard drops last.
 pub(crate) struct Pin {
     world: Hold<World>,
     entry: &'static Entry,
+    _registration: Registration,
     _guard: PinGuard<rank::Pin>,
+}
+
+#[cfg(not(feature = "ipc-per-cpu-pins"))]
+struct Registration(&'static Entry);
+
+#[cfg(not(feature = "ipc-per-cpu-pins"))]
+impl Registration {
+    fn take(entry: &'static Entry, node: NodeRef, admission: Admission) -> Option<Self> {
+        entry
+            .word
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
+                decode(word).admits(admission).then_some(word + 1)
+            })
+            .ok()?;
+        let published = Self(entry);
+        entry.is(node).then_some(published)
+    }
+}
+
+#[cfg(not(feature = "ipc-per-cpu-pins"))]
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.0.word.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub(crate) fn pin(node: NodeRef, admission: Admission) -> Option<Pin> {
@@ -354,24 +391,12 @@ pub(crate) fn pin(node: NodeRef, admission: Admission) -> Option<Pin> {
     if !entry.is(node) {
         return None;
     }
-    entry
-        .word
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
-            decode(word).admits(admission).then_some(word + 1)
-        })
-        .ok()?;
-    let unpin = || entry.word.fetch_sub(1, Ordering::SeqCst);
-    if !entry.is(node) {
-        unpin();
-        return None;
-    }
-    let Some(world) = entry.records.hold(entry.record()) else {
-        unpin();
-        return None;
-    };
+    let registration = Registration::take(entry, node, admission)?;
+    let world = entry.records.hold(entry.record())?;
     Some(Pin {
         world,
         entry,
+        _registration: registration,
         _guard: guard,
     })
 }
@@ -387,12 +412,6 @@ impl Deref for Pin {
 
     fn deref(&self) -> &World {
         &self.world
-    }
-}
-
-impl Drop for Pin {
-    fn drop(&mut self) {
-        self.entry.word.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
