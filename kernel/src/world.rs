@@ -111,7 +111,8 @@ pub(crate) type QueuePool = Pool<Queue, 1>;
 pub(crate) type EndpointPool = Pool<Endpoint, 4>;
 pub(crate) type ProcessPool = Pool<Process, 4>;
 pub(crate) type ThreadPool = Pool<Thread, 2>;
-pub(crate) type ObservationPool = Pool<Observation, 16>;
+pub(crate) type ObservationPool =
+    Pool<Observation, { if cfg!(feature = "selftest") { 8 } else { 16 } }>;
 pub(crate) type MemoryPool = Pool<MemoryObject, 16>;
 pub(crate) type StagedPool = Pool<Staged, 4>;
 

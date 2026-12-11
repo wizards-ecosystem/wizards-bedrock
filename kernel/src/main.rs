@@ -160,7 +160,9 @@ fn kernel_main(boot: BootInfo, mut context: ThreadContext) -> ! {
     *HANDOFF.lock_leaf() = Some(Handoff {
         serial,
         interrupts,
-        module: boot.modules.and_then(|modules| modules.named(b"witness.elf")),
+        module: boot
+            .modules
+            .and_then(|modules| modules.named(b"witness.elf")),
         dma_non_requester,
         dma_quiesced,
         processors: boot.processors,
