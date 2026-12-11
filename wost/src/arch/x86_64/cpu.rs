@@ -60,6 +60,8 @@ pub(super) const FLAGS_RESERVED: u64 = 1 << 1;
 const CR4_UMIP: u64 = 1 << 11;
 
 const CR4_PCIDE: u64 = 1 << 17;
+pub(super) const CR3_NO_FLUSH: u64 = 1 << 63;
+const CR3_PCID_MASK: u64 = 0xfff;
 
 const CR4_SMEP: u64 = 1 << 20;
 
@@ -276,7 +278,13 @@ pub fn establish_control_state() -> Result<(), ControlStateError> {
     );
     write_cr0((read_cr0() | CR0_NE) & !CR0_EM);
     let machine_check = if has_machine_check() { CR4_MCE } else { 0 };
-    write_cr4((read_cr4() | machine_check | CR4_TSD) & !CR4_CLEARED);
+    if page_table_context_ids_enabled() {
+        let root = page_table_base();
+        // SAFETY: the live root stays loaded, with PCID 0 for the transition.
+        unsafe { set_page_table_base(root) };
+    }
+    write_cr4((read_cr4() | machine_check | CR4_TSD) & !(CR4_CLEARED | CR4_PCIDE));
+    enable_page_table_context_ids();
     let flags = normalise_flags();
     let tsc_aux = has_tsc_aux();
     if tsc_aux {
@@ -618,8 +626,20 @@ fn read_cr4() -> u64 {
     value
 }
 
-pub(super) fn page_table_context_ids_are_disabled() -> bool {
-    read_cr4() & CR4_PCIDE == 0
+pub fn page_table_context_ids_enabled() -> bool {
+    read_cr4() & CR4_PCIDE != 0
+}
+
+fn enable_page_table_context_ids() {
+    let cr4 = read_cr4();
+    if cr4 & CR4_PGE == 0
+        && page_table_register() & CR3_PCID_MASK == 0
+        && cpuid(1, 0).ecx & (1 << 17) != 0
+        && max_leaf(0) >= 7
+        && cpuid(7, 0).ebx & (1 << 10) != 0
+    {
+        write_cr4(cr4 | CR4_PCIDE);
+    }
 }
 
 #[derive(Debug)]
@@ -716,10 +736,34 @@ pub fn smt_bits() -> u32 {
 }
 
 pub(super) fn reload_page_table() {
-    let root = page_table_base();
-    // SAFETY: `root` is the table the processor is executing through now, so reloading it keeps
-    // the live mappings and flushes their non-global translations.
-    unsafe { set_page_table_base(root) };
+    if page_table_context_ids_enabled() {
+        invalidate_context(3, 0);
+    } else {
+        let current = page_table_register();
+        // SAFETY: reloading the live value preserves the executing mappings and flushes its cache.
+        unsafe { load_page_table_register(current) };
+    }
+}
+
+pub(super) fn invalidate_pcid(pcid: u16) {
+    assert!(
+        page_table_context_ids_enabled() && u64::from(pcid) <= CR3_PCID_MASK,
+        "a context invalidation needs an enabled, twelve-bit PCID"
+    );
+    invalidate_context(1, pcid);
+}
+
+fn invalidate_context(kind: u64, pcid: u16) {
+    let descriptor = [u64::from(pcid), 0];
+    // SAFETY: PCIDE is enabled only with INVPCID, and the descriptor names a valid context.
+    unsafe {
+        asm!(
+            "invpcid {kind}, [{descriptor}]",
+            kind = in(reg) kind,
+            descriptor = in(reg) descriptor.as_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
 fn write_combining_is_enabled() -> bool {
@@ -727,6 +771,10 @@ fn write_combining_is_enabled() -> bool {
 }
 
 pub fn page_table_base() -> PhysicalAddress {
+    PhysicalAddress::from_entry(Entry::from_bits(page_table_register()))
+}
+
+pub(super) fn page_table_register() -> u64 {
     let value: u64;
     // SAFETY: reading a control register in ring 0 has no preconditions and no effects.
     unsafe {
@@ -736,7 +784,7 @@ pub fn page_table_base() -> PhysicalAddress {
             options(nomem, nostack, preserves_flags),
         );
     }
-    PhysicalAddress::from_entry(Entry::from_bits(value))
+    value
 }
 
 pub(crate) fn invalidate_page(address: CanonicalAddress) {
@@ -763,16 +811,20 @@ pub(crate) unsafe fn flush_cache_line(address: *const u8) {
 /// to touch: the code executing this call, its stack, and anything either reads or writes before
 /// the next switch. A table missing any faults with no handler mapped, a triple fault and reset.
 pub(super) unsafe fn set_page_table_base(address: PhysicalAddress) {
-    assert!(
-        page_table_context_ids_are_disabled(),
-        "page-table switching requires CR4.PCIDE to remain clear"
-    );
-    // SAFETY: the caller guarantees the table maps everything this CPU stands on, the whole
-    // precondition; with PCID disabled, the write flushes both roots' non-global translations.
+    // SAFETY: the caller establishes the live mappings, and a bare root selects an untagged load.
+    unsafe { load_page_table_register(address.get()) };
+}
+
+/// # Safety
+///
+/// The value must name a live root as for `set_page_table_base`, with a tag valid for the
+/// processor's current paging mode and any retained translations belonging to that root.
+pub(super) unsafe fn load_page_table_register(value: u64) {
+    // SAFETY: the caller establishes the register value and the mappings it installs.
     unsafe {
         asm!(
-            "mov cr3, {address}",
-            address = in(reg) address.get(),
+            "mov cr3, {value}",
+            value = in(reg) value,
             options(nostack, preserves_flags),
         );
     }
@@ -783,10 +835,8 @@ fn add_cr4(additions: Cr4Additions) {
 }
 
 fn write_cr4(value: u64) {
-    // SAFETY: private to this module, whose callers pass the value just read with only
-    // `Cr4Additions` bits, `TSD` or a supported `MCE` added, or `TSD`, `DE`, `PCE` and `FSGSBASE`
-    // cleared; paging-mode bits are written back unchanged and no memory changes, and the asm
-    // stays a memory barrier because these bits change which accesses the processor permits.
+    // SAFETY: callers preserve the paging format and change PCIDE only with an aligned root
+    // after checking processor support to enable it. This instruction stays a memory barrier.
     unsafe {
         asm!(
             "mov cr4, {value}",

@@ -114,6 +114,10 @@ fn kernel_main(boot: BootInfo, mut context: ThreadContext) -> ! {
     let protections = cpu::enable_protections();
     info!("cpu: protections {protections}");
     info!(
+        "cpu: PCID enabled={}",
+        cpu::page_table_context_ids_enabled()
+    );
+    info!(
         "{}",
         Record::Protections(Protections {
             write_protect: protections.write_protect,

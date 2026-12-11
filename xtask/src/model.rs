@@ -43,6 +43,12 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         "Shootdown.stale-slot.cfg",
         Some("FreedOnlyWhenFlushed"),
     ),
+    ("PcidShootdown.tla", "PcidShootdown.cfg", None),
+    (
+        "PcidShootdown.tla",
+        "PcidShootdown.active-only.cfg",
+        Some("FreedOnlyWhenInvalidated"),
+    ),
     ("Pin.tla", "Pin.cfg", None),
     ("Pin.tla", "Pin.no-reload.cfg", Some("NoReuseWhilePinned")),
     ("PinPerCpu.tla", "PinPerCpu.cfg", None),

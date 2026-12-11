@@ -1,9 +1,9 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use tlb_generation::{Action, Extent, catch_up};
+use tlb_generation::{Action, Extent, advance, catch_up};
 
-use super::super::{cpu, interrupt, percpu};
-use crate::mm::PhysicalAddress;
+use super::super::{interrupt, percpu};
+use super::AddressSpaceRoots;
 use crate::sync::ThreadContext;
 
 // Every shootdown takes the next generation; a processor records the newest one it flushed for.
@@ -42,7 +42,7 @@ impl Flush {
     // Every other processor past the newest shootdown requested so far, so past every earlier one.
     pub(crate) fn barrier() -> Self {
         Self {
-            cpus: everywhere_else(),
+            cpus: percpu::others(),
             generation: REQUESTED.load(Ordering::Acquire),
         }
     }
@@ -77,32 +77,37 @@ impl Flush {
     }
 }
 
-pub(super) fn shoot(targets: u64) -> Flush {
+fn shoot(targets: u64) -> Flush {
     if targets == 0 {
         return Flush::none();
     }
-    let generation = REQUESTED.fetch_add(1, Ordering::AcqRel) + 1;
+    let Ok(previous) = REQUESTED.fetch_update(Ordering::AcqRel, Ordering::Acquire, advance) else {
+        panic!("shootdown generations exhausted");
+    };
     percpu::send_shootdown(targets);
     Flush {
         cpus: targets,
-        generation,
+        generation: previous + 1,
     }
 }
 
-pub(super) fn everywhere_else() -> u64 {
-    percpu::others()
+pub(super) fn kernel() -> Flush {
+    shoot(percpu::queue_kernel_invalidations())
 }
 
-pub(super) fn running(root: PhysicalAddress) -> u64 {
-    percpu::others_running(root)
+pub(super) fn user(roots: AddressSpaceRoots) -> Flush {
+    shoot(percpu::queue_user_invalidations(
+        roots.full_root(),
+        roots.context(),
+    ))
 }
 
-// The shootdown vector's handler: one whole flush covers every generation requested so far.
+// Requests queue their masks before publishing a generation, so this drain covers `latest`.
 pub(crate) fn answer() {
     let latest = REQUESTED.load(Ordering::Acquire);
     let seen = percpu::current().flushed();
     if let (Action::Whole | Action::Range, newest) = catch_up(seen, latest, latest, Extent::Whole) {
-        cpu::reload_page_table();
+        percpu::current().finish_invalidations();
         percpu::current().record_flush(newest);
     }
 }

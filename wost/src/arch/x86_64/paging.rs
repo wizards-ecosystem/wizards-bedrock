@@ -28,6 +28,7 @@ pub use walk::stale_kernel_write;
 pub use walk::translate;
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use x86_paging::kpti::shared_user_link_matches;
 use x86_paging::{ENTRIES, Flags};
@@ -74,18 +75,37 @@ enum TableRoot {
 pub struct AddressSpaceRoots {
     full: PhysicalAddress,
     user: PhysicalAddress,
+    context: u64,
 }
+
+static NEXT_CONTEXT: AtomicU64 = AtomicU64::new(1);
 
 impl AddressSpaceRoots {
     const fn shared(full: PhysicalAddress) -> Self {
-        Self { full, user: full }
+        Self {
+            full,
+            user: full,
+            context: 0,
+        }
     }
 
-    const fn paired(full: PhysicalAddress, stripped: PhysicalAddress) -> Self {
+    fn paired(full: PhysicalAddress, stripped: PhysicalAddress) -> Self {
+        let Ok(context) = NEXT_CONTEXT.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            tlb_generation::advance,
+        ) else {
+            panic!("address-space identities exhausted");
+        };
         Self {
             full,
             user: stripped,
+            context,
         }
+    }
+
+    pub(super) const fn context(self) -> u64 {
+        self.context
     }
 
     pub(crate) const fn full_root(self) -> PhysicalAddress {

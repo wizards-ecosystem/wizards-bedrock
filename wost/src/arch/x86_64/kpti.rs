@@ -118,15 +118,58 @@ pub(super) enum RouteError {
     SharedRoot,
     InvalidRoot,
     InvalidTaskStack,
-    PcidEnabled,
     InvalidEnclave,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Route {
+    full: u64,
+    stripped: u64,
+    retain_tags: u64,
+    flush_full: bool,
+}
+
+impl Route {
+    fn new(roots: AddressSpaceRoots, stripped: u64) -> Self {
+        let full = roots.full_root().get();
+        if let Some(load) = percpu::current().select_pcids(roots.context()) {
+            if load.flushes() {
+                cpu::invalidate_pcid(load.stripped_pcid());
+            }
+            Self {
+                full: full | u64::from(load.full_pcid()),
+                stripped: stripped | u64::from(load.stripped_pcid()),
+                retain_tags: cpu::CR3_NO_FLUSH,
+                flush_full: load.flushes(),
+            }
+        } else {
+            Self {
+                full,
+                stripped,
+                retain_tags: 0,
+                flush_full: false,
+            }
+        }
+    }
+
+    pub(super) const fn full_load(self) -> u64 {
+        if self.flush_full {
+            self.full
+        } else {
+            self.full | self.retain_tags
+        }
+    }
+
+    pub(super) const fn needs_full_flush(self) -> bool {
+        self.flush_full
+    }
 }
 
 // A refusal leaves `ROUTE_UPDATING`, which assembly treats as no entry authority.
 pub(super) fn publish_route(
-    roots: &AddressSpaceRoots,
+    roots: AddressSpaceRoots,
     stack: KernelStackTop<'_>,
-) -> Result<(), RouteError> {
+) -> Result<Route, RouteError> {
     assert!(
         !interrupt::are_enabled(),
         "a paired entry route changes only with interrupts excluded"
@@ -143,9 +186,6 @@ pub(super) fn publish_route(
     if !route_roots_are_valid(full.get(), stripped.get()) {
         return Err(RouteError::InvalidRoot);
     }
-    if !cpu::page_table_context_ids_are_disabled() {
-        return Err(RouteError::PcidEnabled);
-    }
     if !percpu::on_entry_area() || entry_enclave().is_none() {
         return Err(RouteError::InvalidEnclave);
     }
@@ -154,10 +194,12 @@ pub(super) fn publish_route(
         return Err(RouteError::InvalidTaskStack);
     }
 
-    page.full_root.store(full.get(), Ordering::Relaxed);
-    page.stripped_root.store(stripped.get(), Ordering::Relaxed);
+    let route = Route::new(roots, stripped.get());
+    page.full_root.store(route.full, Ordering::Relaxed);
+    page.stripped_root.store(route.stripped, Ordering::Relaxed);
+    page.retain_tags.store(route.retain_tags, Ordering::Relaxed);
     page.task_stack_top.store(task_stack_top, Ordering::Relaxed);
-    Ok(())
+    Ok(route)
 }
 
 pub(super) fn begin_route_update() {
@@ -182,6 +224,7 @@ pub(super) fn clear_route() {
     );
     page.full_root.store(0, Ordering::Relaxed);
     page.stripped_root.store(0, Ordering::Relaxed);
+    page.retain_tags.store(0, Ordering::Relaxed);
     page.task_stack_top.store(0, Ordering::Relaxed);
     page.route_state.store(ROUTE_EMPTY, Ordering::Release);
 }
@@ -198,16 +241,17 @@ pub(super) fn install_transition_rsp0() -> bool {
     true
 }
 
-pub(super) fn finish_route_update(roots: AddressSpaceRoots) -> bool {
+pub(super) fn finish_route_update(route: Route) -> bool {
     assert!(
         !interrupt::are_enabled(),
         "a paired entry route finishes only with interrupts excluded"
     );
     let page = percpu::entry();
     if page.route_state.load(Ordering::Acquire) != ROUTE_UPDATING
-        || cpu::page_table_base() != roots.full_root()
-        || page.full_root.load(Ordering::Acquire) != roots.full_root().get()
-        || page.stripped_root.load(Ordering::Acquire) != roots.user_root().get()
+        || cpu::page_table_register() != route.full
+        || page.full_root.load(Ordering::Acquire) != route.full
+        || page.stripped_root.load(Ordering::Acquire) != route.stripped
+        || page.retain_tags.load(Ordering::Acquire) != route.retain_tags
         || !rsp0_is_transition_stack()
     {
         return false;
@@ -223,8 +267,9 @@ fn rsp0_is_transition_stack() -> bool {
 }
 
 pub(super) fn entry_is_ready() -> bool {
-    percpu::entry().route_state.load(Ordering::Acquire) == ROUTE_PUBLISHED
-        && cpu::page_table_context_ids_are_disabled()
+    let page = percpu::entry();
+    page.route_state.load(Ordering::Acquire) == ROUTE_PUBLISHED
+        && cpu::page_table_register() == page.full_root.load(Ordering::Relaxed)
         && entry_enclave().is_some()
         && rsp0_is_transition_stack()
 }
@@ -233,8 +278,8 @@ pub(super) fn entry_is_ready_for(roots: AddressSpaceRoots, stack: KernelStackTop
     let page = percpu::entry();
     entry_is_ready()
         && roots.stripped_root().is_some()
-        && page.full_root.load(Ordering::Acquire) == roots.full_root().get()
-        && page.stripped_root.load(Ordering::Acquire) == roots.user_root().get()
+        && page.full_root.load(Ordering::Relaxed) & !(PAGE_SIZE - 1) == roots.full_root().get()
+        && page.stripped_root.load(Ordering::Relaxed) & !(PAGE_SIZE - 1) == roots.user_root().get()
         && page.task_stack_top.load(Ordering::Acquire) == stack.address()
 }
 

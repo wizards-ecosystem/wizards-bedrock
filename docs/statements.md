@@ -185,8 +185,9 @@ against them. A statement changes only together with the code it governs.
   registered, the thread is not left blocked. A blocked thread is always linked where a waker can
   reach it, and a wait completes once.
 - **Shootdown.** A frame or table returns to its pool only after every flush that covers a removed
-  translation has completed on every processor that could hold it. No processor waits for an
-  acknowledgement with interrupts off or a spin lock held.
+  translation has completed on every processor that could reuse it. Both PCIDs of a retained pair
+  are invalidated before acknowledgement, and reassigning a pair flushes both tags before their
+  next use. No processor waits with interrupts off or a spin lock held.
 - **Queues.** A runnable thread is on one queue, on one processor, or on both only while it is
   being switched out; it is on neither only inside one move made with interrupts off. A thread is
   picked only by the processor whose queue holds it, and never while it is still on a processor.

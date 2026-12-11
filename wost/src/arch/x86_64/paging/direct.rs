@@ -40,10 +40,20 @@ pub(crate) fn set_direct_access(physical: PhysicalAddress, access: DirectAccess)
         .unwrap_or_else(|reason| panic!("a frame address failed to encode: {reason:?}"));
     let disabled = interrupt::disable();
     slot.write(entry);
-    cpu::invalidate_page(address);
+    let flush = match access {
+        DirectAccess::Writable => {
+            cpu::invalidate_page(address);
+            Flush::none()
+        }
+        DirectAccess::ReadOnly => {
+            if cpu::page_table_context_ids_enabled() {
+                cpu::reload_page_table();
+            } else {
+                cpu::invalidate_page(address);
+            }
+            flush::kernel()
+        }
+    };
     disabled.restore();
-    match access {
-        DirectAccess::Writable => Flush::none(),
-        DirectAccess::ReadOnly => flush::shoot(flush::everywhere_else()),
-    }
+    flush
 }

@@ -250,11 +250,11 @@ recycled root frame still counts as a new space.
 - Closed: neither is available, and ring 3 never opens.
 
 Under paired roots the entry assembly loads the full root before any Rust runs, and the exit path
-loads the stripped root after its last secret access and a scrub of the transition stack. The fault
-stacks are not scrubbed: nothing that pushes onto them resumes. PCID is
-off, so each `CR3` load flushes. An exception or NMI inside that transition window writes
-`wost: kpti stop` to COM1 and halts the machine. The self-test kernel forces paired roots so the
-path runs on QEMU too.
+loads the stripped root after its last secret access and a scrub of the transition stack. Nothing
+that uses the fault stacks resumes. Processors with PCID and INVPCID can retain translations
+across these two loads. The route validates the root and tag together before each transition.
+Other processors flush on each `CR3` load. An exception or NMI inside the transition window writes
+`wost: kpti stop` to COM1 and halts the machine. The self-test kernel forces paired roots.
 
 ## 4. Memory
 
@@ -439,22 +439,25 @@ their flushes, waits once after the lock and then finishes each. A release back 
 none: a write through a stale read-only entry faults, and `paging::stale_kernel_write` finds the
 live leaf writable and resumes.
 
-A shootdown (`paging/flush.rs`) takes the next generation of one counter and sends the shootdown
-vector to its targets by APIC ID. A kernel-half change targets every other online processor. A
-user-half change targets the processors whose published loaded root is that space's. A processor
-publishes its root with a sequentially consistent store before the `CR3` load, and a clear fences
-before it reads the roots, so a processor that loads after the read walks the cleared entry. The
-handler in `wost` reloads `CR3`, a whole flush with PCID off, and records the newest generation
-through `libs/tlb-generation`'s `catch_up`. A `Flush` is complete once each target has recorded its
-generation. `Unmapped::release` waits for that generation before returning its frames. Dropping
-the token requires that its flush has already settled. `Flush::wait` can await a pending shootdown
-only with interrupts on and no spin lock held. The kernel space's lock is a spin lock, so nothing
-under it waits. A stack is checked for its guard before it
-is mapped, and `unmap_device` returns a `RetiringDevice` whose range the ledger keeps until the
-caller has waited for its flush after the lock and handed it to `release_device`. With PCID off, a
-processor that loaded another root holds none of the space's translations, so leaving the space
-needs no record. Parked processors never load a user root, so they are never a user-half target;
-they take every kernel-half shootdown.
+Each processor can retain six PCID pairs for paired address spaces. Tag zero serves the kernel and
+shared user roots. A pair is keyed by a non-repeating space identity, even if its root frames are
+reused. When a slot is assigned, the processor publishes the identity before invalidating the
+stripped tag and loading the full tag with a flush. Both entry and exit may then retain the tags.
+
+A user-half clear queues both tags on every processor that published the space, including
+processors that have switched away. For untagged roots it queues a flush on processors running the
+root. A kernel-half clear or direct-map downgrade queues every context on every online processor.
+A clear fences before reading published owners, so a processor missed by the scan must flush
+during a new assignment before it can use the space. The requester queues each flush before
+advancing the global acknowledgement generation and sending the shootdown vector. The handler
+reads that generation, drains its queue, then records the acknowledgement. With PCID off it
+reloads `CR3`. The queues hold tag masks, so they never refer to a retired space or its tables.
+
+A `Flush` completes once each target has acknowledged its generation. `Unmapped::release` waits
+before returning its frames. A token may be dropped once its flush has settled. `Flush::wait` needs
+interrupts on and no spin lock held. The device ledger keeps a retiring range until the caller
+waits outside the kernel space lock and hands the token to `release_device`. Parked processors take
+kernel-half shootdowns.
 
 | Address | What |
 |---|---|
@@ -1295,7 +1298,9 @@ publication with terminal ownership. `models/Wakeup.tla` checks the `libs/wake-s
 wake and a timeout over two waits: a blocked thread stays reachable by a waker, and a wait completes
 once, by a claim on that wait. `models/Shootdown.tla` checks `libs/tlb-generation` on three CPUs
 with two concurrent unmaps: a frame is freed only when every CPU that holds its translation is off
-the space with a slot seen below the flush, and every flush wait ends. `models/Pin.tla` checks the
+the space with a slot seen below the flush, and every flush wait ends. `models/PcidShootdown.tla`
+checks the kernel's slot publication, retagging and shootdown acknowledgements across two spaces
+and two processors. `models/Pin.tla` checks the
 benchmark's counted pin on a world node. A world's frames stay allocated while it is pinned, and
 no pin is counted after the pin word closes. `models/PinPerCpu.tla` checks the kernel's
 per-processor publication scheme over two processors and three generations. It checks frame

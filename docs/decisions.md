@@ -253,6 +253,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   comparison the two per-processor protocols had similar three-sender throughput. Publication
   slots let teardown wait only for pins that name the closing world and generation. The shared
   count and quiescent protocol are available in the IPC benchmark.
+- **D-783** Paired roots use PCID where the processor also supports INVPCID. The six tag pairs
+  per processor publish non-repeating space identities before the first flushing load. A user
+  clear queues both tags wherever the identity is retained, and waits for those processors'
+  acknowledgements. Kernel clears flush every context. Queuing tag masks keeps the global
+  acknowledgement counter and needs no per-space generation, allocation or reverse map
+  (amends D-250 and D-576).
 - **D-577** A direct-map upgrade to writable sends no shootdown; a write through the stale entry
   faults and the kernel's fault path resumes it when the live leaf is writable. A wait for a
   shootdown happens only with interrupts on and no spin lock held, and a drop that cannot wait

@@ -524,33 +524,40 @@ fn prepare(next: Claimed, leaving: u8) -> (*mut u64, u64) {
 
     // Root, route and privilege stack move together before the target can run.
     let roots = next.page_table();
-    let wanted = roots.map_or_else(paging::active_root, AddressSpaceRoots::full_root);
-    let paired = roots.is_some_and(AddressSpaceRoots::is_paired);
-    if paired {
+    block.load_root(roots.map(AddressSpaceRoots::full_root));
+    let route = if let Some(roots) = roots.filter(|roots| roots.is_paired()) {
         let Some(landing) = next.kernel_stack_top() else {
             panic!("a paired task has no kernel stack");
         };
-        let Some(roots) = roots else {
-            panic!("a paired task lost its root identity");
-        };
-        if let Err(reason) = kpti::publish_route(&roots, landing) {
-            panic!("a bound root pair could not publish its entry route: {reason:?}");
-        }
+        let route = kpti::publish_route(roots, landing).unwrap_or_else(|reason| {
+            panic!("a bound root pair could not publish its entry route: {reason:?}")
+        });
         assert!(
             kpti::install_transition_rsp0(),
             "a published root pair could not install its entry stacks"
         );
+        Some(route)
     } else {
         if let Some(landing) = next.kernel_stack_top() {
             super::segment::write_kernel_stack(landing);
         }
         kpti::clear_route();
-    }
-    block.load_root(roots.map(AddressSpaceRoots::full_root));
-    if wanted != cpu::page_table_base() {
+        None
+    };
+    let wanted = route.map_or_else(
+        || {
+            roots
+                .map_or_else(paging::active_root, AddressSpaceRoots::full_root)
+                .get()
+        },
+        kpti::Route::full_load,
+    );
+    if cpu::page_table_register() != wanted & !cpu::CR3_NO_FLUSH
+        || route.is_some_and(kpti::Route::needs_full_flush)
+    {
         // SAFETY: `bind_address_space` matched the higher half to the kernel root, frozen at
-        // activation so device maps stay under shared entries; IF is clear.
-        unsafe { cpu::set_page_table_base(wanted) };
+        // activation; the route reserves its tags and flushes them on reassignment with IF clear.
+        unsafe { cpu::load_page_table_register(wanted) };
     }
     // Kernel-only tasks leave the predictor's user history as it was.
     if let Some(roots) = roots
@@ -559,12 +566,9 @@ fn prepare(next: Claimed, leaving: u8) -> (*mut u64, u64) {
     {
         cpu::barrier_predictions();
     }
-    if paired {
-        let Some(roots) = roots else {
-            panic!("a paired task lost its root identity after activation");
-        };
+    if let Some(route) = route {
         assert!(
-            kpti::finish_route_update(roots),
+            kpti::finish_route_update(route),
             "an active root pair could not publish its complete entry route"
         );
     }

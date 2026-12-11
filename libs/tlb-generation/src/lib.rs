@@ -14,7 +14,7 @@ pub const MAX_CPUS: u32 = 64;
 pub const SLOTS: usize = 6;
 
 #[verus_verify]
-const STRIPPED_PCID: u16 = 0x800;
+pub const STRIPPED_PCID: u16 = 0x800;
 
 #[verus_verify]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -162,7 +162,7 @@ impl AddressSpace {
             address: virtual_base + offset,
             physical,
             len: admitted.len,
-            roots: self.roots(),
+            root: self.root(),
             virtual_base,
             mapped_len,
             device_slot,
@@ -210,7 +210,7 @@ impl AddressSpace {
             flush.merge(clear_mapping_slot(slot, address, Level::Pt, self.roots()));
         }
         Ok(RetiringDevice {
-            roots: mapping.roots,
+            root: mapping.root,
             device_slot: mapping.device_slot,
             flush,
         })
@@ -218,7 +218,9 @@ impl AddressSpace {
 
     // Refuses while a processor may still hold the range's old translation.
     pub fn release_device(&mut self, retiring: RetiringDevice) -> Result<(), RetiringDevice> {
-        if self.roots != Some(retiring.roots) || !retiring.flush.is_complete() {
+        if self.roots != Some(AddressSpaceRoots::shared(retiring.root))
+            || !retiring.flush.is_complete()
+        {
             return Err(retiring);
         }
         let Some(slot) = self.devices.get_mut(retiring.device_slot) else {
@@ -244,7 +246,7 @@ impl AddressSpace {
 
     fn verify_device_unmap(&self, region: &ReleasableDevice) -> Result<(), MapError> {
         let mapping = &region.mapping;
-        if self.roots != Some(mapping.roots) {
+        if self.roots != Some(AddressSpaceRoots::shared(mapping.root)) {
             return Err(MapError::NotYours(mapping.address));
         }
         let offset = mapping.physical % PAGE_SIZE;
@@ -295,7 +297,7 @@ pub struct DeviceMapping {
     address: u64,
     pub(super) physical: u64,
     len: usize,
-    pub(super) roots: AddressSpaceRoots,
+    root: mm::PhysicalAddress,
     pub(super) virtual_base: u64,
     pub(super) mapped_len: u64,
     device_slot: usize,
@@ -320,7 +322,7 @@ impl DeviceMapping {
     }
 
     pub(super) fn is_live(&self) -> bool {
-        let Some(current) = current_mapping_root(self.roots) else {
+        let Some(current) = current_mapping_root(AddressSpaceRoots::shared(self.root)) else {
             return false;
         };
         let mut offset = 0u64;
@@ -356,7 +358,7 @@ pub struct ReleasableDevice {
 #[derive(Debug)]
 #[must_use = "the device range stays taken until the retirement is released"]
 pub struct RetiringDevice {
-    roots: AddressSpaceRoots,
+    root: mm::PhysicalAddress,
     device_slot: usize,
     flush: Flush,
 }

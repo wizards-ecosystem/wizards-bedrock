@@ -8,6 +8,7 @@ use alloc::boxed::Box;
 use limine::mp::Cpu;
 
 use lock_order::HeldRanks;
+use tlb_generation::{Load, SLOTS, Slots};
 
 use x86_paging::kpti::EnclavePermission::{ReadOnly, Writable};
 use x86_paging::{Flags, PAGE_SIZE};
@@ -22,10 +23,12 @@ use super::segment::{self, Tables};
 use super::task;
 use crate::boot::{Section, Waiting};
 use crate::mm::PhysicalAddress;
-use crate::sync::Once;
+use crate::sync::{Leaf, Once, SpinLock};
 
 // No physical address reaches this, so the next user root always differs from it.
 const UNKNOWN_ROOT: u64 = u64::MAX;
+const UNTAGGED_CONTEXT: u64 = 1;
+const EVERY_CONTEXT: u64 = 1 << (SLOTS + 1);
 
 pub(super) const GS_BASE: u32 = 0xC000_0101;
 
@@ -79,6 +82,7 @@ pub(super) struct EntryPage {
     pub(super) route_state: AtomicU64,
     pub(super) full_root: AtomicU64,
     pub(super) stripped_root: AtomicU64,
+    pub(super) retain_tags: AtomicU64,
     pub(super) task_stack_top: AtomicU64,
     transition_stack_top: AtomicU64,
 }
@@ -92,6 +96,7 @@ impl EntryPage {
             route_state: AtomicU64::new(0),
             full_root: AtomicU64::new(0),
             stripped_root: AtomicU64::new(0),
+            retain_tags: AtomicU64::new(0),
             task_stack_top: AtomicU64::new(0),
             transition_stack_top: AtomicU64::new(0),
         }
@@ -119,6 +124,7 @@ pub(super) mod entry_field {
     pub(in crate::arch::x86_64) const ROUTE_STATE: usize = offset_of!(EntryPage, route_state);
     pub(in crate::arch::x86_64) const FULL_ROOT: usize = offset_of!(EntryPage, full_root);
     pub(in crate::arch::x86_64) const STRIPPED_ROOT: usize = offset_of!(EntryPage, stripped_root);
+    pub(in crate::arch::x86_64) const RETAIN_TAGS: usize = offset_of!(EntryPage, retain_tags);
     pub(in crate::arch::x86_64) const TASK_STACK_TOP: usize = offset_of!(EntryPage, task_stack_top);
     pub(in crate::arch::x86_64) const TRANSITION_STACK_TOP: usize =
         offset_of!(EntryPage, transition_stack_top);
@@ -141,6 +147,9 @@ pub(crate) struct PerCpu {
     index: usize,
     flushed: AtomicU64,
     loaded_root: AtomicU64,
+    pcids: SpinLock<Leaf, Slots>,
+    pcid_owners: [AtomicU64; SLOTS],
+    invalidations: AtomicU64,
     apic_id: AtomicU32,
     stopped: AtomicBool,
     next_online: AtomicPtr<Self>,
@@ -168,6 +177,9 @@ impl PerCpu {
             index,
             flushed: AtomicU64::new(0),
             loaded_root: AtomicU64::new(0),
+            pcids: SpinLock::new(Slots::new()),
+            pcid_owners: [const { AtomicU64::new(0) }; SLOTS],
+            invalidations: AtomicU64::new(0),
             apic_id: AtomicU32::new(apic_id),
             stopped: AtomicBool::new(false),
             next_online: AtomicPtr::new(core::ptr::null_mut()),
@@ -210,6 +222,51 @@ impl PerCpu {
     pub(super) fn load_root(&self, user: Option<PhysicalAddress>) {
         self.loaded_root
             .store(user.map_or(0, PhysicalAddress::get), Ordering::SeqCst);
+    }
+
+    pub(super) fn select_pcids(&self, space: u64) -> Option<Load> {
+        if !cpu::page_table_context_ids_enabled() {
+            return None;
+        }
+        assert!(
+            space != 0 && !interrupt::are_enabled(),
+            "tag selection needs a paired space and excluded interrupts"
+        );
+        let load = self.pcids.lock_leaf().load(space, 0);
+        if load.flushes() {
+            self.pcid_owners[load.slot()].store(space, Ordering::SeqCst);
+        }
+        Some(load)
+    }
+
+    fn context_mask(&self, space: u64) -> u64 {
+        if space == 0 {
+            return 0;
+        }
+        self.pcid_owners
+            .iter()
+            .position(|owner| owner.load(Ordering::SeqCst) == space)
+            .map_or(0, |index| 1 << (index + 1))
+    }
+
+    fn queue(&self, invalidations: u64) -> bool {
+        if invalidations == 0 {
+            return false;
+        }
+        self.invalidations.fetch_or(invalidations, Ordering::AcqRel);
+        true
+    }
+
+    pub(super) fn finish_invalidations(&self) {
+        let mask = self.invalidations.swap(0, Ordering::AcqRel);
+        if !cpu::page_table_context_ids_enabled() || mask & EVERY_CONTEXT != 0 {
+            cpu::reload_page_table();
+        } else {
+            invalidate_tagged(mask);
+            if mask & UNTAGGED_CONTEXT != 0 {
+                cpu::invalidate_pcid(0);
+            }
+        }
     }
 
     pub(crate) fn held_ranks(&self) -> HeldRanks {
@@ -496,8 +553,34 @@ pub(super) fn others() -> u64 {
     others_where(|_| true)
 }
 
-pub(super) fn others_running(root: PhysicalAddress) -> u64 {
-    others_where(|block| block.loaded_root.load(Ordering::SeqCst) == root.get())
+pub(super) fn queue_kernel_invalidations() -> u64 {
+    others_where(|block| block.queue(EVERY_CONTEXT))
+}
+
+pub(super) fn queue_user_invalidations(root: PhysicalAddress, space: u64) -> u64 {
+    others_where(|block| {
+        let tagged = block.context_mask(space);
+        let current = block.loaded_root.load(Ordering::SeqCst) == root.get();
+        block.queue(if current && tagged == 0 {
+            UNTAGGED_CONTEXT
+        } else {
+            tagged
+        })
+    })
+}
+
+pub(super) fn invalidate_user(space: u64) {
+    invalidate_tagged(current().context_mask(space));
+}
+
+fn invalidate_tagged(mask: u64) {
+    for index in 0..SLOTS {
+        if mask & (1 << (index + 1)) != 0 {
+            let full = index as u16 + 1;
+            cpu::invalidate_pcid(full);
+            cpu::invalidate_pcid(full | tlb_generation::STRIPPED_PCID);
+        }
+    }
 }
 
 // The processors in `set` that have not yet flushed for `generation`.

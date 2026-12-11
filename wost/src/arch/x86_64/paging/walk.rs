@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use x86_paging::{CanonicalAddress, ENTRIES, Entry, Flags, Level, PAGE_SIZE};
 
-use super::super::{cpu, interrupt};
+use super::super::{cpu, interrupt, percpu};
 use super::{AddressSpaceRoots, Flush, MapError, flush, is_active, is_user_address};
 use crate::mm::{self, PhysicalAddress};
 
@@ -69,7 +69,6 @@ pub(super) fn leaf_in(root: PhysicalAddress, address: u64) -> Result<EntrySlot, 
         .ok_or(MapError::NotMapped(address))
 }
 
-// A user-half clear reaches the processors running `roots`; a kernel-half one every other one.
 #[must_use = "a translation of the cleared entry may survive until the flush completes"]
 pub(super) fn clear_mapping_slot(
     slot: EntrySlot,
@@ -82,18 +81,24 @@ pub(super) fn clear_mapping_slot(
     };
     let disabled = interrupt::disable();
     let current_slot = slot_in(cpu::page_table_base(), address.get(), level).ok();
+    let shared = !is_user_address(address.get()) || roots.full_root() == super::active_root();
     slot.write(Entry::ABSENT);
-    if current_slot == Some(slot) {
+    if shared && cpu::page_table_context_ids_enabled() {
+        cpu::reload_page_table();
+    } else if roots.is_paired() && cpu::page_table_context_ids_enabled() {
+        percpu::invalidate_user(roots.context());
+    } else if current_slot == Some(slot) {
         cpu::invalidate_page(address);
     }
-    disabled.restore();
-    // Ordered against a root load's published identity, so a joining processor is seen or walks after.
+    // A newly published tag is seen here or its initial flushing load follows this clear.
     fence(Ordering::SeqCst);
-    flush::shoot(if is_user_address(address.get()) {
-        flush::running(roots.full_root())
+    let pending = if shared {
+        flush::kernel()
     } else {
-        flush::everywhere_else()
-    })
+        flush::user(roots)
+    };
+    disabled.restore();
+    pending
 }
 
 pub(super) fn current_mapping_root(recorded: AddressSpaceRoots) -> Option<PhysicalAddress> {
