@@ -405,7 +405,7 @@ impl ArenaFrame {
         self.kind
     }
 
-    pub(super) fn span(&self) -> DirectSpan<'_> {
+    fn span(&self) -> DirectSpan<'_> {
         // SAFETY: this handle keeps the frame charged to its arena, its leaf is writable while it
         // is an `ArenaFrame`, and its bytes back no Rust value.
         let span = unsafe { DirectSpan::from_proven_run(self.address(), FRAME_BYTES as u64) };

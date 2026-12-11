@@ -5,7 +5,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::PhysicalAddress;
 use super::direct::DirectSpan;
 use super::frame::{Segment, allocate_contiguous};
-use super::pool::{ArenaFrame, FrameKind};
 use super::shared::SharedAllocation;
 
 // A mapped or uncertain segment never returns its frames: the device may still write them.
@@ -18,7 +17,6 @@ pub struct DmaSegment {
 #[derive(Debug)]
 enum Backing {
     Run(Segment),
-    Arena(ArenaFrame),
     Shared(SharedAllocation),
 }
 
@@ -47,17 +45,6 @@ impl DmaSegment {
             segment: Some(Backing::Run(segment)),
             mapping_owner: None,
         })
-    }
-
-    pub fn zeroed_arena(frame: ArenaFrame) -> Option<Self> {
-        if frame.kind() != FrameKind::ArenaData {
-            return None;
-        }
-        let mut segment = Self {
-            segment: Some(Backing::Arena(frame)),
-            mapping_owner: None,
-        };
-        segment.zero().then_some(segment)
     }
 
     pub(super) const fn shared(allocation: SharedAllocation) -> Self {
@@ -90,7 +77,6 @@ impl DmaSegment {
     pub fn address(&self) -> Option<PhysicalAddress> {
         match &self.segment {
             Some(Backing::Run(segment)) => Some(segment.address()),
-            Some(Backing::Arena(frame)) => Some(frame.address()),
             Some(Backing::Shared(allocation)) => Some(allocation.address()),
             None => None,
         }
@@ -103,7 +89,7 @@ impl DmaSegment {
     pub const fn len(&self) -> Option<u64> {
         match &self.segment {
             Some(Backing::Run(segment)) => Some(segment.len()),
-            Some(Backing::Arena(_) | Backing::Shared(_)) => Some(frame_space::FRAME_SIZE),
+            Some(Backing::Shared(_)) => Some(SharedAllocation::LEN),
             None => None,
         }
     }
@@ -119,7 +105,6 @@ impl DmaSegment {
     fn span(&self) -> Option<DirectSpan<'_>> {
         match self.segment.as_ref()? {
             Backing::Run(segment) => DirectSpan::from_segment(segment),
-            Backing::Arena(frame) => Some(frame.span()),
             Backing::Shared(allocation) => DirectSpan::from_shared(allocation),
         }
     }
@@ -139,16 +124,6 @@ impl DmaSegment {
         self.span().is_some_and(|span| span.write_at(offset, bytes))
     }
 
-    #[must_use = "a refused DMA word write changed no bytes"]
-    pub fn write_u16_at(&mut self, offset: usize, value: u16) -> bool {
-        self.span()
-            .is_some_and(|span| span.write_u16(offset, value))
-    }
-
-    pub fn read_u16_at(&self, offset: usize) -> Option<u16> {
-        self.span()?.read_u16(offset)
-    }
-
     #[must_use = "a refused DMA-segment read copied no bytes"]
     pub fn read_at(&self, offset: usize, into: &mut [u8]) -> bool {
         self.span().is_some_and(|span| span.read_at(offset, into))
@@ -157,7 +132,6 @@ impl DmaSegment {
     pub fn retain(&mut self) {
         match self.segment.take() {
             Some(Backing::Run(segment)) => core::mem::forget(segment),
-            Some(Backing::Arena(frame)) => frame.quarantine(),
             Some(Backing::Shared(allocation)) => allocation.quarantine(),
             None => {}
         }

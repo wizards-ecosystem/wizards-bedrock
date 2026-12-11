@@ -26,7 +26,6 @@ const SHIPPED_REQUIRED: &[Record] = &[
     FULL_PROTECTIONS,
     Record::Fact(Fact::VirtioNetworkTransport),
     Record::Fact(Fact::VirtioBlockTransport),
-    Record::Fact(Fact::VirtioBlockRead),
     Record::Fact(Fact::ConcurrentDmaDomains),
     Record::Fact(Fact::NvmeCandidateRetired),
     Record::Fact(Fact::IommuTranslating),

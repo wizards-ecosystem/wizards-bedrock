@@ -1,13 +1,13 @@
 use core::sync::atomic::Ordering;
 
-use crate::{devfs, fs, info, interrupts, iommu, nvme, pci, thread, tmpfs, vfs, warn, world};
+use crate::{devfs, fs, info, interrupts, iommu, nvme, pci, thread, tmpfs, vfs, warn};
 use boot_record::{Fact, Record};
 
 pub(crate) fn survey_the_bus(
     context: &mut thread::ThreadContext,
     dma_non_requester: Option<pci_config::QualifiedNonRequester>,
     dma_quiesced: Option<pci_config::QuiescedIsaRequester>,
-) -> bool {
+) {
     let dma_ready = iommu::establish_fabric_boundary(context);
     if !dma_ready {
         warn!("iommu: no early default-deny PCI boundary; storage and interrupts stay closed");
@@ -37,12 +37,23 @@ pub(crate) fn survey_the_bus(
 
     let Some(survey) = surveyed else {
         warn!("pci: configuration space did not answer");
-        return false;
+        return;
     };
     info!(
         "pci: {} functions across {} bus(es), {} bridge(s), highest {:#04x}, {storage} nvme",
         survey.functions, survey.buses, survey.bridges, survey.highest_bus
     );
+
+    if topology_ready {
+        crate::virtio_pci::discover(
+            context,
+            dma_ready && !matches!(selection, Selection::Halted),
+        );
+    }
+    let interrupt_boundary = iommu::ensure_interrupt_boundary();
+    if !interrupt_boundary {
+        warn!("iommu: PCI interrupt isolation is incomplete; maskable interrupts stay off");
+    }
 
     match selection {
         Selection::Selected => mount_the_volume(),
@@ -56,22 +67,6 @@ pub(crate) fn survey_the_bus(
         Selection::Halted => {
             warn!("nvme: selection stopped because a candidate could not be retired");
         }
-    }
-    topology_ready && dma_ready && !matches!(selection, Selection::Halted)
-}
-
-pub(crate) fn survey_virtio(context: &mut thread::ThreadContext, dma_ready: bool) {
-    if !matches!(pci::topology_presence(), pci::TopologyPresence::Unsealed) {
-        let arena = dma_ready
-            .then(world::root)
-            .flatten()
-            .and_then(world::registry::hold)
-            .map(|world| world.arena());
-        crate::virtio_pci::discover(context, arena);
-    }
-    let interrupt_boundary = iommu::ensure_interrupt_boundary();
-    if !interrupt_boundary {
-        warn!("iommu: PCI interrupt isolation is incomplete; maskable interrupts stay off");
     }
     interrupts::PCI_INTERRUPT_BOUNDARY.store(interrupt_boundary, Ordering::Release);
 }

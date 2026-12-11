@@ -1,5 +1,6 @@
 use core::sync::atomic::{Ordering, fence};
 
+use boot_record::{Fact, Record};
 use native_abi::ring::status;
 use virtio::Transport;
 use world_tree::{NodeRef, WorldState};
@@ -7,14 +8,14 @@ use wost::arch::current::pci::MappedBar;
 use wost::mm::DmaSegment;
 use wost::sync::ThreadLock;
 
-use super::{Common, Error, activate, admit, retire, retire_bar};
+use super::{Common, Error, activate, admit, release, retire, retire_bar};
 use crate::arena::Local;
 use crate::memory::{DmaLoan, MemoryObject};
 use crate::pci::{self, MemoryBarAdmission};
 use crate::process::ProcessRef;
 use crate::thread::ThreadContext;
 use crate::world::registry;
-use crate::{iommu, rank, warn};
+use crate::{info, iommu, rank, warn};
 
 static DRIVER: ThreadLock<rank::Storage, Driver> = ThreadLock::new(Driver {
     device: None,
@@ -116,6 +117,14 @@ pub(crate) fn attach(
             return Err(status::IO);
         }
     };
+    let domains = iommu::domain_count();
+    info!(
+        "virtio: {} block driver generation {generation} admitted with {domains} DMA domain(s)",
+        device.lease.at()
+    );
+    if domains >= 2 {
+        info!("{}", Record::Fact(Fact::ConcurrentDmaDomains));
+    }
     driver.generation = generation;
     driver.active = Some(Active {
         owner,
@@ -204,13 +213,7 @@ impl Device {
             mapping: &mut self.common,
             base: self.base,
         };
-        activate(
-            &mut registers,
-            self.transport.notify,
-            outbound,
-            inbound,
-            true,
-        )
+        activate(&mut registers, self.transport.notify, outbound, inbound)
     }
 
     fn stop(&mut self, pair: &mut [DmaSegment; 2]) -> bool {
@@ -243,9 +246,5 @@ fn release_lease(lease: pci::Device, reusable: bool) {
         pci::retain_failed_release(lease);
         return;
     }
-    let at = lease.at();
-    if let Some((reason, retained)) = lease.release().into_retained() {
-        warn!("virtio: {at} driver lease return refused: {reason}");
-        pci::retain_failed_release(retained);
-    }
+    let _released = release(lease);
 }

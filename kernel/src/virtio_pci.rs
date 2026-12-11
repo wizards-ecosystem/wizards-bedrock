@@ -4,7 +4,6 @@ use boot_record::{Fact, Record};
 use timebase::PollLimit;
 use virtio::{Device, Notification, Transport, common};
 use wost::arch::current::pci as config;
-use wost::mm::pool::ArenaId;
 use wost::mmio::MmioError;
 
 use crate::pci::{self, ClaimError, Function, MemoryBarAdmission, ProbeRecoveryOutcome};
@@ -15,17 +14,17 @@ mod block;
 
 pub(crate) use block::driver;
 
-pub(crate) fn discover(context: &mut ThreadContext, arena: Option<ArenaId>) {
+pub(crate) fn discover(context: &mut ThreadContext, dma_ready: bool) {
     let _ = pci::enumerate(|function| {
         let (vendor, product) = function.identity();
         let Some(kind) = Device::from_pci(vendor, product) else {
             return;
         };
-        inspect(context, function, kind, arena);
+        inspect(context, function, kind, dma_ready);
     });
 }
 
-fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, arena: Option<ArenaId>) {
+fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, dma_ready: bool) {
     let at = function.at;
     let mut device = match pci::lease(at) {
         Ok(device) => device,
@@ -34,68 +33,42 @@ fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, arena
             return;
         }
     };
-    let transport = (device.identity() == function.identity()).then(|| {
-        Transport::discover(
-            kind,
-            function.header,
-            |offset| at.at(offset).and_then(config::read),
-            |bar| device.window(usize::from(bar)),
-        )
-    });
-    let (transport, discovered) = match transport {
-        Some(Ok(transport)) => (
-            Some(transport),
-            probe(context, &mut device, kind, transport, arena),
-        ),
-        Some(Err(reason)) => {
-            warn!("virtio: {at} {kind} transport refused: {reason}");
-            (None, Discovery::Refused)
-        }
-        None => {
-            warn!("virtio: {at} pci identity changed during discovery");
-            (None, Discovery::Refused)
-        }
-    };
-    if matches!(discovered, Discovery::Retained) {
-        pci::retain_failed_release(device);
+    if device.identity() != function.identity() {
+        warn!("virtio: {at} pci identity changed during discovery");
+        let _released = release(device);
         return;
     }
-    let ready = match (transport, discovered) {
-        (
-            Some(transport),
-            Discovery::Ready {
-                queues,
-                read,
-                driver_bar,
-            },
-        ) => {
-            if let Some((mapping, base)) = driver_bar {
-                driver::register(context, device, mapping, transport, base);
-            } else if !release(at, device) {
-                return;
-            }
-            Some((transport, queues, read))
-        }
-        _ => {
-            let _released = release(at, device);
-            None
+    let transport = match Transport::discover(
+        kind,
+        function.header,
+        |offset| at.at(offset).and_then(config::read),
+        |bar| device.window(usize::from(bar)),
+    ) {
+        Ok(transport) => transport,
+        Err(reason) => {
+            warn!("virtio: {at} {kind} transport refused: {reason}");
+            let _released = release(device);
+            return;
         }
     };
-    if let Some((transport, queues, read)) = ready {
-        report(at, kind, transport, queues);
-        if let Some((all_zero, active_domains)) = read {
-            info!(
-                "virtio: {at} read sector 0 twice and again after reset with {active_domains} DMA domain(s) active, all zero={all_zero}"
-            );
-            info!("{}", Record::Fact(Fact::VirtioBlockRead));
-            if active_domains >= 2 {
-                info!("{}", Record::Fact(Fact::ConcurrentDmaDomains));
+    match probe(context, &mut device, kind, transport, dma_ready) {
+        Discovery::Ready { queues, driver_bar } => {
+            if let Some((mapping, base)) = driver_bar {
+                driver::register(context, device, mapping, transport, base);
+            } else if !release(device) {
+                return;
             }
+            report(at, kind, transport, queues);
         }
+        Discovery::Refused => {
+            let _released = release(device);
+        }
+        Discovery::Retained => pci::retain_failed_release(device),
     }
 }
 
-fn release(at: pci_config::Address, device: pci::Device) -> bool {
+fn release(device: pci::Device) -> bool {
+    let at = device.at();
     if let Some((reason, retained)) = device.release().into_retained() {
         warn!("virtio: {at} pci lease return refused: {reason}");
         pci::retain_failed_release(retained);
@@ -109,7 +82,6 @@ fn release(at: pci_config::Address, device: pci::Device) -> bool {
 enum Discovery {
     Ready {
         queues: Queues,
-        read: Option<(bool, usize)>,
         driver_bar: Option<(config::MappedBar, usize)>,
     },
     Refused,
@@ -121,7 +93,7 @@ fn probe(
     device: &mut pci::Device,
     kind: Device,
     transport: Transport,
-    arena: Option<ArenaId>,
+    dma_ready: bool,
 ) -> Discovery {
     let at = device.at();
     let bar = usize::from(transport.common.bar());
@@ -159,45 +131,26 @@ fn probe(
             None
         }
     };
-    let discovered = if let Some(queues) = queues {
-        let mut read = None;
-        if let Some(arena) = arena
-            && kind == Device::Block
-            && queues.features & common::ACCESS_PLATFORM != 0
-        {
-            match block::read(context, device, transport, &mut mapping, base, arena) {
-                block::ReadOutcome::Read {
-                    all_zero,
-                    active_domains,
-                } => {
-                    read = Some((all_zero, active_domains));
-                }
-                block::ReadOutcome::Refused => {}
-                block::ReadOutcome::Retained => {
-                    let _retired = retire_bar(context, at, bar, mapping);
-                    return Discovery::Retained;
-                }
-            }
-        }
-        if read.is_some() && queues.features & virtio::block::READ_ONLY != 0 {
-            return Discovery::Ready {
-                queues,
-                read,
-                driver_bar: Some((mapping, base)),
-            };
-        }
-        Discovery::Ready {
+    if let Some(queues) = queues
+        && dma_ready
+        && kind == Device::Block
+        && queues.features & block::REQUIRED_FEATURES == block::REQUIRED_FEATURES
+        && queues.first_depth >= virtio::block::queue::DEPTH
+    {
+        return Discovery::Ready {
             queues,
-            read,
+            driver_bar: Some((mapping, base)),
+        };
+    }
+    if !retire_bar(context, at, bar, mapping) {
+        return Discovery::Retained;
+    }
+    match queues {
+        Some(queues) => Discovery::Ready {
+            queues,
             driver_bar: None,
-        }
-    } else {
-        Discovery::Refused
-    };
-    if retire_bar(context, at, bar, mapping) {
-        discovered
-    } else {
-        Discovery::Retained
+        },
+        None => Discovery::Refused,
     }
 }
 
