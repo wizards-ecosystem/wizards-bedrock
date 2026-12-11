@@ -16,7 +16,8 @@ pub(crate) fn step(here: ProcessRef, context: &mut ThreadContext) -> Progress {
     let step = process.life.lock_leaf().step;
     let progress = match step {
         ProcessStep::Exit => {
-            crate::virtio_pci::driver::stop_process(here);
+            crate::virtio_pci::driver::BLOCK.stop_process(here);
+            crate::virtio_pci::driver::NETWORK.stop_process(here);
             exit(&process)
         }
         ProcessStep::Quiesce => quiesce(&process),

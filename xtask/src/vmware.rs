@@ -168,8 +168,8 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
                 ],
             )?;
         }
-        Kernel::IpcBench(_) | Kernel::BlockBench => {
-            bail!("benchmarks are outside VMware release qualification")
+        Kernel::IpcBench(_) | Kernel::BlockBench | Kernel::NetworkWitness => {
+            bail!("special-purpose images are outside VMware release qualification")
         }
     }
     require_records(
@@ -261,6 +261,9 @@ fn print_checklist(kernel: Kernel) {
         }
         Kernel::IpcBench(_) => {
             println!("[xtask] look for `ipc-bench: online=` samples in the fresh serial log");
+        }
+        Kernel::NetworkWitness => {
+            println!("[xtask] the VirtIO network witness uses an isolated QEMU peer");
         }
         Kernel::BlockBench => {
             println!("[xtask] look for `block-bench: kernel` in the fresh serial log");

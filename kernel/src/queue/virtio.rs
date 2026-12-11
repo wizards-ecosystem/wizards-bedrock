@@ -5,7 +5,11 @@ use super::{PendingKind, Process, Queue, answer, memory, refuse, world};
 use crate::process::ProcessRef;
 use crate::{thread, virtio_pci::driver};
 
-pub(super) fn attach(mut process: Process<'_, '_>, submission: Submission) -> Completion {
+pub(super) fn attach(
+    service: &'static driver::Service,
+    mut process: Process<'_, '_>,
+    submission: Submission,
+) -> Completion {
     let token = submission.token;
     let owner = process.here.world;
     if crate::world::root() != Some(owner) {
@@ -21,7 +25,7 @@ pub(super) fn attach(mut process: Process<'_, '_>, submission: Submission) -> Co
         Ok(local) => local,
         Err(code) => return refuse(token, code),
     };
-    match driver::attach(
+    match service.attach(
         owner,
         child,
         local,
@@ -35,12 +39,16 @@ pub(super) fn attach(mut process: Process<'_, '_>, submission: Submission) -> Co
     }
 }
 
-pub(super) fn queue(process: Process<'_, '_>, submission: Submission) -> Completion {
+pub(super) fn queue(
+    service: &driver::Service,
+    process: Process<'_, '_>,
+    submission: Submission,
+) -> Completion {
     let token = submission.token;
     let Some(caller) = caller(&process) else {
         return refuse(token, status::DENIED);
     };
-    match driver::addresses(
+    match service.addresses(
         caller,
         process.here,
         submission.argument,
@@ -60,7 +68,7 @@ pub(super) fn notify(process: Process<'_, '_>, submission: Submission) -> Comple
     let Some(caller) = caller(&process) else {
         return refuse(token, status::DENIED);
     };
-    match driver::notify(caller, submission.argument, submission.length as usize) {
+    match driver::BLOCK.notify(caller, submission.argument, submission.length as usize) {
         Ok(sequence) => answer(token, sequence),
         Err(code) => refuse(token, code),
     }
@@ -78,7 +86,7 @@ pub(super) fn wait(
     let generation = submission.argument;
     let after = submission.second;
     let shard = submission.length as usize;
-    let (cpu, seen) = match driver::authorized_sequence(caller, generation, shard) {
+    let (cpu, seen) = match driver::BLOCK.authorized_sequence(caller, generation, shard) {
         Ok(seen) => seen,
         Err(code) => return Some(refuse(token, code)),
     };
@@ -115,7 +123,7 @@ pub(super) fn complete_interrupt(
     let Some(caller) = caller(&process) else {
         return refuse(token, status::DENIED);
     };
-    match driver::authorized_sequence(caller, generation, shard) {
+    match driver::BLOCK.authorized_sequence(caller, generation, shard) {
         Ok((_, sequence)) => answer(token, sequence),
         Err(code) => refuse(token, code),
     }

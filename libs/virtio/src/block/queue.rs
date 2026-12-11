@@ -1,6 +1,6 @@
 use core::sync::atomic::{Ordering, fence};
 
-use crate::split::{self, DESCRIPTOR_BYTES, USED_ELEMENT_BYTES};
+use crate::split::{self, DESCRIPTOR_BYTES, Memory, USED_ELEMENT_BYTES};
 
 use super::{REQUEST_BYTES, Request, SECTOR_BYTES, STATUS_OK};
 
@@ -9,13 +9,6 @@ pub const REQUESTS: usize = 32;
 pub const PAIRS: usize = 1 + REQUESTS.div_ceil(SECTORS_PER_PAGE);
 pub const PAGES: usize = PAIRS * 2;
 pub const AVAILABLE: usize = DEPTH as usize * DESCRIPTOR_BYTES;
-
-pub trait Memory {
-    fn write(&mut self, page: usize, offset: usize, bytes: &[u8]) -> bool;
-    fn write_index(&mut self, offset: usize, value: u16) -> bool;
-    fn read_index(&self) -> Option<u16>;
-    fn read(&self, page: usize, offset: usize, bytes: &mut [u8]) -> bool;
-}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Operation<'data> {
@@ -99,17 +92,21 @@ impl Queue {
             if !memory.write(0, slot.header(), &request.encode())
                 || !memory.write(1, slot.status(), &[u8::MAX])
                 || !memory.write(0, slot.descriptors_at(), descriptors.as_flattened())
-                || !memory.write_index(available_entry(index), slot.head())
+                || !memory.write_index(0, available_entry(index), slot.head())
             {
                 return None;
             }
         }
-        if !memory.write_index(AVAILABLE, if interrupt { 0 } else { split::NO_INTERRUPT }) {
+        if !memory.write_index(
+            0,
+            AVAILABLE,
+            if interrupt { 0 } else { split::NO_INTERRUPT },
+        ) {
             return None;
         }
         let end = batch.first.wrapping_add(batch.count);
         fence(Ordering::Release);
-        if !memory.write_index(AVAILABLE + split::RING_INDEX, end) {
+        if !memory.write_index(0, AVAILABLE + split::RING_INDEX, end) {
             return None;
         }
         self.submitted = end;
@@ -122,7 +119,7 @@ impl Queue {
         {
             return None;
         }
-        let used = memory.read_index()?;
+        let used = memory.read_index(1)?;
         if used == self.submitted {
             if !verify_batch(batch.first, batch.count, batch.reads, |offset, bytes| {
                 memory.read(1, offset, bytes)

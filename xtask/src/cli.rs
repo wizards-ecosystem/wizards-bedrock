@@ -33,6 +33,7 @@ CHECK TASKS:
 NOT IN CI:
     ipc-bench         generate a channel throughput machine, or run it in QEMU with --
     block-bench       compare kernel and fenced VirtIO block reads on four QEMU processors
+    net-check         exchange Ethernet frames with two fenced VirtIO driver generations
     model-check       run TLC over the models (needs java)
     verify            run Verus over the proven crates (needs verus)
     qualify-vmware    check the serial log of a VMware boot of the generated machine
@@ -75,6 +76,7 @@ pub enum Task {
         qemu_args: Option<Vec<OsString>>,
     },
     BlockBench,
+    NetCheck,
     Vmware {
         kernel: Kernel,
     },
@@ -214,6 +216,7 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
             qemu_args: options.passthrough,
         },
         "block-bench" => Task::BlockBench,
+        "net-check" => Task::NetCheck,
         "vmware" => Task::Vmware { kernel },
         "qualify-vmware" => Task::QualifyVmware { kernel },
         "check" => Task::Check {

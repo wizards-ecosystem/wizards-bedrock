@@ -7,6 +7,7 @@ mod block_driver;
 mod boot_directory;
 mod boot_program;
 mod handoff;
+mod network;
 mod supervisor;
 mod terminal;
 
@@ -110,6 +111,12 @@ fn behave(entry: &Entry) -> u64 {
             Err(failure) => failure.exit_status(),
         };
     }
+    if entry.argument() == witness::behaviour::NETWORK {
+        return match network::run(entry) {
+            Ok(status) => status,
+            Err(failure) => failure.exit_status(),
+        };
+    }
     if entry.argument() == witness::behaviour::TERMINAL {
         return match terminal::run(entry) {
             Ok(()) => AGREED,
@@ -118,7 +125,9 @@ fn behave(entry: &Entry) -> u64 {
     }
     if matches!(
         entry.argument(),
-        witness::behaviour::SUPERVISOR | witness::behaviour::SUPERVISOR_BLOCK_BENCH
+        witness::behaviour::SUPERVISOR
+            | witness::behaviour::SUPERVISOR_BLOCK_BENCH
+            | witness::behaviour::SUPERVISOR_NETWORK
     ) {
         return match supervisor::run(entry) {
             Ok(code) => code,

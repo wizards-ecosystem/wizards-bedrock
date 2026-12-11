@@ -12,9 +12,11 @@ use crate::pci::{self, ClaimError, Function, MemoryBarAdmission, ProbeRecoveryOu
 use crate::thread::ThreadContext;
 use crate::{info, mem, time, warn};
 
-mod block;
+mod queues;
 
-pub(crate) use block::driver;
+use queues::Profile;
+
+pub(crate) use queues::driver;
 
 pub(crate) fn discover(context: &mut ThreadContext, dma_ready: bool, rsdp: Option<u64>) {
     let scratch = rsdp.and_then(block_scratch);
@@ -80,10 +82,14 @@ fn inspect(
             return;
         }
     };
-    match probe(context, &mut device, kind, transport, dma_ready, scratch) {
+    let (driver, profile) = match kind {
+        Device::Block => (&driver::BLOCK, Profile::Block { writable: scratch }),
+        Device::Network => (&driver::NETWORK, Profile::Network),
+    };
+    match probe(context, &mut device, kind, transport, dma_ready, profile) {
         Discovery::Ready { queues, driver_bar } => {
-            if let Some((mapping, base)) = driver_bar {
-                driver::register(context, device, mapping, transport, base, queues, scratch);
+            if let Some(mapping) = driver_bar {
+                driver.register(context, device, mapping, transport, queues, profile);
             } else if !release(device) {
                 return;
             }
@@ -123,7 +129,7 @@ fn probe(
     kind: Device,
     transport: Transport,
     dma_ready: bool,
-    scratch: bool,
+    profile: Profile,
 ) -> Discovery {
     let at = device.at();
     let bar = usize::from(transport.common.bar());
@@ -163,10 +169,12 @@ fn probe(
     };
     if let Some(queues) = queues
         && dma_ready
-        && kind == Device::Block
         && transport.msix.is_some()
-        && block::supports(queues.features, scratch)
-        && queues.first_depth >= virtio::block::queue::DEPTH
+        && profile.supports(queues.features)
+        && queues.first_depth >= profile.depth()
+        && queues
+            .second_depth
+            .is_none_or(|depth| depth >= profile.depth())
     {
         return Discovery::Ready {
             queues,

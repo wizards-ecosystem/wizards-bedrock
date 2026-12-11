@@ -360,7 +360,7 @@ fn spawn(
     let rights = Rights::READ.union(Rights::MAP);
     let queue = (memory, rights.union(Rights::WRITE));
     if let Some(journal) = journal {
-        offer(
+        handoff::offer(
             program,
             channel,
             generation,
@@ -374,7 +374,7 @@ fn spawn(
             &[],
         )?;
     } else {
-        offer(program, channel, generation, [queue])?;
+        handoff::offer(program, channel, generation, [queue])?;
     }
     Ok(Connection {
         process,
@@ -382,44 +382,6 @@ fn spawn(
         generation,
         queues,
     })
-}
-
-fn offer<const N: usize>(
-    program: &mut BootProgram,
-    channel: u64,
-    generation: u64,
-    resources: [(u64, Rights); N],
-) -> Result<(), Failure> {
-    let mut sent = [(0, Rights::READ); N];
-    let mut count = 0;
-    let result = (|| {
-        for (handle, rights) in resources {
-            let copy = program
-                .session
-                .submit(Submission::about(
-                    Opcode::Duplicate,
-                    0,
-                    handle,
-                    u64::from(rights.union(Rights::TRANSFER).bits()),
-                ))?
-                .value;
-            sent[count] = (copy, rights);
-            count += 1;
-        }
-        handoff::send(
-            &mut program.session,
-            &mut program.data,
-            channel,
-            generation,
-            &sent,
-        )
-    })();
-    if result.is_err() {
-        for (handle, _) in sent[..count].iter().copied() {
-            let _ = program.handle(Opcode::Close, handle);
-        }
-    }
-    result
 }
 
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {

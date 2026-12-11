@@ -2,7 +2,6 @@ use core::fmt;
 use core::sync::atomic::{Ordering, fence};
 
 use pci_config::EnableError;
-use virtio::block::queue::{AVAILABLE, DEPTH, PAGES};
 use virtio::{Notification, block, common};
 use wost::arch::current::pci::{DoorbellRefusal, MappedBar};
 use wost::arch::current::vtd;
@@ -15,19 +14,56 @@ use crate::{iommu, warn};
 
 pub(crate) mod driver;
 
-pub(super) const fn required_features(writable: bool) -> u64 {
-    common::VERSION_1
-        | common::ACCESS_PLATFORM
-        | if writable {
-            block::FLUSH
-        } else {
-            block::READ_ONLY
-        }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Profile {
+    Block { writable: bool },
+    Network,
 }
 
-pub(super) const fn supports(features: u64, writable: bool) -> bool {
-    let required = required_features(writable);
-    features & required == required && (!writable || features & block::READ_ONLY == 0)
+impl Profile {
+    const fn required_features(self) -> u64 {
+        common::VERSION_1
+            | common::ACCESS_PLATFORM
+            | match self {
+                Self::Block { writable: true } => block::FLUSH,
+                Self::Block { writable: false } => block::READ_ONLY,
+                Self::Network => common::EVENT_IDX,
+            }
+    }
+
+    pub(super) const fn supports(self, features: u64) -> bool {
+        let required = self.required_features();
+        features & required == required
+            && (!matches!(self, Self::Block { writable: true }) || features & block::READ_ONLY == 0)
+    }
+
+    const fn pages(self) -> usize {
+        match self {
+            Self::Block { .. } => block::queue::PAGES,
+            Self::Network => virtio::net::PAGES,
+        }
+    }
+
+    pub(super) const fn depth(self) -> u16 {
+        match self {
+            Self::Block { .. } => block::queue::DEPTH,
+            Self::Network => virtio::net::DEPTH,
+        }
+    }
+
+    const fn queues(self) -> usize {
+        match self {
+            Self::Block { .. } => 1,
+            Self::Network => 2,
+        }
+    }
+
+    const fn available(self) -> usize {
+        match self {
+            Self::Block { .. } => block::queue::AVAILABLE,
+            Self::Network => virtio::net::AVAILABLE,
+        }
+    }
 }
 
 fn retire(
@@ -39,16 +75,16 @@ fn retire(
     let fenced = device.disable_bus_master_for_retirement();
     let reset = registers.reset();
     if let Err(reason) = fenced {
-        warn!("virtio: {at} block requester fence refused: {reason}");
+        warn!("virtio: {at} requester fence refused: {reason}");
     }
     if let Err(reason) = reset {
-        warn!("virtio: {at} block requester reset refused: {reason}");
+        warn!("virtio: {at} requester reset refused: {reason}");
     }
     if fenced.is_err() {
         return false;
     }
     if !iommu::release_candidate(device, segments) {
-        warn!("virtio: {at} block DMA retirement was quarantined");
+        warn!("virtio: {at} DMA retirement was quarantined");
         return false;
     }
     reset.is_ok()
@@ -57,26 +93,27 @@ fn retire(
 fn admit(
     device: &mut pci::Device,
     mapping: &MappedBar,
-    queues: &mut [[DmaSegment; PAGES]],
+    pages: &mut [DmaSegment],
 ) -> Result<(), Error> {
     let mut installed = iommu::installed();
     let mut isolation = installed.space(device.at()).ok_or(Error::Isolation)?;
-    for queue in queues {
-        let (pairs, _) = queue.as_chunks_mut::<2>();
-        for [outbound, inbound] in pairs {
-            isolation
-                .map_segment_for_device_read(outbound)
-                .map_err(|_| Error::Isolation)?;
-            isolation
-                .map_segment_for_device_write(inbound)
-                .map_err(|_| Error::Isolation)?;
-        }
+    let (pairs, tail) = pages.as_chunks_mut::<2>();
+    if !tail.is_empty() {
+        return Err(Error::Memory);
+    }
+    for [outbound, inbound] in pairs {
+        isolation
+            .map_segment_for_device_read(outbound)
+            .map_err(|_| Error::Isolation)?;
+        isolation
+            .map_segment_for_device_write(inbound)
+            .map_err(|_| Error::Isolation)?;
     }
     let domain = isolation.domain().ok_or(Error::Isolation)?;
     let interrupts = isolation.interrupt_isolation().ok_or(Error::Isolation)?;
     iommu::admit_upstream_bus_master(&domain, &interrupts).map_err(Error::Admission)?;
     device
-        .admit_virtio_block_bus_master(mapping, domain, interrupts)
+        .admit_virtio_bus_master(mapping, domain, interrupts)
         .map_err(Error::Admission)
 }
 
@@ -84,30 +121,33 @@ fn configure_queue(
     registers: &mut Common<'_>,
     notify: Notification,
     count: u16,
+    profile: Profile,
     index: u16,
-    queue_pages: &[DmaSegment; PAGES],
+    vector: u16,
+    queue_pages: &[DmaSegment],
 ) -> Result<usize, Error> {
+    let depth = profile.depth();
     let outbound = queue_pages[0].address().ok_or(Error::Memory)?.get();
     let inbound = queue_pages[1].address().ok_or(Error::Memory)?.get();
     let base = registers.base;
     let queue = registers.queue(index, count, notify)?;
-    if queue.depth < DEPTH {
+    if queue.depth < depth {
         return Err(Error::Queue);
     }
     let mapping = &mut *registers.mapping;
-    mapping.write_u16(base + common::QUEUE_SIZE, DEPTH)?;
-    mapping.write_u16(base + common::QUEUE_MSIX_VECTOR, index)?;
+    mapping.write_u16(base + common::QUEUE_SIZE, depth)?;
+    mapping.write_u16(base + common::QUEUE_MSIX_VECTOR, vector)?;
     write_address(mapping, base + common::QUEUE_DESCRIPTORS, outbound)?;
     write_address(
         mapping,
         base + common::QUEUE_AVAILABLE,
-        outbound + AVAILABLE as u64,
+        outbound + profile.available() as u64,
     )?;
     write_address(mapping, base + common::QUEUE_USED, inbound)?;
     fence(Ordering::Release);
     mapping.write_u16(base + common::QUEUE_ENABLE, 1)?;
-    if mapping.read_u16(base + common::QUEUE_SIZE)? != DEPTH
-        || mapping.read_u16(base + common::QUEUE_MSIX_VECTOR)? != index
+    if mapping.read_u16(base + common::QUEUE_SIZE)? != depth
+        || mapping.read_u16(base + common::QUEUE_MSIX_VECTOR)? != vector
         || mapping.read_u16(base + common::QUEUE_ENABLE)? != 1
     {
         return Err(Error::Queue);

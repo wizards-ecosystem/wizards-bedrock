@@ -65,7 +65,8 @@ pub(crate) fn step(context: &mut ThreadContext, node: NodeRef, step: WorldStep) 
         // those go before the world's endpoints close toward their peers.
         WorldStep::ExitProcesses => {
             thread::stop_world(node);
-            crate::virtio_pci::driver::stop_world(node);
+            crate::virtio_pci::driver::BLOCK.stop_world(node);
+            crate::virtio_pci::driver::NETWORK.stop_world(node);
             registry::hold(node).map_or(Progress::Done, |world| {
                 let revoked = memory::revoke_all(context, &world);
                 if revoked == Progress::Done {

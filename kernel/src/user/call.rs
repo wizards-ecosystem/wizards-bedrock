@@ -52,7 +52,8 @@ pub(crate) fn refusals() -> (usize, usize) {
 // The calling thread's own context: it may allocate, block and be preempted.
 pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegisters<'_>) {
     EXECUTED.store(true, Ordering::Release);
-    match Call::decode(registers.rax()) {
+    let call = Call::decode(registers.rax());
+    match call {
         Call::Exit => {
             super::record_ending(Record::Exit(Exit {
                 status: registers.rdi(),
@@ -105,20 +106,29 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
                 .and_then(|process| crate::world::registry::clock(process.world()))
                 .map_or(ENOSYS, crate::timepage::WorldClock::now_ns),
         ),
-        Call::BlockNotify => {
-            let answer = block_caller().and_then(|process| {
-                crate::virtio_pci::driver::notify(
-                    process,
-                    registers.rdi(),
-                    registers.rsi() as usize,
-                )
-                .map(|sequence| sequence & crate::virtio_pci::driver::SEQUENCE_MASK)
+        Call::BlockNotify | Call::NetworkNotify => {
+            use crate::virtio_pci::driver::{BLOCK, NETWORK};
+            let service = if call == Call::BlockNotify {
+                &BLOCK
+            } else {
+                &NETWORK
+            };
+            let answer = device_caller().and_then(|process| {
+                service
+                    .notify(process, registers.rdi(), registers.rsi() as usize)
+                    .map(|sequence| sequence & crate::virtio_pci::driver::SEQUENCE_MASK)
             });
-            registers.set_return(block_answer(answer));
+            registers.set_return(device_answer(answer));
         }
-        Call::BlockWait => {
-            let answer = block_caller().and_then(|process| {
-                crate::virtio_pci::driver::wait(
+        Call::BlockWait | Call::NetworkWait => {
+            use crate::virtio_pci::driver::{BLOCK, NETWORK};
+            let service = if call == Call::BlockWait {
+                &BLOCK
+            } else {
+                &NETWORK
+            };
+            let answer = device_caller().and_then(|process| {
+                service.wait(
                     context,
                     process,
                     registers.rdi(),
@@ -127,7 +137,7 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
                     registers.r10(),
                 )
             });
-            registers.set_return(block_answer(answer));
+            registers.set_return(device_answer(answer));
         }
         Call::ThreadBase => {
             // Refused, not faulted: `wrmsr` of a non-canonical base is a `#GP` in kernel context.
@@ -148,11 +158,11 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
     }
 }
 
-fn block_caller() -> Result<ProcessRef, u32> {
+fn device_caller() -> Result<ProcessRef, u32> {
     thread::current_process().ok_or(native_abi::ring::status::DENIED)
 }
 
-fn block_answer(answer: Result<u64, u32>) -> u64 {
+fn device_answer(answer: Result<u64, u32>) -> u64 {
     answer.unwrap_or_else(|status| (-i64::from(status)) as u64)
 }
 

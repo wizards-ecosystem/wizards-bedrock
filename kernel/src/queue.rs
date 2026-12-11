@@ -27,7 +27,6 @@ use crate::timepage::WorldClock;
 use crate::wait::WaitQueue;
 use crate::world::{QueuePool, World, registry};
 
-mod block;
 mod call;
 mod channel;
 mod memory;
@@ -36,6 +35,7 @@ mod ring;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod terminal;
+mod virtio;
 mod work;
 mod world;
 
@@ -521,10 +521,20 @@ impl Queue {
             Opcode::ChannelRead => return channel::read(self, process, submission),
             Opcode::ChannelCall => return call::call(self, process, submission),
             Opcode::Reply => call::reply(self, process, submission),
-            Opcode::VirtioBlockAttach => block::attach(process, submission),
-            Opcode::VirtioBlockQueue => block::queue(process, submission),
-            Opcode::VirtioBlockNotify => block::notify(process, submission),
-            Opcode::VirtioBlockInterrupt => return block::wait(self, process, submission),
+            Opcode::VirtioBlockAttach => {
+                virtio::attach(&crate::virtio_pci::driver::BLOCK, process, submission)
+            }
+            Opcode::VirtioNetworkAttach => {
+                virtio::attach(&crate::virtio_pci::driver::NETWORK, process, submission)
+            }
+            Opcode::VirtioBlockQueue => {
+                virtio::queue(&crate::virtio_pci::driver::BLOCK, process, submission)
+            }
+            Opcode::VirtioNetworkQueue => {
+                virtio::queue(&crate::virtio_pci::driver::NETWORK, process, submission)
+            }
+            Opcode::VirtioBlockNotify => virtio::notify(process, submission),
+            Opcode::VirtioBlockInterrupt => return virtio::wait(self, process, submission),
             Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
         })
     }
@@ -833,7 +843,7 @@ impl Queue {
                 }
                 PendingKind::ReadInput => input_ready,
                 PendingKind::VirtioBlockInterrupt { cpu, after, .. } => {
-                    crate::virtio_pci::driver::interrupt_sequence(cpu) != after
+                    crate::virtio_pci::driver::BLOCK.interrupt_sequence(cpu) != after
                 }
                 _ => false,
             }) else {
@@ -850,7 +860,7 @@ impl Queue {
                 PendingKind::ChannelCall { .. } => Some(call::serve(self, process, index, entry)),
                 PendingKind::VirtioBlockInterrupt {
                     generation, shard, ..
-                } => Some(block::complete_interrupt(
+                } => Some(virtio::complete_interrupt(
                     process,
                     entry.token,
                     generation,
@@ -928,7 +938,7 @@ impl Fields {
                 argument: true,
                 ..none
             },
-            Opcode::VirtioBlockQueue => Self {
+            Opcode::VirtioBlockQueue | Opcode::VirtioNetworkQueue => Self {
                 argument: true,
                 length: true,
                 offset: true,
@@ -944,6 +954,11 @@ impl Fields {
                 handle: true,
                 second: true,
                 flags: flags::BLOCK_WRITE,
+                ..none
+            },
+            Opcode::VirtioNetworkAttach => Self {
+                handle: true,
+                second: true,
                 ..none
             },
             Opcode::VirtioBlockInterrupt => Self {
@@ -994,7 +1009,7 @@ impl Fields {
             Opcode::MemoryCreate => Self {
                 second: true,
                 argument: true,
-                flags: flags::SHAREABLE | flags::BLOCK_QUEUE,
+                flags: flags::SHAREABLE | flags::BLOCK_QUEUE | flags::NETWORK_QUEUE,
                 ..none
             },
             Opcode::MemoryCopy => Self {

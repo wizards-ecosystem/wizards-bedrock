@@ -1,4 +1,4 @@
-use native_abi::ring::{Opcode, status};
+use native_abi::ring::{Opcode, Submission, status};
 use native_abi::witness::behaviour::{HANDOFF_SOURCE, HANDOFF_SUCCESSOR};
 use native_abi::{Rights, message, wait, witness};
 use witness_rt::{Data, Entry};
@@ -154,4 +154,42 @@ pub(super) fn read<const N: usize>(
 
 fn put_word(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..][..4].copy_from_slice(&value.to_le_bytes());
+}
+
+pub(super) fn offer<const N: usize>(
+    program: &mut BootProgram,
+    channel: u64,
+    generation: u64,
+    resources: [(u64, Rights); N],
+) -> Result<(), Failure> {
+    let mut sent = [(0, Rights::READ); N];
+    let mut count = 0;
+    let result = (|| {
+        for (handle, rights) in resources {
+            let copy = program
+                .session
+                .submit(Submission::about(
+                    Opcode::Duplicate,
+                    0,
+                    handle,
+                    u64::from(rights.union(Rights::TRANSFER).bits()),
+                ))?
+                .value;
+            sent[count] = (copy, rights);
+            count += 1;
+        }
+        send(
+            &mut program.session,
+            &mut program.data,
+            channel,
+            generation,
+            &sent,
+        )
+    })();
+    if result.is_err() {
+        for (handle, _) in sent[..count].iter().copied() {
+            let _ = program.handle(Opcode::Close, handle);
+        }
+    }
+    result
 }

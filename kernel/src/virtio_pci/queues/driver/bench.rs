@@ -3,14 +3,14 @@ use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use native_abi::witness::block_bench::{LANES, ROUNDS, WARMUP_ROUNDS};
 use virtio::block::SECTOR_BYTES;
-use virtio::block::queue::{Memory, Operation, PAGES, PAIRS, Queue, REQUESTS, verify_data};
-use virtio::split;
+use virtio::block::queue::{Operation, PAGES, PAIRS, Queue, REQUESTS, verify_data};
+use virtio::split::{self, Memory};
 use world_tree::NodeRef;
 use wost::arch::current::percpu;
 use wost::mm::{DmaSegment, DmaView, allocate_contiguous};
 use wost::sync::{Leaf, SpinLock};
 
-use super::{DOORBELLS, DRIVER, Device, INTERRUPTS, Shard, interrupt_sequence, quarantine};
+use super::{BLOCK, Device, Profile, Shard, quarantine};
 use crate::thread::{self, ThreadContext};
 use crate::wait::WaitQueue;
 use crate::{info, time, warn, world};
@@ -82,15 +82,20 @@ fn measure(context: &mut ThreadContext) -> Result<u64, &'static str> {
         }
     }
     let mut device = {
-        let mut driver = DRIVER.lock();
-        if driver.active.is_some() || driver.device.as_ref().is_none_or(|device| device.writable) {
+        let mut driver = BLOCK.state.lock();
+        if driver.active.is_some()
+            || driver
+                .device
+                .as_ref()
+                .is_none_or(|device| device.profile != (Profile::Block { writable: false }))
+        {
             return Err("read-only device unavailable");
         }
         driver.device.take().ok_or("read-only device unavailable")?
     };
     let result = execute(context, root, &mut device, &mut segments, addresses);
     let stopped = device.stop(&mut segments);
-    let mut driver = DRIVER.lock();
+    let mut driver = BLOCK.state.lock();
     driver.device = Some(device);
     if !stopped {
         quarantine(&mut driver);
@@ -109,7 +114,7 @@ fn execute(
     let shards = device.start(segments).map_err(|_| "queue startup failed")?;
     let shards: [Shard; LANES] = shards.try_into().map_err(|_| "four queues are required")?;
     let (doorbells, _, _) = device
-        .lend_doorbells(root, 0, &shards)
+        .lend_doorbells(&BLOCK.doorbells, root, 0, &shards)
         .map_err(|_| "doorbell loan failed")?;
     {
         let mut pages = segments.drain(..);
@@ -215,9 +220,10 @@ fn read_batches(
             .queue
             .submit(&mut memory, &operations, true)
             .ok_or("submit failed")?;
-        let mut sequence = DOORBELLS
+        let mut sequence = BLOCK
+            .doorbells
             .access(index, |_, doorbell| {
-                let sequence = interrupt_sequence(work.cpu);
+                let sequence = BLOCK.interrupt_sequence(work.cpu);
                 doorbell.ring();
                 sequence
             })
@@ -231,12 +237,12 @@ fn read_batches(
             if !time::is_calibrated() || time::now_ns() >= deadline {
                 return Err("completion timed out");
             }
-            INTERRUPTS[work.cpu]
+            BLOCK.interrupts[work.cpu]
                 .waiters
                 .wait_until(context, Some(deadline), || {
-                    interrupt_sequence(work.cpu) != sequence
+                    BLOCK.interrupt_sequence(work.cpu) != sequence
                 });
-            sequence = interrupt_sequence(work.cpu);
+            sequence = BLOCK.interrupt_sequence(work.cpu);
         }
         for member in 0..REQUESTS {
             let slot = batch.read_slot(member).ok_or("missing read slot")?;
@@ -260,12 +266,14 @@ impl Memory for Pages<'_> {
             .is_some_and(|page| page.write_at(offset, bytes))
     }
 
-    fn write_index(&mut self, offset: usize, value: u16) -> bool {
-        self.0[0].write_u16(offset, value)
+    fn write_index(&mut self, page: usize, offset: usize, value: u16) -> bool {
+        self.0
+            .get_mut(page)
+            .is_some_and(|page| page.write_u16(offset, value))
     }
 
-    fn read_index(&self) -> Option<u16> {
-        self.0[1].read_u16(split::RING_INDEX)
+    fn read_index(&self, page: usize) -> Option<u16> {
+        self.0.get(page)?.read_u16(split::RING_INDEX)
     }
 
     fn read(&self, page: usize, offset: usize, bytes: &mut [u8]) -> bool {

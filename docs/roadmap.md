@@ -244,8 +244,11 @@ Phase 9:
 - VirtIO block runs per-core queues in one driver process (D-799). The read-only restart
   witness fills all 32 request slots on each active queue after reconnect (D-803). The QEMU
   scratch witness streams writes and measures three recoveries with kills a second apart. It keeps a client-owned
-  journal and checks acknowledged data after reconnect (D-802). NVMe retains its domain. VirtIO
-  network still probes queue limits at boot.
+  journal and checks acknowledged data after reconnect (D-802). NVMe retains its domain.
+- VirtIO network runs a receive/transmit pair in a fenced process (D-807).
+  `cargo xtask net-check` exchanges batches of 32 Ethernet frames with an isolated QEMU
+  peer across two driver generations. Per-core network pairs and the comparison with the
+  kernel executor remain open.
 - `cargo xtask block-bench` compares the kernel and fenced VirtIO block paths in three
   four-processor QEMU boots. Each mode runs four producers using the same batch code. The
   kernel executor retires the read-only device before the fenced driver acquires it (D-805,

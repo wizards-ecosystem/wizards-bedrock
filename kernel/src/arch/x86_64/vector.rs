@@ -3,8 +3,8 @@ use wost::arch::current::apic::Vectors;
 use x86_apic::vector::{Assignment, InterruptVector};
 
 // The timer sits clear of the legacy 0x20 to 0x2F range, so a leaked PIC line cannot pass for it.
-const SOURCES: [InterruptVector; 7] =
-    match Assignment::new([0xff, 0xfe, 0x41, GATE_VECTOR, 0x42, 0x43, 0x50]) {
+const SOURCES: [InterruptVector; 8] =
+    match Assignment::new([0xff, 0xfe, 0x41, GATE_VECTOR, 0x42, 0x43, 0x50, 0x51]) {
         Some(assignment) => assignment.into_array(),
         None => panic!("kernel interrupt-vector assignment is invalid"),
     };
@@ -32,3 +32,5 @@ pub(crate) const SYSCALL: InterruptVector = SOURCES[3];
 pub(crate) const RESCHEDULE: InterruptVector = SOURCES[5];
 
 pub(crate) const VIRTIO_BLOCK: InterruptVector = SOURCES[6];
+
+pub(crate) const VIRTIO_NETWORK: InterruptVector = SOURCES[7];

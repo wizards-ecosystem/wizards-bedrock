@@ -708,17 +708,17 @@ impl Device {
         }
     }
 
-    pub(crate) fn admit_virtio_block_bus_master(
+    pub(crate) fn admit_virtio_bus_master(
         &mut self,
         mapping: &pci::MappedBar,
         domain: DmaDomain<'_>,
         interrupts: InterruptIsolation<'_>,
     ) -> Result<(), EnableError> {
         let authority = mapping
-            .observe_virtio_block_reset(&self.function, &self.bars)
+            .observe_virtio_reset(&self.function, &self.bars)
             .ok_or(EnableError::Stale)?;
         let state = self.command_state.as_mut().ok_or(EnableError::Stale)?;
-        let result = pci::admit_virtio_block_bus_master(authority, domain, interrupts, state);
+        let result = pci::admit_virtio_bus_master(authority, domain, interrupts, state);
         if let Err(error) = result {
             self.uncertain |= matches!(error, EnableError::Restore);
         }

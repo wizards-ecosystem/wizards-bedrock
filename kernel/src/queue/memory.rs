@@ -27,12 +27,18 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
     let (kind, dma) = match submission.flags {
         0 => (Kind::Sealable, None),
         flags::SHAREABLE => (Kind::Shareable, None),
-        flags::BLOCK_QUEUE
-            if crate::world::root() == Some(process.here.world)
-                && crate::virtio_pci::driver::valid_queue_pages(submission.argument) =>
+        flags::BLOCK_QUEUE | flags::NETWORK_QUEUE
+            if crate::world::root() == Some(process.here.world) =>
         {
-            let Some(writable) = crate::virtio_pci::driver::writable() else {
-                return refuse(token, status::UNAVAILABLE);
+            use crate::virtio_pci::driver::{BLOCK, NETWORK};
+            let service = if submission.flags == flags::BLOCK_QUEUE {
+                &BLOCK
+            } else {
+                &NETWORK
+            };
+            let writable = match service.queue_memory(submission.argument) {
+                Ok(writable) => writable,
+                Err(code) => return refuse(token, code),
             };
             (Kind::Shareable, Some(writable))
         }

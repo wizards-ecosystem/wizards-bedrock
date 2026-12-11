@@ -92,7 +92,13 @@ fn on_trap(frame: &TrapFrame) -> TrapExit {
 
         TrapCause::Interrupt(raw) if raw == vector::VIRTIO_BLOCK.get() => {
             dismiss(claim_eoi(frame, vector::VIRTIO_BLOCK));
-            crate::virtio_pci::driver::on_interrupt();
+            crate::virtio_pci::driver::BLOCK.on_interrupt();
+            TrapExit::resume()
+        }
+
+        TrapCause::Interrupt(raw) if raw == vector::VIRTIO_NETWORK.get() => {
+            dismiss(claim_eoi(frame, vector::VIRTIO_NETWORK));
+            crate::virtio_pci::driver::NETWORK.on_interrupt();
             TrapExit::resume()
         }
 

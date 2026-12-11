@@ -16,6 +16,9 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     if entry.argument() == witness::behaviour::SUPERVISOR_BLOCK_BENCH {
         return block_driver::exercise_bench(&mut program);
     }
+    if entry.argument() == witness::behaviour::SUPERVISOR_NETWORK {
+        return crate::network::exercise(&mut program);
+    }
     with_world(&mut program, CHILD_FRAMES_PER_COLOUR, |program, sibling| {
         with_world(program, SMALL_FRAMES_PER_COLOUR, |program, constrained| {
             refuse_overfill(program, constrained, sibling)

@@ -131,6 +131,9 @@ pub(crate) fn spawn_loader(
             argument: 0,
             operand: if cfg!(feature = "block-bench") {
                 native_abi::witness::behaviour::SUPERVISOR_BLOCK_BENCH
+            } else if cfg!(feature = "network-witness") {
+                crate::info!("network-witness: image marker v1");
+                native_abi::witness::behaviour::SUPERVISOR_NETWORK
             } else {
                 0
             },

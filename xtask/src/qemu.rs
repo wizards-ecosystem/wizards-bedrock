@@ -1,4 +1,5 @@
 mod boot;
+pub(crate) mod network;
 mod selftest;
 mod serial;
 pub(crate) mod storage;
@@ -94,13 +95,30 @@ impl Installation {
         })
     }
 
-    // The run directory is the working directory because `-acpitable file=` cannot escape a comma.
     fn command(
         &self,
         run: &RunDirectory,
         remapping: Remapping,
         processors: Processors,
         block: BlockFixture,
+    ) -> Result<Command> {
+        self.command_with_network(
+            run,
+            remapping,
+            processors,
+            block,
+            "hubport,id=wizardnet,hubid=0",
+        )
+    }
+
+    // The run directory is the working directory because `-acpitable file=` cannot escape a comma.
+    fn command_with_network(
+        &self,
+        run: &RunDirectory,
+        remapping: Remapping,
+        processors: Processors,
+        block: BlockFixture,
+        network: &str,
     ) -> Result<Command> {
         std::fs::copy(&self.vars_firmware, run.path().join(VARS_NAME))
             .with_context(|| format!("copying {}", self.vars_firmware.display()))?;
@@ -150,8 +168,11 @@ impl Installation {
                 &format!("if=none,id=wizardnvm,format=raw,file={}", paths::NVME_IMAGE_NAME),
             ])
             .args(["-device", "nvme,serial=wizard0,drive=wizardnvm"])
-            .args(["-netdev", "hubport,id=wizardnet,hubid=0"])
+            .args(["-netdev", network])
             .args(["-device", "virtio-net-pci,netdev=wizardnet,disable-legacy=on,romfile="]);
+        if remapping == Remapping::Present {
+            command.args(["-global", "virtio-net-pci.iommu_platform=on"]);
+        }
         match block {
             BlockFixture::ReadOnly => {
                 command.args([

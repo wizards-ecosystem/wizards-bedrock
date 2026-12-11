@@ -20,3 +20,10 @@ pub fn descriptor(
     descriptor[14..].copy_from_slice(&next.unwrap_or(0).to_le_bytes());
     descriptor
 }
+
+pub trait Memory {
+    fn write(&mut self, page: usize, offset: usize, bytes: &[u8]) -> bool;
+    fn write_index(&mut self, page: usize, offset: usize, value: u16) -> bool;
+    fn read_index(&self, page: usize) -> Option<u16>;
+    fn read(&self, page: usize, offset: usize, bytes: &mut [u8]) -> bool;
+}

@@ -37,12 +37,14 @@ pub mod common {
     pub const FEATURES_OK: u8 = 8;
     pub const NEEDS_RESET: u8 = 64;
     pub const FAILED: u8 = 128;
+    pub const EVENT_IDX: u64 = 1 << 29;
     pub const VERSION_1: u64 = 1 << 32;
     pub const ACCESS_PLATFORM: u64 = 1 << 33;
     pub const NO_VECTOR: u16 = u16::MAX;
 }
 
 pub mod block;
+pub mod net;
 pub mod split;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

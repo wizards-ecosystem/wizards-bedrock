@@ -89,6 +89,7 @@ pub mod flags {
     // `MemoryCreate`: the object may be duplicated and shared, and is never sealed.
     pub const SHAREABLE: u64 = 1 << 0;
     pub const BLOCK_QUEUE: u64 = 1 << 1;
+    pub const NETWORK_QUEUE: u64 = 1 << 2;
     pub const BLOCK_WRITE: u64 = 1 << 0;
     // `MemorySeal`: sealed read-only, or executable against the code quota in `second`.
     pub const SEAL_READ: u64 = 1 << 0;
@@ -138,6 +139,8 @@ pub enum Opcode {
     VirtioBlockQueue,
     VirtioBlockNotify,
     VirtioBlockInterrupt,
+    VirtioNetworkAttach,
+    VirtioNetworkQueue,
     Unknown(u32),
 }
 
@@ -179,6 +182,8 @@ impl Opcode {
             33 => Self::VirtioBlockQueue,
             34 => Self::VirtioBlockNotify,
             35 => Self::VirtioBlockInterrupt,
+            36 => Self::VirtioNetworkAttach,
+            37 => Self::VirtioNetworkQueue,
             other => Self::Unknown(other),
         }
     }
@@ -220,6 +225,8 @@ impl Opcode {
             Self::VirtioBlockQueue => 33,
             Self::VirtioBlockNotify => 34,
             Self::VirtioBlockInterrupt => 35,
+            Self::VirtioNetworkAttach => 36,
+            Self::VirtioNetworkQueue => 37,
             Self::Unknown(other) => other,
         }
     }

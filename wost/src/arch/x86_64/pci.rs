@@ -246,7 +246,7 @@ pub struct NvmeBusMasterAuthority<'bar> {
 
 #[derive(Debug)]
 #[must_use = "VirtIO reset authority is consumed by DMA admission"]
-pub struct VirtioBlockReset<'bar>(&'bar MappedBar);
+pub struct VirtioReset<'bar>(&'bar MappedBar);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NvmeObservationError {
@@ -337,22 +337,21 @@ impl MappedBar {
         })
     }
 
-    pub fn observe_virtio_block_reset(
+    pub fn observe_virtio_reset(
         &self,
         function: &FunctionClaim,
         bars: &ProbedBars,
-    ) -> Option<VirtioBlockReset<'_>> {
+    ) -> Option<VirtioReset<'_>> {
         let at = function.address();
         let (vendor, product) = function.identity();
-        if !self.authority.belongs_to(&function.authority)
-            || !bars.belongs_to(&function.authority)
-            || virtio::Device::from_pci(vendor, product) != Some(virtio::Device::Block)
+        let device = virtio::Device::from_pci(vendor, product)?;
+        if !self.authority.belongs_to(&function.authority) || !bars.belongs_to(&function.authority)
         {
             return None;
         }
         let header = HeaderType::from_bits(read(at.at(header::HEADER_TYPE)?)?.to_le_bytes()[2]);
         let transport = virtio::Transport::discover(
-            virtio::Device::Block,
+            device,
             header,
             |offset| at.at(offset).and_then(read),
             |index| bars.window(usize::from(index)),
@@ -364,7 +363,7 @@ impl MappedBar {
         let status = transport
             .common
             .offset_for(virtio::common::DEVICE_STATUS as u32, 1)?;
-        (self.read_u8(status).ok()? == 0).then_some(VirtioBlockReset(self))
+        (self.read_u8(status).ok()? == 0).then_some(VirtioReset(self))
     }
 
     pub fn into_releasable(self) -> ReleasableBar {
@@ -528,8 +527,8 @@ pub fn admit_bus_master(
     admit_reset_device(bar, domain, interrupts, state)
 }
 
-pub fn admit_virtio_block_bus_master(
-    authority: VirtioBlockReset<'_>,
+pub fn admit_virtio_bus_master(
+    authority: VirtioReset<'_>,
     domain: DmaDomain<'_>,
     interrupts: InterruptIsolation<'_>,
     state: &mut CommandState,

@@ -40,6 +40,7 @@ cargo xtask build --release    compile the kernel and check the linked image
 cargo xtask image              write target/bedrock.img
 cargo xtask run                boot the shipped image in QEMU, serial on stdio
 cargo xtask test-boot          boot the self-test kernel and read its verdict
+cargo xtask net-check          exchange Ethernet batches across a fenced driver reconnect
 cargo xtask vmware             generate vm/self-test/ (add --shipped for vm/shipped/)
 cargo xtask ipc-bench          generate vm/ipc-bench/ for cross-world channel throughput
 cargo xtask debug              open the debug kernel at kmain in GDB (`GDB`, or gdb on PATH)

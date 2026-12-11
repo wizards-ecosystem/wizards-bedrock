@@ -21,10 +21,10 @@ fn start(entry: &Entry) -> u64 {
 fn launch(entry: &Entry) -> Result<(), Failure> {
     let mut program = BootProgram::open(entry)?;
     let grants = program.grants;
-    let argument = if entry.operand() == witness::behaviour::SUPERVISOR_BLOCK_BENCH {
-        witness::behaviour::SUPERVISOR_BLOCK_BENCH
-    } else {
-        witness::behaviour::SUPERVISOR
+    let argument = match entry.operand() {
+        selected @ (witness::behaviour::SUPERVISOR_BLOCK_BENCH
+        | witness::behaviour::SUPERVISOR_NETWORK) => selected,
+        _ => witness::behaviour::SUPERVISOR,
     };
     let supervisor = program.spawn(Child {
         world: 0,
@@ -33,6 +33,11 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
         grants: Some(grants),
     })?;
     let (kind, code) = program.wait(supervisor)?;
+    if argument == witness::behaviour::SUPERVISOR_NETWORK {
+        return (kind == wait::EXITED && code == witness::network::SUPERVISOR_AGREED)
+            .then_some(())
+            .ok_or(Failure::Child);
+    }
     if kind != wait::EXITED
         || !(matches!(
             code,

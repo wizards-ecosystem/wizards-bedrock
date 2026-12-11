@@ -1,7 +1,8 @@
 use native_abi::ring::{Opcode, Submission};
 use native_abi::{Call, PAGE_BYTES};
-use virtio::block::queue::{self, Batch, Memory, PAIRS, REQUESTS, Slot, verify_batch, verify_data};
-use virtio::{block, split};
+use virtio::block;
+use virtio::block::queue::{self, Batch, PAIRS, REQUESTS, Slot, verify_batch, verify_data};
+use virtio::split::{self, Memory};
 use witness_rt::Data;
 
 use crate::boot_program::{Failure, Session};
@@ -132,7 +133,7 @@ fn call(call: Call, opcode: Opcode, arguments: [u64; 5]) -> Result<u64, Failure>
 
 pub(super) fn verify_read_batch(shard: usize) -> Result<(), Failure> {
     let memory = Pages(shard);
-    if memory.read_index() != Some(REQUESTS as u16) {
+    if memory.read_index(1) != Some(REQUESTS as u16) {
         return Err(Failure::Child);
     }
     if !verify_batch(0, REQUESTS as u16, u32::MAX, |offset, bytes| {
@@ -162,13 +163,13 @@ impl Memory for Pages {
         true
     }
 
-    fn write_index(&mut self, offset: usize, value: u16) -> bool {
-        self.page(0).write_u16(offset, value);
+    fn write_index(&mut self, page: usize, offset: usize, value: u16) -> bool {
+        self.page(page).write_u16(offset, value);
         true
     }
 
-    fn read_index(&self) -> Option<u16> {
-        Some(self.page(1).read_u16(split::RING_INDEX))
+    fn read_index(&self, page: usize) -> Option<u16> {
+        Some(self.page(page).read_u16(split::RING_INDEX))
     }
 
     fn read(&self, page: usize, offset: usize, bytes: &mut [u8]) -> bool {

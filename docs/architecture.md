@@ -1253,6 +1253,14 @@ The new driver starts after the kill, checks the previous acknowledged batch and
 pending one. The gate reports the time from each kill request to the replay acknowledgment and
 checks the backing file after QEMU exits.
 
+VirtIO network uses the same requester admission and drain with a separate device service.
+One MSI-X entry signals the receive and transmit queues on the same processor. Each queue has
+32 descriptors. The device reads descriptors, available rings and transmit payloads, and writes
+used rings and receive payloads. The root creates the 36-page loan with `NETWORK_QUEUE` and
+attaches it to a child with `VirtioNetworkAttach` (36). The bound process obtains DMA addresses
+with `VirtioNetworkQueue` (37) and uses `NetworkNotify` and `NetworkWait` for queue numbers
+0 (receive) and 1 (transmit). The used rings identify which buffers have completed.
+
 ## 9. Storage and the VFS
 
 `survey_the_bus` tries each NVMe function in turn and keeps the first that passes. Selection holds

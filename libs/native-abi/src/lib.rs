@@ -261,6 +261,30 @@ pub mod witness {
     pub const SUPERVISOR_BLOCK_RESTART_AGREED: u64 = 0x5355_424c;
     pub const SUPERVISOR_NO_DIRECTORY: u64 = 0x5355_504e;
 
+    pub mod network {
+        pub const DRIVER_AGREED: u64 = 0x4e45_5444;
+        pub const SUPERVISOR_AGREED: u64 = 0x4e45_5453;
+        pub const ROUNDS: usize = 2;
+        pub const BATCH: usize = 32;
+        pub const FRAME_BYTES: usize = 64;
+        const ETHERTYPE: [u8; 2] = [0x88, 0xb5];
+
+        pub fn is_witness_frame(frame: &[u8]) -> bool {
+            frame.get(12..14) == Some(ETHERTYPE.as_slice())
+        }
+
+        pub fn frame(round: usize, member: usize, reply: bool) -> [u8; FRAME_BYTES] {
+            let mut bytes =
+                core::array::from_fn(|offset| (offset * 11 + round * 23 + member * 19) as u8);
+            bytes[..6].fill(0xff);
+            bytes[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1 + u8::from(reply)]);
+            bytes[12..14].copy_from_slice(&ETHERTYPE);
+            bytes[14] = round as u8;
+            bytes[15] = member as u8;
+            bytes
+        }
+    }
+
     pub mod block_bench {
         pub const LANES: usize = 4;
         pub const WARMUP_ROUNDS: usize = 128;
@@ -372,6 +396,8 @@ pub mod witness {
         pub const BLOCK_REPLAY: u64 = 24;
         pub const SUPERVISOR_BLOCK_BENCH: u64 = 25;
         pub const BLOCK_BENCH: u64 = 26;
+        pub const SUPERVISOR_NETWORK: u64 = 27;
+        pub const NETWORK: u64 = 28;
     }
 
     // `SERVED` exits with its draw and this bit, so no failure status can pass for one.
@@ -409,6 +435,8 @@ pub enum Call {
     Uptime,
     BlockNotify,
     BlockWait,
+    NetworkNotify,
+    NetworkWait,
     Unknown(u64),
 }
 
@@ -426,6 +454,8 @@ impl Call {
             8 => Self::Uptime,
             9 => Self::BlockNotify,
             10 => Self::BlockWait,
+            11 => Self::NetworkNotify,
+            12 => Self::NetworkWait,
             other => Self::Unknown(other),
         }
     }
@@ -443,6 +473,8 @@ impl Call {
             Self::Uptime => 8,
             Self::BlockNotify => 9,
             Self::BlockWait => 10,
+            Self::NetworkNotify => 11,
+            Self::NetworkWait => 12,
             Self::Unknown(other) => other,
         }
     }

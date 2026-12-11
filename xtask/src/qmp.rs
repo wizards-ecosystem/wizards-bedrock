@@ -33,35 +33,46 @@ pub(crate) struct Qmp {
     next_id: u64,
 }
 
+#[expect(
+    clippy::std_instead_of_core,
+    reason = "core::io::ErrorKind is unstable"
+)]
+pub(crate) fn wait_for_connection(
+    listener: &TcpListener,
+    child: &mut Child,
+    deadline: Instant,
+) -> Result<TcpStream> {
+    listener
+        .set_nonblocking(true)
+        .context("polling the QEMU connection listener")?;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream
+                    .set_nonblocking(false)
+                    .context("configuring the QEMU connection")?;
+                return Ok(stream);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error).context("accepting QEMU's connection"),
+        }
+        if let Some(status) = child.try_wait().context("waiting for QEMU")? {
+            bail!("QEMU exited before connecting ({status})");
+        }
+        ensure!(Instant::now() < deadline, "QEMU did not connect");
+        std::thread::sleep(ACCEPT_POLL);
+    }
+}
+
 impl Qmp {
-    // QEMU connects to a listener xtask bound itself, so no other emulator can answer.
-    #[expect(
-        clippy::std_instead_of_core,
-        reason = "core::io::ErrorKind is unstable"
-    )]
     pub(crate) fn accept(
         listener: &TcpListener,
         child: &mut Child,
         deadline: Instant,
     ) -> Result<Self> {
-        listener
-            .set_nonblocking(true)
-            .context("polling the QMP listener")?;
-        let writer = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error).context("accepting QEMU's QMP connection"),
-            }
-            if let Some(status) = child.try_wait().context("waiting for QEMU")? {
-                bail!("QEMU exited before it connected to QMP ({status})");
-            }
-            ensure!(Instant::now() < deadline, "QEMU did not connect to QMP");
-            std::thread::sleep(ACCEPT_POLL);
-        };
+        let writer = wait_for_connection(listener, child, deadline).context("connecting QMP")?;
         writer
-            .set_nonblocking(false)
-            .and_then(|()| writer.set_write_timeout(Some(REPLY_TIMEOUT)))
+            .set_write_timeout(Some(REPLY_TIMEOUT))
             .context("configuring the QMP connection")?;
         let reader = writer.try_clone().context("sharing the QMP connection")?;
         let (sender, messages) = mpsc::channel();
