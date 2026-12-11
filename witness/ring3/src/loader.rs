@@ -29,12 +29,12 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
     })?;
     let (kind, code) = program.wait(supervisor)?;
     if kind != wait::EXITED
-        || !matches!(
+        || !(matches!(
             code,
             witness::SUPERVISOR_AGREED
                 | witness::SUPERVISOR_BLOCK_RESTART_AGREED
                 | witness::SUPERVISOR_NO_DIRECTORY
-        )
+        ) || witness::block_write::Recovery::decode(code).is_some())
     {
         return Err(Failure::Child);
     }

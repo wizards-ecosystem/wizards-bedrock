@@ -1,13 +1,15 @@
-use core::ops::Range;
+use core::sync::atomic::{Ordering, fence};
 
 use native_abi::ring::{Opcode, Submission, flags, status};
 use native_abi::witness::behaviour::{BLOCK_PENDING, BLOCK_REPLAY};
-use native_abi::witness::block_write::{BATCH, FIRST_SECTOR, INTENTS, pattern};
+use native_abi::witness::block_write::{
+    BATCH, MAX_SAMPLE_MS, RECOVERIES, Recovery, payload, sector,
+};
 use native_abi::{PAGE_BYTES, Rights, wait, witness};
 use virtio::block::queue::{COMPLETION_BYTES, PAGES};
 use witness_rt::{Data, Entry};
 
-use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
+use crate::boot_program::{BootProgram, Child, Failure, PreparedChild, STACK_PAGES, Session};
 use crate::handoff;
 use crate::supervisor::{CHILD_FRAMES_PER_COLOUR, with_world};
 
@@ -23,7 +25,13 @@ const JOURNAL_PAGES: u32 = 2;
 const WRITE_MODE: u64 = 1 << 32;
 const SUBMITTED: u64 = 1;
 const COMPLETED: u64 = 2;
+const CUT: u64 = 1 << 63;
+const FINISH: u64 = 0;
+const RESTART_INTERVAL_NS: u64 = 1_000_000_000;
+const NS_PER_MS: u64 = 1_000_000;
+const INTENT_BYTES: usize = size_of::<u64>() + SECTOR_BYTES;
 
+#[derive(Clone, Copy)]
 struct Connection {
     process: u64,
     channel: u64,
@@ -31,9 +39,21 @@ struct Connection {
     queues: usize,
 }
 
+impl Connection {
+    fn replaces(self, previous: Self) -> bool {
+        self.generation > previous.generation && self.queues == previous.queues
+    }
+}
+
+pub(super) enum Outcome {
+    Unavailable,
+    ReadRestart,
+    WriteRecovery(Recovery),
+}
+
 struct Journal {
     handle: u64,
-    acknowledged: usize,
+    acknowledged: u16,
 }
 
 impl Journal {
@@ -46,54 +66,72 @@ impl Journal {
             })?
             .value;
         session.map(0, handle, JOURNAL, JOURNAL_PAGES, flags::MAP_WRITE)?;
-        for index in 0..INTENTS {
-            let (mut page, offset) = journal_slot(index);
-            page.write(offset, &(FIRST_SECTOR + index as u64).to_le_bytes());
-            page.write(offset + size_of::<u64>(), &[pattern(index); SECTOR_BYTES]);
-        }
         Ok(Self {
             handle,
             acknowledged: 0,
         })
     }
 
-    fn acknowledge(
-        &mut self,
-        program: &mut BootProgram,
-        channel: u64,
-        through: usize,
-    ) -> Result<(), Failure> {
+    fn pending(&self) -> Result<u16, Failure> {
+        self.acknowledged.checked_add(1).ok_or(Failure::Child)
+    }
+
+    fn prepare(&self) -> Result<u16, Failure> {
+        let batch = self.pending()?;
+        let mut page = journal_page(batch);
+        for member in 0..BATCH {
+            let offset = size_of::<u16>() + member * INTENT_BYTES;
+            page.write(offset, &sector(batch, member).to_le_bytes());
+            page.write(offset + size_of::<u64>(), &payload(batch, member));
+        }
+        page.write_u16(0, batch);
+        fence(Ordering::Release);
+        Ok(batch)
+    }
+
+    fn acknowledge(&mut self, program: &mut BootProgram, channel: u64) -> Result<(), Failure> {
+        let through = self.pending()?;
         handoff::receive::<0>(
             &mut program.session,
             &mut program.data,
             channel,
-            through as u64,
+            u64::from(through),
         )?;
         self.acknowledged = through;
         Ok(())
     }
 }
 
-pub(super) fn exercise(program: &mut BootProgram) -> Result<bool, Failure> {
+pub(super) fn exercise(program: &mut BootProgram) -> Result<Outcome, Failure> {
     let queue = match program.session.submit(Submission {
         second: 1,
         flags: flags::BLOCK_QUEUE,
         ..Submission::simple(Opcode::MemoryCreate, 0, u64::from(QUEUE_PAGES))
     }) {
         Ok(answer) => answer,
-        Err(Failure::Refused(Opcode::MemoryCreate, status::UNAVAILABLE)) => return Ok(false),
+        Err(Failure::Refused(Opcode::MemoryCreate, status::UNAVAILABLE)) => {
+            return Ok(Outcome::Unavailable);
+        }
         Err(failure) => return Err(failure),
     };
     let memory = queue.value;
     program.session.map(0, memory, QUEUE, QUEUE_PAGES, 0)?;
-    let mut journal = (queue.extra == 1)
-        .then(|| Journal::create(&mut program.session))
-        .transpose()?;
+    let outcome = if queue.extra == 1 {
+        let mut journal = Journal::create(&mut program.session)?;
+        let recovery = exercise_writes(program, memory, &mut journal)?;
+        close(program, journal.handle, JOURNAL, JOURNAL_PAGES)?;
+        Outcome::WriteRecovery(recovery)
+    } else {
+        exercise_reads(program, memory)?;
+        Outcome::ReadRestart
+    };
+    close(program, memory, QUEUE, QUEUE_PAGES)?;
+    Ok(outcome)
+}
+
+fn exercise_reads(program: &mut BootProgram, memory: u64) -> Result<(), Failure> {
     let first = with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
-        let first = spawn(program, world, memory, BLOCK_PENDING, journal.as_ref())?;
-        if let Some(journal) = journal.as_mut() {
-            journal.acknowledge(program, first.channel, BATCH)?;
-        }
+        let first = spawn(program, world, memory, BLOCK_PENDING, None, &mut None)?;
         handoff::receive::<0>(
             &mut program.session,
             &mut program.data,
@@ -107,12 +145,9 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<bool, Failure> {
     }
     program.handle(Opcode::Close, first.channel)?;
     with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
-        let replacement = spawn(program, world, memory, BLOCK_REPLAY, journal.as_ref())?;
-        if replacement.generation <= first.generation || replacement.queues != first.queues {
+        let replacement = spawn(program, world, memory, BLOCK_REPLAY, None, &mut None)?;
+        if !replacement.replaces(first) {
             return Err(Failure::Child);
-        }
-        if let Some(journal) = journal.as_mut() {
-            journal.acknowledge(program, replacement.channel, INTENTS)?;
         }
         handoff::receive::<0>(
             &mut program.session,
@@ -124,20 +159,129 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<bool, Failure> {
         if program.wait(replacement.process)? != (wait::EXITED, witness::AGREED) {
             return Err(Failure::Child);
         }
-        if journal.is_none() {
-            for shard in 0..replacement.queues {
-                let inbound = inbound(shard);
-                verify_completion(&inbound, 1, COMPLETION_BYTES)?;
-                verify_data(&inbound, &[0; SECTOR_BYTES])?;
-            }
+        for shard in 0..replacement.queues {
+            let inbound = inbound(shard);
+            verify_completion(&inbound, 1, COMPLETION_BYTES)?;
+            verify_data(&inbound, &[0; SECTOR_BYTES])?;
         }
         Ok(())
-    })?;
-    if let Some(journal) = journal {
-        close(program, journal.handle, JOURNAL, JOURNAL_PAGES)?;
+    })
+}
+
+fn exercise_writes(
+    program: &mut BootProgram,
+    memory: u64,
+    journal: &mut Journal,
+) -> Result<Recovery, Failure> {
+    let mut standby = None;
+    let outcome = stream(program, memory, journal, &mut standby);
+    if let Some(prepared) = standby {
+        let released = program.discard_prepared(prepared);
+        if outcome.is_ok() {
+            released?;
+        }
     }
-    close(program, memory, QUEUE, QUEUE_PAGES)?;
-    Ok(true)
+    outcome
+}
+
+fn stream(
+    program: &mut BootProgram,
+    memory: u64,
+    journal: &mut Journal,
+    standby: &mut Option<PreparedChild>,
+) -> Result<Recovery, Failure> {
+    let mut previous = None;
+    let mut killed_at = None;
+    let mut milliseconds = [0; RECOVERIES];
+    for cycle in 0..=RECOVERIES {
+        let finished = cycle == RECOVERIES;
+        let active = with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
+            let mode = if previous.is_some() {
+                BLOCK_REPLAY
+            } else {
+                BLOCK_PENDING
+            };
+            let active = spawn(program, world, memory, mode, Some(journal), standby)?;
+            if let Some(old) = previous {
+                if !active.replaces(old) {
+                    return Err(Failure::Child);
+                }
+                journal.acknowledge(program, active.channel)?;
+                let start = killed_at.ok_or(Failure::Child)?;
+                let elapsed = now(&mut program.session)?
+                    .checked_sub(start)
+                    .ok_or(Failure::Child)?;
+                milliseconds[cycle - 1] =
+                    elapsed.div_ceil(NS_PER_MS).min(u64::from(MAX_SAMPLE_MS)) as u16;
+            }
+            if finished {
+                issue(program, journal, active.channel, false)?;
+                journal.acknowledge(program, active.channel)?;
+                handoff::send(
+                    &mut program.session,
+                    &mut program.data,
+                    active.channel,
+                    FINISH,
+                    &[],
+                )?;
+                if program.wait(active.process)? != (wait::EXITED, witness::AGREED) {
+                    return Err(Failure::Child);
+                }
+            } else {
+                *standby = Some(program.prepare_child(STACK_PAGES)?);
+                let started = if let Some(killed) = killed_at {
+                    killed
+                } else {
+                    now(&mut program.session)?
+                };
+                let cut = started.saturating_add(RESTART_INTERVAL_NS);
+                while journal.acknowledged == 0 || now(&mut program.session)? < cut {
+                    issue(program, journal, active.channel, false)?;
+                    journal.acknowledge(program, active.channel)?;
+                }
+                let submitted = issue(program, journal, active.channel, true)?;
+                handoff::receive::<0>(
+                    &mut program.session,
+                    &mut program.data,
+                    active.channel,
+                    u64::from(submitted),
+                )?;
+                killed_at = Some(now(&mut program.session)?);
+            }
+            Ok(active)
+        })?;
+        if !finished && program.wait(active.process)?.0 != wait::KILLED {
+            return Err(Failure::Child);
+        }
+        program.handle(Opcode::Close, active.channel)?;
+        previous = Some(active);
+    }
+    Ok(Recovery {
+        batches: journal.acknowledged,
+        milliseconds,
+    })
+}
+
+fn issue(
+    program: &mut BootProgram,
+    journal: &Journal,
+    channel: u64,
+    cut: bool,
+) -> Result<u16, Failure> {
+    let batch = journal.prepare()?;
+    let command = u64::from(batch) | if cut { CUT } else { 0 };
+    handoff::send(
+        &mut program.session,
+        &mut program.data,
+        channel,
+        command,
+        &[],
+    )?;
+    Ok(batch)
+}
+
+fn now(session: &mut Session) -> Result<u64, Failure> {
+    Ok(session.simple(Opcode::Uptime, 0)?.value)
 }
 
 fn close(program: &mut BootProgram, memory: u64, address: u64, length: u32) -> Result<(), Failure> {
@@ -154,6 +298,7 @@ fn spawn(
     memory: u64,
     argument: u64,
     journal: Option<&Journal>,
+    standby: &mut Option<PreparedChild>,
 ) -> Result<Connection, Failure> {
     let attached = program.session.submit(Submission {
         handle: world,
@@ -167,12 +312,17 @@ fn spawn(
     })?;
     let generation = attached.value;
     let queues = queue_count(attached.extra)?;
-    let (process, channel) = program.spawn_connected(Child {
+    let child = Child {
         world,
         argument,
         stack_pages: STACK_PAGES,
         grants: None,
-    })?;
+    };
+    let (process, channel) = if let Some(prepared) = standby.take() {
+        program.spawn_prepared(child, prepared)?
+    } else {
+        program.spawn_connected(child)?
+    };
     let mode = if journal.is_some() { WRITE_MODE } else { 0 };
     handoff::send(
         &mut program.session,
@@ -194,7 +344,7 @@ fn spawn(
             &mut program.session,
             &mut program.data,
             channel,
-            journal.acknowledged as u64,
+            u64::from(journal.acknowledged),
             &[],
         )?;
     } else {
@@ -256,7 +406,7 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
         let (generation, [memory, journal]) = handoff::read(&mut session, &mut data, channel)?;
         session.map(0, journal, JOURNAL, JOURNAL_PAGES, 0)?;
         let (acknowledged, []) = handoff::read(&mut session, &mut data, channel)?;
-        let acknowledged = usize::try_from(acknowledged).map_err(|_| Failure::Child)?;
+        let acknowledged = u16::try_from(acknowledged).map_err(|_| Failure::Child)?;
         (generation, memory, Some(acknowledged))
     } else {
         let (generation, [memory]) = handoff::read(&mut session, &mut data, channel)?;
@@ -285,23 +435,12 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
         return Err(Failure::Child);
     }
     if let Some(acknowledged) = acknowledged {
-        if replay {
-            if acknowledged != BATCH {
-                return Err(Failure::Child);
-            }
-            read_committed(&mut session, queues, 0..acknowledged)?;
-            write(&mut session, queues, acknowledged..INTENTS, true)?;
-            handoff::send(&mut session, &mut data, channel, INTENTS as u64, &[])?;
-            read_committed(&mut session, queues, acknowledged..INTENTS)?;
-        } else {
-            if acknowledged != 0 {
-                return Err(Failure::Child);
-            }
-            write(&mut session, queues, 0..BATCH, true)?;
-            handoff::send(&mut session, &mut data, channel, BATCH as u64, &[])?;
-            write(&mut session, queues, BATCH..INTENTS, false)?;
+        if replay != (acknowledged != 0) {
+            return Err(Failure::Child);
         }
-    } else if replay {
+        return run_writes(&mut session, &mut data, queues, channel, acknowledged);
+    }
+    if replay {
         for index in 0..count {
             let queue = shard(queues, index)?;
             let posted = queue.submit(&mut session, Operation::Read(index as u64), true)?;
@@ -324,20 +463,59 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
     }
 }
 
-fn write(
+fn run_writes(
+    session: &mut Session,
+    data: &mut Data,
+    queues: &mut [Option<Queue>],
+    channel: u64,
+    mut acknowledged: u16,
+) -> Result<(), Failure> {
+    if acknowledged != 0 {
+        read_committed(session, queues, acknowledged)?;
+        acknowledged = acknowledged.checked_add(1).ok_or(Failure::Child)?;
+        write_batch(session, queues, acknowledged, true)?;
+        handoff::send(session, data, channel, u64::from(acknowledged), &[])?;
+    }
+    loop {
+        let (command, []) = handoff::read(session, data, channel)?;
+        if command == FINISH {
+            return Ok(());
+        }
+        let batch = acknowledged.checked_add(1).ok_or(Failure::Child)?;
+        if command & !CUT != u64::from(batch) {
+            return Err(Failure::Child);
+        }
+        let commit = command & CUT == 0;
+        write_batch(session, queues, batch, commit)?;
+        handoff::send(session, data, channel, u64::from(batch), &[])?;
+        if !commit {
+            handoff::read::<0>(session, data, channel)?;
+            return Err(Failure::Child);
+        }
+        acknowledged = batch;
+    }
+}
+
+fn write_batch(
     session: &mut Session,
     queues: &mut [Option<Queue>],
-    intents: Range<usize>,
+    batch: u16,
     commit: bool,
 ) -> Result<(), Failure> {
-    let end = intents.end;
-    for index in intents {
-        let (sector, payload) = read_intent(index);
-        let queue = shard(queues, index)?;
-        let wait = commit || index + 1 < end;
-        let posted = queue.submit(session, Operation::Write(sector, &payload), wait)?;
+    let page = read_batch(batch)?;
+    for first in (0..BATCH).step_by(queues.len()) {
+        let count = queues.len().min(BATCH - first);
+        let wait = commit || first + count < BATCH;
+        let mut posted: [Option<queue::Posted>; SHARDS] = core::array::from_fn(|_| None);
+        for (index, slot) in posted[..count].iter_mut().enumerate() {
+            let (sector, payload) = read_intent(&page, first + index);
+            let queue = shard(queues, index)?;
+            *slot = Some(queue.submit(session, Operation::Write(sector, &payload), wait)?);
+        }
         if wait {
-            queue.complete(session, posted)?;
+            for (index, posted) in posted.into_iter().take(count).enumerate() {
+                shard(queues, index)?.complete(session, posted.ok_or(Failure::Child)?)?;
+            }
         }
     }
     if commit {
@@ -351,10 +529,11 @@ fn write(
 fn read_committed(
     session: &mut Session,
     queues: &mut [Option<Queue>],
-    intents: Range<usize>,
+    batch: u16,
 ) -> Result<(), Failure> {
-    for index in intents {
-        let (sector, expected) = read_intent(index);
+    let page = read_batch(batch)?;
+    for index in 0..BATCH {
+        let (sector, expected) = read_intent(&page, index);
         let queue = shard(queues, index)?;
         let posted = queue.submit(session, Operation::Read(sector), true)?;
         queue.complete(session, posted)?;
@@ -363,14 +542,21 @@ fn read_committed(
     Ok(())
 }
 
-fn journal_slot(index: usize) -> (Data, usize) {
-    let page = JOURNAL + (index / BATCH * PAGE_BYTES) as u64;
-    let offset = index % BATCH * (size_of::<u64>() + SECTOR_BYTES);
-    (Data::mapped(page), offset)
+fn journal_page(batch: u16) -> Data {
+    Data::mapped(JOURNAL + u64::from(batch % JOURNAL_PAGES as u16) * PAGE_BYTES as u64)
 }
 
-fn read_intent(index: usize) -> (u64, [u8; SECTOR_BYTES]) {
-    let (page, offset) = journal_slot(index);
+fn read_batch(batch: u16) -> Result<Data, Failure> {
+    let page = journal_page(batch);
+    fence(Ordering::Acquire);
+    if page.read_u16(0) != batch {
+        return Err(Failure::Child);
+    }
+    Ok(page)
+}
+
+fn read_intent(page: &Data, member: usize) -> (u64, [u8; SECTOR_BYTES]) {
+    let offset = size_of::<u16>() + member * INTENT_BYTES;
     let mut sector = [0; size_of::<u64>()];
     let mut payload = [0; SECTOR_BYTES];
     page.read(offset, &mut sector);

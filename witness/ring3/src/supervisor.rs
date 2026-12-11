@@ -33,7 +33,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         CHILD_FRAMES_PER_COLOUR,
         |program, successor| handoff::give(program, successor, endpoints),
     )?;
-    let restarted = block_driver::exercise(&mut program)?;
+    let block = block_driver::exercise(&mut program)?;
     let verdict = if let Some(handle) = program.grants.directory {
         boot_directory::list(
             &mut program.session,
@@ -41,10 +41,10 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             handle,
             |_, _, _, _| Ok(()),
         )?;
-        if restarted {
-            witness::SUPERVISOR_BLOCK_RESTART_AGREED
-        } else {
-            witness::SUPERVISOR_AGREED
+        match block {
+            block_driver::Outcome::Unavailable => witness::SUPERVISOR_AGREED,
+            block_driver::Outcome::ReadRestart => witness::SUPERVISOR_BLOCK_RESTART_AGREED,
+            block_driver::Outcome::WriteRecovery(report) => report.encode(),
         }
     } else {
         witness::SUPERVISOR_NO_DIRECTORY

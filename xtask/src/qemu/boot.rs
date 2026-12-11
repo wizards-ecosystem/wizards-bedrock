@@ -5,6 +5,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail, ensure};
 use boot_record::{Exit, Fact, Processors as Online, Protections, Ran, Record};
 use native_abi::witness;
+use native_abi::witness::block_write::{MAX_SAMPLE_MS, Recovery};
 
 use super::serial::{FULL_PROTECTIONS, Records, read_record, require_no_panic};
 use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Remapping, storage};
@@ -37,9 +38,6 @@ const SHIPPED_REQUIRED: &[Record] = &[
     Record::Fact(Fact::KeyboardPolled),
     Record::Exit(Exit {
         status: witness::AGREED,
-    }),
-    Record::Exit(Exit {
-        status: witness::SUPERVISOR_BLOCK_RESTART_AGREED,
     }),
     Record::Exit(Exit {
         status: witness::LOADER_AGREED,
@@ -90,6 +88,8 @@ struct Boot {
     settled: bool,
     key_injected: bool,
     key_consumed: bool,
+    loader_exited: bool,
+    recovery: Option<Recovery>,
 }
 
 impl Boot {
@@ -106,6 +106,8 @@ impl Boot {
             settled: false,
             key_injected: false,
             key_consumed: false,
+            loader_exited: false,
+            recovery: None,
         })
     }
 
@@ -117,16 +119,29 @@ impl Boot {
         self.records.observe(record);
         self.settled |= record == SETTLED;
         self.key_consumed |= self.key_injected && record == KEY_CONSUMED;
+        if let Record::Exit(exit) = record {
+            self.loader_exited |= exit.status == witness::LOADER_AGREED;
+            if let Some(recovery) = Recovery::decode(exit.status) {
+                ensure!(
+                    self.recovery.replace(recovery).is_none(),
+                    "the kernel recorded write recovery twice"
+                );
+            }
+        }
         Ok(())
     }
 
     fn until_settled(&mut self) -> Result<()> {
+        self.until(|boot| boot.settled, "settle")
+    }
+
+    fn until(&mut self, ready: impl Fn(&Self) -> bool, goal: &str) -> Result<()> {
         let deadline = Instant::now() + BOOT_TIMEOUT;
-        while !self.settled {
+        while !ready(self) {
             match self.machine.next(deadline)? {
                 Event::Line(line) => self.observe(&line)?,
                 Event::Exited(status) => bail!("the {} kernel exited ({status})", self.kernel),
-                Event::TimedOut => bail!("the {} kernel never wrote `{SETTLED}`", self.kernel),
+                Event::TimedOut => bail!("the {} kernel did not {goal}", self.kernel),
             }
         }
         Ok(())
@@ -184,9 +199,31 @@ pub(crate) fn boot_check(run: &RunDirectory) -> Result<()> {
         "the shipped kernel unmasked legacy keyboard IRQ1 ({before} -> {after})"
     );
     boot.watch(SETTLE)?;
+    boot.until(
+        |boot| boot.recovery.is_some() && boot.loader_exited,
+        "finish the write recovery workload",
+    )?;
+    let recovery = boot
+        .recovery
+        .context("the shipped kernel did not report write recovery")?;
     let consumed = boot.key_consumed;
     boot.finish()?;
-    storage::verify_scratch(run)?;
+    storage::verify_scratch(run, recovery.batches)?;
+    let samples = recovery.milliseconds.map(|ms| {
+        if ms == MAX_SAMPLE_MS {
+            format!("{ms}+ ms")
+        } else {
+            format!("{ms} ms")
+        }
+    });
+    println!(
+        "[xtask] VirtIO recovery from kill to FLUSH acknowledgment: {}",
+        samples.join(", ")
+    );
+    println!(
+        "[xtask] verified the backing disk after {} acknowledged write batches",
+        recovery.batches
+    );
     ensure!(
         consumed,
         "the shipped kernel never consumed the injected key"

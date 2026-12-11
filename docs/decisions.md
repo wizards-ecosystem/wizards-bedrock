@@ -1241,6 +1241,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-802** The scratch client keeps the latest acknowledged batch and the pending batch in two
+  alternating journal pages. It prepares the replacement address space while the current driver
+  runs, and starts the replacement after killing the driver with a batch outstanding. The client
+  measures from the kill request to the replay FLUSH acknowledgment. The host checks the latest
+  acknowledged contents of each scratch sector after the run (amends D-801).
+
 - **D-801** The write-recovery witness uses a fresh raw disk named by a QEMU-only PCI requester
   handoff. The writable attachment requires explicit root consent and FLUSH support. Write intents
   live in client memory shared read-only with the driver and outside the DMA mappings. The client

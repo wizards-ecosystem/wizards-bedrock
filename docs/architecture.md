@@ -1236,8 +1236,11 @@ pages to the client.
 The QEMU boot gate creates a writable scratch disk and passes a checksummed `WZBS` table naming
 its segment-zero PCI requester. A writable block attachment needs that QEMU handoff, an offered
 FLUSH feature and the root client's explicit write flag. The client holds an intent journal outside
-the DMA loan and acknowledges writes after FLUSH completes. The replacement checks acknowledged
-sectors and replays pending intents. The gate checks the backing file after QEMU exits.
+the DMA loan and acknowledges each batch after FLUSH completes. It prepares a replacement address
+space while the current driver runs and keeps writing between three kills spaced a second apart.
+The new driver starts after the kill, checks the previous acknowledged batch and replays the
+pending one. The gate reports the time from each kill request to the replay acknowledgment and
+checks the backing file after QEMU exits.
 
 ## 9. Storage and the VFS
 

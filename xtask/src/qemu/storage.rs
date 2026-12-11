@@ -22,21 +22,29 @@ pub(super) fn create_scratch(run: &RunDirectory) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(run.path().join(SCRATCH_IMAGE_NAME))?
-        .set_len(1 << 20)?;
+        .set_len(block_write::DISK_SECTORS * BLOCK_BYTES)?;
     Ok(())
 }
 
-pub(super) fn verify_scratch(run: &RunDirectory) -> Result<()> {
+pub(super) fn verify_scratch(run: &RunDirectory, committed: u16) -> Result<()> {
     let mut image = File::open(run.path().join(SCRATCH_IMAGE_NAME))?;
     image.seek(SeekFrom::Start(block_write::FIRST_SECTOR * BLOCK_BYTES))?;
     let mut sector = [0; BLOCK_BYTES as usize];
-    for index in 0..block_write::INTENTS {
-        image.read_exact(&mut sector)?;
-        ensure!(
-            sector == [block_write::pattern(index); BLOCK_BYTES as usize],
-            "VirtIO scratch sector {} differs from the committed intent",
-            block_write::FIRST_SECTOR + index as u64
-        );
+    for slot in 1..=block_write::DISK_BATCHES {
+        let batch = committed
+            .checked_sub(slot)
+            .map(|past| slot + past / block_write::DISK_BATCHES * block_write::DISK_BATCHES);
+        for member in 0..block_write::BATCH {
+            image.read_exact(&mut sector)?;
+            let expected = batch.map_or([0; BLOCK_BYTES as usize], |batch| {
+                block_write::payload(batch, member)
+            });
+            ensure!(
+                sector == expected,
+                "VirtIO scratch sector {} differs from its final acknowledged contents",
+                block_write::sector(slot, member)
+            );
+        }
     }
     Ok(())
 }

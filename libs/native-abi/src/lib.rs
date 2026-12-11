@@ -262,12 +262,60 @@ pub mod witness {
     pub const SUPERVISOR_NO_DIRECTORY: u64 = 0x5355_504e;
 
     pub mod block_write {
+        const REPORT: u64 = 0x4257 << 48;
+        const SAMPLE_BITS: usize = 10;
+        pub const MAX_SAMPLE_MS: u16 = (1 << SAMPLE_BITS) - 1;
+        pub const RECOVERIES: usize = 3;
+        pub const DISK_SECTORS: u64 = 2048;
         pub const FIRST_SECTOR: u64 = 32;
         pub const BATCH: usize = 4;
-        pub const INTENTS: usize = BATCH * 2;
+        pub const SECTOR_BYTES: usize = 512;
+        pub const DISK_BATCHES: u16 = ((DISK_SECTORS - FIRST_SECTOR) / BATCH as u64) as u16;
 
-        pub const fn pattern(index: usize) -> u8 {
-            0x41 + index as u8
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct Recovery {
+            pub batches: u16,
+            pub milliseconds: [u16; RECOVERIES],
+        }
+
+        impl Recovery {
+            pub fn encode(self) -> u64 {
+                self.milliseconds.into_iter().enumerate().fold(
+                    REPORT | u64::from(self.batches),
+                    |bits, (index, sample)| {
+                        bits | (u64::from(sample.min(MAX_SAMPLE_MS)) << (16 + index * SAMPLE_BITS))
+                    },
+                )
+            }
+
+            pub fn decode(bits: u64) -> Option<Self> {
+                if bits >> 46 != REPORT >> 46 {
+                    return None;
+                }
+                let batches = bits as u16;
+                let milliseconds = core::array::from_fn(|index| {
+                    (bits >> (16 + index * SAMPLE_BITS)) as u16 & MAX_SAMPLE_MS
+                });
+                (usize::from(batches) > RECOVERIES).then_some(Self {
+                    batches,
+                    milliseconds,
+                })
+            }
+        }
+
+        pub fn sector(batch: u16, member: usize) -> u64 {
+            FIRST_SECTOR
+                + u64::from(batch.wrapping_sub(1) % DISK_BATCHES) * BATCH as u64
+                + member as u64
+        }
+
+        pub fn payload(batch: u16, member: usize) -> [u8; SECTOR_BYTES] {
+            let word = ((u32::from(batch) << 8) | (member as u32 + 0x41)).to_le_bytes();
+            let mut bytes = [0; SECTOR_BYTES];
+            for chunk in bytes.as_chunks_mut::<4>().0 {
+                *chunk = word;
+            }
+            bytes
         }
     }
 
