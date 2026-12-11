@@ -219,6 +219,10 @@ Phase 8:
   spin lock while another processor may hold the translation refuses by panic
   (`wost/src/arch/x86_64/paging/map.rs`). Task stacks and device ranges wait outside the lock;
   Phase 8 needs `Unmapped` to hand its flush back the same way.
+- A cross-world channel write pins its peer's world through the registry. Acquiring and releasing
+  the pin both write the same atomic, so senders on different processors can contend on one cache
+  line even without a shared lock. Measure messages per second to one server world as the number
+  of sending processors grows on hardware.
 
 Phase 9:
 - One VT-d unit, one domain and one function (`wost/src/arch/x86_64/vtd.rs`, `kernel/src/iommu.rs`).
@@ -290,6 +294,7 @@ Later phases:
 | The reference image (D-746): which small Linux, which container runtime inside it, and how a standard container image reaches the world | At Phase 12 | Image size and boot-then-clone time |
 | Cloud NICs (virtio-net, ENA, gVNIC) | At a named deployment | That deployment |
 | Per-world groups in each processor's run queue, so one world's thread count cannot take processor time or sleeper turns from another | Before worlds of different owners share a processor | How group weights derive from world budgets, and the lag rule when a group empties and refills |
+| World lifetime pins on the cross-world IPC path | During Phase 8, after measuring contention | Compare per-processor counts with reclamation after all processors reach a quiescent point. Model pin, close and reclaim together before replacing the shared count |
 | Ring version 2: unsolicited records for signals and scheduler notices (D-80, D-181) | At Phase 17 | Coalescing and overflow rules |
 | A bounded runner for static Linux binaries, at most about eighty system calls, with fork, control groups, ptrace and io_uring never offered | Late, after the planned phases | Phase 12's clone measurements: whether a cloned box is too heavy for small static servers |
 | Hardware for the user-interrupt and protection-key checks | When a phase needs them | Cost at that time |
