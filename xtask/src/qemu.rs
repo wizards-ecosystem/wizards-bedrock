@@ -45,6 +45,12 @@ enum Remapping {
     Absent,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockFixture {
+    ReadOnly,
+    Scratch,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Processors {
     One,
@@ -94,6 +100,7 @@ impl Installation {
         run: &RunDirectory,
         remapping: Remapping,
         processors: Processors,
+        block: BlockFixture,
     ) -> Result<Command> {
         std::fs::copy(&self.vars_firmware, run.path().join(VARS_NAME))
             .with_context(|| format!("copying {}", self.vars_firmware.display()))?;
@@ -144,9 +151,30 @@ impl Installation {
             ])
             .args(["-device", "nvme,serial=wizard0,drive=wizardnvm"])
             .args(["-netdev", "hubport,id=wizardnet,hubid=0"])
-            .args(["-device", "virtio-net-pci,netdev=wizardnet,disable-legacy=on,romfile="])
-            .args(["-blockdev", "driver=null-co,node-name=wizardblk,size=1048576,read-only=on,read-zeroes=on"])
-            .args(["-device", "virtio-blk-pci,drive=wizardblk,disable-legacy=on,iommu_platform=on,bus=blockport,num-queues=4"]);
+            .args(["-device", "virtio-net-pci,netdev=wizardnet,disable-legacy=on,romfile="]);
+        match block {
+            BlockFixture::ReadOnly => {
+                command.args([
+                    "-blockdev",
+                    "driver=null-co,node-name=wizardblk,size=1048576,read-only=on,read-zeroes=on",
+                ]);
+            }
+            BlockFixture::Scratch => {
+                use crate::platform_acpi::{BLOCK_SCRATCH_FILE, block_scratch_table};
+                std::fs::write(run.path().join(BLOCK_SCRATCH_FILE), block_scratch_table())
+                    .context("writing the block scratch handoff")?;
+                storage::create_scratch(run)?;
+                command.args(["-acpitable", &format!("file={BLOCK_SCRATCH_FILE}")]);
+                command.args([
+                    "-drive",
+                    &format!(
+                        "if=none,id=wizardblk,format=raw,file={},cache=writeback",
+                        storage::SCRATCH_IMAGE_NAME
+                    ),
+                ]);
+            }
+        }
+        command.args(["-device", "virtio-blk-pci,drive=wizardblk,disable-legacy=on,iommu_platform=on,bus=blockport,num-queues=4"]);
         Ok(command)
     }
 }
@@ -228,7 +256,12 @@ pub(crate) fn run(run: &RunDirectory, extra: &[OsString]) -> Result<()> {
     let installation = Installation::locate()?;
     println!("[xtask] launching QEMU (serial on stdio, close the window to exit)");
     let status = installation
-        .command(run, Remapping::Present, Processors::Two)?
+        .command(
+            run,
+            Remapping::Present,
+            Processors::Two,
+            BlockFixture::ReadOnly,
+        )?
         .args(["-serial", "stdio"])
         .args(extra)
         .status()
@@ -242,7 +275,12 @@ pub(crate) fn run(run: &RunDirectory, extra: &[OsString]) -> Result<()> {
 pub(crate) fn debug(run: &RunDirectory, port: u16) -> Result<Child> {
     let installation = Installation::locate()?;
     installation
-        .command(run, Remapping::Present, Processors::One)?
+        .command(
+            run,
+            Remapping::Present,
+            Processors::One,
+            BlockFixture::ReadOnly,
+        )?
         .args(["-S", "-gdb", &format!("tcp:127.0.0.1:{port}")])
         .args(["-display", "none", "-serial", "null", "-no-reboot"])
         .spawn()

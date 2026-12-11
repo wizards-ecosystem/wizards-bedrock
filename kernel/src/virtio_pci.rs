@@ -1,9 +1,11 @@
 use core::fmt;
 
+use acpi_tables::Sdt;
 use boot_record::{Fact, Record};
+use pci_config::Address;
 use timebase::PollLimit;
 use virtio::{Device, Notification, Transport, common};
-use wost::arch::current::pci as config;
+use wost::arch::current::{cpu, pci as config};
 use wost::mmio::MmioError;
 
 use crate::pci::{self, ClaimError, Function, MemoryBarAdmission, ProbeRecoveryOutcome};
@@ -14,17 +16,44 @@ mod block;
 
 pub(crate) use block::driver;
 
-pub(crate) fn discover(context: &mut ThreadContext, dma_ready: bool) {
+pub(crate) fn discover(context: &mut ThreadContext, dma_ready: bool, rsdp: Option<u64>) {
+    let scratch = rsdp.and_then(block_scratch);
     let _ = pci::enumerate(|function| {
         let (vendor, product) = function.identity();
         let Some(kind) = Device::from_pci(vendor, product) else {
             return;
         };
-        inspect(context, function, kind, dma_ready);
+        inspect(
+            context,
+            function,
+            kind,
+            dma_ready,
+            scratch == Some(function.at),
+        );
     });
 }
 
-fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, dma_ready: bool) {
+fn block_scratch(rsdp: u64) -> Option<Address> {
+    if cpu::dma_handoff_platform() != Some(cpu::DmaHandoffPlatform::QemuTcg) {
+        return None;
+    }
+    let bytes = crate::acpi::find_unique_table(rsdp, Sdt::BLOCK_SCRATCH).ok()?;
+    let [bus, device, function, 0] = bytes.get(Sdt::LEN..)? else {
+        return None;
+    };
+    if bytes[8] != 1 {
+        return None;
+    }
+    Address::new(*bus, *device, *function, 0)
+}
+
+fn inspect(
+    context: &mut ThreadContext,
+    function: &Function,
+    kind: Device,
+    dma_ready: bool,
+    scratch: bool,
+) {
     let at = function.at;
     let mut device = match pci::lease(at) {
         Ok(device) => device,
@@ -51,10 +80,10 @@ fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, dma_r
             return;
         }
     };
-    match probe(context, &mut device, kind, transport, dma_ready) {
+    match probe(context, &mut device, kind, transport, dma_ready, scratch) {
         Discovery::Ready { queues, driver_bar } => {
             if let Some((mapping, base)) = driver_bar {
-                driver::register(context, device, mapping, transport, base, queues);
+                driver::register(context, device, mapping, transport, base, queues, scratch);
             } else if !release(device) {
                 return;
             }
@@ -94,6 +123,7 @@ fn probe(
     kind: Device,
     transport: Transport,
     dma_ready: bool,
+    scratch: bool,
 ) -> Discovery {
     let at = device.at();
     let bar = usize::from(transport.common.bar());
@@ -135,7 +165,7 @@ fn probe(
         && dma_ready
         && kind == Device::Block
         && transport.msix.is_some()
-        && queues.features & block::REQUIRED_FEATURES == block::REQUIRED_FEATURES
+        && block::supports(queues.features, scratch)
         && queues.first_depth >= virtio::block::queue::DEPTH
     {
         return Discovery::Ready {
@@ -157,7 +187,7 @@ fn probe(
 
 fn retire_bar(
     context: &mut ThreadContext,
-    at: pci_config::Address,
+    at: Address,
     bar: usize,
     mapping: config::MappedBar,
 ) -> bool {
@@ -330,7 +360,7 @@ fn clock_ns() -> Option<u64> {
     time::is_calibrated().then(time::now_ns)
 }
 
-fn refused(at: pci_config::Address, error: ClaimError) {
+fn refused(at: Address, error: ClaimError) {
     warn!("virtio: {at} pci lease refused: {error}");
     if let ClaimError::ProbeRestore(recovery) = error {
         match recovery.retry() {
@@ -349,7 +379,7 @@ fn refused(at: pci_config::Address, error: ClaimError) {
     }
 }
 
-fn report(at: pci_config::Address, kind: Device, transport: Transport, queues: Queues) {
+fn report(at: Address, kind: Device, transport: Transport, queues: Queues) {
     let Transport {
         common,
         notify,

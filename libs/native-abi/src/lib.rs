@@ -261,6 +261,16 @@ pub mod witness {
     pub const SUPERVISOR_BLOCK_RESTART_AGREED: u64 = 0x5355_424c;
     pub const SUPERVISOR_NO_DIRECTORY: u64 = 0x5355_504e;
 
+    pub mod block_write {
+        pub const FIRST_SECTOR: u64 = 32;
+        pub const BATCH: usize = 4;
+        pub const INTENTS: usize = BATCH * 2;
+
+        pub const fn pattern(index: usize) -> u8 {
+            0x41 + index as u8
+        }
+    }
+
     // Far above any call the kernel serves, so adding a call cannot make this one real.
     pub const UNSERVED_CALL: u64 = 0x0BAD_0BAD;
 

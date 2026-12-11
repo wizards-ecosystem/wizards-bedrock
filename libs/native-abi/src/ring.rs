@@ -89,6 +89,7 @@ pub mod flags {
     // `MemoryCreate`: the object may be duplicated and shared, and is never sealed.
     pub const SHAREABLE: u64 = 1 << 0;
     pub const BLOCK_QUEUE: u64 = 1 << 1;
+    pub const BLOCK_WRITE: u64 = 1 << 0;
     // `MemorySeal`: sealed read-only, or executable against the code quota in `second`.
     pub const SEAL_READ: u64 = 1 << 0;
     pub const SEAL_EXECUTE: u64 = 1 << 1;

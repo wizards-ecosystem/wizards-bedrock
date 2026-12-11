@@ -25,16 +25,16 @@ const COPY_CHUNK: usize = 512;
 pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
     let (kind, dma) = match submission.flags {
-        0 => (Kind::Sealable, false),
-        flags::SHAREABLE => (Kind::Shareable, false),
+        0 => (Kind::Sealable, None),
+        flags::SHAREABLE => (Kind::Shareable, None),
         flags::BLOCK_QUEUE
             if crate::world::root() == Some(process.here.world)
                 && crate::virtio_pci::driver::valid_queue_pages(submission.argument) =>
         {
-            if !crate::virtio_pci::driver::available() {
+            let Some(writable) = crate::virtio_pci::driver::writable() else {
                 return refuse(token, status::UNAVAILABLE);
-            }
-            (Kind::Shareable, true)
+            };
+            (Kind::Shareable, Some(writable))
         }
         _ => return refuse(token, status::DENIED),
     };
@@ -54,7 +54,7 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
     let Some(frames) = MemoryPool::frames_for(1)
         .zip(MemoryObject::frames_for(pages, mappers))
         .and_then(|(record, contents)| record.checked_add(contents))
-        .and_then(|frames| frames.checked_add(if dma { pages } else { 0 }))
+        .and_then(|frames| frames.checked_add(if dma.is_some() { pages } else { 0 }))
     else {
         return refuse(token, status::NO_MEMORY);
     };
@@ -64,7 +64,7 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
     let Ok(mut earmark) = pool::earmark(process.context, process.world.arena(), frames) else {
         return refuse(token, status::NO_MEMORY);
     };
-    let object = if dma {
+    let object = if dma.is_some() {
         let Some(object) = MemoryObject::new_dma(&mut earmark, pages, mappers) else {
             return refuse(token, status::NO_MEMORY);
         };
@@ -76,7 +76,10 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
     drop(earmark);
     let rights = kind.rights();
     match reservation.install(process.context, object, rights, rights) {
-        Ok(handle) => answer(token, handle),
+        Ok(handle) => Completion {
+            extra: u64::from(dma == Some(true)),
+            ..answer(token, handle)
+        },
         Err(_) => {
             object.release(process.world);
             refuse(token, status::BAD_HANDLE)

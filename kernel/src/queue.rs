@@ -937,6 +937,7 @@ impl Fields {
             Opcode::VirtioBlockAttach => Self {
                 handle: true,
                 second: true,
+                flags: flags::BLOCK_WRITE,
                 ..none
             },
             Opcode::VirtioBlockInterrupt => Self {

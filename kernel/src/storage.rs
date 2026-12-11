@@ -54,6 +54,7 @@ pub(crate) fn survey_the_bus(
         crate::virtio_pci::discover(
             context,
             dma_ready && !matches!(selection, Selection::Halted),
+            rsdp,
         );
     }
     let interrupt_boundary = iommu::is_interrupt_boundary_active();

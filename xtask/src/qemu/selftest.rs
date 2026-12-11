@@ -4,7 +4,7 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 
 use super::serial::Selftest;
-use super::{Control, Event, Installation, Machine, Processors, Remapping};
+use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Remapping};
 use crate::paths::RunDirectory;
 
 const CEILING: Duration = Duration::from_secs(15 * 60);
@@ -16,7 +16,12 @@ pub(crate) fn run_selftest(
     quiet: Duration,
     processors: Processors,
 ) -> Result<()> {
-    let mut command = Installation::locate()?.command(run, Remapping::Present, processors)?;
+    let mut command = Installation::locate()?.command(
+        run,
+        Remapping::Present,
+        processors,
+        BlockFixture::ReadOnly,
+    )?;
     command.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
     println!("[xtask] booting the self-test kernel");
     let mut machine = Machine::launch(command, Control::Qmp)?;

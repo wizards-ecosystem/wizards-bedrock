@@ -16,7 +16,8 @@ use wost::mm::DmaSegment;
 use wost::sync::{Leaf, SpinLock, ThreadLock};
 
 use super::{
-    Common, Error, REQUIRED_FEATURES, activate, admit, configure_queue, release, retire, retire_bar,
+    Common, Error, activate, admit, configure_queue, release, required_features, retire,
+    retire_bar, supports,
 };
 use crate::arch::current::vector;
 use crate::arena::Local;
@@ -107,6 +108,7 @@ struct Device {
     transport: Transport,
     base: usize,
     queue_limit: usize,
+    writable: bool,
 }
 
 pub(in crate::virtio_pci) fn register(
@@ -116,6 +118,7 @@ pub(in crate::virtio_pci) fn register(
     transport: Transport,
     base: usize,
     queues: Queues,
+    writable: bool,
 ) {
     let mut driver = DRIVER.lock();
     let at = lease.at();
@@ -160,6 +163,7 @@ pub(in crate::virtio_pci) fn register(
         transport,
         base,
         queue_limit: 1,
+        writable,
     };
     if config.is_some()
         && let Ok(count) = device.configured_queues()
@@ -169,8 +173,8 @@ pub(in crate::virtio_pci) fn register(
     driver.device = Some(device);
 }
 
-pub(crate) fn available() -> bool {
-    DRIVER.lock().device.is_some()
+pub(crate) fn writable() -> Option<bool> {
+    DRIVER.lock().device.as_ref().map(|device| device.writable)
 }
 
 pub(crate) fn valid_queue_pages(pages: u64) -> bool {
@@ -181,6 +185,7 @@ pub(crate) fn attach(
     owner: NodeRef,
     world: NodeRef,
     memory: Local<MemoryObject>,
+    write: bool,
 ) -> Result<(u64, usize), u32> {
     let mut driver = DRIVER.lock();
     if driver.active.is_some() {
@@ -191,6 +196,9 @@ pub(crate) fn attach(
     }
     let generation = driver.generation.checked_add(1).ok_or(status::LIMIT)?;
     let device = driver.device.as_mut().ok_or(status::UNAVAILABLE)?;
+    if write != device.writable {
+        return Err(status::DENIED);
+    }
     let mut loan = DmaLoan::take(owner, memory).ok_or(status::BAD_HANDLE)?;
     let ready = device
         .start(loan.segments())
@@ -422,13 +430,17 @@ impl Device {
         admit(&mut self.lease, mapping, queues)?;
         self.program_interrupts(&destinations[..shards.len()])?;
         let multiqueue = shards.len() > 1;
-        let required = REQUIRED_FEATURES | if multiqueue { block::MULTIQUEUE } else { 0 };
+        let required =
+            required_features(self.writable) | if multiqueue { block::MULTIQUEUE } else { 0 };
         let mapping = self.bars[common_bar].as_mut().ok_or(Error::Queue)?;
-        Common {
+        let offered = Common {
             mapping,
             base: self.base,
         }
         .negotiate(required, 0)?;
+        if !supports(offered, self.writable) {
+            return Err(Error::Probe(super::ProbeError::Features(required)));
+        }
         let count = mapping.read_u16(self.base + common::NUM_QUEUES)?;
         let count = count.min(if multiqueue {
             self.configured_queues()?

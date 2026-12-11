@@ -1241,6 +1241,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-801** The write-recovery witness uses a fresh raw disk named by a QEMU-only PCI requester
+  handoff. The writable attachment requires explicit root consent and FLUSH support. Write intents
+  live in client memory shared read-only with the driver and outside the DMA mappings. The client
+  advances its acknowledged position after FLUSH, and replacement replays the remaining intents
+  in order.
+
 - **D-800** A VirtIO connection lends the notify BAR to `wost`, which exposes aligned 16-bit
   doorbells by queue number. A distinct register has its own lock, and queues sharing a register
   serialize at that register. Process and generation checks use the same lock as the store.

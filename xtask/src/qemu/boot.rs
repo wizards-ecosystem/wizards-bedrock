@@ -7,7 +7,7 @@ use boot_record::{Exit, Fact, Processors as Online, Protections, Ran, Record};
 use native_abi::witness;
 
 use super::serial::{FULL_PROTECTIONS, Records, read_record, require_no_panic};
-use super::{Control, Event, Installation, Machine, Processors, Remapping};
+use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Remapping, storage};
 use crate::paths::RunDirectory;
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -161,7 +161,12 @@ impl Boot {
 }
 
 pub(crate) fn boot_check(run: &RunDirectory) -> Result<()> {
-    let command = Installation::locate()?.command(run, Remapping::Present, Processors::Four)?;
+    let command = Installation::locate()?.command(
+        run,
+        Remapping::Present,
+        Processors::Four,
+        BlockFixture::Scratch,
+    )?;
     println!("[xtask] booting the shipped kernel");
     let mut boot = Boot::launch(command, Control::Qmp, "shipped", SHIPPED_REQUIRED)?;
     boot.until_settled()?;
@@ -181,6 +186,7 @@ pub(crate) fn boot_check(run: &RunDirectory) -> Result<()> {
     boot.watch(SETTLE)?;
     let consumed = boot.key_consumed;
     boot.finish()?;
+    storage::verify_scratch(run)?;
     ensure!(
         consumed,
         "the shipped kernel never consumed the injected key"
@@ -190,7 +196,12 @@ pub(crate) fn boot_check(run: &RunDirectory) -> Result<()> {
 }
 
 pub(crate) fn degraded_check(run: &RunDirectory) -> Result<()> {
-    let mut command = Installation::locate()?.command(run, Remapping::Present, Processors::One)?;
+    let mut command = Installation::locate()?.command(
+        run,
+        Remapping::Present,
+        Processors::One,
+        BlockFixture::ReadOnly,
+    )?;
     command.args(["-cpu", DEGRADED_CPU]);
     println!("[xtask] booting the shipped kernel with no x2apic");
     settle(Boot::launch(
@@ -201,7 +212,12 @@ pub(crate) fn degraded_check(run: &RunDirectory) -> Result<()> {
     )?)?;
     println!("[xtask] optional CPU protection fallback remains diagnostic-only");
 
-    let command = Installation::locate()?.command(run, Remapping::Absent, Processors::One)?;
+    let command = Installation::locate()?.command(
+        run,
+        Remapping::Absent,
+        Processors::One,
+        BlockFixture::ReadOnly,
+    )?;
     println!("[xtask] booting the shipped kernel with no DMA-remapping unit");
     settle(Boot::launch(
         command,

@@ -15,8 +15,20 @@ use crate::{iommu, warn};
 
 pub(crate) mod driver;
 
-pub(super) const REQUIRED_FEATURES: u64 =
-    common::VERSION_1 | common::ACCESS_PLATFORM | block::READ_ONLY;
+pub(super) const fn required_features(writable: bool) -> u64 {
+    common::VERSION_1
+        | common::ACCESS_PLATFORM
+        | if writable {
+            block::FLUSH
+        } else {
+            block::READ_ONLY
+        }
+}
+
+pub(super) const fn supports(features: u64, writable: bool) -> bool {
+    let required = required_features(writable);
+    features & required == required && (!writable || features & block::READ_ONLY == 0)
+}
 
 fn retire(
     device: &mut pci::Device,

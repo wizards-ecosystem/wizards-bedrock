@@ -1,5 +1,5 @@
 use native_abi::Rights;
-use native_abi::ring::{Completion, Submission, status};
+use native_abi::ring::{Completion, Submission, flags, status};
 
 use super::{PendingKind, Process, Queue, answer, memory, refuse, world};
 use crate::process::ProcessRef;
@@ -21,7 +21,12 @@ pub(super) fn attach(mut process: Process<'_, '_>, submission: Submission) -> Co
         Ok(local) => local,
         Err(code) => return refuse(token, code),
     };
-    match driver::attach(owner, child, local) {
+    match driver::attach(
+        owner,
+        child,
+        local,
+        submission.flags & flags::BLOCK_WRITE != 0,
+    ) {
         Ok((generation, count)) => Completion {
             extra: count as u64,
             ..answer(token, generation)
