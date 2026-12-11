@@ -81,30 +81,44 @@ impl<'authority> DirectSpan<'authority> {
     }
 
     pub(super) fn write_u64(&self, offset: usize, value: u64) -> bool {
-        let Some(end) = offset.checked_add(size_of::<u64>()) else {
+        let Some(word) = self.word::<u64>(offset) else {
             return false;
         };
-        let destination = self.base.wrapping_add(offset);
-        if end > self.len || !(destination as usize).is_multiple_of(align_of::<u64>()) {
-            return false;
-        }
-        let word = destination.cast::<u64>();
-        // SAFETY: the span's authority keeps all eight checked bytes live, and
-        // the alignment check makes this one indivisible x86-64 qword store.
+        // SAFETY: the span keeps this checked, aligned qword live without Rust references.
         unsafe { word.write_volatile(value.to_le()) };
         true
     }
 
     pub(super) fn read_u32(&self, offset: usize) -> Option<u32> {
-        let end = offset.checked_add(size_of::<u32>())?;
-        let source = self.base.wrapping_add(offset);
-        if end > self.len || !(source as usize).is_multiple_of(align_of::<u32>()) {
-            return None;
-        }
-        let word = source.cast::<u32>();
-        // SAFETY: the live span covers this aligned dword and no Rust reference aliases it.
+        let word = self.word::<u32>(offset)?;
+        // SAFETY: the span keeps this checked, aligned dword live without Rust references.
         let value = unsafe { word.read_volatile() };
         Some(u32::from_le(value))
+    }
+
+    pub(super) fn read_u16(&self, offset: usize) -> Option<u16> {
+        let word = self.word::<u16>(offset)?;
+        // SAFETY: the span keeps this checked, aligned word live without Rust references.
+        let value = unsafe { word.read_volatile() };
+        Some(u16::from_le(value))
+    }
+
+    pub(super) fn write_u16(&self, offset: usize, value: u16) -> bool {
+        let Some(word) = self.word::<u16>(offset) else {
+            return false;
+        };
+        // SAFETY: the span keeps this checked, aligned word live without Rust references.
+        unsafe { word.write_volatile(value.to_le()) };
+        true
+    }
+
+    fn word<T>(&self, offset: usize) -> Option<*mut T> {
+        let end = offset.checked_add(size_of::<T>())?;
+        let pointer = self.base.wrapping_add(offset);
+        if end > self.len || !(pointer as usize).is_multiple_of(align_of::<T>()) {
+            return None;
+        }
+        Some(pointer.cast())
     }
 
     pub(super) fn read_at(&self, offset: usize, into: &mut [u8]) -> bool {

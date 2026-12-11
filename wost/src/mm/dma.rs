@@ -113,6 +113,18 @@ impl DmaSegment {
         span.write_at(offset, bytes)
     }
 
+    #[must_use = "a refused DMA word write changed no bytes"]
+    pub fn write_u16_at(&mut self, offset: usize, value: u16) -> bool {
+        let Some(segment) = self.segment.as_mut() else {
+            return false;
+        };
+        DirectSpan::from_segment(segment).is_some_and(|span| span.write_u16(offset, value))
+    }
+
+    pub fn read_u16_at(&self, offset: usize) -> Option<u16> {
+        DirectSpan::from_segment(self.segment.as_ref()?)?.read_u16(offset)
+    }
+
     #[must_use = "a refused DMA-segment read copied no bytes"]
     pub fn read_at(&self, offset: usize, into: &mut [u8]) -> bool {
         let Some(segment) = self.segment.as_ref() else {

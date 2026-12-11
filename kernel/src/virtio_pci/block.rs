@@ -68,7 +68,7 @@ fn transfer(
     extra: Option<&mut MappedBar>,
 ) -> ReadOutcome {
     let at = device.at();
-    let Some(mut buffers) = Buffers::new() else {
+    let Some(mut queue) = BlockQueue::new() else {
         warn!("virtio: {at} could not allocate a block request");
         return ReadOutcome::Refused;
     };
@@ -77,9 +77,13 @@ fn transfer(
         iommu::EstablishOutcome::Unavailable => return ReadOutcome::Refused,
         iommu::EstablishOutcome::Quarantined => return ReadOutcome::Retained,
     }
-    let result = buffers
-        .admit(device, registers.mapping)
-        .and_then(|()| buffers.submit(registers, notify, extra));
+    let result = queue.admit(device, registers.mapping).and_then(|()| {
+        let notify_offset = queue.activate(registers, notify)?;
+        let doorbell = extra.unwrap_or(&mut *registers.mapping);
+        let first = queue.read_sector(0, doorbell, notify_offset)?;
+        let second = queue.read_sector(0, doorbell, notify_offset)?;
+        Ok(first && second)
+    });
     let active_domains = iommu::domain_count();
     if let Err(reason) = result {
         warn!("virtio: {at} block read refused: {reason}");
@@ -95,7 +99,7 @@ fn transfer(
     if fenced.is_err() || reset.is_err() {
         return ReadOutcome::Retained;
     }
-    if !buffers.revoke(at) || !iommu::release_candidate(device) {
+    if !queue.revoke(at) || !iommu::release_candidate(device) {
         warn!("virtio: {at} block DMA retirement was quarantined");
         return ReadOutcome::Retained;
     }
@@ -110,15 +114,16 @@ fn transfer(
 }
 
 #[derive(Debug)]
-struct Buffers {
+struct BlockQueue {
     outbound: DmaSegment,
     inbound: DmaSegment,
+    completed: u16,
 }
 
-impl Buffers {
+impl BlockQueue {
     fn new() -> Option<Self> {
         let mut outbound = DmaSegment::zeroed(mm::allocate_contiguous(1, 1)?)?;
-        let mut inbound = DmaSegment::zeroed(mm::allocate_contiguous(1, 1)?)?;
+        let inbound = DmaSegment::zeroed(mm::allocate_contiguous(1, 1)?)?;
         let out = outbound.address()?.get();
         let input = inbound.address()?.get();
         let header = split::descriptor(out + REQUEST as u64, block::REQUEST_BYTES, false, Some(1));
@@ -127,12 +132,12 @@ impl Buffers {
         let ready = outbound.write_at(0, &header)
             && outbound.write_at(split::DESCRIPTOR_BYTES, &data)
             && outbound.write_at(2 * split::DESCRIPTOR_BYTES, &status)
-            && outbound.write_at(AVAILABLE, &split::NO_INTERRUPT.to_le_bytes())
-            && outbound.write_at(AVAILABLE + 2, &1u16.to_le_bytes())
-            && outbound.write_at(REQUEST, &block::read_request(0))
-            && inbound.write_at(DATA, &[0xa5; block::SECTOR_BYTES as usize])
-            && inbound.write_at(STATUS, &[u8::MAX]);
-        ready.then_some(Self { outbound, inbound })
+            && outbound.write_u16_at(AVAILABLE, split::NO_INTERRUPT);
+        ready.then_some(Self {
+            outbound,
+            inbound,
+            completed: 0,
+        })
     }
 
     fn admit(&mut self, device: &mut pci::Device, mapping: &MappedBar) -> Result<(), Error> {
@@ -155,12 +160,7 @@ impl Buffers {
             .map_err(Error::Admission)
     }
 
-    fn submit(
-        &self,
-        registers: &mut Common<'_>,
-        notify: Notification,
-        extra: Option<&mut MappedBar>,
-    ) -> Result<bool, Error> {
+    fn activate(&self, registers: &mut Common<'_>, notify: Notification) -> Result<usize, Error> {
         let outbound = self.outbound.address().ok_or(Error::Memory)?.get();
         let inbound = self.inbound.address().ok_or(Error::Memory)?.get();
         registers.negotiate(
@@ -196,29 +196,63 @@ impl Buffers {
         if status & (ready | common::NEEDS_RESET | common::FAILED) != ready {
             return Err(Error::Probe(ProbeError::Status(status)));
         }
-        extra.unwrap_or(mapping).write_u16(queue.notify_offset, 0)?;
-        self.complete()
+        Ok(queue.notify_offset)
     }
 
-    fn complete(&self) -> Result<bool, Error> {
+    fn read_sector(
+        &mut self,
+        sector: u64,
+        doorbell: &mut MappedBar,
+        notify_offset: usize,
+    ) -> Result<bool, Error> {
+        let slot = usize::from(self.completed % QUEUE_DEPTH);
+        let available = AVAILABLE + split::RING_ELEMENTS + slot * size_of::<u16>();
+        if !self
+            .outbound
+            .write_at(REQUEST, &block::read_request(sector))
+            || !self.outbound.write_u16_at(available, 0)
+            || !self
+                .inbound
+                .write_at(DATA, &[0xa5; block::SECTOR_BYTES as usize])
+            || !self.inbound.write_at(STATUS, &[u8::MAX])
+        {
+            return Err(Error::Memory);
+        }
+        fence(Ordering::Release);
+        let next = self.completed.wrapping_add(1);
+        if !self
+            .outbound
+            .write_u16_at(AVAILABLE + split::RING_INDEX, next)
+        {
+            return Err(Error::Memory);
+        }
+        fence(Ordering::SeqCst);
+        doorbell.write_u16(notify_offset, 0)?;
+        let all_zero = self.complete(slot, next)?;
+        self.completed = next;
+        Ok(all_zero)
+    }
+
+    fn complete(&self, slot: usize, next: u16) -> Result<bool, Error> {
         let mut limit = PollLimit::after_ms(clock_ns(), 500, 500_000);
         while limit.permit(clock_ns()) {
-            let mut index = [0; 2];
-            if !self.inbound.read_at(split::USED_INDEX, &mut index) {
-                return Err(Error::Memory);
-            }
-            if index == [0, 0] {
+            let index = self
+                .inbound
+                .read_u16_at(split::RING_INDEX)
+                .ok_or(Error::Memory)?;
+            if index == self.completed {
                 core::hint::spin_loop();
                 continue;
             }
-            if u16::from_le_bytes(index) != 1 {
+            if index != next {
                 return Err(Error::Completion);
             }
             fence(Ordering::Acquire);
-            let mut element = [0; 8];
+            let used = split::RING_ELEMENTS + slot * split::USED_ELEMENT_BYTES;
+            let mut element = [0; split::USED_ELEMENT_BYTES];
             let mut status = [u8::MAX];
             let mut data = [0; block::SECTOR_BYTES as usize];
-            if !self.inbound.read_at(split::USED_ELEMENT, &mut element)
+            if !self.inbound.read_at(used, &mut element)
                 || !self.inbound.read_at(STATUS, &mut status)
                 || !self.inbound.read_at(DATA, &mut data)
             {

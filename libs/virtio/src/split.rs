@@ -1,6 +1,7 @@
 pub const DESCRIPTOR_BYTES: usize = 16;
-pub const USED_INDEX: usize = 2;
-pub const USED_ELEMENT: usize = 4;
+pub const RING_INDEX: usize = 2;
+pub const RING_ELEMENTS: usize = 4;
+pub const USED_ELEMENT_BYTES: usize = 8;
 pub const NO_INTERRUPT: u16 = 1;
 
 pub fn descriptor(

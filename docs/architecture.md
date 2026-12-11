@@ -1207,8 +1207,8 @@ notification and interrupt ranges against those windows. MSI-X table and pending
 are checked alongside the transport ranges. Boot then enables memory decode for the common
 configuration, verifies the bus-master fence, resets the device and negotiates VirtIO 1.0.
 It checks the required queue limits and notification addresses. On a block device with
-`ACCESS_PLATFORM`, the boot probe briefly attaches the VT-d domain and submits one sector read
-through a split queue. The device can read the descriptor, request and available-ring frame and
+`ACCESS_PLATFORM`, the boot probe attaches the VT-d domain and reads sector zero twice through one
+split queue. The device can read the descriptor, request and available-ring frame and
 write the separate completion and data frame. The probe fences bus mastering, resets the
 device, revokes the DMA mappings and retires the lease. The shipped QEMU boot requires a
 successful VirtIO read with NVMe's domain active and then mounts FAT32 through NVMe.
