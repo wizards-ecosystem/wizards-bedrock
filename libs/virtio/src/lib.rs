@@ -12,6 +12,27 @@ const VENDOR_CAPABILITY: u8 = 0x09;
 const REGION_CAPABILITY_BYTES: u16 = 16;
 const NOTIFY_CAPABILITY_BYTES: u16 = 20;
 
+pub mod common {
+    pub const BYTES: u32 = 56;
+    pub const DEVICE_FEATURE_SELECT: usize = 0;
+    pub const DEVICE_FEATURE: usize = 4;
+    pub const DRIVER_FEATURE_SELECT: usize = 8;
+    pub const DRIVER_FEATURE: usize = 12;
+    pub const NUM_QUEUES: usize = 18;
+    pub const DEVICE_STATUS: usize = 20;
+    pub const QUEUE_SELECT: usize = 22;
+    pub const QUEUE_SIZE: usize = 24;
+    pub const QUEUE_ENABLE: usize = 28;
+    pub const QUEUE_NOTIFY_OFFSET: usize = 30;
+
+    pub const ACKNOWLEDGE: u8 = 1;
+    pub const DRIVER: u8 = 2;
+    pub const FEATURES_OK: u8 = 8;
+    pub const NEEDS_RESET: u8 = 64;
+    pub const FAILED: u8 = 128;
+    pub const VERSION_1: u64 = 1 << 32;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Device {
     Network,
@@ -58,7 +79,7 @@ impl Region {
 
     const fn extent(self, device: Device) -> (u32, u32) {
         match self {
-            Self::Common => (4, 56),
+            Self::Common => (4, common::BYTES),
             Self::Notify => (2, 2),
             Self::Isr => (1, 1),
             Self::Device => (

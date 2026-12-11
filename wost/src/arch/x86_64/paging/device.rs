@@ -385,6 +385,30 @@ impl fmt::Display for DeviceUnmapFailure {
 impl core::error::Error for DeviceUnmapFailure {}
 
 impl ReleasableDevice {
+    pub(crate) fn read_u8(&self, offset: usize) -> Result<u8, crate::mmio::MmioError> {
+        self.registers.read_u8(offset)
+    }
+
+    pub(crate) fn write_u8(
+        &mut self,
+        offset: usize,
+        value: u8,
+    ) -> Result<(), crate::mmio::MmioError> {
+        self.registers.write_u8(offset, value)
+    }
+
+    pub(crate) fn read_u16(&self, offset: usize) -> Result<u16, crate::mmio::MmioError> {
+        self.registers.read_u16(offset)
+    }
+
+    pub(crate) fn write_u16(
+        &mut self,
+        offset: usize,
+        value: u16,
+    ) -> Result<(), crate::mmio::MmioError> {
+        self.registers.write_u16(offset, value)
+    }
+
     pub fn read_u32(&self, offset: usize) -> Result<u32, crate::mmio::MmioError> {
         self.registers.read_u32(offset)
     }

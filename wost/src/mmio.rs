@@ -66,6 +66,36 @@ impl MmioRegion {
         Self { base, len }
     }
 
+    pub(crate) fn read_u8(&self, offset: usize) -> Result<u8, MmioError> {
+        let offset = self.range(offset, 1, size_of::<u8>())?.offset();
+        let byte = self.base.wrapping_add(offset);
+        // SAFETY: the range check confines this access to the live device mapping.
+        Ok(unsafe { byte.read_volatile() })
+    }
+
+    pub(crate) fn write_u8(&mut self, offset: usize, value: u8) -> Result<(), MmioError> {
+        let offset = self.range(offset, 1, size_of::<u8>())?.offset();
+        let byte = self.base.wrapping_add(offset);
+        // SAFETY: the range check confines this access to the live device mapping.
+        unsafe { byte.write_volatile(value) };
+        Ok(())
+    }
+
+    pub(crate) fn read_u16(&self, offset: usize) -> Result<u16, MmioError> {
+        let offset = self.range(offset, 1, size_of::<u16>())?.offset();
+        let half = self.base.wrapping_add(offset).cast::<u16>();
+        // SAFETY: the range check confines this aligned access to the live device mapping.
+        Ok(unsafe { half.read_volatile() })
+    }
+
+    pub(crate) fn write_u16(&mut self, offset: usize, value: u16) -> Result<(), MmioError> {
+        let offset = self.range(offset, 1, size_of::<u16>())?.offset();
+        let half = self.base.wrapping_add(offset).cast::<u16>();
+        // SAFETY: the range check confines this aligned access to the live device mapping.
+        unsafe { half.write_volatile(value) };
+        Ok(())
+    }
+
     pub fn write_u32(&mut self, offset: usize, value: u32) -> Result<(), MmioError> {
         self.write_values(offset, core::iter::once(value))
     }
@@ -114,7 +144,11 @@ impl MmioRegion {
     }
 
     fn range_of_words(&self, offset: usize, count: usize) -> Result<AccessRange, MmioError> {
-        AccessRange::repeated(offset, count, WORD, self.len).map_err(|error| match error {
+        self.range(offset, count, WORD)
+    }
+
+    fn range(&self, offset: usize, count: usize, width: usize) -> Result<AccessRange, MmioError> {
+        AccessRange::repeated(offset, count, width, self.len).map_err(|error| match error {
             AccessError::Misaligned { offset, align } => MmioError::Misaligned { offset, align },
             AccessError::OutOfBounds {
                 offset,

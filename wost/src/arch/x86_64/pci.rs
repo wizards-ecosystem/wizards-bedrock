@@ -274,6 +274,22 @@ impl DisabledBar {
 }
 
 impl MappedBar {
+    pub fn read_u8(&self, offset: usize) -> Result<u8, MmioError> {
+        self.region.read_u8(offset)
+    }
+
+    pub fn write_u8(&mut self, offset: usize, value: u8) -> Result<(), MmioError> {
+        self.region.write_u8(offset, value)
+    }
+
+    pub fn read_u16(&self, offset: usize) -> Result<u16, MmioError> {
+        self.region.read_u16(offset)
+    }
+
+    pub fn write_u16(&mut self, offset: usize, value: u16) -> Result<(), MmioError> {
+        self.region.write_u16(offset, value)
+    }
+
     pub fn read_u32(&self, offset: usize) -> Result<u32, MmioError> {
         ReleasableDevice::read_u32(&self.region, offset)
     }

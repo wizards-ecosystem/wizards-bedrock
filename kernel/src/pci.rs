@@ -9,6 +9,9 @@ use wost::arch::current::vtd::{DmaDomain, InterruptIsolation};
 use wost::arch::current::{paging, pci};
 use wost::sync::{Leaf, SpinLock};
 
+use crate::thread::ThreadContext;
+use crate::{info, mem, warn};
+
 pub(crate) const FUNCTION_AUTHORITY_LIMIT: usize = pci_config::FUNCTION_AUTHORITY_LIMIT;
 
 const MAX_BUSES: usize = 256;
@@ -530,6 +533,69 @@ impl fmt::Display for BarAdmissionError {
 }
 
 impl core::error::Error for BarAdmissionError {}
+
+#[derive(Debug)]
+pub(crate) enum MemoryBarAdmission {
+    Admitted(pci::MappedBar),
+    Refused,
+    Quarantined,
+}
+
+pub(crate) fn open_memory_bar(
+    device: &mut Device,
+    context: &mut ThreadContext,
+    index: usize,
+) -> MemoryBarAdmission {
+    let at = device.at();
+    let admitted = match device.admit_memory_bar(index) {
+        Ok(admitted) => admitted,
+        Err(reason) => {
+            warn!("pci: {at} BAR{index} physical range refused: {reason}");
+            return MemoryBarAdmission::Refused;
+        }
+    };
+    let (page_start, page_end, physical_bits) = admitted.physical_admission();
+    let mapping = match mem::map_pci_bar(context, admitted) {
+        Ok(mapping) => mapping,
+        Err(failure) => {
+            match failure.reason() {
+                Some(reason) => warn!("pci: {at} BAR{index} mapping refused: {reason}"),
+                None => warn!("pci: {at} BAR{index} has no active address space"),
+            }
+            if let Err(failure) = pci::release_admitted_bar(failure.into_admitted()) {
+                warn!("pci: {at} BAR{index} authority return refused: {failure}");
+                retain_bar_authority(failure);
+                return MemoryBarAdmission::Quarantined;
+            }
+            return MemoryBarAdmission::Refused;
+        }
+    };
+    let disabled = match mapping.claim_disabled() {
+        Ok(disabled) => disabled,
+        Err(mapping) => {
+            warn!("pci: {at} BAR{index} mapping is absent from the active root");
+            retain_bar_mapping(mapping);
+            return MemoryBarAdmission::Quarantined;
+        }
+    };
+    let mapped = match device.enable_memory_bar(disabled) {
+        BarDecodeOutcome::Enabled(mapped) => mapped,
+        BarDecodeOutcome::Refused(failure) => {
+            let reason = failure.reason();
+            let retirement =
+                mem::unmap_pci_bar_exact(context, failure.into_bar().into_releasable());
+            warn!("pci: {at} BAR{index} memory decode refused: {reason} ({retirement:?})");
+            return match retirement {
+                mem::PciBarRetirement::Retired => MemoryBarAdmission::Refused,
+                mem::PciBarRetirement::Quarantined => MemoryBarAdmission::Quarantined,
+            };
+        }
+    };
+    info!(
+        "pci: {at} BAR{index} pages {page_start:#x}..{page_end:#x} admitted below MAXPHYADDR {physical_bits}"
+    );
+    MemoryBarAdmission::Admitted(mapped)
+}
 
 #[derive(Debug)]
 pub(crate) struct BarDecodeFailure {

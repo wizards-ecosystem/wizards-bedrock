@@ -144,6 +144,17 @@ pub struct MemoryBarRange {
 }
 
 impl MemoryBarRange {
+    pub const fn bar(self) -> u8 {
+        self.bar
+    }
+
+    pub fn offset_for(self, relative: u32, bytes: u32) -> Option<usize> {
+        if relative.checked_add(bytes)? > self.bytes {
+            return None;
+        }
+        usize::try_from(u64::from(self.offset) + u64::from(relative)).ok()
+    }
+
     pub fn checked(bar: u8, offset: u32, bytes: u32, window: Window) -> Option<Self> {
         let Bar::Memory { address, .. } = window.bar else {
             return None;

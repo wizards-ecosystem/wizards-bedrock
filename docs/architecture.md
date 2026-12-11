@@ -1196,8 +1196,11 @@ Boot discovery walks conventional capabilities after sealing the PCI topology an
 claims the other requesters. It checks capability offsets and rejects loops. For VirtIO block and
 network functions it probes the BARs through a PCI lease, then checks the modern configuration,
 notification and interrupt ranges against those windows. MSI-X table and pending-array bounds
-are checked alongside the transport ranges. Discovery reports the transport after returning
-the lease with bus mastering fenced.
+are checked alongside the transport ranges. Boot then enables memory decode for the common
+configuration, verifies the bus-master fence, resets the device and negotiates VirtIO 1.0.
+It reads the network receive and transmit queues or the block request queue and checks each
+notification address against its BAR range. A final reset and BAR retirement precede the
+lease return and discovery report.
 
 ## 9. Storage and the VFS
 

@@ -1,9 +1,7 @@
 use core::sync::atomic::Ordering;
 
+use crate::{devfs, fs, info, interrupts, iommu, nvme, pci, thread, tmpfs, vfs, warn};
 use boot_record::{Fact, Record};
-use wost::arch::current::pci as platform_pci;
-
-use crate::{devfs, fs, info, interrupts, iommu, mem, nvme, pci, thread, tmpfs, vfs, warn};
 
 pub(crate) fn survey_the_bus(
     context: &mut thread::ThreadContext,
@@ -17,7 +15,7 @@ pub(crate) fn survey_the_bus(
     match pci::snapshot_topology(dma_non_requester, dma_quiesced) {
         Ok(()) => {
             info!("pci: complete segment-zero topology sealed");
-            crate::virtio_pci::discover();
+            crate::virtio_pci::discover(context);
         }
         Err(reason) => warn!("pci: DMA topology refused: {reason}"),
     }
@@ -150,10 +148,10 @@ fn claim_candidate(
         at.function()
     );
 
-    let registers = match admit_controller_window(&mut device, context) {
-        ControllerWindowAdmission::Admitted(registers) => registers,
-        ControllerWindowAdmission::Refused => return CandidateStage::Retire(device),
-        ControllerWindowAdmission::Quarantined => {
+    let registers = match pci::open_memory_bar(&mut device, context, 0) {
+        pci::MemoryBarAdmission::Admitted(registers) => registers,
+        pci::MemoryBarAdmission::Refused => return CandidateStage::Retire(device),
+        pci::MemoryBarAdmission::Quarantined => {
             pci::retain_failed_release(device);
             return CandidateStage::Settled(Selection::Halted);
         }
@@ -389,82 +387,6 @@ fn retire_candidate(mut device: pci::Device, ordinal: usize) -> Selection {
     info!("nvme: candidate {ordinal} retired cleanly; trying next");
     info!("{}", Record::Fact(Fact::NvmeCandidateRetired));
     Selection::Seeking
-}
-
-#[derive(Debug)]
-enum ControllerWindowAdmission {
-    Admitted(platform_pci::MappedBar),
-    Refused,
-    Quarantined,
-}
-
-fn admit_controller_window(
-    device: &mut pci::Device,
-    context: &mut thread::ThreadContext,
-) -> ControllerWindowAdmission {
-    // BAR0 is the register file; a controller whose first window is not memory is unreachable.
-    let Some(window) = device.window(0) else {
-        warn!("nvme: no bar0; nothing to map");
-        return ControllerWindowAdmission::Refused;
-    };
-    let pci_config::Bar::Memory { address, wide, .. } = window.bar else {
-        warn!("nvme: bar0 is not a memory window");
-        return ControllerWindowAdmission::Refused;
-    };
-    info!(
-        "nvme: bar0 is {} bytes of {}-bit memory at {address:#x}",
-        window.size,
-        if wide { 64 } else { 32 }
-    );
-    let admitted = match device.admit_memory_bar(0) {
-        Ok(admitted) => admitted,
-        Err(reason) => {
-            warn!("nvme: bar0 physical range refused: {reason}");
-            return ControllerWindowAdmission::Refused;
-        }
-    };
-    let (page_start, page_end, physical_bits) = admitted.physical_admission();
-    let mapping = match mem::map_pci_bar(context, admitted) {
-        Ok(mapping) => mapping,
-        Err(failure) => {
-            match failure.reason() {
-                Some(reason) => warn!("nvme: bar0 mapping refused: {reason}"),
-                None => warn!("nvme: no active address space for bar0"),
-            }
-            if let Err(failure) = platform_pci::release_admitted_bar(failure.into_admitted()) {
-                warn!("nvme: bar0 authority return refused: {failure}");
-                pci::retain_bar_authority(failure);
-                return ControllerWindowAdmission::Quarantined;
-            }
-            return ControllerWindowAdmission::Refused;
-        }
-    };
-    let disabled = match mapping.claim_disabled() {
-        Ok(disabled) => disabled,
-        Err(mapping) => {
-            warn!("nvme: the installed bar0 mapping is absent from the active root");
-            pci::retain_bar_mapping(mapping);
-            return ControllerWindowAdmission::Quarantined;
-        }
-    };
-    let mapped = match device.enable_memory_bar(disabled) {
-        pci::BarDecodeOutcome::Enabled(mapped) => mapped,
-        pci::BarDecodeOutcome::Refused(failure) => {
-            let reason = failure.reason();
-            let retirement =
-                mem::unmap_pci_bar_exact(context, failure.into_bar().into_releasable());
-            warn!("nvme: memory-space decode refused: {reason}; mapping {retirement:?}");
-            return match retirement {
-                mem::PciBarRetirement::Retired => ControllerWindowAdmission::Refused,
-                mem::PciBarRetirement::Quarantined => ControllerWindowAdmission::Quarantined,
-            };
-        }
-    };
-    info!(
-        "nvme: bar0 pages {page_start:#x}..{page_end:#x} admitted below MAXPHYADDR {physical_bits}"
-    );
-    info!("nvme: memory-space decode on; bus master remains off");
-    ControllerWindowAdmission::Admitted(mapped)
 }
 
 fn mount_the_volume() {
