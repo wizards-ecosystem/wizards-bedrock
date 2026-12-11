@@ -291,7 +291,7 @@ fail; each arrives zeroed and is zeroed when released. `pool::dissolve` pops the
 list in bounded steps, zeroing and freeing each frame, and then returns the reservation to the heir
 with its `used` counts at zero. A two-level bitmap finds an available arena slot under the same
 lock. One word names full groups and each group holds 64 occupied or retired slots. Every
-`ArenaId` includes the generation. The last generation retires its slot. Each node counts its outstanding
+`ArenaId` includes the generation. The last generation retires its slot. Each node counts its
 `ArenaFrame` and `SealedFrame` tokens, and dissolve refuses with no change while that count or an
 earmark is not zero, so no safe handle reaches a frame it frees. A holder ends a token either by
 releasing it (zeroed and credited at once) or by `surrender`, which costs constant time and leaves
@@ -331,8 +331,9 @@ leaving the registry stops it.
 A world record holds its key, its stream, its counter access (`Raw` only for the root and for a
 child whose creator holds it and grants it), its path of at most 16 ancestors, its colour mask, its
 limits (descendants, threads, handles per table) and, under its life lock (rank `Object`), its
-remaining budgets and a bitmap of descendant arena slots. The root can delegate every slot
-except its own. A membership lookup checks the registry generation while holding the life lock.
+remaining budgets and a bitmap of descendant arena slots. The root can delegate 2,047 of the
+2,048 slots. Each bitmap occupies 256 bytes independent of population.
+A membership lookup checks the registry generation while holding the life lock.
 A closed ancestor can retain stale bits and cannot grant access through them. Detach and creation
 rollback clear each open ancestor's bit before the slot becomes reusable.
 
@@ -532,13 +533,18 @@ end at a deadline, through its processor's list of sleepers. A decision places a
 sleepers and arms its alarm at once for the rest, and a world's teardown claims its waiting threads
 16 at a time with interrupts on between batches.
 
-The ready FIFO counts adjacent pairs in reverse deadline order. When the count is zero, the first
-eligible thread wins among the queued threads. Otherwise the pick considers the whole queue.
-A preempted thread competes last in either case. Sleepers link both ways, so removal and insertion
-at either end take constant time. An interior insert searches from the tail and equal deadlines
-wake in arrival order. A waiter also unlinks directly from its wait list. A broadcast still visits
-the whole list under its lock, except for a ring wake from outside its process, which takes only
-the oldest linked waiter.
+Starting, waking and migrating threads join the tail in constant time. A thread returning from
+the processor moves toward the head past threads with strictly later virtual deadlines. The
+crossed threads keep their order. Equal deadlines retain arrival order. The ready list counts
+adjacent pairs in reverse deadline order. When the count is zero the search stops at the first
+eligible thread. Otherwise the pick considers the whole queue. A preempted thread competes last
+in either case. Both the search for eligibility and the return to the queue can still walk its
+full length.
+
+Sleepers link both ways, so removal and insertion at either end take constant time. An interior
+insert searches from the tail and equal deadlines wake in arrival order. A waiter unlinks
+directly from its wait list. A broadcast visits the whole list under its lock. A ring wake from
+outside its process takes only the oldest linked waiter.
 
 An exiting thread marks its word dead and joins the
 reaper's list, linked through its record; the reaper frees the record and unmaps the stack only once

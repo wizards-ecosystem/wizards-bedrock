@@ -368,7 +368,7 @@ struct RunQueue {
     first: Option<Resolved>,
     last: Option<Resolved>,
     ready: usize,
-    // Adjacent pairs whose deadlines go backwards in FIFO order.
+    // Adjacent pairs whose deadlines go backwards in list order.
     inversions: usize,
     // The queued threads' entities, which stay fixed while they are queued.
     load: Load,
@@ -398,20 +398,47 @@ impl RunQueue {
     }
 
     fn push(&mut self, thread: &Resolved) {
-        let last = self.last.replace(thread.clone());
-        let entity = sched(thread, |sched| {
-            sched.previous = last.clone();
-            sched.next = None;
-            sched.entity
-        });
-        self.load.add(&entity);
-        match last {
-            Some(last) => sched(&last, |sched| {
-                self.inversions += usize::from(entity.deadline_before(&sched.entity));
-                sched.next = Some(thread.clone());
-            }),
-            None => self.first = Some(thread.clone()),
+        self.insert_after(
+            thread,
+            sched(thread, |sched| sched.entity),
+            self.last.clone(),
+        );
+    }
+
+    // Cross only strictly later deadlines. This preserves FIFO ties even on a disordered list.
+    fn requeue(&mut self, thread: &Resolved) {
+        let entity = sched(thread, |sched| sched.entity);
+        let mut previous = self.last.clone();
+        while let Some(at) = &previous {
+            let Some(earlier) = sched(at, |sched| {
+                entity
+                    .deadline_before(&sched.entity)
+                    .then(|| sched.previous.clone())
+            }) else {
+                break;
+            };
+            previous = earlier;
         }
+        self.insert_after(thread, entity, previous);
+    }
+
+    fn insert_after(&mut self, thread: &Resolved, entity: Entity, previous: Option<Resolved>) {
+        self.load.add(&entity);
+        let next = match &previous {
+            Some(previous) => sched(previous, |sched| {
+                self.inversions += usize::from(entity.deadline_before(&sched.entity));
+                sched.next.replace(thread.clone())
+            }),
+            None => self.first.replace(thread.clone()),
+        };
+        match &next {
+            Some(next) => sched(next, |sched| sched.previous = Some(thread.clone())),
+            None => self.last = Some(thread.clone()),
+        }
+        sched(thread, |sched| {
+            sched.previous = previous;
+            sched.next = next;
+        });
         self.ready += 1;
     }
 
@@ -1361,7 +1388,7 @@ fn give_way(context: &mut ThreadContext, mode: Mode) {
             .filter(|next| next.at != current.at)
             .map(|next| {
                 if !queue.is_idle(current.at) {
-                    queue.push(&current);
+                    queue.requeue(&current);
                 }
                 queue.switch_in(cpu, next, now)
             });
@@ -1734,7 +1761,7 @@ pub(crate) fn reschedule(frame: &TrapFrame) -> interrupt::TrapExit {
             .filter(|next| next.at != current.at)
             .map(|next| {
                 if !queue.is_idle(current.at) {
-                    queue.push(&current);
+                    queue.requeue(&current);
                 }
                 queue.switch_in(cpu, next, now)
             });

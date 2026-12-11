@@ -344,6 +344,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   This keeps FIFO ties, the steal order and direct holds without a second index. An unordered
   queue still needs the full pick. Sleepers and waiters keep both neighbours in their records,
   so a timeout or cancellation can unlink without searching either list.
+- **D-812** The thread returning from a processor crosses the ready list's strictly later
+  deadline suffix (amends D-810). Small variations in slice duration can otherwise keep an
+  entire busy queue disordered. The insertion splits only an ordered pair, so it adds no
+  inversion. Arrivals still append in constant time to keep a batch of wakes from searching
+  the list once per wake. Steals take the first off-processor thread in this order.
 
 ## Memory
 

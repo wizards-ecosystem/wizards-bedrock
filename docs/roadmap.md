@@ -144,6 +144,17 @@ chosen later.
 
 ## 6. Research tracks
 
+- **Service budgets across worlds.** Give two siblings equal budgets on one processor.
+  Hold one at one runnable thread. Vary the other's threads, then its children, then the
+  requests it sends to a shared service. Compare per-thread selection with selection first
+  among siblings at each level. Measure CPU share, maximum gap between turns, p99 response
+  time and device commands charged to each subtree. Include donated time and work a service
+  finishes after its caller exits. A new thread or child must not mint service.
+- **Recovery with requests in flight.** Keep a client outside a driver world. Restart the
+  driver before submission, after device completion and after client acknowledgement. Then
+  repeat with the client restored from an older snapshot. Check each external effect by
+  request identity and record the longest pause. A driver generation identifies a connection.
+  An operation needs an identity that survives reconnect.
 - **Worlds sharing a process.** Worlds of one owner may share a process; a
   world from a different owner always gets its own hardened process. Each
   shared world is a domain: a kernel object inside the process with a
@@ -219,6 +230,9 @@ Phase 7:
   `ls`.
 
 Phase 8:
+- The scheduler selects threads. Its ready list preserves equal-deadline order and can stop
+  at the first eligible thread when ordered (D-810, D-812). A busy subtree can still win
+  more turns by starting more threads. Group weights and lag remain open in section 8.
 - Generic `unmap` returns an `Unmapped` token that holds the detached frames. The caller releases
   the token after unlocking, as it does for task stacks and device ranges.
 - Paired roots retain PCID pairs on processors with PCID and INVPCID. Shootdowns cover both tags
