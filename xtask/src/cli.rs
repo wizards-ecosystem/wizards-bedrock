@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use anyhow::{Result, bail};
 
 use crate::cargo::Profile;
-use crate::image::Kernel;
+use crate::image::{Kernel, PinMode};
 
 pub const HELP: &str = "\
 cargo xtask: build orchestrator for The Wizard's Bedrock
@@ -46,6 +46,7 @@ OPTIONS:
     --all             clean only: also remove the generated vm/ directory
     --shipped         vmware tasks: select the image users boot, not self-test
     --per-cpu-pins    ipc-bench: use one world pin publication slot per processor
+    --quiescent-pins  ipc-bench: reclaim after observing processor quiescence
     --message-format=<FMT>
                       check only: forwarded to cargo
     -h, --help        print this help
@@ -115,7 +116,7 @@ struct Options {
     check: bool,
     all: bool,
     shipped: bool,
-    per_cpu_pins: bool,
+    pins: Option<PinMode>,
     passthrough: Option<Vec<OsString>>,
 }
 
@@ -138,7 +139,16 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
             "--check" => options.check = true,
             "--all" => options.all = true,
             "--shipped" => options.shipped = true,
-            "--per-cpu-pins" => options.per_cpu_pins = true,
+            "--per-cpu-pins" | "--quiescent-pins" => {
+                let pins = if flag == "--per-cpu-pins" {
+                    PinMode::PerCpu
+                } else {
+                    PinMode::Quiescent
+                };
+                if options.pins.replace(pins).is_some() {
+                    bail!("select only one IPC benchmark pin mode");
+                }
+            }
             "-h" | "--help" => return Ok(Task::Help),
             "--" => {
                 options.passthrough = Some(args.by_ref().collect());
@@ -171,8 +181,8 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     if options.shipped && !matches!(name, "vmware" | "qualify-vmware") {
         bail!("`--shipped` does not apply to `{name}`");
     }
-    if options.per_cpu_pins && name != "ipc-bench" {
-        bail!("`--per-cpu-pins` does not apply to `{name}`");
+    if options.pins.is_some() && name != "ipc-bench" {
+        bail!("IPC benchmark pin options do not apply to `{name}`");
     }
     if options.message_format.is_some() && name != "check" {
         bail!("`--message-format` does not apply to `{name}`");
@@ -198,9 +208,7 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
             qemu_args: options.passthrough.unwrap_or_default(),
         },
         "ipc-bench" => Task::IpcBench {
-            kernel: Kernel::IpcBench {
-                per_cpu: options.per_cpu_pins,
-            },
+            kernel: Kernel::IpcBench(options.pins.unwrap_or_default()),
             qemu_args: options.passthrough,
         },
         "vmware" => Task::Vmware { kernel },

@@ -181,7 +181,7 @@ fn reap(context: &mut ThreadContext, exited: ThreadRef) -> bool {
     thread::release(context, exited)
 }
 
-#[cfg(feature = "selftest")]
+#[cfg(any(feature = "selftest", feature = "ipc-bench"))]
 pub(crate) fn is_idle() -> bool {
     let pending = PENDING.lock_leaf();
     pending.threads == 0 && pending.len == 0 && pending.stepping == 0

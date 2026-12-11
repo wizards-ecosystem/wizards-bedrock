@@ -1298,8 +1298,9 @@ the space with a slot seen below the flush, and every flush wait ends. `models/P
 counted pin on a world node: no pinned world's frames are reused, and no pin is counted after the
 pin word closes. `models/PinPerCpu.tla` checks the benchmark's per-processor publication scheme
 over two processors and three generations. It checks frame lifetime and that a closed world drains
-while admission races with slot publication and the scan. `models/Call.tla` checks the
-`libs/channel-state` call cell over two calls on one
+while admission races with slot publication and the scan. `models/PinQuiescence.tla` checks the
+same obligations when teardown snapshots each processor's sequence and unrelated worlds keep
+taking pins. `models/Call.tla` checks the `libs/channel-state` call cell over two calls on one
 cell, racing reply, close of the reply right, cancel, timeout and the death of either side: each
 call has exactly one outcome, a reply right succeeds at most once and only on the call it names, a
 received call is never peer closed, and each moved handle is in exactly one place.

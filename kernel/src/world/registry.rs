@@ -12,10 +12,17 @@ use crate::rank;
 use crate::thread::ThreadContext;
 use crate::timepage::WorldClock;
 
-#[cfg(feature = "ipc-per-cpu-pins")]
+#[cfg(all(feature = "ipc-per-cpu-pins", feature = "ipc-quiescent-pins"))]
+compile_error!("an IPC benchmark must select one world pin protocol");
+
+#[cfg(all(feature = "ipc-per-cpu-pins", not(feature = "ipc-quiescent-pins")))]
 mod cpu_pins;
-#[cfg(feature = "ipc-per-cpu-pins")]
+#[cfg(all(feature = "ipc-per-cpu-pins", not(feature = "ipc-quiescent-pins")))]
 use cpu_pins::Registration;
+#[cfg(feature = "ipc-quiescent-pins")]
+mod quiescence;
+#[cfg(feature = "ipc-quiescent-pins")]
+use quiescence::{GracePeriod, Registration};
 
 const CAPACITY: usize = pool::capacity() as usize;
 
@@ -45,6 +52,8 @@ struct Entry {
     clock: WorldClock,
     remains: SpinLock<Leaf, Option<Remains>>,
     killers: SpinLock<Leaf, [Option<Killer>; KILLERS]>,
+    #[cfg(feature = "ipc-quiescent-pins")]
+    grace_period: GracePeriod,
 }
 
 impl Entry {
@@ -57,6 +66,8 @@ impl Entry {
             clock: WorldClock::new(),
             remains: SpinLock::new(None),
             killers: SpinLock::new([None; KILLERS]),
+            #[cfg(feature = "ipc-quiescent-pins")]
+            grace_period: GracePeriod::new(),
         }
     }
 
@@ -271,7 +282,7 @@ pub(super) fn mark_dying(node: NodeRef) -> bool {
         .is_some_and(|entry| entry.is(node) && entry.turn(WorldState::Live, WorldState::Dying))
 }
 
-// Closes the world to new pins and answers how many are still counted.
+// Closes the world to new pins and counts the pins or processors still outstanding.
 pub(super) fn close(node: NodeRef) -> u64 {
     let Some(entry) = entry(node).filter(|entry| entry.is(node)) else {
         panic!(
@@ -280,11 +291,15 @@ pub(super) fn close(node: NodeRef) -> u64 {
         );
     };
     entry.turn(WorldState::Dying, WorldState::Closed);
-    #[cfg(feature = "ipc-per-cpu-pins")]
+    #[cfg(all(feature = "ipc-per-cpu-pins", not(feature = "ipc-quiescent-pins")))]
     {
         cpu_pins::count(node)
     }
-    #[cfg(not(feature = "ipc-per-cpu-pins"))]
+    #[cfg(feature = "ipc-quiescent-pins")]
+    {
+        entry.grace_period.pending()
+    }
+    #[cfg(not(any(feature = "ipc-per-cpu-pins", feature = "ipc-quiescent-pins")))]
     {
         entry.word.load(Ordering::SeqCst) & PINS
     }
@@ -343,6 +358,8 @@ pub(super) fn reclaim(node: NodeRef) {
     if let Some(remains) = entry.remains.lock_leaf().as_mut() {
         remains.killers = killers;
     }
+    #[cfg(feature = "ipc-quiescent-pins")]
+    entry.grace_period.clear();
     if let Reclaimed::Free { generation } = reclaimed {
         entry.generation.store(generation, Ordering::SeqCst);
         entry.turn(WorldState::Closed, WorldState::Free);
@@ -361,10 +378,10 @@ pub(crate) struct Pin {
     _guard: PinGuard<rank::Pin>,
 }
 
-#[cfg(not(feature = "ipc-per-cpu-pins"))]
+#[cfg(not(any(feature = "ipc-per-cpu-pins", feature = "ipc-quiescent-pins")))]
 struct Registration(&'static Entry);
 
-#[cfg(not(feature = "ipc-per-cpu-pins"))]
+#[cfg(not(any(feature = "ipc-per-cpu-pins", feature = "ipc-quiescent-pins")))]
 impl Registration {
     fn take(entry: &'static Entry, node: NodeRef, admission: Admission) -> Option<Self> {
         entry
@@ -378,7 +395,7 @@ impl Registration {
     }
 }
 
-#[cfg(not(feature = "ipc-per-cpu-pins"))]
+#[cfg(not(any(feature = "ipc-per-cpu-pins", feature = "ipc-quiescent-pins")))]
 impl Drop for Registration {
     fn drop(&mut self) {
         self.0.word.fetch_sub(1, Ordering::SeqCst);

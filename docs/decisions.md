@@ -242,6 +242,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
   needs no interrupt from a processor with an unrelated pin. The slot survives world reuse
   and clears after the record hold drops. These loads and stores are sequentially consistent.
   The shared count remains the shipped path pending comparison.
+- **D-781** The other IPC benchmark variant waits for quiescence. Each processor publishes an
+  odd sequence before checking admission and the generation, and the next even sequence after
+  dropping the record hold. A closed world takes one snapshot. An even observation is already
+  quiescent, and a changed sequence proves that an observed pin ended. The sequence does not
+  wrap. Teardown may wait for an unrelated pin that was active at the snapshot, and later
+  traffic cannot extend that wait. This exchanges the named publication in D-780 for a
+  processor sequence. It uses the same pin guard and sequentially consistent publication.
 - **D-577** A direct-map upgrade to writable sends no shootdown; a write through the stale entry
   faults and the kernel's fault path resumes it when the live leaf is writable. A wait for a
   shootdown happens only with interrupts on and no spin lock held, and a drop that cannot wait

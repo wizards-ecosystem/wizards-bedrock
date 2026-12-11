@@ -16,6 +16,7 @@ workspace = true
 selftest = ["wost/selftest"]
 ipc-bench = []
 ipc-per-cpu-pins = ["ipc-bench"]
+ipc-quiescent-pins = ["ipc-bench"]
 
 [dependencies]
 noto-sans-mono-bitmap.workspace = true

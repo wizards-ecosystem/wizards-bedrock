@@ -48,9 +48,11 @@ struct Lane {
 }
 
 pub(crate) fn run(context: &mut ThreadContext) {
-    #[cfg(feature = "ipc-per-cpu-pins")]
+    #[cfg(all(feature = "ipc-per-cpu-pins", not(feature = "ipc-quiescent-pins")))]
     info!("ipc-bench: per-cpu image marker v1");
-    #[cfg(not(feature = "ipc-per-cpu-pins"))]
+    #[cfg(feature = "ipc-quiescent-pins")]
+    info!("ipc-bench: quiescent image marker v1");
+    #[cfg(not(any(feature = "ipc-per-cpu-pins", feature = "ipc-quiescent-pins")))]
     info!("ipc-bench: image marker v1");
     let Some(root) = world::root().filter(|_| time::is_calibrated()) else {
         warn!("ipc-bench: needs a root world and a calibrated clock");
@@ -61,21 +63,23 @@ pub(crate) fn run(context: &mut ThreadContext) {
     for count in [1, 2, 4, 8, MAX_PROCESSORS].map(|count| count.min(maximum)) {
         let mut worlds = Vec::new();
         let result = measure(context, root, count, &mut worlds);
+        let reclaim_start = time::scheduler_now_ns();
         for &node in &worlds {
             world::kill(node);
         }
         if !wait_for(context, || {
-            worlds.iter().all(|&node| registry::state(node).is_none())
+            crate::reaper::is_idle() && worlds.iter().all(|&node| registry::state(node).is_none())
         }) {
             warn!("ipc-bench: world teardown timed out");
             return;
         }
+        let reclaim = time::scheduler_now_ns().saturating_sub(reclaim_start);
         match result {
             Ok((elapsed, processors)) => {
                 let messages = count as u64 * u64::from(MESSAGES);
                 let rate = messages * NS_PER_SECOND / elapsed;
                 info!(
-                    "ipc-bench: online={online} senders={count} sender_cpus={processors:#x} messages={messages} elapsed_ns={elapsed} messages_per_second={rate}"
+                    "ipc-bench: online={online} senders={count} sender_cpus={processors:#x} messages={messages} elapsed_ns={elapsed} messages_per_second={rate} reclaim_ns={reclaim}"
                 );
             }
             Err(reason) => {

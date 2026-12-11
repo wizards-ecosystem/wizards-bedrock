@@ -18,12 +18,21 @@ use crate::paths::{self, Paths};
 const SELFTEST_IMAGE_MARKER: &str = "selftest: image marker v1";
 const IPC_BENCH_IMAGE_MARKER: &str = "ipc-bench: image marker v1";
 const IPC_PER_CPU_IMAGE_MARKER: &str = "ipc-bench: per-cpu image marker v1";
+const IPC_QUIESCENT_IMAGE_MARKER: &str = "ipc-bench: quiescent image marker v1";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PinMode {
+    #[default]
+    Shared,
+    PerCpu,
+    Quiescent,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kernel {
     Shipped,
     SelfTest,
-    IpcBench { per_cpu: bool },
+    IpcBench(PinMode),
 }
 
 impl Kernel {
@@ -31,15 +40,20 @@ impl Kernel {
         match self {
             Self::Shipped => &[],
             Self::SelfTest => &[paths::SELFTEST_FEATURE],
-            Self::IpcBench { per_cpu: false } => &["ipc-bench"],
-            Self::IpcBench { per_cpu: true } => &["ipc-per-cpu-pins"],
+            Self::IpcBench(PinMode::Shared) => &["ipc-bench"],
+            Self::IpcBench(PinMode::PerCpu) => &["ipc-per-cpu-pins"],
+            Self::IpcBench(PinMode::Quiescent) => &["ipc-quiescent-pins"],
         }
     }
 
     fn identify(bytes: &[u8]) -> Self {
         for (marker, kernel) in [
-            (IPC_BENCH_IMAGE_MARKER, Self::IpcBench { per_cpu: false }),
-            (IPC_PER_CPU_IMAGE_MARKER, Self::IpcBench { per_cpu: true }),
+            (IPC_BENCH_IMAGE_MARKER, Self::IpcBench(PinMode::Shared)),
+            (IPC_PER_CPU_IMAGE_MARKER, Self::IpcBench(PinMode::PerCpu)),
+            (
+                IPC_QUIESCENT_IMAGE_MARKER,
+                Self::IpcBench(PinMode::Quiescent),
+            ),
             (SELFTEST_IMAGE_MARKER, Self::SelfTest),
         ] {
             let marker = marker.as_bytes();
@@ -54,8 +68,9 @@ impl Kernel {
         match self {
             Self::Shipped => "shipped",
             Self::SelfTest => "self-test",
-            Self::IpcBench { per_cpu: false } => "ipc-bench",
-            Self::IpcBench { per_cpu: true } => "ipc-bench-per-cpu",
+            Self::IpcBench(PinMode::Shared) => "ipc-bench",
+            Self::IpcBench(PinMode::PerCpu) => "ipc-bench-per-cpu",
+            Self::IpcBench(PinMode::Quiescent) => "ipc-bench-quiescent",
         }
     }
 }

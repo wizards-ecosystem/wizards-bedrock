@@ -56,6 +56,12 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         "PinPerCpu.no-generation-check.cfg",
         Some("NoReuseWhilePinned"),
     ),
+    ("PinQuiescence.tla", "PinQuiescence.cfg", None),
+    (
+        "PinQuiescence.tla",
+        "PinQuiescence.skip-wait.cfg",
+        Some("NoReuseWhilePinned"),
+    ),
     (
         "PinPerCpu.tla",
         "PinPerCpu.skip-slot.cfg",
