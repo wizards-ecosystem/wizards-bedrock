@@ -5,6 +5,7 @@ use witness_rt::Entry;
 
 use crate::boot_directory;
 use crate::boot_program::{BootGrants, BootProgram, Child, Failure, STACK_PAGES};
+use crate::handoff;
 
 const CHILD_FRAMES_PER_COLOUR: u32 = 128;
 const SMALL_FRAMES_PER_COLOUR: u32 = 8;
@@ -26,6 +27,12 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             (wait::FAULTED, INVALID_OPCODE_VECTOR),
         )
     })?;
+    let endpoints = with_world(&mut program, CHILD_FRAMES_PER_COLOUR, handoff::take)?;
+    with_world(
+        &mut program,
+        CHILD_FRAMES_PER_COLOUR,
+        |program, successor| handoff::give(program, successor, endpoints),
+    )?;
     let verdict = if let Some(handle) = program.grants.directory {
         boot_directory::list(
             &mut program.session,
@@ -54,11 +61,11 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     Ok(verdict)
 }
 
-fn with_world(
+fn with_world<T>(
     program: &mut BootProgram,
     frames_per_colour: u32,
-    run: impl FnOnce(&mut BootProgram, u64) -> Result<(), Failure>,
-) -> Result<(), Failure> {
+    run: impl FnOnce(&mut BootProgram, u64) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     let mut request = [0; world::BYTES];
     for (at, value) in [
         (world::offset::VERSION, world::VERSION),
@@ -72,7 +79,10 @@ fn with_world(
     let result = run(program, child);
     let killed = program.handle(Opcode::WorldKill, child);
     let closed = program.handle(Opcode::Close, child);
-    result.and(killed.map(drop)).and(closed.map(drop))
+    let value = result?;
+    killed?;
+    closed?;
+    Ok(value)
 }
 
 fn refuse_overfill(

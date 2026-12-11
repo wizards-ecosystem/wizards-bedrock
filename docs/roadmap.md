@@ -203,7 +203,9 @@ Phase 7:
   `ChannelCall` is answered once by a single-use reply right (`kernel/src/queue/call.rs`). Registered buffers
   carry descriptors beside buffer 0 (`kernel/src/queue.rs`), and threads call, receive and reply
   synchronously, handing the processor to a waiting server that the caller pays for
-  (`kernel/src/queue/call.rs`, `kernel/src/thread.rs`).
+  (`kernel/src/queue/call.rs`, `kernel/src/thread.rs`). The ring 3 supervisor hands both ends
+  of a channel to a successor after tearing down their source world. The successor drains both
+  inboxes in order and sends a fresh message over the same channel.
 - Programs spawn processes from staged spaces into their own world or a descendant and wait for
   them (`kernel/src/process/spawn.rs`, `kernel/src/queue/process.rs`). A spawn is not infallible
   past its checks: thread records, kernel stacks and task slots are not earmarked with the world's

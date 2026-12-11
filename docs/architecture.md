@@ -1085,8 +1085,11 @@ and code quota through the supervisor's bootstrap endpoint and waits for its res
 creates child worlds and sends a staged stack larger than one world's entire frame reservation.
 It requires `ProcessSpawn` to return `NO_MEMORY` and `WorldInspect` to report unchanged counts for
 that world and its sibling. It then observes a successful echo in the sibling and an invalid-opcode
-fault in a separate world. Every child world is killed and its handle closed before the supervisor
-reports agreement.
+fault in a separate world. For the channel handoff, one child queues traffic in both directions
+and transfers both endpoints through the supervisor. The supervisor removes the source world and
+passes the live endpoints to a successor, which reads the queued traffic in order and sends a new
+message over the same pair. Every child world is killed and its handle closed before the
+supervisor reports agreement.
 
 The supervisor enumerates the boot directory when it is mounted. It starts a ring 3 terminal with
 console and keyboard handles and passes along the directory with enumeration rights. The terminal

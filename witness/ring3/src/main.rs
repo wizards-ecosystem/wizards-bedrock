@@ -5,6 +5,7 @@
 
 mod boot_directory;
 mod boot_program;
+mod handoff;
 mod supervisor;
 mod terminal;
 
@@ -88,6 +89,15 @@ enum Failure {
 }
 
 fn behave(entry: &Entry) -> u64 {
+    if matches!(
+        entry.argument(),
+        witness::behaviour::HANDOFF_SOURCE | witness::behaviour::HANDOFF_SUCCESSOR
+    ) {
+        return match handoff::run(entry) {
+            Ok(()) => AGREED,
+            Err(failure) => failure.exit_status(),
+        };
+    }
     if entry.argument() == witness::behaviour::TERMINAL {
         return match terminal::run(entry) {
             Ok(()) => AGREED,

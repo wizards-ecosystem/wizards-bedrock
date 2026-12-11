@@ -290,6 +290,8 @@ pub mod witness {
         pub const CALL_ECHO: u64 = 18;
         pub const SUPERVISOR: u64 = 19;
         pub const TERMINAL: u64 = 20;
+        pub const HANDOFF_SOURCE: u64 = 21;
+        pub const HANDOFF_SUCCESSOR: u64 = 22;
     }
 
     // `SERVED` exits with its draw and this bit, so no failure status can pass for one.

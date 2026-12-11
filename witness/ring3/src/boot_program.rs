@@ -62,10 +62,42 @@ impl BootProgram {
     }
 
     pub(super) fn spawn(&mut self, child: Child) -> Result<u64, Failure> {
+        let (process, endpoint) = self.spawn_connected(child)?;
+        self.handle(Opcode::Close, endpoint)?;
+        Ok(process)
+    }
+
+    pub(super) fn spawn_connected(&mut self, child: Child) -> Result<(u64, u64), Failure> {
         let (space, entry) = prepare(&mut self.session, self.image, child.stack_pages)?;
-        let endpoints = self.session.simple(Opcode::ChannelCreate, 0)?;
+        let endpoints = match self.session.simple(Opcode::ChannelCreate, 0) {
+            Ok(endpoints) => endpoints,
+            Err(failure) => {
+                let _ = self.handle(Opcode::Close, space);
+                return Err(failure);
+            }
+        };
+        let result = self.start(child, space, entry, endpoints.value, endpoints.extra);
+        match result {
+            Ok(process) => Ok((process, endpoints.value)),
+            Err(failure) => {
+                for handle in [endpoints.value, endpoints.extra, space] {
+                    let _ = self.handle(Opcode::Close, handle);
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        child: Child,
+        space: u64,
+        entry: u64,
+        send: u64,
+        receive: u64,
+    ) -> Result<u64, Failure> {
         if let Some(grants) = child.grants {
-            grants.send(&mut self.session, &mut self.data, endpoints.value)?;
+            grants.send(&mut self.session, &mut self.data, send)?;
         }
         let mut request = [0; spawn::BYTES];
         request[..4].copy_from_slice(&spawn::VERSION.to_le_bytes());
@@ -75,17 +107,11 @@ impl BootProgram {
             (spawn::offset::ENTRY, entry),
             (spawn::offset::STACK_TOP, STACK_TOP),
             (spawn::offset::ARGUMENT, child.argument),
-            (spawn::offset::BOOTSTRAP, endpoints.extra),
+            (spawn::offset::BOOTSTRAP, receive),
         ] {
             request[at..][..8].copy_from_slice(&value.to_le_bytes());
         }
-        let spawned = self.request(Opcode::ProcessSpawn, &request);
-        self.handle(Opcode::Close, endpoints.value)?;
-        if spawned.is_err() {
-            self.session.simple(Opcode::Close, endpoints.extra)?;
-            self.session.simple(Opcode::Close, space)?;
-        }
-        Ok(spawned?.value)
+        Ok(self.request(Opcode::ProcessSpawn, &request)?.value)
     }
 
     pub(super) fn wait(&mut self, child: u64) -> Result<(u64, u64), Failure> {
@@ -408,7 +434,7 @@ pub(super) struct Session {
 }
 
 impl Session {
-    fn open(entry: &Entry) -> Result<Self, Failure> {
+    pub(super) fn open(entry: &Entry) -> Result<Self, Failure> {
         let ring = Ring::take(entry).ok_or(Failure::Ring)?;
         if ring.version() != ring::VERSION {
             return Err(Failure::Ring);
@@ -446,7 +472,7 @@ impl Session {
         }
     }
 
-    fn simple(&mut self, opcode: Opcode, handle: u64) -> Result<Completion, Failure> {
+    pub(super) fn simple(&mut self, opcode: Opcode, handle: u64) -> Result<Completion, Failure> {
         self.submit(Submission {
             handle,
             ..Submission::simple(opcode, 0, 0)
