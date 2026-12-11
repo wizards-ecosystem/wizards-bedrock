@@ -3,6 +3,7 @@
 // Denied, since `forbid` would refuse the `#[allow(unsafe_code)]` glue `witness_rt::entry!` expands.
 #![deny(unsafe_code)]
 
+mod boot_directory;
 mod boot_program;
 mod supervisor;
 mod terminal;

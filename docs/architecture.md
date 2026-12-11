@@ -1088,9 +1088,10 @@ that world and its sibling. It then observes a successful echo in the sibling an
 fault in a separate world. Every child world is killed and its handle closed before the supervisor
 reports agreement.
 
-The supervisor prints directory names through the console handle. It then starts a ring 3 terminal
-with the console and keyboard handles. The terminal waits for one text character at a time and
-writes it back to the framebuffer.
+The supervisor enumerates the boot directory when it is mounted. It starts a ring 3 terminal with
+console and keyboard handles and passes along the directory with enumeration rights. The terminal
+edits a line of text and accepts `help` and `ls`. It lists the mounted FAT root on demand through
+the directory handle.
 
 `witness.elf` is the ring 3 witness, the Rust program `witness/ring3` over the runtime
 `witness/rt`, which alone outside `wost` may write `unsafe`. Its entry block argument picks a

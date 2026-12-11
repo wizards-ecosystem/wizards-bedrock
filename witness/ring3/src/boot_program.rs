@@ -254,7 +254,11 @@ impl BootGrants {
                 self.quota,
                 Rights::TRANSFER.union(Rights::MODIFY),
             ),
-            (role::ROOT_DIRECTORY, self.directory, Rights::ENUMERATE),
+            (
+                role::ROOT_DIRECTORY,
+                self.directory,
+                Rights::ENUMERATE.union(transfer),
+            ),
             (role::CONSOLE, self.console, Rights::WRITE.union(transfer)),
             (role::INPUT, self.input, Rights::READ.union(transfer)),
         ];

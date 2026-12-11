@@ -1,10 +1,10 @@
-use native_abi::ring::{Opcode, Submission, flags, status};
+use native_abi::ring::{Opcode, status};
 use native_abi::witness::behaviour::{ECHO, FAULT};
-use native_abi::{directory, wait, witness, world};
+use native_abi::{wait, witness, world};
 use witness_rt::Entry;
 
+use crate::boot_directory;
 use crate::boot_program::{BootGrants, BootProgram, Child, Failure, STACK_PAGES};
-use crate::terminal;
 
 const CHILD_FRAMES_PER_COLOUR: u32 = 128;
 const SMALL_FRAMES_PER_COLOUR: u32 = 8;
@@ -27,7 +27,12 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         )
     })?;
     let verdict = if let Some(handle) = program.grants.directory {
-        list_directory(&mut program, handle)?;
+        boot_directory::list(
+            &mut program.session,
+            &mut program.data,
+            handle,
+            |_, _, _, _| Ok(()),
+        )?;
         witness::SUPERVISOR_AGREED
     } else {
         witness::SUPERVISOR_NO_DIRECTORY
@@ -38,6 +43,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             argument: witness::behaviour::TERMINAL,
             stack_pages: STACK_PAGES,
             grants: Some(BootGrants {
+                directory: program.grants.directory,
                 console: Some(console),
                 input: Some(input),
                 ..BootGrants::default()
@@ -46,70 +52,6 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         program.handle(Opcode::Close, child)?;
     }
     Ok(verdict)
-}
-
-fn list_directory(program: &mut BootProgram, handle: u64) -> Result<(), Failure> {
-    let mut mode = 0;
-    let mut bytes = [0; directory::BYTES];
-    loop {
-        let answer = program.session.submit(Submission {
-            flags: mode,
-            ..Submission::about(Opcode::ReadDirectory, 0, handle, 0).bytes(
-                0,
-                0,
-                directory::BYTES as u32,
-            )
-        })?;
-        let filled = bytes
-            .get_mut(..answer.value as usize)
-            .ok_or(Failure::Bootstrap)?;
-        program.data.read(0, filled);
-        let count = *filled.get(directory::COUNT_AT).ok_or(Failure::Bootstrap)?;
-        let mut entries = filled
-            .get(directory::ENTRIES_AT..)
-            .ok_or(Failure::Bootstrap)?;
-        for _ in 0..count {
-            let ([length, kind], tail) =
-                entries.split_first_chunk::<2>().ok_or(Failure::Bootstrap)?;
-            if *length == 0 || *kind & !directory::IS_DIRECTORY != 0 {
-                return Err(Failure::Bootstrap);
-            }
-            let (name, rest) = tail
-                .split_at_checked(usize::from(*length))
-                .ok_or(Failure::Bootstrap)?;
-            if let Some(console) = program.grants.console {
-                let mut line = [0; u8::MAX as usize + 2];
-                for (put, byte) in line.iter_mut().zip(name) {
-                    *put = if byte.is_ascii_graphic() || *byte == b' ' {
-                        *byte
-                    } else {
-                        b'?'
-                    };
-                }
-                let mut end = name.len();
-                if *kind == directory::IS_DIRECTORY {
-                    line[end] = b'/';
-                    end += 1;
-                }
-                line[end] = b'\n';
-                terminal::write(
-                    &mut program.session,
-                    &mut program.data,
-                    console,
-                    directory::BYTES,
-                    &line[..=end],
-                )?;
-            }
-            entries = rest;
-        }
-        if !entries.is_empty() {
-            return Err(Failure::Bootstrap);
-        }
-        if filled[directory::FLAGS_AT] & directory::END != 0 {
-            return Ok(());
-        }
-        mode = flags::DIRECTORY_RESUME;
-    }
 }
 
 fn with_world(
