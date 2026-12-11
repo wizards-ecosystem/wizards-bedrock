@@ -422,6 +422,10 @@ impl PciTopology {
             && self.bridge_is_ancestor(root, target)
     }
 
+    pub fn upstream_bridge(&self, bus: u8) -> Option<Address> {
+        self.sealed.then(|| self.parent(bus)).flatten()
+    }
+
     fn parent(&self, bus: u8) -> Option<Address> {
         let bits = self.parent[usize::from(bus)];
         (bits != 0).then_some(Address(bits))

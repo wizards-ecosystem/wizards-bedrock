@@ -27,6 +27,7 @@ const SHIPPED_REQUIRED: &[Record] = &[
     Record::Fact(Fact::VirtioNetworkTransport),
     Record::Fact(Fact::VirtioBlockTransport),
     Record::Fact(Fact::VirtioBlockRead),
+    Record::Fact(Fact::ConcurrentDmaDomains),
     Record::Fact(Fact::NvmeCandidateRetired),
     Record::Fact(Fact::IommuTranslating),
     Record::Fact(Fact::NvmeUp),

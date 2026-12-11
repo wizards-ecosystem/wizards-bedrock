@@ -1,5 +1,5 @@
 use nvme::Capacity;
-use wost::arch::current::vtd::{SegmentChangeError, Vtd};
+use wost::arch::current::vtd::{DmaSpace, SegmentChangeError};
 use wost::mm::{self, DmaSegment};
 use x86_paging::PAGE_SIZE;
 
@@ -61,7 +61,7 @@ impl QueuePair {
     }
 
     #[must_use = "unmapped queues cannot be published to the controller"]
-    pub(super) fn map_into(&mut self, isolation: &mut Vtd) -> bool {
+    pub(super) fn map_into(&mut self, isolation: &mut DmaSpace<'_>) -> bool {
         if self.has_mappings() {
             return false;
         }
@@ -95,7 +95,7 @@ impl QueuePair {
         true
     }
 
-    pub(super) fn unmap_from(&mut self, isolation: &mut Vtd) -> bool {
+    pub(super) fn unmap_from(&mut self, isolation: &mut DmaSpace<'_>) -> bool {
         if self.submission_mapped && isolation.unmap_segment(&mut self.submission).is_ok() {
             self.submission_mapped = false;
         }

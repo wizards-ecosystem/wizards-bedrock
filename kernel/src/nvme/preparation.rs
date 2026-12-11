@@ -10,7 +10,11 @@ use super::{
 use crate::mem;
 use crate::thread::ThreadContext;
 
-pub(crate) fn prepare(context: &mut ThreadContext, mut registers: MappedBar) -> PrepareOutcome {
+pub(crate) fn prepare(
+    context: &mut ThreadContext,
+    mut registers: MappedBar,
+    function: pci_config::Address,
+) -> PrepareOutcome {
     let capabilities = match read_capabilities(&registers) {
         Ok(capabilities) => capabilities,
         Err(reason) => {
@@ -41,6 +45,7 @@ pub(crate) fn prepare(context: &mut ThreadContext, mut registers: MappedBar) -> 
 
     // Cleanup owns every published queue address before the enable write.
     let controller = Controller {
+        function,
         registers: Some(registers),
         capabilities,
         admin,

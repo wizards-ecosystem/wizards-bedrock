@@ -16,7 +16,7 @@ use vtd::{
 use crate::arch::x86_64::paging::ReleasableDevice;
 use crate::mm::{DmaMappingOwner, DmaSegment, IommuTable, PublishedIommuTable, TableWalks};
 
-const DOMAIN_ID: u16 = 1;
+const DOMAINS: usize = 8;
 
 const WAIT_NS: u64 = 1_000_000_000;
 
@@ -66,6 +66,7 @@ pub enum Error {
     InterruptBoundaryLost,
     NoActiveDomain,
     DomainStillActive,
+    DomainHasMappings,
     InvalidationQueueRefused,
     QueuedInvalidationEnableTimeout,
     QueuedInvalidationIncomplete,
@@ -136,6 +137,9 @@ impl fmt::Display for Error {
             }
             Self::NoActiveDomain => formatter.write_str("the unit has no active DMA domain"),
             Self::DomainStillActive => formatter.write_str("the prior DMA domain is still active"),
+            Self::DomainHasMappings => {
+                formatter.write_str("the DMA domain still owns mapped frames")
+            }
             Self::InvalidationQueueRefused => {
                 formatter.write_str("the invalidation-queue address was not accepted")
             }
@@ -191,7 +195,6 @@ pub struct UnitFacts {
 pub struct Vtd {
     registers: ReleasableDevice,
     clock: fn() -> Option<u64>,
-    function: Option<Address>,
     capability: Capability,
     extended: ExtendedCapability,
     width: AddressWidth,
@@ -203,7 +206,22 @@ pub struct Vtd {
     invalidation_queue: PublishedIommuTable,
     // Table 0 is the domain's top level; only the first `table_count` are carved.
     tables: PublishedIommuTable,
-    table_count: usize,
+    domains: [Option<ActiveDomain>; DOMAINS],
+    buses: [Option<u8>; DOMAINS],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveDomain {
+    function: Address,
+    owner: DmaMappingOwner,
+    tables: usize,
+    mappings: usize,
+}
+
+#[derive(Debug)]
+pub struct DmaSpace<'unit> {
+    unit: &'unit mut Vtd,
+    slot: usize,
 }
 
 #[derive(Debug)]
@@ -297,10 +315,10 @@ impl Vtd {
         };
         let (Some(root), Some(context), Some(interrupts), Some(invalidation_queue), Some(tables)) = (
             IommuTable::new(1, walks),
+            IommuTable::new(DOMAINS, walks),
             IommuTable::new(1, walks),
             IommuTable::new(1, walks),
-            IommuTable::new(1, walks),
-            IommuTable::new(TABLE_LIMIT, walks),
+            IommuTable::new(TABLE_LIMIT * DOMAINS, walks),
         ) else {
             return Establishment::Refused {
                 reason: Error::OutOfTables,
@@ -310,7 +328,6 @@ impl Vtd {
         let mut unit = Self {
             registers,
             clock,
-            function: None,
             capability: plan.capability,
             extended: plan.extended,
             width: plan.width,
@@ -320,7 +337,8 @@ impl Vtd {
             interrupts: PublishedIommuTable::new(interrupts),
             invalidation_queue: PublishedIommuTable::new(invalidation_queue),
             tables: PublishedIommuTable::new(tables),
-            table_count: 1,
+            domains: [None; DOMAINS],
+            buses: [None; DOMAINS],
         };
         match unit.transition() {
             Ok(()) => Establishment::Established(unit),
@@ -329,23 +347,6 @@ impl Vtd {
                 isolation: unit,
             },
         }
-    }
-
-    // The bus root is published last, after the context entry it names.
-    fn prepare(&mut self, function: Address) -> Result<(), Error> {
-        let device_function = Self::device_function(function);
-        let bus = function.bus();
-        let context_entry = ContextEntry::try_present(self.table_address(0), self.width, DOMAIN_ID)
-            .ok_or(Error::Misaligned)?;
-        write_entry(
-            &mut self.context,
-            device_function,
-            context_entry.lo,
-            context_entry.hi,
-        )?;
-        let root_entry =
-            RootEntry::try_present(self.context.address().get()).ok_or(Error::Misaligned)?;
-        write_entry(&mut self.root, bus, root_entry.lo, root_entry.hi)
     }
 
     // The drain after TE settles every request that entered before the boundary.
@@ -367,18 +368,42 @@ impl Vtd {
         (function.device() << 3) | function.function()
     }
 
-    fn table_address(&self, index: usize) -> u64 {
-        self.tables.address().get() + index as u64 * PAGE
+    fn table_address(&self, slot: usize, index: usize) -> u64 {
+        self.tables.address().get() + (slot * TABLE_LIMIT + index) as u64 * PAGE
     }
 
-    fn table_index(&self, entry: u64) -> Option<usize> {
-        let offset = second_level::address(entry).checked_sub(self.tables.address().get())?;
+    fn table_index(&self, slot: usize, entry: u64) -> Option<usize> {
+        let offset = second_level::address(entry).checked_sub(self.table_address(slot, 0))?;
         let index = usize::try_from(offset / PAGE).ok()?;
-        (offset % PAGE == 0 && index < self.table_count).then_some(index)
+        let domain = self.domains[slot]?;
+        (offset % PAGE == 0 && index < domain.tables).then_some(index)
     }
 
-    pub const fn function(&self) -> Option<Address> {
-        self.function
+    fn slot(&self, function: Address) -> Option<usize> {
+        self.domains.iter().position(|entry| {
+            entry.is_some_and(|domain| domain.function == function.function_base())
+        })
+    }
+
+    pub fn space(&mut self, function: Address) -> Option<DmaSpace<'_>> {
+        let slot = self.slot(function)?;
+        Some(DmaSpace { unit: self, slot })
+    }
+
+    pub fn functions(&self) -> impl Iterator<Item = Address> + '_ {
+        self.domains.iter().flatten().map(|domain| domain.function)
+    }
+
+    fn context_slot(&self, bus: u8) -> Option<usize> {
+        self.buses.iter().position(|entry| *entry == Some(bus))
+    }
+
+    fn context_address(&self, slot: usize) -> u64 {
+        self.context.address().get() + slot as u64 * PAGE
+    }
+
+    fn context_index(slot: usize, function: Address) -> usize {
+        slot * ENTRIES / 2 + usize::from(Self::device_function(function))
     }
 
     pub fn facts(&self) -> UnitFacts {
@@ -389,36 +414,23 @@ impl Vtd {
         }
     }
 
-    #[must_use = "an unmapped segment cannot be reached by the device"]
-    pub fn map_segment_for_device_read(
-        &mut self,
-        segment: &mut DmaSegment,
-    ) -> Result<(), SegmentChangeError> {
-        self.map_segment_with::<true, false>(segment)
-    }
-
-    #[must_use = "an unmapped segment cannot be reached by the device"]
-    pub fn map_segment_for_device_write(
-        &mut self,
-        segment: &mut DmaSegment,
-    ) -> Result<(), SegmentChangeError> {
-        self.map_segment_with::<false, true>(segment)
-    }
-
     fn map_segment_with<const DEVICE_READS: bool, const DEVICE_WRITES: bool>(
         &mut self,
+        slot: usize,
         segment: &mut DmaSegment,
     ) -> Result<(), SegmentChangeError> {
         let Some((physical, length)) = segment.address().zip(segment.len()) else {
             return Err(SegmentChangeError::Refused(Error::InvalidRange));
         };
-        let owner = DmaMappingOwner::new(self.root.address());
+        let domain = self.active_mut(slot);
+        let owner = domain.owner;
         if !segment.begin_mapping(owner) {
             return Err(SegmentChangeError::Refused(Error::InvalidRange));
         }
-        match self.map_range::<DEVICE_READS, DEVICE_WRITES>(physical.get(), length) {
+        match self.map_range::<DEVICE_READS, DEVICE_WRITES>(slot, physical.get(), length) {
             Err(error @ SegmentChangeError::Retained(_)) => {
                 segment.retain();
+                self.active_mut(slot).mappings += 1;
                 Err(error)
             }
             Err(error @ SegmentChangeError::Refused(_)) => {
@@ -428,12 +440,22 @@ impl Vtd {
                 );
                 Err(error)
             }
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.active_mut(slot).mappings += 1;
+                Ok(())
+            }
         }
+    }
+
+    fn active_mut(&mut self, slot: usize) -> &mut ActiveDomain {
+        self.domains[slot]
+            .as_mut()
+            .unwrap_or_else(|| panic!("a DMA space lost its exclusively borrowed domain"))
     }
 
     fn map_range<const DEVICE_READS: bool, const DEVICE_WRITES: bool>(
         &mut self,
+        slot: usize,
         physical: u64,
         length: u64,
     ) -> Result<(), SegmentChangeError> {
@@ -449,11 +471,11 @@ impl Vtd {
         let start = physical & !(PAGE - 1);
         let mut page = start;
         while page <= last {
-            if let Err(reason) = self.map_page::<DEVICE_READS, DEVICE_WRITES>(page) {
+            if let Err(reason) = self.map_page::<DEVICE_READS, DEVICE_WRITES>(slot, page) {
                 if page == start {
                     return Err(SegmentChangeError::Refused(reason));
                 }
-                return match self.rollback_range(start, page - PAGE) {
+                return match self.rollback_range(slot, start, page - PAGE) {
                     Ok(()) => Err(SegmentChangeError::Refused(reason)),
                     Err(rollback) => Err(SegmentChangeError::Retained(rollback)),
                 };
@@ -462,16 +484,15 @@ impl Vtd {
         }
         match self.invalidate(Caches::Iotlb) {
             Ok(()) => Ok(()),
-            Err(reason) => match self.rollback_range(start, last) {
+            Err(reason) => match self.rollback_range(slot, start, last) {
                 Ok(()) => Err(SegmentChangeError::Refused(reason)),
                 Err(rollback) => Err(SegmentChangeError::Retained(rollback)),
             },
         }
     }
 
-    #[must_use = "a still-mapped segment is still reachable by the device"]
-    pub fn unmap_segment(&mut self, segment: &mut DmaSegment) -> Result<(), SegmentChangeError> {
-        let owner = DmaMappingOwner::new(self.root.address());
+    fn unmap(&mut self, slot: usize, segment: &mut DmaSegment) -> Result<(), SegmentChangeError> {
+        let owner = self.active_mut(slot).owner;
         if !segment.is_mapped_by(owner) {
             return Err(SegmentChangeError::Refused(Error::InvalidRange));
         }
@@ -487,7 +508,7 @@ impl Vtd {
         let mut page = physical.get() & !(PAGE - 1);
         let mut failure = None;
         while page <= last {
-            if let Err(reason) = self.unmap_page(page) {
+            if let Err(reason) = self.unmap_page(slot, page) {
                 failure.get_or_insert(reason);
             }
             page += PAGE;
@@ -503,15 +524,16 @@ impl Vtd {
                 segment.release_mapping(owner),
                 "mapping owner changed during revocation"
             );
+            self.active_mut(slot).mappings -= 1;
             Ok(())
         }
     }
 
-    fn rollback_range(&mut self, start: u64, last: u64) -> Result<(), Error> {
+    fn rollback_range(&mut self, slot: usize, start: u64, last: u64) -> Result<(), Error> {
         let mut page = start;
         let mut failure = None;
         while page <= last {
-            if let Err(reason) = self.unmap_page(page) {
+            if let Err(reason) = self.unmap_page(slot, page) {
                 failure.get_or_insert(reason);
             }
             page += PAGE;
@@ -522,9 +544,9 @@ impl Vtd {
         failure.map_or(Ok(()), Err)
     }
 
-    #[must_use]
-    pub fn domain(&self) -> Option<DmaDomain<'_>> {
-        let function = self.function?;
+    fn domain(&self, slot: usize) -> Option<DmaDomain<'_>> {
+        let function = self.domains[slot]?.function;
+        let context = self.context_slot(function.bus())?;
         let status = read_u32(&self.registers, vtd::register::GLOBAL_STATUS).ok()?;
         if !translation_enabled(status) {
             return None;
@@ -533,31 +555,27 @@ impl Vtd {
             lo: self.root.read_u64(usize::from(function.bus()) * 2)?,
             hi: self.root.read_u64(usize::from(function.bus()) * 2 + 1)?,
         };
-        if !root.is_present() || root.context_table_address() != self.context.address().get() {
+        if !root.is_present() || root.context_table_address() != self.context_address(context) {
             return None;
         }
+        let index = Self::context_index(context, function) * 2;
         let entry = ContextEntry {
-            lo: self
-                .context
-                .read_u64(usize::from(Self::device_function(function)) * 2)?,
-            hi: self
-                .context
-                .read_u64(usize::from(Self::device_function(function)) * 2 + 1)?,
+            lo: self.context.read_u64(index)?,
+            hi: self.context.read_u64(index + 1)?,
         };
         let names_this_domain = entry.is_present()
             && entry.translation_type() == 0
-            && entry.second_level_address() == self.table_address(0)
+            && entry.second_level_address() == self.table_address(slot, 0)
             && entry.address_width_encoding() == self.width.context_encoding()
-            && entry.domain_id() == DOMAIN_ID;
+            && entry.domain_id() == (slot + 1) as u16;
         names_this_domain.then_some(DmaDomain {
             function,
             _unit: PhantomData,
         })
     }
 
-    #[must_use]
-    pub fn interrupt_isolation(&self) -> Option<InterruptIsolation<'_>> {
-        let function = self.function?;
+    fn interrupt_isolation(&self, slot: usize) -> Option<InterruptIsolation<'_>> {
+        let function = self.domains[slot]?.function;
         self.is_boundary_active().then_some(InterruptIsolation {
             function,
             _unit: PhantomData,
@@ -654,87 +672,124 @@ impl Vtd {
         })
     }
 
-    // Tables are cleared only after the root entry is absent and older DMA drained.
-    pub fn park(&mut self) -> Result<(), Error> {
+    pub fn park(&mut self, function: Address) -> Result<(), Error> {
         if !self.is_boundary_active() {
             return Err(Error::InterruptBoundaryLost);
         }
-        let function = self.function.ok_or(Error::NoActiveDomain)?;
-        write_entry(&mut self.root, function.bus(), 0, 0)?;
+        let slot = self.slot(function).ok_or(Error::NoActiveDomain)?;
+        if self.active_mut(slot).mappings != 0 {
+            return Err(Error::DomainHasMappings);
+        }
+        let bus = function.bus();
+        let context = self.context_slot(bus).ok_or(Error::NoActiveDomain)?;
+        let shared = self
+            .functions()
+            .any(|other| other.bus() == bus && other != function.function_base());
+        clear_entry(&mut self.context, Self::context_index(context, function))?;
+        if !shared {
+            clear_entry(&mut self.root, usize::from(bus))?;
+        }
         self.invalidate(Caches::ContextAndIotlb)?;
         self.drain_dma()?;
-        self.clear_dma_tables()?;
-        self.function = None;
+        self.domains[slot] = None;
+        if !shared {
+            self.buses[context] = None;
+        }
         self.is_boundary_active()
             .then_some(())
             .ok_or(Error::InterruptBoundaryLost)
     }
 
-    // Tables are prepared behind an absent root entry, so publishing it goes live.
     pub fn retarget(&mut self, function: Address) -> Retargeting {
+        let function = function.function_base();
         if !self.is_boundary_active() {
             return Retargeting::Retained(Error::InterruptBoundaryLost);
         }
-        if self.function.is_some() {
-            return Retargeting::Retained(Error::DomainStillActive);
+        if self.slot(function).is_some() {
+            return Retargeting::Refused(Error::DomainStillActive);
         }
-        if let Err(reason) = self.clear_dma_tables() {
-            return Retargeting::Refused(reason);
+        let Some(slot) = self.domains.iter().position(Option::is_none) else {
+            return Retargeting::Refused(Error::OutOfTables);
+        };
+        let bus = function.bus();
+        let existing = self.context_slot(bus);
+        let Some(context) = existing.or_else(|| self.buses.iter().position(Option::is_none)) else {
+            return Retargeting::Refused(Error::OutOfTables);
+        };
+        let Some(owner) = DmaMappingOwner::allocate() else {
+            return Retargeting::Refused(Error::OutOfTables);
+        };
+        let Some(entry) =
+            ContextEntry::try_present(self.table_address(slot, 0), self.width, (slot + 1) as u16)
+        else {
+            return Retargeting::Refused(Error::Misaligned);
+        };
+        let Some(root) = RootEntry::try_present(self.context_address(context)) else {
+            return Retargeting::Refused(Error::Misaligned);
+        };
+        let first = slot * TABLE_LIMIT * ENTRIES;
+        for index in first..first + TABLE_LIMIT * ENTRIES {
+            if !self.tables.write_u64(index, 0) {
+                return Retargeting::Refused(Error::OutOfTables);
+            }
         }
-        self.table_count = 1;
-        if let Err(reason) = self.prepare(function) {
-            return Retargeting::Refused(reason);
+        self.domains[slot] = Some(ActiveDomain {
+            function,
+            owner,
+            tables: 1,
+            mappings: 0,
+        });
+        self.buses[context] = Some(bus);
+        if let Err(reason) = publish_entry(
+            &mut self.context,
+            Self::context_index(context, function),
+            entry.lo,
+            entry.hi,
+        ) {
+            return Retargeting::Retained(reason);
         }
-        self.function = Some(function);
+        if existing.is_none()
+            && let Err(reason) = publish_entry(&mut self.root, usize::from(bus), root.lo, root.hi)
+        {
+            return Retargeting::Retained(reason);
+        }
         if let Err(reason) = self.invalidate(Caches::ContextAndIotlb) {
             return Retargeting::Retained(reason);
         }
-        if self.domain().is_none() || self.interrupt_isolation().is_none() {
+        if self.domain(slot).is_none() || self.interrupt_isolation(slot).is_none() {
             return Retargeting::Retained(Error::InterruptBoundaryLost);
         }
         Retargeting::Retargeted
     }
 
-    fn clear_dma_tables(&mut self) -> Result<(), Error> {
-        for index in 0..ENTRIES {
-            if !self.root.write_u64(index, 0) || !self.context.write_u64(index, 0) {
-                return Err(Error::OutOfTables);
-            }
-        }
-        for index in 0..TABLE_LIMIT * ENTRIES {
-            if !self.tables.write_u64(index, 0) {
-                return Err(Error::OutOfTables);
-            }
-        }
-        Ok(())
-    }
-
     fn map_page<const DEVICE_READS: bool, const DEVICE_WRITES: bool>(
         &mut self,
+        domain: usize,
         page: u64,
     ) -> Result<(), Error> {
         let mut table = 0usize;
+        let first = domain * TABLE_LIMIT;
         let top = self.width.levels() - 1;
         for level in (1..=top).rev() {
-            let slot = table * ENTRIES + usize::from(self.width.index(page, level));
+            let slot = (first + table) * ENTRIES + usize::from(self.width.index(page, level));
             let entry = self.tables.read_u64(slot).ok_or(Error::OutOfTables)?;
             table = if second_level::is_present(entry) {
-                self.table_index(entry).ok_or(Error::OutOfTables)?
+                self.table_index(domain, entry).ok_or(Error::OutOfTables)?
             } else {
-                let child = self.table_count;
+                let child = self.active_mut(domain).tables;
                 if child >= TABLE_LIMIT {
                     return Err(Error::OutOfTables);
                 }
                 // The arena is zeroed at establishment and on retarget, so a carved table is empty.
-                let pointer = second_level::table_pointer(self.table_address(child));
+                let pointer = second_level::table_pointer(self.table_address(domain, child));
                 if !self.tables.write_u64(slot, pointer) {
                     return Err(Error::OutOfTables);
                 }
-                self.table_count = child + 1;
+                self.active_mut(domain).tables = child + 1;
                 child
             };
         }
-        let slot = table * ENTRIES + usize::from(self.width.index(page, 0));
+        let slot = (first + table) * ENTRIES + usize::from(self.width.index(page, 0));
         if self
             .tables
             .write_u64(slot, second_level::pte(page, DEVICE_READS, DEVICE_WRITES))
@@ -745,18 +800,19 @@ impl Vtd {
         }
     }
 
-    fn unmap_page(&mut self, page: u64) -> Result<(), Error> {
+    fn unmap_page(&mut self, domain: usize, page: u64) -> Result<(), Error> {
         let mut table = 0usize;
+        let first = domain * TABLE_LIMIT;
         let top = self.width.levels() - 1;
         for level in (1..=top).rev() {
-            let slot = table * ENTRIES + usize::from(self.width.index(page, level));
+            let slot = (first + table) * ENTRIES + usize::from(self.width.index(page, level));
             let entry = self.tables.read_u64(slot).ok_or(Error::OutOfTables)?;
             if !second_level::is_present(entry) {
                 return Ok(());
             }
-            table = self.table_index(entry).ok_or(Error::OutOfTables)?;
+            table = self.table_index(domain, entry).ok_or(Error::OutOfTables)?;
         }
-        let slot = table * ENTRIES + usize::from(self.width.index(page, 0));
+        let slot = (first + table) * ENTRIES + usize::from(self.width.index(page, 0));
         if self.tables.write_u64(slot, second_level::NOT_PRESENT) {
             Ok(())
         } else {
@@ -1010,6 +1066,39 @@ impl Vtd {
     }
 }
 
+impl DmaSpace<'_> {
+    #[must_use = "an unmapped segment cannot be reached by the device"]
+    pub fn map_segment_for_device_read(
+        &mut self,
+        segment: &mut DmaSegment,
+    ) -> Result<(), SegmentChangeError> {
+        self.unit
+            .map_segment_with::<true, false>(self.slot, segment)
+    }
+
+    #[must_use = "an unmapped segment cannot be reached by the device"]
+    pub fn map_segment_for_device_write(
+        &mut self,
+        segment: &mut DmaSegment,
+    ) -> Result<(), SegmentChangeError> {
+        self.unit
+            .map_segment_with::<false, true>(self.slot, segment)
+    }
+
+    #[must_use = "a still-mapped segment is still reachable by the device"]
+    pub fn unmap_segment(&mut self, segment: &mut DmaSegment) -> Result<(), SegmentChangeError> {
+        self.unit.unmap(self.slot, segment)
+    }
+
+    pub fn domain(&self) -> Option<DmaDomain<'_>> {
+        self.unit.domain(self.slot)
+    }
+
+    pub fn interrupt_isolation(&self) -> Option<InterruptIsolation<'_>> {
+        self.unit.interrupt_isolation(self.slot)
+    }
+}
+
 impl Plan {
     fn read(registers: &ReleasableDevice, window: u64) -> Result<Self, Error> {
         let version = Version::from_bits(read_u32(registers, vtd::register::VERSION)?);
@@ -1080,15 +1169,24 @@ fn write_u32(registers: &mut ReleasableDevice, offset: u64, value: u32) -> Resul
         .map_err(|_| Error::Register(offset))
 }
 
-fn write_entry(
+fn publish_entry(
     table: &mut PublishedIommuTable,
-    index: u8,
+    index: usize,
     low: u64,
     high: u64,
 ) -> Result<(), Error> {
-    if table.write_u64(usize::from(index) * 2, low)
-        && table.write_u64(usize::from(index) * 2 + 1, high)
-    {
+    let index = index * 2;
+    // The low word publishes the entry after the domain ID is visible.
+    if table.write_u64(index + 1, high) && table.write_u64(index, low) {
+        Ok(())
+    } else {
+        Err(Error::OutOfTables)
+    }
+}
+
+fn clear_entry(table: &mut PublishedIommuTable, index: usize) -> Result<(), Error> {
+    let index = index * 2;
+    if table.write_u64(index, 0) && table.write_u64(index + 1, 0) {
         Ok(())
     } else {
         Err(Error::OutOfTables)

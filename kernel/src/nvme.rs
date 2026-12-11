@@ -47,6 +47,7 @@ const MAX_READY_POLLS: u64 = 20_000_000;
 
 #[derive(Debug)]
 pub(crate) struct Controller {
+    function: pci_config::Address,
     // Must be mapped uncacheable; bus mastering follows only an exact disabled readback.
     registers: Option<MappedBar>,
     capabilities: Capabilities,
@@ -488,10 +489,11 @@ impl DisabledController {
     // Separate so each refusal builds a small error: debug builds give temporaries a slot each.
     fn admit(&mut self, device: &mut crate::pci::Device) -> Result<(), BusMasterAdmissionError> {
         let mut installed = crate::iommu::installed();
-        let Some(isolation) = installed.as_mut() else {
+        let Some(mut isolation) = installed.as_mut().and_then(|unit| unit.space(device.at()))
+        else {
             return Err(BusMasterAdmissionError::Unisolated);
         };
-        if !self.controller.admin.map_into(isolation) {
+        if !self.controller.admin.map_into(&mut isolation) {
             return Err(BusMasterAdmissionError::QueuesUnreachable);
         }
         isolation

@@ -13,13 +13,16 @@ pub(crate) fn survey_the_bus(
         warn!("iommu: no early default-deny PCI boundary; storage and interrupts stay closed");
     }
 
-    match pci::snapshot_topology(dma_non_requester, dma_quiesced) {
+    let topology_ready = match pci::snapshot_topology(dma_non_requester, dma_quiesced) {
         Ok(()) => {
             info!("pci: complete segment-zero topology sealed");
-            crate::virtio_pci::discover(context, dma_ready);
+            true
         }
-        Err(reason) => warn!("pci: DMA topology refused: {reason}"),
-    }
+        Err(reason) => {
+            warn!("pci: DMA topology refused: {reason}");
+            false
+        }
+    };
 
     let mut selection = Selection::Seeking;
     let mut storage = 0;
@@ -41,6 +44,12 @@ pub(crate) fn survey_the_bus(
         survey.functions, survey.buses, survey.bridges, survey.highest_bus
     );
 
+    if topology_ready {
+        crate::virtio_pci::discover(
+            context,
+            dma_ready && !matches!(selection, Selection::Halted),
+        );
+    }
     let interrupt_boundary = iommu::ensure_interrupt_boundary();
     if !interrupt_boundary {
         warn!("iommu: PCI interrupt isolation is incomplete; maskable interrupts stay off");
@@ -157,7 +166,7 @@ fn claim_candidate(
             return CandidateStage::Settled(Selection::Halted);
         }
     };
-    let prepared = match nvme::prepare(context, registers) {
+    let prepared = match nvme::prepare(context, registers, at) {
         nvme::PrepareOutcome::Prepared(prepared) => prepared,
         nvme::PrepareOutcome::Failed(failure) => {
             return failed_preparation(failure, device, ordinal);
@@ -355,6 +364,11 @@ fn retire_candidate(mut device: pci::Device, ordinal: usize) -> Selection {
             return Selection::Halted;
         }
     }
+    if !iommu::release_candidate(&device) {
+        warn!("nvme: candidate {ordinal} could not return its dma domain; selection halted");
+        pci::retain_failed_release(device);
+        return Selection::Halted;
+    }
     if let Err(reason) = device.settle_bus_master_fence_for_retirement() {
         warn!("nvme: candidate {ordinal} safe command restoration was refused once: {reason}");
         if let Err(reason) = device.settle_bus_master_fence_for_retirement() {
@@ -364,12 +378,6 @@ fn retire_candidate(mut device: pci::Device, ordinal: usize) -> Selection {
             pci::retain_failed_release(device);
             return Selection::Halted;
         }
-    }
-    // Bus mastering is proved off while the function claim still holds it, before the domain goes.
-    if !iommu::release_candidate() {
-        warn!("nvme: candidate {ordinal} could not return its dma domain; selection halted");
-        pci::retain_failed_release(device);
-        return Selection::Halted;
     }
     if let Some((reason, device)) = device.release().into_retained() {
         warn!(

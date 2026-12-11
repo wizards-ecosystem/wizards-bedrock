@@ -1170,12 +1170,13 @@ and `wost/src/arch/x86_64/vtd.rs` the registers, over the encodings in `libs/vtd
 bridges form a single-parent tree with nested bus intervals; a malformed DMAR scope invalidates
 the whole DMAR.
 
-For a storage candidate the domain identity-maps only frames that a live `DmaSegment` owns. Once a
-translation may exist, a failed map, unmap or invalidation retains the segment, and revocation
-completes a drained global invalidation before frames return. Before a unit-wide write the kernel
-claims and fences every other requester the unit governs, from an inventory of at most 64
-functions. Bus mastering is admitted only by spending that function's `DmaDomain` proof, and
-admission first enables it on each bridge above the function.
+The VT-d unit provides eight DMA domains. Requesters on one bus share its context table, and
+each requester gets its own second-level tables and domain ID. A mapping binds its frames to a
+non-repeating owner identity. A failed map, unmap or invalidation retains uncertainty, and
+retirement refuses live mappings. Retirement clears the requester's context and drains DMA
+before reusing its domain ID. Other requesters keep their contexts. Admission spends the
+function's `DmaDomain` proof and enables the upstream bridges, whose leases last while a live
+domain depends on them.
 
 Interrupt remapping is mandatory and denies everything. The first `sti` and bus-master admission
 both need a non-duplicable isolation proof, so a hostile MSI cannot inject a vector. Every I/O APIC
@@ -1192,8 +1193,8 @@ non-`Copy` token minted from a fresh observation of that device, such as `Contro
 `CC.EN = 0` and `CSTS.RDY = 0`. A device retirement that cannot be verified keeps its authority in
 a bounded quarantine and halts storage selection.
 
-Boot discovery walks conventional capabilities after sealing the PCI topology and before NVMe
-claims the other requesters. It checks capability offsets and rejects loops. For VirtIO block and
+Boot discovery walks conventional capabilities after sealing the PCI topology. It checks
+capability offsets and rejects loops. For VirtIO block and
 network functions it probes the BARs through a PCI lease, then checks the modern configuration,
 notification and interrupt ranges against those windows. MSI-X table and pending-array bounds
 are checked alongside the transport ranges. Boot then enables memory decode for the common
@@ -1202,7 +1203,8 @@ It checks the required queue limits and notification addresses. On a block devic
 `ACCESS_PLATFORM`, the boot probe briefly attaches the VT-d domain and submits one sector read
 through a split queue. The device can read the descriptor, request and available-ring frame and
 write the separate completion and data frame. The probe fences bus mastering, resets the
-device, revokes the DMA mappings and retires the lease before NVMe selection begins.
+device, revokes the DMA mappings and retires the lease. The shipped QEMU boot requires a
+successful VirtIO read with NVMe's domain active and then mounts FAT32 through NVMe.
 
 ## 9. Storage and the VFS
 

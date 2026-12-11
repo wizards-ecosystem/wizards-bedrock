@@ -260,6 +260,10 @@ pub(crate) fn topology_hierarchy_contains(root: Address, target: Address) -> boo
     TOPOLOGY.lock_leaf().hierarchy_contains(root, target)
 }
 
+pub(crate) fn topology_upstream_bridge(bus: u8) -> Option<Address> {
+    TOPOLOGY.lock_leaf().upstream_bridge(bus)
+}
+
 fn secondary_of(entry: &Function) -> Option<u8> {
     let at = entry.at.at(header::BUS_NUMBERS)?;
     Some(pci_config::secondary_bus(pci::read(at)?))

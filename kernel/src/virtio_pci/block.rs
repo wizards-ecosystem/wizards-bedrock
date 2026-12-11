@@ -22,7 +22,10 @@ const COMPLETION_BYTES: u32 = block::SECTOR_BYTES + 1;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum ReadOutcome {
-    Read { all_zero: bool },
+    Read {
+        all_zero: bool,
+        active_domains: usize,
+    },
     Refused,
     Retained,
 }
@@ -77,6 +80,7 @@ fn transfer(
     let result = buffers
         .admit(device, registers.mapping)
         .and_then(|()| buffers.submit(registers, notify, extra));
+    let active_domains = iommu::domain_count();
     if let Err(reason) = result {
         warn!("virtio: {at} block read refused: {reason}");
     }
@@ -91,12 +95,15 @@ fn transfer(
     if fenced.is_err() || reset.is_err() {
         return ReadOutcome::Retained;
     }
-    if !buffers.revoke() || !iommu::release_candidate() {
+    if !buffers.revoke(at) || !iommu::release_candidate(device) {
         warn!("virtio: {at} block DMA retirement was quarantined");
         return ReadOutcome::Retained;
     }
     if let Ok(all_zero) = result {
-        ReadOutcome::Read { all_zero }
+        ReadOutcome::Read {
+            all_zero,
+            active_domains,
+        }
     } else {
         ReadOutcome::Refused
     }
@@ -130,7 +137,10 @@ impl Buffers {
 
     fn admit(&mut self, device: &mut pci::Device, mapping: &MappedBar) -> Result<(), Error> {
         let mut installed = iommu::installed();
-        let isolation = installed.as_mut().ok_or(Error::Isolation)?;
+        let mut isolation = installed
+            .as_mut()
+            .and_then(|unit| unit.space(device.at()))
+            .ok_or(Error::Isolation)?;
         isolation
             .map_segment_for_device_read(&mut self.outbound)
             .map_err(|_| Error::Isolation)?;
@@ -226,9 +236,9 @@ impl Buffers {
         Err(Error::Timeout)
     }
 
-    fn revoke(&mut self) -> bool {
+    fn revoke(&mut self, function: pci_config::Address) -> bool {
         let mut installed = iommu::installed();
-        let Some(isolation) = installed.as_mut() else {
+        let Some(mut isolation) = installed.as_mut().and_then(|unit| unit.space(function)) else {
             return false;
         };
         let outbound =

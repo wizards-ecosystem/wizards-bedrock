@@ -13,7 +13,9 @@ use wost::arch::current::cpu;
 use wost::arch::current::paging::{DeviceMapping, ReleasableDevice};
 use wost::arch::current::pci as platform_pci;
 use wost::arch::current::pci::DmaHandoffFenceError;
-use wost::arch::current::vtd::{DmaDomain, Establishment, InterruptIsolation, Retargeting, Vtd};
+use wost::arch::current::vtd::{
+    DmaDomain, DmaSpace, Establishment, InterruptIsolation, Retargeting, Vtd,
+};
 use wost::boot::BootInfo;
 use wost::sync::{Leaf, SpinLock, ThreadLock, ThreadLockGuard};
 
@@ -141,9 +143,13 @@ static RETAINED_REGISTERS: SpinLock<Leaf, Option<ReleasableDevice>> = SpinLock::
 
 static RETAINED_MAPPING: SpinLock<Leaf, Option<DeviceMapping>> = SpinLock::new(None);
 
-static RETAINED_FENCES: SpinLock<Leaf, Option<UnitFences>> = SpinLock::new(None);
+#[derive(Debug)]
+struct BridgeFence {
+    fence: pci::DmaFence,
+    uncertain: bool,
+}
 
-static UNIT_FENCE_SLOTS: SpinLock<Leaf, [Option<pci::DmaFence>; pci::FUNCTION_AUTHORITY_LIMIT]> =
+static BRIDGE_FENCES: SpinLock<Leaf, [Option<BridgeFence>; pci::FUNCTION_AUTHORITY_LIMIT]> =
     SpinLock::new([const { None }; pci::FUNCTION_AUTHORITY_LIMIT]);
 
 // Runs before any candidate, while the heap may still grow; candidates never allocate.
@@ -238,7 +244,6 @@ pub(crate) fn establish_fabric_boundary(context: &mut ThreadContext) -> bool {
             install(InstalledUnit {
                 register_base,
                 isolation,
-                fences: UnitFences::empty(),
                 state: InstalledState::Quarantined,
             });
             return false;
@@ -249,7 +254,6 @@ pub(crate) fn establish_fabric_boundary(context: &mut ThreadContext) -> bool {
         install(InstalledUnit {
             register_base,
             isolation,
-            fences: UnitFences::empty(),
             state: InstalledState::Quarantined,
         });
         return false;
@@ -262,7 +266,6 @@ pub(crate) fn establish_fabric_boundary(context: &mut ThreadContext) -> bool {
     install(InstalledUnit {
         register_base,
         isolation,
-        fences: UnitFences::empty(),
         state: InstalledState::Ready,
     });
     true
@@ -285,69 +288,6 @@ struct Unit {
     requesters: RequesterInventory<{ pci::FUNCTION_AUTHORITY_LIMIT }>,
 }
 
-#[derive(Debug)]
-struct UnitFences {
-    count: usize,
-}
-
-impl UnitFences {
-    const fn empty() -> Self {
-        Self { count: 0 }
-    }
-
-    fn new() -> Self {
-        assert!(
-            UNIT_FENCE_SLOTS.lock_leaf().iter().all(Option::is_none),
-            "storage selection continued while requester fence authorities remained vaulted"
-        );
-        Self::empty()
-    }
-
-    fn push(&mut self, fence: pci::DmaFence) {
-        let mut slots = UNIT_FENCE_SLOTS.lock_leaf();
-        let Some(slot) = slots.get_mut(self.count) else {
-            panic!("a validated requester inventory exceeded its fence capacity");
-        };
-        assert!(
-            slot.is_none(),
-            "a requester fence authority slot was occupied twice"
-        );
-        *slot = Some(fence);
-        self.count += 1;
-    }
-
-    fn release(self) -> Result<(), Self> {
-        let mut retained_count = 0;
-        for index in 0..self.count {
-            let fence = {
-                let mut slots = UNIT_FENCE_SLOTS.lock_leaf();
-                let Some(fence) = slots[index].take() else {
-                    panic!("a live requester fence token named an empty vault slot");
-                };
-                fence
-            };
-            if let Err(failure) = fence.release() {
-                warn!("iommu: requester fence return refused: {}", failure.reason);
-                let mut slots = UNIT_FENCE_SLOTS.lock_leaf();
-                let slot = &mut slots[retained_count];
-                assert!(
-                    slot.is_none(),
-                    "a retained requester fence overwrote another authority"
-                );
-                *slot = Some(failure.fence);
-                retained_count += 1;
-            }
-        }
-        if retained_count == 0 {
-            Ok(())
-        } else {
-            Err(Self {
-                count: retained_count,
-            })
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum InstalledState {
     Ready,
@@ -358,8 +298,16 @@ enum InstalledState {
 pub(crate) struct InstalledUnit {
     register_base: u64,
     isolation: Vtd,
-    fences: UnitFences,
     state: InstalledState,
+}
+
+impl InstalledUnit {
+    pub(crate) fn space(&mut self, function: Address) -> Option<DmaSpace<'_>> {
+        if self.state != InstalledState::Ready {
+            return None;
+        }
+        self.isolation.space(function)
+    }
 }
 
 impl Deref for InstalledUnit {
@@ -532,84 +480,67 @@ pub(crate) enum EstablishOutcome {
     Quarantined,
 }
 
-#[derive(Debug)]
-enum FenceAcquisition {
-    Ready(UnitFences),
-    Refused,
-    Retained(UnitFences),
-}
-
-fn acquire_fences(
-    requesters: &RequesterInventory<{ pci::FUNCTION_AUTHORITY_LIMIT }>,
-    selected: Option<&pci::Device>,
-) -> FenceAcquisition {
-    let selected_at = selected.map(|device| device.at().function_base());
-    let mut fences = UnitFences::new();
-    for requester in requesters.iter() {
-        let Some(at) = Address::new(requester.bus(), requester.device(), requester.function(), 0)
-        else {
-            warn!("iommu: an inventoried function has an invalid PCI requester ID");
-            return release_refused_fences(fences);
-        };
-        if Some(at) == selected_at {
-            continue;
-        }
-        match pci::fence_dma_requester(at) {
-            pci::DmaFenceOutcome::Fenced(fence) => fences.push(fence),
-            pci::DmaFenceOutcome::Refused(reason) => {
-                warn!("iommu: requester {at} could not be fenced: {reason}");
-                return release_refused_fences(fences);
-            }
-            pci::DmaFenceOutcome::Retained { reason, fence } => {
-                warn!("iommu: requester {at} has uncertain fence state: {reason}");
-                fences.push(fence);
-                return FenceAcquisition::Retained(fences);
-            }
-        }
-    }
-    if let Some(selected) = selected
-        && let Err(reason) = selected.verify_bus_master_fence()
-    {
-        warn!("iommu: selected requester lost its bus-master fence: {reason}");
-        return FenceAcquisition::Retained(fences);
-    }
-    FenceAcquisition::Ready(fences)
-}
-
-// The caller holds the installed unit, so no other context reaches the fence vault meanwhile.
+// The caller holds the installed unit while it updates the bridge vault.
 pub(crate) fn admit_upstream_bus_master(
     domain: &DmaDomain<'_>,
     interrupts: &InterruptIsolation<'_>,
 ) -> Result<(), EnableError> {
-    let function = domain.function();
-    for index in 0..pci::FUNCTION_AUTHORITY_LIMIT {
-        let Some(mut fence) = UNIT_FENCE_SLOTS
-            .lock_leaf()
-            .get_mut(index)
-            .and_then(Option::take)
-        else {
-            continue;
-        };
-        let bridge = fence.address();
-        let admitted = pci::topology_hierarchy_contains(bridge, function)
-            .then(|| fence.admit_bridge_bus_master(domain, interrupts));
-        if let Some(slot) = UNIT_FENCE_SLOTS.lock_leaf().get_mut(index) {
-            *slot = Some(fence);
-        }
-        match admitted {
-            None | Some(Ok(())) => {}
-            Some(Err(EnableError::Restore)) => return Err(EnableError::Restore),
-            // A clean refusal leaves the bridge as the entry fence did; emulators ignore its BME.
-            Some(Err(reason)) => warn!("iommu: bridge {bridge} kept bus mastering off: {reason}"),
-        }
+    let mut bus = domain.function().bus();
+    while let Some(bridge) = pci::topology_upstream_bridge(bus) {
+        admit_bridge(bridge, domain, interrupts)?;
+        bus = bridge.bus();
     }
     Ok(())
 }
 
-fn release_refused_fences(fences: UnitFences) -> FenceAcquisition {
-    match fences.release() {
-        Ok(()) => FenceAcquisition::Refused,
-        Err(fences) => FenceAcquisition::Retained(fences),
+fn admit_bridge(
+    bridge: Address,
+    domain: &DmaDomain<'_>,
+    interrupts: &InterruptIsolation<'_>,
+) -> Result<(), EnableError> {
+    let index = {
+        let fences = BRIDGE_FENCES.lock_leaf();
+        if let Some(existing) = fences
+            .iter()
+            .flatten()
+            .find(|entry| entry.fence.address() == bridge)
+        {
+            return if existing.uncertain {
+                Err(EnableError::Restore)
+            } else {
+                Ok(())
+            };
+        }
+        fences
+            .iter()
+            .position(Option::is_none)
+            .ok_or(EnableError::NoRoom)?
+    };
+    let mut fence = match pci::fence_dma_requester(bridge) {
+        pci::DmaFenceOutcome::Fenced(fence) => fence,
+        pci::DmaFenceOutcome::Refused(reason) => {
+            warn!("iommu: bridge {bridge} command lease refused: {reason}");
+            return Err(EnableError::Stale);
+        }
+        pci::DmaFenceOutcome::Retained { reason, fence } => {
+            warn!("iommu: bridge {bridge} fence is uncertain: {reason}");
+            BRIDGE_FENCES.lock_leaf()[index] = Some(BridgeFence {
+                fence,
+                uncertain: true,
+            });
+            return Err(EnableError::Restore);
+        }
+    };
+    let result = fence.admit_bridge_bus_master(domain, interrupts);
+    let uncertain = matches!(result, Err(EnableError::Restore));
+    BRIDGE_FENCES.lock_leaf()[index] = Some(BridgeFence { fence, uncertain });
+    match result {
+        Ok(()) => Ok(()),
+        Err(EnableError::Restore) => Err(EnableError::Restore),
+        Err(reason) => {
+            warn!("iommu: bridge {bridge} kept bus mastering off: {reason}");
+            Ok(())
+        }
     }
 }
 
@@ -622,56 +553,50 @@ pub(crate) fn establish(device: &pci::Device) -> EstablishOutcome {
     let Some(unit) = unit_for(at) else {
         return EstablishOutcome::Unavailable;
     };
-    let Unit {
-        register_base,
-        requesters,
-    } = unit;
-    let fences = match acquire_fences(&requesters, Some(device)) {
-        FenceAcquisition::Ready(fences) => fences,
-        FenceAcquisition::Refused => return EstablishOutcome::Unavailable,
-        FenceAcquisition::Retained(fences) => {
-            retain_fences(fences);
-            return EstablishOutcome::Quarantined;
-        }
-    };
+    let register_base = unit.register_base;
     let mut installed = INSTALLED.lock();
-    let Some(owner) = installed.as_mut() else {
-        drop(installed);
-        return release_unavailable_fences(fences);
+    let Some(owner) = installed
+        .as_mut()
+        .filter(|owner| owner.register_base == register_base)
+    else {
+        return EstablishOutcome::Unavailable;
     };
     if owner.state != InstalledState::Ready {
-        warn!("iommu: the early owner is quarantined and cannot be retargeted");
-        drop(installed);
-        let _ = release_fences(fences);
+        warn!("iommu: the remapping unit is quarantined");
+        return EstablishOutcome::Quarantined;
+    }
+    if let Err(reason) = device.verify_bus_master_fence() {
+        warn!("iommu: requester {at} could not prove its bus-master fence: {reason}");
         return EstablishOutcome::Quarantined;
     }
     match owner.isolation.retarget(at) {
         Retargeting::Retargeted => {
-            owner.fences = fences;
-            let stray = owner.isolation.drain_faults(|_| {});
-            if stray != 0 {
-                warn!("iommu: {stray} fault(s) were recorded before any segment was mapped");
-            }
             let facts = owner.isolation.facts();
+            let domains = owner.isolation.functions().count();
             info!(
-                "iommu: translation on for {at} through the unit at {register_base:#x}: {}-level walks, retargeted without dropping the default-deny boundary, cap {:#x}, ecap {:#x}",
+                "iommu: translation on for {at} at {register_base:#x}: {domains} active domain(s), {}-level walks, cap {:#x}, ecap {:#x}",
                 facts.levels, facts.capability, facts.extended
             );
             info!("{}", Record::Fact(Fact::IommuTranslating));
             EstablishOutcome::Established
         }
         Retargeting::Refused(reason) => {
-            warn!("iommu: parked unit refused DMA retargeting: {reason}");
-            drop(installed);
-            release_unavailable_fences(fences)
+            warn!("iommu: requester {at} refused a DMA domain: {reason}");
+            EstablishOutcome::Unavailable
         }
         Retargeting::Retained(reason) => {
-            warn!("iommu: DMA retargeting state is uncertain: {reason}");
-            owner.fences = fences;
+            warn!("iommu: requester {at} has uncertain DMA isolation: {reason}");
             owner.state = InstalledState::Quarantined;
             EstablishOutcome::Quarantined
         }
     }
+}
+
+pub(crate) fn domain_count() -> usize {
+    INSTALLED
+        .lock()
+        .as_ref()
+        .map_or(0, |unit| unit.isolation.functions().count())
 }
 
 pub(crate) fn ensure_interrupt_boundary() -> bool {
@@ -689,7 +614,7 @@ pub(crate) fn ensure_interrupt_boundary() -> bool {
     if matches!(pci::topology_presence(), pci::TopologyPresence::Empty) {
         return true;
     }
-    if owner.interrupt_isolation().is_some() {
+    if owner.isolation.functions().next().is_some() {
         return true;
     }
     let Some(anchor) = pci::first_topology_function() else {
@@ -717,57 +642,62 @@ fn install(unit: InstalledUnit) {
     *installed = Some(unit);
 }
 
-fn release_unavailable_fences(fences: UnitFences) -> EstablishOutcome {
-    if release_fences(fences) {
-        EstablishOutcome::Unavailable
-    } else {
-        EstablishOutcome::Quarantined
-    }
-}
-
-fn release_fences(fences: UnitFences) -> bool {
-    match fences.release() {
-        Ok(()) => true,
-        Err(fences) => {
-            retain_fences(fences);
-            false
-        }
-    }
-}
-
-// The candidate's bus mastering must already be off.
-pub(crate) fn release_candidate() -> bool {
-    let fences = {
-        let mut installed = INSTALLED.lock();
-        let Some(unit) = installed.as_mut() else {
-            return true;
-        };
-        if unit.state != InstalledState::Ready {
-            return false;
-        }
-        if unit.isolation.function().is_some()
-            && let Err(reason) = unit.isolation.park()
-        {
-            warn!("iommu: translation state is uncertain; unit retained: {reason}");
-            unit.state = InstalledState::Quarantined;
-            return false;
-        }
-        core::mem::replace(&mut unit.fences, UnitFences::empty())
-    };
-    let Err(fences) = fences.release() else {
+pub(crate) fn release_candidate(device: &pci::Device) -> bool {
+    let mut installed = INSTALLED.lock();
+    let Some(unit) = installed.as_mut() else {
         return true;
     };
-    let mut installed = INSTALLED.lock();
-    if let Some(unit) = installed.as_mut() {
-        assert_eq!(
-            unit.fences.count, 0,
-            "a released unit kept requester fences beside a refused return"
-        );
-        unit.fences = fences;
-    } else {
-        retain_fences(fences);
+    let at = device.at().function_base();
+    if !unit.isolation.functions().any(|function| function == at) {
+        return true;
     }
-    false
+    if unit.state != InstalledState::Ready {
+        return false;
+    }
+    if let Err(reason) = device.verify_bus_master_fence() {
+        warn!("iommu: requester {at} could not prove retirement fencing: {reason}");
+        return false;
+    }
+    if let Err(reason) = unit.isolation.park(at) {
+        warn!("iommu: requester {at} could not retire its domain: {reason}");
+        unit.state = InstalledState::Quarantined;
+        return false;
+    }
+    let released = release_unused_bridges(&unit.isolation);
+    if !released {
+        unit.state = InstalledState::Quarantined;
+    }
+    released
+}
+
+fn release_unused_bridges(unit: &Vtd) -> bool {
+    let mut released = true;
+    for index in 0..pci::FUNCTION_AUTHORITY_LIMIT {
+        let bridge = BRIDGE_FENCES.lock_leaf()[index]
+            .as_ref()
+            .map(|entry| entry.fence.address());
+        let Some(bridge) = bridge else { continue };
+        if unit
+            .functions()
+            .any(|function| pci::topology_hierarchy_contains(bridge, function))
+        {
+            continue;
+        }
+        let entry = BRIDGE_FENCES.lock_leaf()[index].take();
+        let Some(entry) = entry else { continue };
+        if let Err(failure) = entry.fence.release() {
+            warn!(
+                "iommu: bridge {bridge} fence could not be returned: {}",
+                failure.reason
+            );
+            BRIDGE_FENCES.lock_leaf()[index] = Some(BridgeFence {
+                fence: failure.fence,
+                uncertain: true,
+            });
+            released = false;
+        }
+    }
+    released
 }
 
 pub(crate) fn report_faults() {
@@ -799,16 +729,4 @@ fn retain_registers(registers: ReleasableDevice) {
         "storage selection continued after a unit's registers were quarantined"
     );
     *retained = Some(registers);
-}
-
-fn retain_fences(fences: UnitFences) {
-    if fences.count == 0 {
-        return;
-    }
-    let mut retained = RETAINED_FENCES.lock_leaf();
-    assert!(
-        retained.is_none(),
-        "storage selection continued after requester fences were quarantined"
-    );
-    *retained = Some(fences);
 }

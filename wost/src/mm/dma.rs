@@ -1,8 +1,6 @@
 use core::mem::ManuallyDrop;
 use core::num::NonZeroU64;
-use core::sync::atomic::Ordering;
-
-use frame_space::frame_identity;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::PhysicalAddress;
 use super::direct::DirectSpan;
@@ -15,17 +13,17 @@ pub struct DmaSegment {
     mapping_owner: Option<DmaMappingOwner>,
 }
 
-// Unique for the boot because the root it names is never freed.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct DmaMappingOwner(NonZeroU64);
 
 impl DmaMappingOwner {
-    pub(crate) const fn new(root: PhysicalAddress) -> Self {
-        let Some(identity) = frame_identity(root.get()) else {
-            panic!("a DMA mapping owner root is not frame aligned");
-        };
-        Self(identity)
+    pub(crate) fn allocate() -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let identity = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .ok()?;
+        NonZeroU64::new(identity).map(Self)
     }
 }
 

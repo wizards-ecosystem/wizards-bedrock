@@ -64,16 +64,24 @@ fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, dma_r
     }
     if let (Some(transport), Discovery::Ready { queues, read }) = (transport, discovered) {
         report(at, kind, transport, queues);
-        if let Some(all_zero) = read {
-            info!("virtio: {at} read 512 bytes through the split queue, all zero={all_zero}");
+        if let Some((all_zero, active_domains)) = read {
+            info!(
+                "virtio: {at} read 512 bytes through the split queue with {active_domains} DMA domain(s) active, all zero={all_zero}"
+            );
             info!("{}", Record::Fact(Fact::VirtioBlockRead));
+            if active_domains >= 2 {
+                info!("{}", Record::Fact(Fact::ConcurrentDmaDomains));
+            }
         }
     }
 }
 
 #[derive(Debug)]
 enum Discovery {
-    Ready { queues: Queues, read: Option<bool> },
+    Ready {
+        queues: Queues,
+        read: Option<(bool, usize)>,
+    },
     Refused,
     Retained,
 }
@@ -125,7 +133,12 @@ fn probe(
         let mut read = None;
         if dma_ready && kind == Device::Block && queues.features & common::ACCESS_PLATFORM != 0 {
             match block::read(context, device, transport, &mut mapping, base) {
-                block::ReadOutcome::Read { all_zero } => read = Some(all_zero),
+                block::ReadOutcome::Read {
+                    all_zero,
+                    active_domains,
+                } => {
+                    read = Some((all_zero, active_domains));
+                }
                 block::ReadOutcome::Refused => {}
                 block::ReadOutcome::Retained => {
                     let _retired = retire_bar(context, at, bar, mapping);

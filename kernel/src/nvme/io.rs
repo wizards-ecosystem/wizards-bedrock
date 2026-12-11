@@ -60,9 +60,12 @@ impl Controller {
         // Reachable before the controller can be told about either queue.
         {
             let mut installed = crate::iommu::installed();
-            let isolation = installed.as_mut().ok_or(BringUpError::Isolation)?;
+            let mut isolation = installed
+                .as_mut()
+                .and_then(|unit| unit.space(self.function))
+                .ok_or(BringUpError::Isolation)?;
             let pair = self.io.as_mut().ok_or(BringUpError::Isolation)?;
-            if !pair.map_into(isolation) {
+            if !pair.map_into(&mut isolation) {
                 return Err(BringUpError::Isolation);
             }
         }
@@ -335,14 +338,17 @@ impl Controller {
             return true;
         }
         let mut installed = crate::iommu::installed();
-        let Some(isolation) = installed.as_mut() else {
+        let Some(mut isolation) = installed
+            .as_mut()
+            .and_then(|unit| unit.space(self.function))
+        else {
             return false;
         };
-        let admin = self.admin.unmap_from(isolation);
+        let admin = self.admin.unmap_from(&mut isolation);
         let io = self
             .io
             .as_mut()
-            .is_none_or(|queue| queue.unmap_from(isolation));
+            .is_none_or(|queue| queue.unmap_from(&mut isolation));
         let data = !self.data.has_mapping() || isolation.unmap_segment(&mut self.data).is_ok();
         admin && io && data
     }

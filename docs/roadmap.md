@@ -230,11 +230,8 @@ Phase 8:
   processors and the mask sampled by senders. Use `-- -smp 4` to run any of the modes in QEMU.
 
 Phase 9:
-- One VT-d unit, one domain and one function (`wost/src/arch/x86_64/vtd.rs`, `kernel/src/iommu.rs`).
-  Phase 9 needs a unit per DRHD and a domain per driver process.
-- Isolating one function claims every sibling behind the unit, so one bus-mastering driver exists
-  per machine and the inventory stops at 64 (`kernel/src/iommu.rs`). The empty root already denies
-  siblings, so those claims go.
+- One VT-d unit holds eight requester domains and supports concurrent VirtIO and NVMe DMA
+  (D-789). Phase 9 still needs a unit per DRHD and a driver-world owner for each device.
 - Interrupt remapping is deny-all, with no entry allocator and queued invalidation torn down after
   one use, so every device is polled (`wost/src/arch/x86_64/vtd.rs`). Remapping stays enabled after
   queued invalidation is switched off, a state the VT-d specification does not describe.
