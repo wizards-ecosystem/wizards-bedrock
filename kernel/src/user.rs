@@ -1,13 +1,19 @@
 use boot_record::Record;
+#[cfg(feature = "selftest")]
 use native_abi::witness::behaviour;
 use wost::mm::PhysicalAddress;
+#[cfg(feature = "selftest")]
 use x86_paging::PAGE_SIZE;
 
+#[cfg(feature = "selftest")]
 use crate::process::ObservationRef;
 use crate::thread;
 
+mod admission;
 mod call;
+#[cfg(feature = "selftest")]
 mod construction;
+#[cfg(feature = "selftest")]
 mod load;
 #[cfg(feature = "selftest")]
 mod selftest;
@@ -16,11 +22,9 @@ mod selftest;
 pub(crate) use call::refusals;
 pub(crate) use call::{ENTRY_STACK_BYTES, begin, call, cross, report, reports_pending};
 #[cfg(feature = "selftest")]
-pub(crate) use construction::spawn_in;
-pub(crate) use construction::{SpawnError, spawn};
-pub(crate) use load::keep;
+pub(crate) use construction::{SpawnError, spawn, spawn_in};
 #[cfg(feature = "selftest")]
-pub(crate) use load::{LoadError, image, plan_image};
+pub(crate) use load::{LoadError, image, keep, plan_image};
 #[cfg(feature = "selftest")]
 pub(crate) use selftest::{
     spawn_calling, spawn_duplicating, spawn_echoing_calls, spawn_executing_syscall, spawn_faulting,
@@ -33,6 +37,7 @@ pub(crate) use selftest::{
 #[cfg(feature = "selftest")]
 pub(crate) const CODE: u64 = 0x0000_4000_0000_0000;
 
+#[cfg(feature = "selftest")]
 const STACK_BYTES: u64 = PAGE_SIZE;
 
 // The first thread's start: `stack` is its top, under which the entry block is written.
@@ -50,24 +55,11 @@ pub(crate) struct Launch {
     pub(crate) time: u64,
 }
 
+#[cfg(feature = "selftest")]
 #[derive(Debug)]
 pub(crate) struct Spawned {
     pub(crate) thread: u64,
-    #[cfg_attr(
-        not(feature = "selftest"),
-        expect(
-            dead_code,
-            reason = "only the self-tests wait on a status the kernel spawned"
-        )
-    )]
     pub(crate) observation: ObservationRef,
-    #[cfg_attr(
-        not(feature = "selftest"),
-        expect(
-            dead_code,
-            reason = "only the self-tests read the inbox of a program's birth endpoint"
-        )
-    )]
     pub(crate) birth: crate::arena::Local<crate::channel::Endpoint>,
 }
 
@@ -83,6 +75,43 @@ pub(crate) fn record_ending(ending: Record) {
     thread::stop_process(here);
 }
 
+#[cfg(feature = "selftest")]
 pub(crate) fn run(context: &mut thread::ThreadContext) -> Result<Spawned, SpawnError> {
     spawn(context, "user", 0, behaviour::ECHO, 0)
+}
+
+pub(crate) fn boot(
+    context: &mut thread::ThreadContext,
+    loader: Result<&[u8], wost::boot::HandoffError>,
+    witness: Result<&[u8], wost::boot::HandoffError>,
+) {
+    if let Err(reason) = admission::isolation() {
+        crate::warn!("user: {reason}");
+        if matches!(reason, admission::Refusal::NoInterruptAdmission) {
+            crate::info!(
+                "{}",
+                Record::Fact(boot_record::Fact::RingThreeClosedToInterrupts)
+            );
+        }
+        return;
+    }
+    let (loader, bytes) = match (loader, witness) {
+        (Ok(loader), Ok(witness)) => (loader, witness),
+        (Err(reason), _) => {
+            crate::warn!("user: no loader module: {reason}");
+            return;
+        }
+        (_, Err(reason)) => {
+            crate::warn!("user: no witness module: {reason}");
+            return;
+        }
+    };
+    let witness = crate::process::Image {
+        name: b"witness.elf",
+        bytes,
+    };
+    match crate::process::spawn_loader(context, loader, &[witness]) {
+        Ok(_) => crate::info!("user: started the loader"),
+        Err(reason) => crate::warn!("user: loader refused: {reason:?}"),
+    }
 }

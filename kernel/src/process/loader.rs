@@ -28,10 +28,6 @@ const WORLD_RIGHTS: Rights = Rights::DUPLICATE
 const QUOTA_RIGHTS: Rights = Rights::TRANSFER.union(Rights::MODIFY);
 
 // A boot module handed to the loader: an image role named by its argument.
-#[expect(
-    dead_code,
-    reason = "the boot spawns the loader once the loader image ships"
-)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Image<'bytes> {
     pub(crate) name: &'bytes [u8],
@@ -42,10 +38,6 @@ pub(crate) struct Image<'bytes> {
 // the root world. Its bootstrap endpoint has no peer and holds one message, written here: an image
 // role per module, sealed read-only and named by its argument, then the root world without `KILL`
 // and the root's code quota.
-#[expect(
-    dead_code,
-    reason = "the boot spawns the loader once the loader image ships"
-)]
 pub(crate) fn spawn_loader(
     context: &mut ThreadContext,
     loader: &[u8],
@@ -55,6 +47,7 @@ pub(crate) fn spawn_loader(
     let world = registry::hold(root).ok_or(Refusal::Dead)?;
     let mut roles = [0u16; MESSAGE_HANDLES as usize];
     let mut arguments: [&[u8]; MESSAGE_HANDLES as usize] = [&[]; MESSAGE_HANDLES as usize];
+    let mut sizes = [0u64; MESSAGE_HANDLES as usize];
     let count = images.len() + 2;
     if count > roles.len() {
         return Err(Refusal::Limit);
@@ -62,12 +55,18 @@ pub(crate) fn spawn_loader(
     for (at, image) in images.iter().enumerate() {
         roles[at] = role::IMAGE;
         arguments[at] = image.name;
+        sizes[at] = image.bytes.len() as u64;
     }
     roles[images.len()] = role::WORLD;
     roles[images.len() + 1] = role::CODE_QUOTA;
     let mut message = [0u8; MESSAGE_BYTES as usize];
-    let length = bootstrap::encode(&roles[..count], &arguments[..images.len()], &mut message)
-        .ok_or(Refusal::Limit)?;
+    let length = bootstrap::encode(
+        &roles[..count],
+        &arguments[..images.len()],
+        &sizes[..images.len()],
+        &mut message,
+    )
+    .ok_or(Refusal::Limit)?;
     let mut earmark = earmark(context, &world, loader, images)?;
     let mut seat = None;
     let mut endpoint = None;

@@ -30,9 +30,11 @@ const SHIPPED_REQUIRED: &[Record] = &[
     Record::Fact(Fact::Fat32Mounted),
     Record::Fact(Fact::KeyboardLinesMasked),
     Record::Fact(Fact::KeyboardPolled),
-    // The boot witness is the shipped kernel's only program, and status 0 is its agreement.
     Record::Exit(Exit {
         status: witness::AGREED,
+    }),
+    Record::Exit(Exit {
+        status: witness::LOADER_AGREED,
     }),
     Record::Processors(Online {
         online: Processors::Two.count(),

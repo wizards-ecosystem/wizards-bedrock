@@ -144,6 +144,9 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
                 Record::Exit(Exit {
                     status: witness::AGREED,
                 }),
+                Record::Exit(Exit {
+                    status: witness::LOADER_AGREED,
+                }),
             ] {
                 ensure!(
                     records.contains(&record),

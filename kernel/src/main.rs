@@ -160,9 +160,14 @@ fn kernel_main(boot: BootInfo, mut context: ThreadContext) -> ! {
     *HANDOFF.lock_leaf() = Some(Handoff {
         serial,
         interrupts,
-        module: boot
+        witness: boot
             .modules
+            .as_ref()
+            .map_err(|reason| *reason)
             .and_then(|modules| modules.named(b"witness.elf")),
+        loader: boot
+            .modules
+            .and_then(|modules| modules.named(b"loader.bin")),
         dma_non_requester,
         dma_quiesced,
         processors: boot.processors,
@@ -184,7 +189,8 @@ fn kernel_main(boot: BootInfo, mut context: ThreadContext) -> ! {
 struct Handoff {
     serial: Result<(), UartError>,
     interrupts: Option<acpi::Interrupts>,
-    module: Result<&'static [u8], wost::boot::HandoffError>,
+    witness: Result<&'static [u8], wost::boot::HandoffError>,
+    loader: Result<&'static [u8], wost::boot::HandoffError>,
     processors: Result<wost::boot::Processors, wost::boot::HandoffError>,
     processor_table: Option<acpi::ProcessorTable>,
     dma_non_requester: Option<pci_config::QualifiedNonRequester>,
@@ -214,7 +220,8 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     let Some(Handoff {
         serial,
         interrupts,
-        module,
+        witness,
+        loader,
         dma_non_requester,
         dma_quiesced,
         processors,
@@ -253,7 +260,8 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
         }
     });
 
-    user::keep(module);
+    #[cfg(feature = "selftest")]
+    user::keep(witness);
 
     // After interrupts are on, because a halting thread needs them to wake.
     thread::start_idle(context);
@@ -261,15 +269,7 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     #[cfg(feature = "selftest")]
     selftest::run(context);
 
-    match user::run(context) {
-        Ok(program) => info!("user: program running as thread {:#x}", program.thread),
-        Err(reason) => {
-            warn!("user: no program: {reason}");
-            if matches!(reason, user::SpawnError::NoInterruptAdmission) {
-                info!("{}", Record::Fact(Fact::RingThreeClosedToInterrupts));
-            }
-        }
-    }
+    user::boot(context, loader, witness);
     info!(
         "kernel: reading the keyboard, uptime {} ms",
         time::uptime_ms()

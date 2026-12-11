@@ -1,0 +1,348 @@
+#![no_std]
+#![no_main]
+#![deny(unsafe_code)]
+
+use elf64::{Elf, Segment, SegmentKind};
+use native_abi::bootstrap::{self, offset, role};
+use native_abi::limits::{self, MESSAGE_BYTES, MESSAGE_HANDLES};
+use native_abi::ring::{self, Completion, Opcode, Submission, flags, status};
+use native_abi::{Call, PAGE_BYTES, entry, message, spawn, wait, witness};
+use witness_rt::{Data, Entry, Ring};
+
+witness_rt::entry!(start);
+
+const PAGE: u64 = PAGE_BYTES as u64;
+const HEADER_PAGE: u64 = limits::PLACEMENT_START - PAGE;
+const STACK_PAGES: u32 = 4;
+const STACK_TOP: u64 = limits::PLACEMENT_START;
+const STACK_BASE: u64 = STACK_TOP - STACK_PAGES as u64 * PAGE;
+const STACK_GUARD: u64 = STACK_BASE - PAGE;
+
+#[derive(Debug)]
+enum Failure {
+    Entry,
+    Bootstrap,
+    Image,
+    Ring,
+    Child,
+    Refused(u32),
+}
+
+fn start(entry: &Entry) -> u64 {
+    match load(entry) {
+        Ok(()) => witness::LOADER_AGREED,
+        Err(Failure::Entry) => 1,
+        Err(Failure::Bootstrap) => 2,
+        Err(Failure::Image) => 3,
+        Err(Failure::Ring) => 4,
+        Err(Failure::Child) => 5,
+        Err(Failure::Refused(code)) => (1 << 32) | u64::from(code),
+    }
+}
+
+fn load(entry: &Entry) -> Result<(), Failure> {
+    if entry.version() != entry::VERSION || entry.bootstrap_handle() == 0 {
+        return Err(Failure::Entry);
+    }
+    let mut data = Data::take(entry).ok_or(Failure::Entry)?;
+    let mut session = Session::open(entry)?;
+    let boot = BootImage::read(&mut session, &mut data, entry.bootstrap_handle())?;
+    session.map(0, boot.image, HEADER_PAGE, 1, 0)?;
+    let mut header = [0; PAGE_BYTES];
+    let prefix = &mut header[..boot.size.min(PAGE_BYTES)];
+    Data::mapped(HEADER_PAGE).read(0, prefix);
+    session.submit(Submission {
+        argument: HEADER_PAGE,
+        length: 1,
+        ..Submission::simple(Opcode::Unmap, 0, 0)
+    })?;
+
+    let elf = Elf::parse(prefix).map_err(|_| Failure::Image)?;
+    let space = session.simple(Opcode::SpaceCreate, 0)?.value;
+    let mut contains_entry = false;
+    for segment in elf.segments() {
+        match segment.kind() {
+            SegmentKind::Load => {
+                stage(&mut session, space, boot, segment)?;
+                contains_entry |= segment.is_executable()
+                    && elf.entry() >= segment.address()
+                    && elf.entry() - segment.address() < segment.memory_size();
+            }
+            SegmentKind::Interpreter | SegmentKind::Dynamic | SegmentKind::ThreadLocal => {
+                return Err(Failure::Image);
+            }
+            _ => {}
+        }
+    }
+    if !contains_entry {
+        return Err(Failure::Image);
+    }
+    session.reserve(space, STACK_GUARD, 1)?;
+    let stack = session.memory(STACK_PAGES)?;
+    session.map(space, stack, STACK_BASE, STACK_PAGES, flags::MAP_WRITE)?;
+    session.simple(Opcode::Close, stack)?;
+    let endpoints = session.simple(Opcode::ChannelCreate, 0)?;
+    let mut child = [0; spawn::BYTES];
+    child[..4].copy_from_slice(&spawn::VERSION.to_le_bytes());
+    for (at, value) in [
+        (spawn::offset::SPACE, space),
+        (spawn::offset::ENTRY, elf.entry()),
+        (spawn::offset::STACK_TOP, STACK_TOP),
+        (spawn::offset::ARGUMENT, witness::behaviour::ECHO),
+        (spawn::offset::BOOTSTRAP, endpoints.extra),
+    ] {
+        child[at..][..8].copy_from_slice(&value.to_le_bytes());
+    }
+    data.write(0, &child);
+    let spawned = session.simple(Opcode::ProcessSpawn, 0)?.value;
+    let ended = session.simple(Opcode::Wait, spawned)?;
+    if ended.extra == wait::EXITED && ended.value == witness::AGREED {
+        Ok(())
+    } else {
+        Err(Failure::Child)
+    }
+}
+
+fn stage(
+    session: &mut Session,
+    space: u64,
+    boot: BootImage,
+    segment: Segment,
+) -> Result<(), Failure> {
+    let address = segment.address();
+    let size = segment.memory_size();
+    let pages = u32::try_from(size.div_ceil(PAGE)).map_err(|_| Failure::Image)?;
+    if address == 0
+        || !address.is_multiple_of(PAGE)
+        || size == 0
+        || segment.is_oversized()
+        || segment.is_write_execute()
+        || !segment.contents_fit(boot.size)
+        || address
+            .checked_add(u64::from(pages) * PAGE)
+            .is_none_or(|end| end > STACK_GUARD)
+    {
+        return Err(Failure::Image);
+    }
+    let mut object = session.memory(pages)?;
+    if segment.file_size() != 0 {
+        session.submit(Submission {
+            handle: object,
+            second: boot.image,
+            argument: segment.offset(),
+            length: u32::try_from(segment.file_size()).map_err(|_| Failure::Image)?,
+            ..Submission::simple(Opcode::MemoryCopy, 0, 0)
+        })?;
+    }
+    let access = if segment.is_writable() {
+        flags::MAP_WRITE
+    } else {
+        let executable = segment.is_executable();
+        object = session
+            .submit(Submission {
+                handle: object,
+                flags: if executable {
+                    flags::SEAL_EXECUTE
+                } else {
+                    flags::SEAL_READ
+                },
+                second: if executable { boot.quota } else { 0 },
+                ..Submission::simple(Opcode::MemorySeal, 0, 0)
+            })?
+            .value;
+        if executable {
+            session.reserve(space, address, pages)?;
+            flags::MAP_EXECUTE
+        } else {
+            0
+        }
+    };
+    session.map(space, object, address, pages, access)?;
+    session.simple(Opcode::Close, object)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BootImage {
+    image: u64,
+    quota: u64,
+    size: usize,
+}
+
+impl BootImage {
+    fn read(session: &mut Session, data: &mut Data, channel: u64) -> Result<Self, Failure> {
+        let mut request = [0; message::ENTRIES_AT];
+        request[..4].copy_from_slice(&message::VERSION.to_le_bytes());
+        request[message::BYTE_CAPACITY..][..4].copy_from_slice(&MESSAGE_BYTES.to_le_bytes());
+        request[message::HANDLE_CAPACITY..][..4].copy_from_slice(&MESSAGE_HANDLES.to_le_bytes());
+        data.write(0, &request);
+        let answer = session.simple(Opcode::ChannelRead, channel)?;
+        let mut bytes = [0; MESSAGE_BYTES as usize];
+        let payload = bytes
+            .get_mut(..answer.value as usize)
+            .ok_or(Failure::Bootstrap)?;
+        data.read(message::BYTES_AT, payload);
+        Self::decode(data, payload, answer.extra as usize).ok_or(Failure::Bootstrap)
+    }
+
+    fn decode(data: &Data, bytes: &[u8], handles: usize) -> Option<Self> {
+        let half = |at| get(bytes, at).map(u16::from_le_bytes);
+        let word = |at| get(bytes, at).map(u32::from_le_bytes);
+        if word(offset::MAGIC)? != bootstrap::MAGIC
+            || half(offset::MAJOR)? != bootstrap::MAJOR
+            || half(offset::MINOR)? < 1
+            || word(offset::TOTAL)? as usize != bytes.len()
+        {
+            return None;
+        }
+        let first = usize::from(half(offset::ROLES)?);
+        let count = usize::from(half(offset::ROLE_COUNT)?);
+        if first < bootstrap::HEADER_BYTES || count != handles || count > MESSAGE_HANDLES as usize {
+            return None;
+        }
+        let sizes_at = first + count * bootstrap::ROLE_BYTES;
+        let arguments = word(offset::ARGUMENTS)? as usize;
+        let length = word(offset::ARGUMENTS_LENGTH)? as usize;
+        let sizes = bytes.get(sizes_at..arguments)?;
+        let arguments = bytes.get(arguments..arguments.checked_add(length)?)?;
+        let mut names = arguments.split_inclusive(|byte| *byte == 0);
+        let mut sizes = sizes.chunks_exact(bootstrap::IMAGE_SIZE_BYTES);
+        let mut image = None;
+        let mut quota = None;
+        for at in (first..sizes_at).step_by(bootstrap::ROLE_BYTES) {
+            let index = usize::from(half(at + 2)?);
+            if index >= handles {
+                return None;
+            }
+            let handle = || {
+                let mut handle = [0; 8];
+                data.read(
+                    message::ENTRIES_AT + index * message::ENTRY_BYTES,
+                    &mut handle,
+                );
+                u64::from_le_bytes(handle)
+            };
+            match half(at)? {
+                role::IMAGE => {
+                    let name = names.next()?.strip_suffix(&[0])?;
+                    let size =
+                        usize::try_from(u64::from_le_bytes(sizes.next()?.try_into().ok()?)).ok()?;
+                    if name == b"witness.elf"
+                        && (size == 0 || image.replace((handle(), size)).is_some())
+                    {
+                        return None;
+                    }
+                }
+                role::CODE_QUOTA => {
+                    if quota.replace(handle()).is_some() {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if sizes.next().is_some() || !sizes.remainder().is_empty() || names.next().is_some() {
+            return None;
+        }
+        let (image, size) = image?;
+        Some(Self {
+            image,
+            quota: quota?,
+            size,
+        })
+    }
+}
+
+fn get<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..at.checked_add(N)?)?.try_into().ok()
+}
+
+struct Session {
+    ring: Ring,
+    next: u32,
+}
+
+impl Session {
+    fn open(entry: &Entry) -> Result<Self, Failure> {
+        let ring = Ring::take(entry).ok_or(Failure::Ring)?;
+        if ring.version() != ring::VERSION {
+            return Err(Failure::Ring);
+        }
+        Ok(Self { ring, next: 0 })
+    }
+
+    fn submit(&mut self, submission: Submission) -> Result<Completion, Failure> {
+        let sequence = self.next;
+        self.next = sequence.wrapping_add(1);
+        self.ring.submit(
+            sequence,
+            Submission {
+                token: sequence,
+                ..submission
+            },
+        );
+        self.ring.publish_submission_tail(self.next);
+        witness_rt::call(Call::RingEnter, 0);
+        if self.ring.completion_tail() == sequence {
+            witness_rt::call(Call::RingWait, 0);
+        }
+        if self.ring.completion_tail() != self.next {
+            return Err(Failure::Ring);
+        }
+        let answer = self.ring.completion(sequence);
+        self.ring.release_completion_head(self.next);
+        if answer.token != sequence {
+            return Err(Failure::Ring);
+        }
+        if answer.status == status::OK {
+            Ok(answer)
+        } else {
+            Err(Failure::Refused(answer.status))
+        }
+    }
+
+    fn simple(&mut self, opcode: Opcode, handle: u64) -> Result<Completion, Failure> {
+        self.submit(Submission {
+            handle,
+            ..Submission::simple(opcode, 0, 0)
+        })
+    }
+
+    fn memory(&mut self, pages: u32) -> Result<u64, Failure> {
+        Ok(self
+            .submit(Submission {
+                argument: u64::from(pages),
+                ..Submission::simple(Opcode::MemoryCreate, 0, 0)
+            })?
+            .value)
+    }
+
+    fn reserve(&mut self, space: u64, address: u64, pages: u32) -> Result<(), Failure> {
+        self.submit(Submission {
+            handle: space,
+            offset: address,
+            argument: u64::from(pages),
+            ..Submission::simple(Opcode::Reserve, 0, 0)
+        })
+        .map(|_| ())
+    }
+
+    fn map(
+        &mut self,
+        space: u64,
+        memory: u64,
+        address: u64,
+        pages: u32,
+        access: u64,
+    ) -> Result<(), Failure> {
+        self.submit(Submission {
+            handle: space,
+            second: memory,
+            argument: address,
+            length: pages,
+            flags: access,
+            ..Submission::simple(Opcode::Map, 0, 0)
+        })
+        .map(|_| ())
+    }
+}

@@ -141,6 +141,12 @@ impl Space {
 
     // A reservation at a fixed address, for an image linked there; `false` when the range is taken.
     pub(crate) fn reserve_at(&mut self, at: u64, pages: u64) -> bool {
+        if !pages
+            .checked_mul(PAGE_SIZE)
+            .is_some_and(|length| x86_paging::user_mapping_fits(at, length))
+        {
+            return false;
+        }
         let mapping = Mapping {
             access: UserAccess::Read,
             target: Target::Reserved,

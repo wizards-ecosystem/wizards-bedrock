@@ -11,7 +11,7 @@ pub mod timepage;
 
 pub use rights::Rights;
 
-const PAGE_BYTES: usize = 4096;
+pub const PAGE_BYTES: usize = 4096;
 
 // The interrupt vector of the call gate, ring 3's one way into the kernel.
 pub const GATE_VECTOR: u8 = 0x80;
@@ -45,7 +45,7 @@ pub mod limits {
 }
 
 pub mod address {
-    // The loader's link and map address; everything it loads is placed at random.
+    // The flat loader's link and map address.
     pub const LOADER: u64 = 0x0020_0000;
 }
 
@@ -126,10 +126,10 @@ pub mod bootstrap {
     pub const MAGIC: u32 = 0x5342_5A57;
     // A reader refuses another major and ignores a larger minor.
     pub const MAJOR: u16 = 1;
-    pub const MINOR: u16 = 0;
+    pub const MINOR: u16 = 1;
     pub const HEADER_BYTES: usize = 32;
-    // A role is a kind `u16` and the index of its handle in the message, `u16`.
     pub const ROLE_BYTES: usize = 4;
+    pub const IMAGE_SIZE_BYTES: usize = size_of::<u64>();
 
     pub mod offset {
         pub const MAGIC: usize = 0;
@@ -155,11 +155,16 @@ pub mod bootstrap {
         pub const CODE_QUOTA: u16 = 7;
     }
 
-    // Writes a message whose `roles[i]` kind names the message's handle `i`, then the arguments
-    // each followed by a NUL; the bytes written, or `None` when `out` is too small.
-    pub fn encode(roles: &[u16], arguments: &[&[u8]], out: &mut [u8]) -> Option<usize> {
+    pub fn encode(
+        roles: &[u16],
+        arguments: &[&[u8]],
+        image_sizes: &[u64],
+        out: &mut [u8],
+    ) -> Option<usize> {
         let roles_at = HEADER_BYTES;
-        let arguments_at = roles_at.checked_add(roles.len().checked_mul(ROLE_BYTES)?)?;
+        let sizes_at = roles_at.checked_add(roles.len().checked_mul(ROLE_BYTES)?)?;
+        let arguments_at =
+            sizes_at.checked_add(image_sizes.len().checked_mul(IMAGE_SIZE_BYTES)?)?;
         let length = arguments
             .iter()
             .try_fold(0usize, |sum, argument| sum.checked_add(argument.len() + 1))?;
@@ -202,6 +207,13 @@ pub mod bootstrap {
             put(out, at, &kind.to_le_bytes());
             put(out, at + 2, &u16::try_from(index).ok()?.to_le_bytes());
         }
+        for (index, size) in image_sizes.iter().enumerate() {
+            put(
+                out,
+                sizes_at + index * IMAGE_SIZE_BYTES,
+                &size.to_le_bytes(),
+            );
+        }
         let mut at = arguments_at;
         for argument in arguments {
             put(out, at, argument);
@@ -231,6 +243,7 @@ pub mod entry {
 // The witness program's contract with the kernel that launches it and the gate that reads its exit.
 pub mod witness {
     pub const AGREED: u64 = 0;
+    pub const LOADER_AGREED: u64 = 0x4c4f_4144;
 
     // Far above any call the kernel serves, so adding a call cannot make this one real.
     pub const UNSERVED_CALL: u64 = 0x0BAD_0BAD;

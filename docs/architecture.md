@@ -45,11 +45,11 @@ and `.requests` loaded.
 
 `cargo xtask image` writes `target/bedrock.img`, a 64 MiB raw disk with an MBR and one FAT32 EFI
 system partition from LBA 2048. It holds `/EFI/BOOT/BOOTX64.EFI` (the vendored Limine in
-`boot/limine/`), `/boot/limine/limine.conf`, `/boot/wizard-kernel.elf` and `/boot/witness.elf`,
-which Limine hands the kernel as its one module.
+`boot/limine/`), `/boot/limine/limine.conf` and `/boot/wizard-kernel.elf`. Limine hands the
+kernel `/boot/loader.bin` and `/boot/witness.elf` as modules.
 
 The kernel requests Limine base revision 4 and refuses to continue without it. `BootInfo`
-carries the boot memory, the framebuffer, the image's physical address, the RSDP and the module,
+carries the boot memory, the framebuffer, the image's physical address, the RSDP and the modules,
 each as a `Result`, so a missing answer is a typed refusal. The direct map offset must be a
 page-aligned base in the canonical higher half.
 The boot memory is one `wost::boot::BootMemory` holding the memory map and the direct map offset.
@@ -84,7 +84,7 @@ is treated like a reserved one: never allocated and never direct-mapped.
    thread of the root world with the boot processor's idle thread, and boot stops if that idle
    thread cannot be made. The keyboard comes up polled, the I/O APIC mappings are released with
    every line still masked, its poller and the service worker start, the other processors' idle
-   threads start, and `user::run` spawns `witness.elf`. The boot thread then blocks reading keys and
+   threads start, and `user::boot` spawns the ring 3 loader. The boot thread then blocks reading keys and
    draws each one.
 
 Storage comes up before the clock is calibrated, so its bring-up waits use bounded spin counts. A
@@ -812,7 +812,7 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 12 | `MemoryCopy` | copies `length` bytes from object `second` at byte `argument` into object `handle` at byte `offset`; needs `READ` and `WRITE`, and both ranges inside their objects (`BAD_BUFFER` otherwise) |
 | 13 | `MemorySeal` | with flag bit 0, seals the sealable object `handle` read-only, or with bit 1 for execution against the code quota `second` (`MODIFY`, `NO_QUOTA` past it); needs `WRITE` and no writer (`BUSY`), and a writable mapping is a writer. Completes with the new handle `DUPLICATE TRANSFER READ MAP`; the old value is gone |
 | 14 | `SpaceCreate` | makes an empty staged space in the caller's world; completes with a handle `TRANSFER MAP` that `Reserve`, `Map`, `Unmap` and `ProcessSpawn` name. `NO_MEMORY` when the arena cannot cover its tables |
-| 15 | `Reserve` | records a seeded range of `argument` pages, aligned to 2 to the power of `flags` pages (at most 9), in space `handle` (0 for the caller's, `MAP`); completes with its address, `NO_ADDRESS` when none fits |
+| 15 | `Reserve` | records `argument` pages in space `handle` (0 for the caller's, `MAP`). A zero `offset` chooses a seeded range aligned to 2 to the power of `flags` pages (at most 9). A nonzero `offset` supplies a page-aligned address and requires zero `flags`. Returns the address or `NO_ADDRESS` |
 | 16 | `Map` | maps `length` pages of object `second` from byte `offset` (page aligned) at address `argument` in space `handle` (0 for the caller's, else a staged space with `MAP`); flag bit 0 `WRITE` takes a writer, bit 1 `EXECUTE` needs a sealed executable object, its `EXECUTE` right and lands inside a `Reserved` record, which it carves. Needs `MAP` and `READ`; rights are checked before state and address. Completes with the address, or `NO_ADDRESS` when the range is taken or not user memory, `LIMIT` past 64 records. An object of another world maps through one of its mapper slots: `LIMIT` when none is free, `DEAD` when the object or its world is ending |
 | 17 | `Unmap` | removes the whole mapping record at `argument` of `length` pages (`NOT_FOUND` otherwise) and completes after the flush that cleared its translations; only then does a writable record's writer go |
 | 18 | `WorldCreate` | makes a child of the caller's world from the 40-byte world descriptor in buffer 0 at `at` (8-byte aligned): version 2, frames per colour, colour mask (0 for the parent's), descendants, threads and handles per table, flags (bit 0 grants the raw time right) and precision in nanoseconds (`u64` at 32, 0 for the parent's). Completes with a world handle `DUPLICATE TRANSFER INSPECT SPAWN KILL`; `NO_MEMORY` when the parent cannot donate the frames, `LIMIT` past a budget, the depth, the parent's mask, or a precision finer than the parent's or not the root's times a power of two, `DENIED` for an unknown flag or a raw grant from a world without the right, `DEAD` when an ancestor is dying |
@@ -1015,9 +1015,9 @@ every mapping revoked while it had the space before it puts the space back.
 
 A program spawns a process with `ProcessSpawn` (`kernel/src/queue/process.rs`,
 `kernel/src/process/spawn.rs`). It first builds a staged space in its own world: `SpaceCreate`
-makes an empty space and a handle with `TRANSFER MAP` (`kernel/src/space/staged.rs`), `Reserve`
-records a seeded range aligned to 2 to the power of its flags in pages, and `Map` and `Unmap` name
-the space by that handle. An executable `Map` lands only inside a `Reserved` record, carving it,
+makes an empty space and a handle with `TRANSFER MAP` (`kernel/src/space/staged.rs`). `Reserve`
+records a seeded or fixed range, and `Map` and `Unmap` name the space by that handle.
+An executable `Map` lands only inside a `Reserved` record, carving it,
 and a staged space refuses another world's object. The spawn descriptor (`native_abi::spawn`)
 names the target world (the caller's own or a descendant, with `SPAWN`), the staged space, the
 entry, the stack top, the argument, the operand and a bootstrap endpoint. The space and endpoint
@@ -1050,9 +1050,9 @@ ring's abandon) gives back its slot and that reference.
 ancestor. `process::spawn_loader` (`kernel/src/process/loader.rs`) starts the loader in the root
 world: it copies the loader module into an object sealed for execution, mapped whole at
 `address::LOADER` and entered at its first byte, gives it a stack, and posts one bootstrap message
-(`native_abi::bootstrap`) into an endpoint with no peer: an image role per module, each sealed
-read-only and named by its argument, the root world without `KILL` and the root's code quota.
-The boot does not call it yet; it still spawns `witness.elf` through the in-kernel loader.
+(`native_abi::bootstrap`) into an endpoint with no peer. Each image role carries a sealed
+read-only handle, an exact byte count and a filename. The message also carries the root world
+without `KILL` and the root's code quota.
 
 The observation (`kernel/src/process/observation.rs`) is an object in the spawner's world, the root
 for a kernel spawn, paid from the spawner's arena. The spawner holds it strongly and the process
@@ -1061,13 +1061,12 @@ takes a strong reference of its own for each write, so whichever of it and the s
 removes the observation. The status lands there once: an exit becomes `Exited(status)`, a fault
 `Faulted(vector)`, and an end with no recorded reason `Killed`. A second write is refused.
 
-The loader (`kernel/src/user/load.rs`, over `libs/elf64`) maps the module named `witness.elf`.
-Boot finds it by filename regardless of its position and refuses an ambiguous name.
-The loader refuses a
-segment that is writable and executable, runs past the file, overlaps another, is misaligned or
-reaches the kernel half, and checks that the entry lies in an executable segment. Pages are filled
-before they are mapped read-only or executable. This in-kernel ELF loader is temporary until the
-Phase 7 user-space loader replaces it.
+The ring 3 loader (`witness/ring3/src/loader.rs`, over `libs/elf64`) reads the first page of
+`witness.elf` and uses the module's exact byte count to bound segment copies. It accepts static ELF
+images with headers in the first page. It stages each segment at its link address, refuses overlaps
+and writable executable segments, and checks that the entry lies in an executable segment. It
+spawns the witness with a guarded stack, then waits for the child and reports its own agreement only
+after the child exits successfully. The in-kernel ELF loader builds isolated self-test fixtures only.
 
 `witness.elf` is the ring 3 witness, the Rust program `witness/ring3` over the runtime
 `witness/rt`, which alone outside `wost` may write `unsafe`. Its entry block argument picks a
@@ -1088,12 +1087,13 @@ so a ring view always names the kernel's ring, and `_start` and the start functi
 unsafe. `call` refuses a user-half `ThreadBase`, which `set_thread_base` sets only to a
 `&'static u64`, so `thread_word` reads only an immutable word.
 
-`xtask` builds it always in release, in `target/witness`, with `-C code-model=small` appended to
-the kernel target's flags and no LTO. It links a static `ET_EXEC` at `0x400000` through
+`xtask` builds the loader and witness in release, in `target/witness`, with `-C code-model=small`
+appended to the kernel target's flags and no LTO. It packs the read-only loader loads at `0x200000`
+as a flat image. The witness links as a static `ET_EXEC` at `0x400000` through
 `witness/ring3/link.ld`. Its text, read-only and writable loads are page aligned, and program
 header 0 is the text load. `xtask/src/image/witness.rs` refuses an image with a dynamic section or
 interpreter, an empty, misaligned or writable and executable load, more than 8 loads, or a load
-past 2 GiB. The loader maps each segment at its `p_vaddr`; only stacks move per program. The
+past 2 GiB. The loader maps each witness segment at its `p_vaddr`. The
 service worker logs `user: ring 3 call observed` once after the first call from CPL 3.
 
 `copy_from_user` and `copy_to_user` (`wost/src/arch/x86_64/usercopy.rs`) are the only code that

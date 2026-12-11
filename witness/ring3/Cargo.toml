@@ -16,6 +16,13 @@ name = "ring3-witness"
 test = false
 bench = false
 
+[[bin]]
+name = "bedrock-loader"
+path = "src/loader.rs"
+test = false
+bench = false
+
 [dependencies]
+elf64.workspace = true
 native-abi.workspace = true
 witness-rt.workspace = true

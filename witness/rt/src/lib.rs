@@ -5,9 +5,10 @@
 #![no_std]
 
 use core::arch::asm;
+use core::cell::Cell;
 use core::panic::PanicInfo;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
+use core::sync::atomic::{Ordering, compiler_fence};
 
 use native_abi::ring::{
     COMPLETION_BYTES, COMPLETIONS, COMPLETIONS_AT, Completion, DATA_BYTES, ENTRIES_AT,
@@ -32,7 +33,7 @@ const BACKDOOR_GET_TIME: u64 = 0x17;
 const TIME_PAGE_BYTES: usize = 4096;
 
 // Only `Entry::read` makes one, so the ring address in it is the kernel's.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Debug)]
 pub struct Entry {
     version: u64,
     argument: u64,
@@ -41,6 +42,8 @@ pub struct Entry {
     ring: u64,
     buffer: u64,
     time: u64,
+    ring_taken: Cell<bool>,
+    data_taken: Cell<bool>,
 }
 
 impl Entry {
@@ -90,6 +93,8 @@ impl Entry {
             ring: word(entry::offset::RING),
             buffer: word(entry::offset::BUFFER),
             time: word(entry::offset::TIME),
+            ring_taken: Cell::new(false),
+            data_taken: Cell::new(false),
         }
     }
 }
@@ -342,8 +347,6 @@ pub fn enter_with_nested_task(call: Call) -> ! {
     }
 }
 
-static RING_TAKEN: AtomicBool = AtomicBool::new(false);
-
 // The kernel maps the ring where the entry block says; `take` hands out one view.
 #[derive(Debug)]
 pub struct Ring {
@@ -352,7 +355,7 @@ pub struct Ring {
 
 impl Ring {
     pub fn take(entry: &Entry) -> Option<Self> {
-        (!RING_TAKEN.swap(true, Ordering::AcqRel)).then_some(Self {
+        (!entry.ring_taken.replace(true)).then_some(Self {
             base: entry.ring as usize,
         })
     }
@@ -408,8 +411,6 @@ impl Ring {
     }
 }
 
-static DATA_TAKEN: AtomicBool = AtomicBool::new(false);
-
 // Buffer 0, mapped where the entry block says; `take` hands out one view.
 #[derive(Debug)]
 pub struct Data {
@@ -418,7 +419,7 @@ pub struct Data {
 
 impl Data {
     pub fn take(entry: &Entry) -> Option<Self> {
-        (!DATA_TAKEN.swap(true, Ordering::AcqRel)).then_some(Self {
+        (!entry.data_taken.replace(true)).then_some(Self {
             base: entry.buffer as usize,
         })
     }

@@ -368,6 +368,7 @@ dependencies = [
 name = "ring3-witness"
 version = "0.5.0"
 dependencies = [
+ "elf64",
  "native-abi",
  "witness-rt",
 ]

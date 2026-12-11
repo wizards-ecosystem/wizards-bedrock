@@ -8,6 +8,7 @@ use crate::cargo::Profile;
 
 pub(crate) const KERNEL_PACKAGE: &str = "wizard-kernel";
 pub(crate) const WITNESS_PACKAGE: &str = "ring3-witness";
+pub(crate) const LOADER_BINARY: &str = "bedrock-loader";
 // Every package that builds only for the bare-metal target.
 pub(crate) const TARGET_PACKAGES: &[&str] =
     &["wost", KERNEL_PACKAGE, "witness-rt", WITNESS_PACKAGE];
@@ -17,6 +18,7 @@ pub(crate) const SELFTEST_FEATURE_SPEC: &str = "wizard-kernel/selftest";
 // Each must match its `path:` or `module_path:` line in boot/limine.conf.
 pub(crate) const KERNEL_ON_ESP: &str = "wizard-kernel.elf";
 pub(crate) const WITNESS_ON_ESP: &str = "witness.elf";
+pub(crate) const LOADER_ON_ESP: &str = "loader.bin";
 pub(crate) const IMAGE_NAME: &str = "bedrock.img";
 pub(crate) const NVME_IMAGE_NAME: &str = "nvme.img";
 pub(crate) const DISK_MIB: u64 = 64;
@@ -68,11 +70,11 @@ impl Paths {
         self.target_dir.join(WITNESS_TARGET)
     }
 
-    pub(crate) fn witness_elf(&self) -> PathBuf {
+    pub(crate) fn witness_elf(&self, binary: &str) -> PathBuf {
         self.witness_target_dir()
             .join(KERNEL_TARGET)
             .join(Profile::Release.directory())
-            .join(WITNESS_PACKAGE)
+            .join(binary)
     }
 
     pub(crate) fn image(&self) -> PathBuf {

@@ -189,8 +189,8 @@ Phase 7:
   A shareable object moves to another world as a weak name and maps there through a mapper slot
   its creator prepaid; the owner takes every such mapping down before its frames go, and a dying
   world takes its own down before any of its processes releases its handles.
-- The kernel parses ELF and loads the named `witness.elf` module (`kernel/src/user/load.rs`,
-  `wost/src/boot/limine_glue.rs`) until the user-space loader replaces it; the kernel keeps its
+- The ring 3 loader parses and stages the named `witness.elf` module through the native ring. The
+  shipped kernel maps the flat loader and keeps its
   mapper checks.
 - A process runs many threads, each holding a binding its space counts
   (`wost/src/arch/x86_64/paging.rs`, `kernel/src/process.rs`), and one space operation runs at a
@@ -208,11 +208,9 @@ Phase 7:
 - Programs spawn processes from staged spaces into their own world or a descendant and wait for
   them (`kernel/src/process/spawn.rs`, `kernel/src/queue/process.rs`). A spawn is not infallible
   past its checks: thread records, kernel stacks and task slots are not earmarked with the world's
-  frames, so a thread that cannot start unwinds the spawn. The kernel can start the loader with
-  its bootstrap message (`kernel/src/process/loader.rs`) but boots `witness.elf` through its own
-  ELF loader. Boot finds the witness by filename in Limine's module list. The user-space loader
-  still needs its own module and the rest of the image set. The kernel copies their bytes under
-  D-775.
+  frames, so a thread that cannot start unwinds the spawn. The kernel copies the named Limine
+  modules under D-775 and boots the ring 3 loader. The loader stages the echo witness and waits
+  for it. The Phase 7 supervisor with a faulting child and a refused arena overfill remains open.
 
 Phase 8:
 - An `Unmapped` from a generic `unmap` settles its shootdown when dropped, so one dropped under a

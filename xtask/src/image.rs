@@ -55,13 +55,13 @@ pub(crate) fn build(
     destination: &Path,
 ) -> Result<()> {
     let bytes = cargo::build_kernel(paths, profile, kernel.features())?;
-    let witness = witness::build(paths)?;
+    let payloads = witness::build(paths)?;
     println!("[xtask] creating disk image {}", destination.display());
     let partial = destination.with_extension("partial");
     let assembled = paths::create_read_write(&partial)
         .with_context(|| format!("creating {}", partial.display()))
         .and_then(|mut disk| {
-            assemble(paths, kernel, &bytes, &witness, &mut disk)?;
+            assemble(paths, kernel, &bytes, &payloads, &mut disk)?;
             disk.sync_all()
                 .with_context(|| format!("syncing {}", partial.display()))
         });
@@ -77,7 +77,7 @@ fn assemble(
     paths: &Paths,
     wanted: Kernel,
     kernel: &[u8],
-    witness: &[u8],
+    payloads: &witness::Payloads,
     disk: &mut File,
 ) -> Result<()> {
     let bytes = paths::DISK_MIB * 1024 * 1024;
@@ -90,7 +90,7 @@ fn assemble(
     esp::format(&mut volume, FatType::Fat32)?;
     let filesystem =
         FileSystem::new(volume, FsOptions::new()).context("mounting the EFI system partition")?;
-    esp::populate(&filesystem, paths, kernel, witness)?;
+    esp::populate(&filesystem, paths, kernel, payloads)?;
     filesystem
         .unmount()
         .context("flushing the EFI system partition")?;

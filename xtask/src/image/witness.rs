@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use elf64::{Elf, SegmentKind};
+use native_abi::address::LOADER;
 
 use crate::cargo;
-use crate::paths::Paths;
+use crate::paths::{LOADER_BINARY, Paths, WITNESS_PACKAGE};
 
 const PAGE_BYTES: u64 = 4096;
 
@@ -12,15 +13,74 @@ const LOAD_LIMIT: u64 = 1 << 31;
 // The kernel loader's segment limit.
 const MAX_LOADS: usize = 8;
 
-pub(crate) fn build(paths: &Paths) -> Result<Vec<u8>> {
-    let bytes = cargo::build_witness(paths)?;
-    check(&bytes).context("the ring 3 witness breaks the image contract")?;
-    Ok(bytes)
+pub(super) struct Payloads {
+    pub(super) witness: Vec<u8>,
+    pub(super) loader: Vec<u8>,
+}
+
+pub(super) fn build(paths: &Paths) -> Result<Payloads> {
+    cargo::build_witnesses(paths)?;
+    let read = |binary| {
+        let path = paths.witness_elf(binary);
+        std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
+    };
+    let witness = read(WITNESS_PACKAGE)?;
+    check(&witness).context("the ring 3 witness breaks the image contract")?;
+    let loader = flatten(&read(LOADER_BINARY)?).context("packing the flat ring 3 loader")?;
+    Ok(Payloads { witness, loader })
+}
+
+fn flatten(bytes: &[u8]) -> Result<Vec<u8>> {
+    let elf = Elf::parse(bytes).map_err(|error| anyhow!("invalid loader ELF: {error}"))?;
+    ensure!(
+        elf.entry() == LOADER,
+        "loader entry is not at its first byte"
+    );
+    let mut output = Vec::new();
+    for segment in elf.segments() {
+        ensure!(
+            !matches!(
+                segment.kind(),
+                SegmentKind::Dynamic | SegmentKind::Interpreter | SegmentKind::ThreadLocal
+            ),
+            "the flat loader has a dynamic, interpreter or TLS segment"
+        );
+        if segment.kind() != SegmentKind::Load || segment.memory_size() == 0 {
+            continue;
+        }
+        ensure!(!segment.is_writable(), "the flat loader has writable data");
+        ensure!(
+            segment.file_size() == segment.memory_size() && segment.contents_fit(bytes.len()),
+            "the flat loader has a truncated or uninitialized segment"
+        );
+        let start = segment
+            .address()
+            .checked_sub(LOADER)
+            .context("load below the loader entry")?;
+        let end = start
+            .checked_add(segment.memory_size())
+            .context("loader span overflow")?;
+        ensure!(end <= 1024 * 1024, "the flat loader exceeds 1 MiB");
+        ensure!(
+            start as usize >= output.len(),
+            "loader segments overlap or are out of order"
+        );
+        ensure!(
+            !output.is_empty() || (start == 0 && segment.is_executable()),
+            "the first loader segment is not its executable entry"
+        );
+        output.resize(start as usize, 0);
+        let offset = segment.offset() as usize;
+        output.extend_from_slice(&bytes[offset..offset + segment.file_size() as usize]);
+    }
+    ensure!(!output.is_empty(), "the flat loader has no loadable bytes");
+    Ok(output)
 }
 
 fn check(bytes: &[u8]) -> Result<()> {
-    let elf =
-        Elf::parse(bytes).map_err(|error| anyhow!("not a static x86_64 executable: {error}"))?;
+    let prefix = &bytes[..bytes.len().min(PAGE_BYTES as usize)];
+    let elf = Elf::parse(prefix)
+        .map_err(|error| anyhow!("unusable x86_64 executable header in the first page: {error}"))?;
     let segments: Vec<_> = elf.segments().collect();
     ensure!(
         segments
@@ -32,8 +92,8 @@ fn check(bytes: &[u8]) -> Result<()> {
     for segment in segments {
         let at = segment.address();
         match segment.kind() {
-            SegmentKind::Dynamic | SegmentKind::Interpreter => {
-                return Err(anyhow!("it has a dynamic section or an interpreter"));
+            SegmentKind::Dynamic | SegmentKind::Interpreter | SegmentKind::ThreadLocal => {
+                return Err(anyhow!("it has a dynamic section, interpreter or TLS"));
             }
             SegmentKind::Load => {
                 loads += 1;
@@ -46,6 +106,10 @@ fn check(bytes: &[u8]) -> Result<()> {
                     "the load at {at:#x} is writable and executable"
                 );
                 ensure!(segment.memory_size() != 0, "the load at {at:#x} is empty");
+                ensure!(
+                    segment.contents_fit(bytes.len()) && !segment.is_oversized(),
+                    "the load at {at:#x} has an invalid file extent"
+                );
                 ensure!(
                     at.checked_add(segment.memory_size())
                         .is_some_and(|end| end <= LOAD_LIMIT),

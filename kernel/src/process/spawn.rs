@@ -10,7 +10,7 @@ use crate::handle::{Table, TableRef};
 use crate::interrupts::UserIsolation;
 use crate::queue::{QueueRef, SharedQueue};
 use crate::space::{Mapping, Page, Space, Target};
-use crate::thread::{self, SpaceAuthority, ThreadContext};
+use crate::thread::{self, ThreadContext};
 use crate::user::{ENTRY_STACK_BYTES, Launch};
 use crate::world::{self, ObservationPool, ProcessPool, TablePool, World, registry};
 
@@ -320,10 +320,6 @@ fn build(
         Err(failure) => {
             assert!(process.destroy(), "a process that never ran was borrowed");
             drop(observation);
-            let released = match failure.authority {
-                SpaceAuthority::Released(released) => Some(released),
-                SpaceAuthority::None => None,
-            };
             assert!(
                 seat.is_some(),
                 "a thread that never started kept its process's space"
@@ -333,7 +329,7 @@ fn build(
                 thread::SpawnError::Arrangement => Refusal::Dead,
                 _ => Refusal::NoMemory,
             };
-            Err((refusal, released))
+            Err((refusal, Some(failure.authority)))
         }
     }
 }

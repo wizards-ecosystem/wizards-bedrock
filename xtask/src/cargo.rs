@@ -81,8 +81,8 @@ pub(crate) fn build_kernel(paths: &Paths, profile: Profile, features: &[&str]) -
 }
 
 // Always release: one witness serves both kernel profiles, and its stack is a single page.
-pub(crate) fn build_witness(paths: &Paths) -> Result<Vec<u8>> {
-    println!("[xtask] building the ring 3 witness");
+pub(crate) fn build_witnesses(paths: &Paths) -> Result<()> {
+    println!("[xtask] building the ring 3 loader and witness");
     let mut args = vec!["build".to_string(), "--locked".to_string()];
     args.extend(package_args(&[paths::WITNESS_PACKAGE]));
     args.extend(["--target".to_string(), paths::KERNEL_TARGET.to_string()]);
@@ -104,8 +104,7 @@ pub(crate) fn build_witness(paths: &Paths) -> Result<Vec<u8>> {
         "the ring 3 witness build failed ({status})"
     );
 
-    let elf = paths.witness_elf();
-    std::fs::read(&elf).with_context(|| format!("reading {}", elf.display()))
+    Ok(())
 }
 
 // `--config` appends to the rustflags array in .cargo/config.toml; RUSTFLAGS would replace it.

@@ -2,6 +2,7 @@
 
 OUTPUT_FORMAT(elf64-x86-64)
 ENTRY(_start)
+PROVIDE(program_base = 0x400000);
 
 /* Program header 0 is the text load: the loader self-test doctors that header in place. */
 PHDRS
@@ -14,9 +15,10 @@ PHDRS
 SECTIONS
 {
     /* Below 2 GiB, as the small code model requires, and clear of the kernel's fixed addresses. */
-    . = 0x400000;
+    . = program_base;
 
     .text : {
+        KEEP(*(.text._start))
         *(.text .text.*)
     } :text
 

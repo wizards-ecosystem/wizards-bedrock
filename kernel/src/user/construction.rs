@@ -2,11 +2,12 @@ use core::fmt;
 
 use world_tree::{NodeRef, WorldState};
 use wost::arch::current::paging::{ActivateError, AddressSpace, MapError, UserAccess};
-use wost::arch::current::{cpu, xstate};
+use wost::arch::current::task::Released;
 use wost::mm::pool::{self as frames, Earmark, Refused};
 use wost::mm::slab::Hold;
 use x86_paging::PAGE_SIZE;
 
+use super::admission;
 use super::call::cross;
 use super::load::{self, LoadError, Plan};
 use super::{Launch, STACK_BYTES, Spawned};
@@ -15,7 +16,7 @@ use crate::handle::{HandleError, Table, TableRef};
 use crate::memory::{Kind, MemoryObject};
 use crate::object::ObjectRef;
 use crate::process::{Objects, ObservationRef, ProcessRef};
-use crate::queue::{self, QueueRef, SharedQueue};
+use crate::queue::{QueueRef, SharedQueue};
 use crate::space::{self, Mapping, Page, Target};
 use crate::thread;
 use crate::world::{self, World, registry};
@@ -23,7 +24,7 @@ use crate::world::{self, World, registry};
 #[derive(Debug)]
 struct ProcessConstruction {
     space: Option<space::Space>,
-    authority: thread::SpaceAuthority,
+    authority: Option<Released>,
 }
 
 impl ProcessConstruction {
@@ -35,16 +36,13 @@ impl ProcessConstruction {
         Ok(self.space()?.address())
     }
 
-    fn retain_authority(&mut self, authority: thread::SpaceAuthority) {
-        self.authority = authority;
+    fn retain_authority(&mut self, authority: Released) {
+        self.authority = Some(authority);
     }
 
     // A refused spawn's records are cleared and its tables reclaimed; a committed one left none.
     fn dismantle(&mut self, context: &mut thread::ThreadContext, world: &World) {
-        let released = match core::mem::replace(&mut self.authority, thread::SpaceAuthority::None) {
-            thread::SpaceAuthority::None => None,
-            thread::SpaceAuthority::Released(released) => Some(released),
-        };
+        let released = self.authority.take();
         let Some(mut space) = self.space.take() else {
             return;
         };
@@ -57,15 +55,7 @@ impl ProcessConstruction {
 
 #[derive(Debug)]
 pub(crate) enum SpawnError {
-    NoInterruptAdmission,
-    NoUserIsolation,
-    NoExecuteProtection,
-    UntrappedCounter,
-    NoExtendedState,
-    NoClock,
-    NoRandomness,
-    NoServiceWorker,
-    UnguardedBootStack,
+    Admission(admission::Refusal),
     NoSpace(MapError),
     Load(LoadError),
     NotBindable(ActivateError),
@@ -82,29 +72,7 @@ pub(crate) enum SpawnError {
 impl fmt::Display for SpawnError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoInterruptAdmission => {
-                formatter.write_str("maskable interrupts are not admitted; ring 3 is closed")
-            }
-            Self::NoUserIsolation => {
-                formatter.write_str("no admitted user isolation mode; ring 3 is closed")
-            }
-            Self::NoExecuteProtection => {
-                formatter.write_str("no execute protection; ring 3 is closed")
-            }
-            Self::UntrappedCounter => {
-                formatter.write_str("the counter is not trapped; ring 3 is closed")
-            }
-            Self::NoExtendedState => {
-                formatter.write_str("no isolated extended state; ring 3 is closed")
-            }
-            Self::NoClock => formatter.write_str("no calibrated clock; ring 3 is closed"),
-            Self::NoRandomness => {
-                formatter.write_str("the random generator is not seeded; ring 3 is closed")
-            }
-            Self::NoServiceWorker => formatter.write_str("no service worker; ring 3 is closed"),
-            Self::UnguardedBootStack => {
-                formatter.write_str("the boot thread has no guarded stack; ring 3 is closed")
-            }
+            Self::Admission(reason) => write!(formatter, "{reason}"),
             Self::NoSpace(reason) => write!(formatter, "no address space: {reason}"),
             Self::Load(reason) => write!(formatter, "{reason}"),
             Self::NotBindable(reason) => {
@@ -133,7 +101,9 @@ pub(crate) fn spawn(
 ) -> Result<Spawned, SpawnError> {
     match world::root() {
         Some(root) => spawn_in(context, root, None, name, which, argument, operand),
-        None => admitted_isolation().and(Err(SpawnError::NoWorld)),
+        None => admission::isolation()
+            .map_err(SpawnError::Admission)
+            .and(Err(SpawnError::NoWorld)),
     }
 }
 
@@ -166,12 +136,12 @@ fn spawn_with(
     argument: u64,
     operand: u64,
 ) -> Result<Spawned, SpawnError> {
-    let isolated = admitted_isolation()?;
+    let isolated = admission::isolation().map_err(SpawnError::Admission)?;
     let world = world::spawning(world_ref).ok_or(SpawnError::NoWorld)?;
     let spawner = Spawner::root(context)?;
     let mut construction = ProcessConstruction {
         space: None,
-        authority: thread::SpaceAuthority::None,
+        authority: None,
     };
     // Siblings, not nested: the placement and record work in `lay_out` never runs under `build`.
     let spawned = lay_out(context, world_ref, &world, &mut construction, isolated).and_then(
@@ -438,39 +408,6 @@ fn earmark(
         })
         .ok_or(SpawnError::NoMemory(Refused::NoMemory))?;
     frames::earmark(context, world.arena(), frames).map_err(SpawnError::NoMemory)
-}
-
-fn admitted_isolation() -> Result<bool, SpawnError> {
-    if !crate::interrupts::maskable_interrupts_are_ready() {
-        return Err(SpawnError::NoInterruptAdmission);
-    }
-    if !crate::user_launch_is_safe() {
-        return Err(SpawnError::UnguardedBootStack);
-    }
-    let isolation = crate::interrupts::user_isolation();
-    if !cpu::Protections::enabled().nx {
-        return Err(SpawnError::NoExecuteProtection);
-    }
-    if !crate::counter_trap_is_established() {
-        return Err(SpawnError::UntrappedCounter);
-    }
-    if !xstate::user_state_is_isolated() {
-        return Err(SpawnError::NoExtendedState);
-    }
-    if !crate::time::is_calibrated() {
-        return Err(SpawnError::NoClock);
-    }
-    if !crate::random::is_ready() {
-        return Err(SpawnError::NoRandomness);
-    }
-    if !queue::worker_is_ready() {
-        return Err(SpawnError::NoServiceWorker);
-    }
-    match isolation {
-        crate::interrupts::UserIsolation::Closed => Err(SpawnError::NoUserIsolation),
-        crate::interrupts::UserIsolation::Shared => Ok(false),
-        crate::interrupts::UserIsolation::Paired => Ok(true),
-    }
 }
 
 const STACK_PAGES: u32 = (STACK_BYTES / PAGE_SIZE) as u32;

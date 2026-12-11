@@ -890,6 +890,7 @@ fn admit_copy(world: &World, frame: &mut ArenaFrame) -> u32 {
 }
 
 // An endpoint a spawn was given and never placed goes back through its own world.
+#[cfg(feature = "selftest")]
 pub(crate) fn forfeit(endpoint: Peer) {
     if let Some(world) = registry::pin(endpoint.world, Admission::Live) {
         release_pinned(&world, endpoint.endpoint);

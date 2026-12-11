@@ -1120,6 +1120,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   mapped whole at `address::LOADER`, entered at its first byte, and each image sealed read-only.
   Its bootstrap endpoint has no peer and holds the one message the kernel writes. Rejected for
   now: adopting the module frames in place, which needs every module handed over as owned frames.
+- **D-776** Shipped boot starts the flat loader, which stages static ELF at its linked addresses.
+  `Reserve` accepts an optional fixed address and retains seeded placement when the address is zero.
+  Bootstrap minor version 1 places exact image byte counts between the roles and arguments, so the
+  loader bounds reads by the file size even when the backing object is rounded to a page. Relocation
+  remains separate because the first witness links as a static executable. The kernel's ELF path
+  is limited to self-test fixtures.
 
 ## Storage
 

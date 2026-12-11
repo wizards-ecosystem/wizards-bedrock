@@ -89,13 +89,7 @@ impl core::error::Error for SpawnError {}
 #[derive(Debug)]
 pub(crate) struct SpaceSpawnError {
     pub(crate) reason: SpawnError,
-    pub(crate) authority: SpaceAuthority,
-}
-
-#[derive(Debug)]
-pub(crate) enum SpaceAuthority {
-    None,
-    Released(Released),
+    pub(crate) authority: Released,
 }
 
 // A program thread's hold on its process's address space, given back once it is off every
@@ -1180,7 +1174,7 @@ pub(crate) fn spawn_in_space(
 ) -> Result<ThreadRef, SpaceSpawnError> {
     let refused = |reason, binding| SpaceSpawnError {
         reason,
-        authority: SpaceAuthority::Released(task::release_uninstalled(binding)),
+        authority: task::release_uninstalled(binding),
     };
     if !is_available() {
         return Err(refused(SpawnError::Unavailable, binding));
@@ -1217,7 +1211,7 @@ pub(crate) fn spawn_in_space(
         discard(context, thread);
         return Err(SpaceSpawnError {
             reason: SpawnError::Arrangement,
-            authority: SpaceAuthority::Released(released),
+            authority: released,
         });
     }
     drop(held);

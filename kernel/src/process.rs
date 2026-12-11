@@ -14,14 +14,10 @@ use crate::arena::Local;
 use crate::handle::TableRef;
 use crate::queue::QueueRef;
 use crate::space::Space;
-use crate::thread::{self, SpaceAuthority, SpawnError, Start, ThreadContext, ThreadRef, Unbinding};
+use crate::thread::{self, SpawnError, Start, ThreadContext, ThreadRef, Unbinding};
 use crate::user::Launch;
 use crate::world::{World, registry};
 
-#[expect(
-    unused_imports,
-    reason = "the boot spawns the loader once the loader image ships"
-)]
 pub(crate) use loader::{Image, spawn_loader};
 #[cfg(feature = "selftest")]
 pub(crate) use observation::Rites;
@@ -287,11 +283,10 @@ impl ProcessRef {
             return Ok(());
         };
         // The space is out only for another thread's or a revoker's bounded operation.
-        if let SpaceAuthority::Released(mut released) = failure.authority {
-            while let Err(unreturned) = process.give_back(released) {
-                released = unreturned;
-                thread::yield_now(context);
-            }
+        let mut released = failure.authority;
+        while let Err(unreturned) = process.give_back(released) {
+            released = unreturned;
+            thread::yield_now(context);
         }
         Err(match failure.reason {
             SpawnError::Limit => ThreadRefusal::Limit,

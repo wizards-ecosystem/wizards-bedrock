@@ -460,7 +460,6 @@ pub(super) fn create_space(process: Process<'_, '_>, submission: Submission) -> 
 
 const SPACE_RIGHTS: Rights = Rights::TRANSFER.union(Rights::MAP);
 
-// A seeded range recorded as reserved, aligned to `2^flags` pages, which executable maps carve.
 pub(super) fn reserve(mut process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
     let named = match named_space(&mut process, submission.handle) {
@@ -470,10 +469,16 @@ pub(super) fn reserve(mut process: Process<'_, '_>, submission: Submission) -> C
     let (Ok(align), pages) = (u8::try_from(submission.flags), submission.argument) else {
         return refuse(token, status::DENIED);
     };
-    if pages == 0 || u64::from(align) > flags::RESERVE_ALIGNMENT {
+    if pages == 0
+        || u64::from(align) > flags::RESERVE_ALIGNMENT
+        || (submission.offset != 0 && (align != 0 || !submission.offset.is_multiple_of(PAGE_SIZE)))
+    {
         return refuse(token, status::DENIED);
     }
-    match with_named(&mut process, named, |_, space| space.reserve(pages, align)) {
+    match with_named(&mut process, named, |_, space| match submission.offset {
+        0 => space.reserve(pages, align),
+        at => space.reserve_at(at, pages).then_some(at),
+    }) {
         Ok(Some(at)) => answer(token, at),
         Ok(None) => refuse(token, status::NO_ADDRESS),
         Err(status) => refuse(token, status),

@@ -915,6 +915,7 @@ impl Fields {
             },
             Opcode::Reserve => Self {
                 handle: true,
+                offset: true,
                 argument: true,
                 flags: (flags::RESERVE_ALIGNMENT + 1).next_power_of_two() - 1,
                 ..none
