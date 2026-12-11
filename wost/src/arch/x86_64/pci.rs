@@ -229,6 +229,10 @@ pub struct NvmeBusMasterAuthority<'bar> {
     _observed: DisabledRegisters,
 }
 
+#[derive(Debug)]
+#[must_use = "VirtIO reset authority is consumed by DMA admission"]
+pub struct VirtioBlockReset<'bar>(&'bar MappedBar);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NvmeObservationError {
     WrongBar(usize),
@@ -316,6 +320,36 @@ impl MappedBar {
             bar: self,
             _observed: observed,
         })
+    }
+
+    pub fn observe_virtio_block_reset(
+        &self,
+        function: &FunctionClaim,
+        bars: &ProbedBars,
+    ) -> Option<VirtioBlockReset<'_>> {
+        let at = function.address();
+        let (vendor, product) = function.identity();
+        if !self.authority.belongs_to(&function.authority)
+            || !bars.belongs_to(&function.authority)
+            || virtio::Device::from_pci(vendor, product) != Some(virtio::Device::Block)
+        {
+            return None;
+        }
+        let header = HeaderType::from_bits(read(at.at(header::HEADER_TYPE)?)?.to_le_bytes()[2]);
+        let transport = virtio::Transport::discover(
+            virtio::Device::Block,
+            header,
+            |offset| at.at(offset).and_then(read),
+            |index| bars.window(usize::from(index)),
+        )
+        .ok()?;
+        if self.authority.index() != usize::from(transport.common.bar()) {
+            return None;
+        }
+        let status = transport
+            .common
+            .offset_for(virtio::common::DEVICE_STATUS as u32, 1)?;
+        (self.read_u8(status).ok()? == 0).then_some(VirtioBlockReset(self))
     }
 
     pub fn into_releasable(self) -> ReleasableBar {
@@ -480,6 +514,24 @@ pub fn admit_bus_master(
     state: &mut CommandState,
 ) -> Result<(), EnableError> {
     let NvmeBusMasterAuthority { bar, _observed: _ } = authority;
+    admit_reset_device(bar, domain, interrupts, state)
+}
+
+pub fn admit_virtio_block_bus_master(
+    authority: VirtioBlockReset<'_>,
+    domain: DmaDomain<'_>,
+    interrupts: InterruptIsolation<'_>,
+    state: &mut CommandState,
+) -> Result<(), EnableError> {
+    admit_reset_device(authority.0, domain, interrupts, state)
+}
+
+fn admit_reset_device(
+    bar: &MappedBar,
+    domain: DmaDomain<'_>,
+    interrupts: InterruptIsolation<'_>,
+    state: &mut CommandState,
+) -> Result<(), EnableError> {
     if interrupts.function() != domain.function() {
         return Err(EnableError::Stale);
     }

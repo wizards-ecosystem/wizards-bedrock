@@ -245,7 +245,8 @@ Phase 9:
   through CF8/CFC (D-785). Drivers still need ECAM, MSI-X vector installation and bus-master
   admission for devices beyond NVMe.
 - VirtIO block and network negotiate the modern interface and read their required queue
-  limits through the mapped BAR. Queue allocation, DMA and driver-world execution are open.
+  limits through the mapped BAR. The block probe reads one sector through an isolated split
+  queue before NVMe takes the domain (D-788). Persistent queues and driver-world execution are open.
 - Claims are linear tokens never dropped, and uncertain outcomes park in write-only statics
   (`kernel/src/pci.rs`, `kernel/src/iommu.rs`, `kernel/src/nvme.rs`). Restartable drivers need a
   revoke that cannot be refused.

@@ -48,6 +48,10 @@ struct BarSlots {
 }
 
 impl ProbedBars {
+    pub fn belongs_to(&self, function: &FunctionAuthority) -> bool {
+        self.function == Some(function.lease)
+    }
+
     pub fn window(&self, index: usize) -> Option<Window> {
         self.windows.get(index).copied().flatten()
     }

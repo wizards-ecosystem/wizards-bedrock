@@ -10,17 +10,19 @@ use crate::pci::{self, ClaimError, Function, MemoryBarAdmission, ProbeRecoveryOu
 use crate::thread::ThreadContext;
 use crate::{info, mem, time, warn};
 
-pub(crate) fn discover(context: &mut ThreadContext) {
+mod block;
+
+pub(crate) fn discover(context: &mut ThreadContext, dma_ready: bool) {
     let _ = pci::enumerate(|function| {
         let (vendor, product) = function.identity();
         let Some(kind) = Device::from_pci(vendor, product) else {
             return;
         };
-        inspect(context, function, kind);
+        inspect(context, function, kind, dma_ready);
     });
 }
 
-fn inspect(context: &mut ThreadContext, function: &Function, kind: Device) {
+fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, dma_ready: bool) {
     let at = function.at;
     let mut device = match pci::lease(at) {
         Ok(device) => device,
@@ -37,27 +39,43 @@ fn inspect(context: &mut ThreadContext, function: &Function, kind: Device) {
             |bar| device.window(usize::from(bar)),
         )
     });
-    let discovered = match transport {
-        Some(Ok(transport)) => {
-            probe(context, &mut device, kind, transport).map(|queues| (transport, queues))
-        }
+    let (transport, discovered) = match transport {
+        Some(Ok(transport)) => (
+            Some(transport),
+            probe(context, &mut device, kind, transport, dma_ready),
+        ),
         Some(Err(reason)) => {
             warn!("virtio: {at} {kind} transport refused: {reason}");
-            None
+            (None, Discovery::Refused)
         }
         None => {
             warn!("virtio: {at} pci identity changed during discovery");
-            None
+            (None, Discovery::Refused)
         }
     };
+    if matches!(discovered, Discovery::Retained) {
+        pci::retain_failed_release(device);
+        return;
+    }
     if let Some((reason, retained)) = device.release().into_retained() {
         warn!("virtio: {at} pci lease return refused: {reason}");
         pci::retain_failed_release(retained);
         return;
     }
-    if let Some((transport, queues)) = discovered {
+    if let (Some(transport), Discovery::Ready { queues, read }) = (transport, discovered) {
         report(at, kind, transport, queues);
+        if let Some(all_zero) = read {
+            info!("virtio: {at} read 512 bytes through the split queue, all zero={all_zero}");
+            info!("{}", Record::Fact(Fact::VirtioBlockRead));
+        }
     }
+}
+
+#[derive(Debug)]
+enum Discovery {
+    Ready { queues: Queues, read: Option<bool> },
+    Refused,
+    Retained,
 }
 
 fn probe(
@@ -65,13 +83,17 @@ fn probe(
     device: &mut pci::Device,
     kind: Device,
     transport: Transport,
-) -> Option<Queues> {
+    dma_ready: bool,
+) -> Discovery {
     let at = device.at();
     let bar = usize::from(transport.common.bar());
-    let base = transport.common.offset_for(0, common::BYTES)?;
+    let Some(base) = transport.common.offset_for(0, common::BYTES) else {
+        return Discovery::Refused;
+    };
     let mut mapping = match pci::open_memory_bar(device, context, bar) {
         MemoryBarAdmission::Admitted(mapping) => mapping,
-        MemoryBarAdmission::Refused | MemoryBarAdmission::Quarantined => return None,
+        MemoryBarAdmission::Refused => return Discovery::Refused,
+        MemoryBarAdmission::Quarantined => return Discovery::Retained,
     };
     let queues = match device.verify_bus_master_fence() {
         Ok(()) => {
@@ -99,18 +121,47 @@ fn probe(
             None
         }
     };
+    let discovered = if let Some(queues) = queues {
+        let mut read = None;
+        if dma_ready && kind == Device::Block && queues.features & common::ACCESS_PLATFORM != 0 {
+            match block::read(context, device, transport, &mut mapping, base) {
+                block::ReadOutcome::Read { all_zero } => read = Some(all_zero),
+                block::ReadOutcome::Refused => {}
+                block::ReadOutcome::Retained => {
+                    let _retired = retire_bar(context, at, bar, mapping);
+                    return Discovery::Retained;
+                }
+            }
+        }
+        Discovery::Ready { queues, read }
+    } else {
+        Discovery::Refused
+    };
+    if retire_bar(context, at, bar, mapping) {
+        discovered
+    } else {
+        Discovery::Retained
+    }
+}
+
+fn retire_bar(
+    context: &mut ThreadContext,
+    at: pci_config::Address,
+    bar: usize,
+    mapping: config::MappedBar,
+) -> bool {
     match mem::unmap_mapped_pci_bar_exact(context, mapping) {
-        mem::MappedPciBarRetirement::Retired => queues,
+        mem::MappedPciBarRetirement::Retired => true,
         mem::MappedPciBarRetirement::Quarantined => {
             warn!("virtio: {at} BAR{bar} retirement was quarantined");
-            None
+            false
         }
         mem::MappedPciBarRetirement::Retained(mapping) => {
             warn!("virtio: {at} BAR{bar} mapping could not be retired");
             pci::retain_bar(pci::BarQuarantine::Releasable {
                 _bar: mapping.into_releasable(),
             });
-            None
+            false
         }
     }
 }
@@ -133,7 +184,7 @@ struct Queues {
 enum ProbeError {
     Access(MmioError),
     Reset,
-    Version,
+    Features(u64),
     Status(u8),
     Queue(u16),
 }
@@ -149,7 +200,10 @@ impl fmt::Display for ProbeError {
         match self {
             Self::Access(error) => write!(formatter, "{error}"),
             Self::Reset => formatter.write_str("device reset timed out"),
-            Self::Version => formatter.write_str("the device did not offer VirtIO 1.0"),
+            Self::Features(required) => write!(
+                formatter,
+                "the device lacks required features {required:#x}"
+            ),
             Self::Status(status) => write!(
                 formatter,
                 "feature negotiation returned status {status:#04x}"
@@ -157,6 +211,12 @@ impl fmt::Display for ProbeError {
             Self::Queue(index) => write!(formatter, "queue {index} has invalid configuration"),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Queue {
+    depth: u16,
+    notify_offset: usize,
 }
 
 impl Common<'_> {
@@ -174,26 +234,11 @@ impl Common<'_> {
     }
 
     fn probe(&mut self, kind: Device, notify: Notification) -> Result<Queues, ProbeError> {
-        self.reset()?;
-        let status = self.base + common::DEVICE_STATUS;
-        let started = common::ACKNOWLEDGE | common::DRIVER;
-        self.mapping.write_u8(status, common::ACKNOWLEDGE)?;
-        self.mapping.write_u8(status, started)?;
-        let features = self.features()?;
-        if features & common::VERSION_1 == 0 {
-            return Err(ProbeError::Version);
-        }
-        self.accept_features(common::VERSION_1)?;
-        let negotiated = started | common::FEATURES_OK;
-        self.mapping.write_u8(status, negotiated)?;
-        let active = self.mapping.read_u8(status)?;
-        if active & (negotiated | common::NEEDS_RESET | common::FAILED) != negotiated {
-            return Err(ProbeError::Status(active));
-        }
+        let features = self.negotiate(common::VERSION_1, common::ACCESS_PLATFORM)?;
         let count = self.mapping.read_u16(self.base + common::NUM_QUEUES)?;
-        let first_depth = self.queue(0, count, notify)?;
+        let first_depth = self.queue(0, count, notify)?.depth;
         let second_depth = match kind {
-            Device::Network => Some(self.queue(1, count, notify)?),
+            Device::Network => Some(self.queue(1, count, notify)?.depth),
             Device::Block => None,
         };
         Ok(Queues {
@@ -202,6 +247,26 @@ impl Common<'_> {
             second_depth,
             features,
         })
+    }
+
+    fn negotiate(&mut self, required: u64, optional: u64) -> Result<u64, ProbeError> {
+        self.reset()?;
+        let status = self.base + common::DEVICE_STATUS;
+        let started = common::ACKNOWLEDGE | common::DRIVER;
+        self.mapping.write_u8(status, common::ACKNOWLEDGE)?;
+        self.mapping.write_u8(status, started)?;
+        let features = self.features()?;
+        if features & required != required {
+            return Err(ProbeError::Features(required));
+        }
+        self.accept_features(required | features & optional)?;
+        let negotiated = started | common::FEATURES_OK;
+        self.mapping.write_u8(status, negotiated)?;
+        let active = self.mapping.read_u8(status)?;
+        if active & (negotiated | common::NEEDS_RESET | common::FAILED) != negotiated {
+            return Err(ProbeError::Status(active));
+        }
+        Ok(features)
     }
 
     fn features(&mut self) -> Result<u64, MmioError> {
@@ -223,7 +288,7 @@ impl Common<'_> {
         self.mapping.write_u32(feature, (features >> 32) as u32)
     }
 
-    fn queue(&mut self, index: u16, count: u16, notify: Notification) -> Result<u16, ProbeError> {
+    fn queue(&mut self, index: u16, count: u16, notify: Notification) -> Result<Queue, ProbeError> {
         if index >= count {
             return Err(ProbeError::Queue(index));
         }
@@ -234,13 +299,19 @@ impl Common<'_> {
         let doorbell = self
             .mapping
             .read_u16(self.base + common::QUEUE_NOTIFY_OFFSET)?;
-        let notify_offset = u32::from(doorbell)
+        let Some(notify_offset) = u32::from(doorbell)
             .checked_mul(notify.multiplier)
-            .and_then(|relative| notify.region.offset_for(relative, 2));
-        if !depth.is_power_of_two() || enabled != 0 || notify_offset.is_none() {
+            .and_then(|relative| notify.region.offset_for(relative, 2))
+        else {
+            return Err(ProbeError::Queue(index));
+        };
+        if !depth.is_power_of_two() || enabled != 0 {
             return Err(ProbeError::Queue(index));
         }
-        Ok(depth)
+        Ok(Queue {
+            depth,
+            notify_offset,
+        })
     }
 }
 

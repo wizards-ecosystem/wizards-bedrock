@@ -8,7 +8,7 @@
 use core::fmt;
 
 // Bumped with any change to the grammar, the kinds, their fields or the fact names.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 // The kernel writes each record as one `info` line, and nothing else it logs opens this way.
 const LEVEL: &str = "[info ] ";
@@ -92,6 +92,7 @@ pub enum Fact {
     StorageUnisolated,
     VirtioNetworkTransport,
     VirtioBlockTransport,
+    VirtioBlockRead,
     Fat32Mounted,
     TmpfsListed,
     DevfsResolved,
@@ -105,7 +106,7 @@ pub enum Fact {
 }
 
 impl Fact {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::DmaFenceStrict,
         Self::IsolationShared,
         Self::IsolationPairedForced,
@@ -116,6 +117,7 @@ impl Fact {
         Self::StorageUnisolated,
         Self::VirtioNetworkTransport,
         Self::VirtioBlockTransport,
+        Self::VirtioBlockRead,
         Self::Fat32Mounted,
         Self::TmpfsListed,
         Self::DevfsResolved,
@@ -140,6 +142,7 @@ impl Fact {
             Self::StorageUnisolated => "storage-unisolated",
             Self::VirtioNetworkTransport => "virtio-network-transport",
             Self::VirtioBlockTransport => "virtio-block-transport",
+            Self::VirtioBlockRead => "virtio-block-read",
             Self::Fat32Mounted => "fat32-mounted",
             Self::TmpfsListed => "tmpfs-listed",
             Self::DevfsResolved => "devfs-resolved",

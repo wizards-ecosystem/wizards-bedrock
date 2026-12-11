@@ -24,14 +24,22 @@ pub mod common {
     pub const QUEUE_SIZE: usize = 24;
     pub const QUEUE_ENABLE: usize = 28;
     pub const QUEUE_NOTIFY_OFFSET: usize = 30;
+    pub const QUEUE_DESCRIPTORS: usize = 32;
+    pub const QUEUE_AVAILABLE: usize = 40;
+    pub const QUEUE_USED: usize = 48;
 
     pub const ACKNOWLEDGE: u8 = 1;
     pub const DRIVER: u8 = 2;
+    pub const DRIVER_OK: u8 = 4;
     pub const FEATURES_OK: u8 = 8;
     pub const NEEDS_RESET: u8 = 64;
     pub const FAILED: u8 = 128;
     pub const VERSION_1: u64 = 1 << 32;
+    pub const ACCESS_PLATFORM: u64 = 1 << 33;
 }
+
+pub mod block;
+pub mod split;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Device {

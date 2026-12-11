@@ -36,36 +36,33 @@ fn every_record_reads_back_and_a_malformed_one_is_refused() {
         ("v3 fact name=settled", Error::UnknownVersion),
         ("v01 fact name=settled", Error::Malformed),
         ("1 fact name=settled", Error::Malformed),
-        ("v4 omen name=settled", Error::UnknownKind),
-        ("v4 fact name=unheard-of", Error::UnknownFact),
-        ("v4 fact", Error::Malformed),
-        ("v4 fact name=", Error::Malformed),
-        ("v4 fact title=settled", Error::Malformed),
-        ("v4 fact name=settled ", Error::Malformed),
-        ("v4  fact name=settled", Error::Malformed),
-        ("v4 verdict passed=76 failed=0", Error::Malformed),
+    ] {
+        let line = format!("{LEVEL}{OPEN}{body}");
+        assert_eq!(Record::parse(&line), Some(Err(error)), "{line}");
+    }
+
+    for (body, error) in [
+        ("omen name=settled", Error::UnknownKind),
+        ("fact name=unheard-of", Error::UnknownFact),
+        ("fact", Error::Malformed),
+        ("fact name=", Error::Malformed),
+        ("fact title=settled", Error::Malformed),
+        ("fact name=settled ", Error::Malformed),
+        (" fact name=settled", Error::Malformed),
+        ("verdict passed=76 failed=0", Error::Malformed),
+        ("verdict failed=0 passed=76 expected=76", Error::Malformed),
+        ("verdict passed=+76 failed=0 expected=76", Error::Malformed),
+        ("verdict passed=076 failed=0 expected=76", Error::Malformed),
         (
-            "v4 verdict failed=0 passed=76 expected=76",
+            "verdict passed=76 failed=0 expected=99999999999999999999999",
             Error::Malformed,
         ),
         (
-            "v4 verdict passed=+76 failed=0 expected=76",
-            Error::Malformed,
-        ),
-        (
-            "v4 verdict passed=076 failed=0 expected=76",
-            Error::Malformed,
-        ),
-        (
-            "v4 verdict passed=76 failed=0 expected=99999999999999999999999",
-            Error::Malformed,
-        ),
-        (
-            "v4 protections wp=1 smep=2 smap=1 umip=1 nx=1",
+            "protections wp=1 smep=2 smap=1 umip=1 nx=1",
             Error::Malformed,
         ),
     ] {
-        let line = format!("{LEVEL}{OPEN}{body}");
+        let line = format!("{LEVEL}{OPEN}v{VERSION} {body}");
         assert_eq!(Record::parse(&line), Some(Err(error)), "{line}");
     }
 

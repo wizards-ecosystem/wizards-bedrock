@@ -16,6 +16,10 @@ pub struct BarAuthority {
 }
 
 impl BarAuthority {
+    pub fn belongs_to(&self, function: &FunctionAuthority) -> bool {
+        self.function == function.lease
+    }
+
     pub const fn index(&self) -> usize {
         self.index
     }

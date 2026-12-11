@@ -1225,6 +1225,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   BAR with bus mastering fenced. It checks the required queues and their notification ranges,
   then resets the device before returning the lease. Queue ownership begins later, with the
   driver's DMA domain.
+- **D-788** The boot probe reads one sector from a VirtIO block device using a temporary VT-d
+  domain and `ACCESS_PLATFORM`. Split-queue inputs and outputs occupy separate direction-limited
+  frames. The probe verifies a device reset before bus-master admission and fences and resets the
+  device again before revoking those frames. This leaves the domain available for NVMe.
 - **D-179** `libs/ps2-keys` decodes scancode sets 1 and 2, and the set in use is read off the
   arriving bytes by `SetProbe` (`F0` means set 2, a non-reply byte above `0x83` means set 1),
   because both the configuration byte and the identity reply lie on real machines; bytes are held

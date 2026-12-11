@@ -127,6 +127,7 @@ impl Installation {
         // The IOMMU precedes the bridge and storage; the bridge fails a bus-zero-only scan.
         command
             .args(["-device", "pci-bridge,id=behind,chassis_nr=1"])
+            .args(["-device", "pcie-root-port,id=blockport,chassis=2"])
             .args([
                 "-acpitable",
                 &format!("file={}", crate::platform_acpi::DMA_HANDOFF_FILE),
@@ -143,8 +144,8 @@ impl Installation {
             .args(["-device", "nvme,serial=wizard0,drive=wizardnvm"])
             .args(["-netdev", "hubport,id=wizardnet,hubid=0"])
             .args(["-device", "virtio-net-pci,netdev=wizardnet,disable-legacy=on,romfile="])
-            .args(["-blockdev", "driver=null-co,node-name=wizardblk,size=1048576,read-only=on"])
-            .args(["-device", "virtio-blk-pci,drive=wizardblk,disable-legacy=on,bus=behind"]);
+            .args(["-blockdev", "driver=null-co,node-name=wizardblk,size=1048576,read-only=on,read-zeroes=on"])
+            .args(["-device", "virtio-blk-pci,drive=wizardblk,disable-legacy=on,iommu_platform=on,bus=blockport"]);
         Ok(command)
     }
 }

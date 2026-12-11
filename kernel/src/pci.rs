@@ -731,6 +731,23 @@ impl Device {
         }
     }
 
+    pub(crate) fn admit_virtio_block_bus_master(
+        &mut self,
+        mapping: &pci::MappedBar,
+        domain: DmaDomain<'_>,
+        interrupts: InterruptIsolation<'_>,
+    ) -> Result<(), EnableError> {
+        let authority = mapping
+            .observe_virtio_block_reset(&self.function, &self.bars)
+            .ok_or(EnableError::Stale)?;
+        let state = self.command_state.as_mut().ok_or(EnableError::Stale)?;
+        let result = pci::admit_virtio_block_bus_master(authority, domain, interrupts, state);
+        if let Err(error) = result {
+            self.uncertain |= matches!(error, EnableError::Restore);
+        }
+        result
+    }
+
     // Keep the device until the VT-d transition ends: it excludes every other writer.
     pub(crate) fn settle_bus_master_fence_for_retirement(&mut self) -> Result<(), EnableError> {
         let Some(state) = self.command_state.take() else {

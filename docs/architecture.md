@@ -1198,9 +1198,11 @@ network functions it probes the BARs through a PCI lease, then checks the modern
 notification and interrupt ranges against those windows. MSI-X table and pending-array bounds
 are checked alongside the transport ranges. Boot then enables memory decode for the common
 configuration, verifies the bus-master fence, resets the device and negotiates VirtIO 1.0.
-It reads the network receive and transmit queues or the block request queue and checks each
-notification address against its BAR range. A final reset and BAR retirement precede the
-lease return and discovery report.
+It checks the required queue limits and notification addresses. On a block device with
+`ACCESS_PLATFORM`, the boot probe briefly attaches the VT-d domain and submits one sector read
+through a split queue. The device can read the descriptor, request and available-ring frame and
+write the separate completion and data frame. The probe fences bus mastering, resets the
+device, revokes the DMA mappings and retires the lease before NVMe selection begins.
 
 ## 9. Storage and the VFS
 
@@ -1273,10 +1275,10 @@ exact rustflags list with `--remap-path-prefix`, so shipped debug information na
 The QEMU machine is fixed (`xtask/src/qemu.rs`): `pc-q35-9.2` under TCG with
 `-cpu max,hypervisor=on,tcg-cpuid=on`, 512 MiB, an `intel-iommu` with interrupt
 remapping, a PCI bridge, two NVMe controllers, an isolated VirtIO network device, a read-only
-VirtIO block device, EDK2 firmware from the QEMU install and the `WZDH` table. The shipped boot
-check requires both VirtIO transports. The release self-test and shipped boot check run with
-`-smp 2`; the debug self-test and degraded boots run with one processor. QMP drives controlled
-boots over bounded exchanges.
+VirtIO block device behind a PCIe root port, EDK2 firmware from the QEMU install and the `WZDH`
+table. The shipped boot check requires both VirtIO transports and the block read. The release
+self-test and shipped boot check run with `-smp 2`; the debug self-test and degraded boots run
+with one processor. QMP drives controlled boots over bounded exchanges.
 `cargo xtask vmware` generates `vm/self-test/` or `vm/shipped/` with the same devices in VMware form
 and four virtual CPUs.
 

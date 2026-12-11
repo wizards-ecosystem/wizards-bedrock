@@ -8,14 +8,15 @@ pub(crate) fn survey_the_bus(
     dma_non_requester: Option<pci_config::QualifiedNonRequester>,
     dma_quiesced: Option<pci_config::QuiescedIsaRequester>,
 ) {
-    if !iommu::establish_fabric_boundary(context) {
+    let dma_ready = iommu::establish_fabric_boundary(context);
+    if !dma_ready {
         warn!("iommu: no early default-deny PCI boundary; storage and interrupts stay closed");
     }
 
     match pci::snapshot_topology(dma_non_requester, dma_quiesced) {
         Ok(()) => {
             info!("pci: complete segment-zero topology sealed");
-            crate::virtio_pci::discover(context);
+            crate::virtio_pci::discover(context, dma_ready);
         }
         Err(reason) => warn!("pci: DMA topology refused: {reason}"),
     }

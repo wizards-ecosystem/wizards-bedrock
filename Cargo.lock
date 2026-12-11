@@ -671,6 +671,7 @@ dependencies = [
  "stack-layout",
  "tlb-generation",
  "trap-cause",
+ "virtio",
  "vtd",
  "x86-apic",
  "x86-cpuid",
