@@ -38,7 +38,7 @@ const SHIPPED_REQUIRED: &[Record] = &[
         status: witness::AGREED,
     }),
     Record::Exit(Exit {
-        status: witness::SUPERVISOR_AGREED,
+        status: witness::SUPERVISOR_BLOCK_RESTART_AGREED,
     }),
     Record::Exit(Exit {
         status: witness::LOADER_AGREED,

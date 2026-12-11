@@ -24,9 +24,17 @@ const COPY_CHUNK: usize = 512;
 
 pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
-    let kind = match submission.flags {
-        0 => Kind::Sealable,
-        flags::SHAREABLE => Kind::Shareable,
+    let (kind, dma) = match submission.flags {
+        0 => (Kind::Sealable, false),
+        flags::SHAREABLE => (Kind::Shareable, false),
+        flags::BLOCK_QUEUE
+            if crate::world::root() == Some(process.here.world) && submission.argument == 2 =>
+        {
+            if !crate::virtio_pci::driver::available() {
+                return refuse(token, status::UNAVAILABLE);
+            }
+            (Kind::Shareable, true)
+        }
         _ => return refuse(token, status::DENIED),
     };
     let Some(pages) = u32::try_from(submission.argument)
@@ -45,6 +53,7 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
     let Some(frames) = MemoryPool::frames_for(1)
         .zip(MemoryObject::frames_for(pages, mappers))
         .and_then(|(record, contents)| record.checked_add(contents))
+        .and_then(|frames| frames.checked_add(if dma { pages } else { 0 }))
     else {
         return refuse(token, status::NO_MEMORY);
     };
@@ -54,7 +63,11 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
     let Ok(mut earmark) = pool::earmark(process.context, process.world.arena(), frames) else {
         return refuse(token, status::NO_MEMORY);
     };
-    let object = MemoryObject::new(&mut earmark, kind, pages, mappers);
+    let object = if dma {
+        MemoryObject::new_dma(&mut earmark, mappers)
+    } else {
+        MemoryObject::new(&mut earmark, kind, pages, mappers)
+    };
     let object = ObjectRef::Memory(process.world.memories.insert(&mut earmark, || object));
     drop(earmark);
     let rights = kind.rights();
@@ -543,7 +556,7 @@ fn with_named<R>(
     }
 }
 
-fn resolve(
+pub(super) fn resolve(
     process: &mut Process<'_, '_>,
     handle: u64,
     wanted: Rights,

@@ -11,9 +11,9 @@ use native_abi::Rights;
 use native_abi::limits::MAPPERS;
 use world_tree::{Admission, NodeRef, Progress};
 use wost::arch::current::paging::{Flush, FrameRef};
-use wost::mm::Sealing;
 use wost::mm::pool::{ArenaFrame, Earmark, FrameKind, SealedFrame};
 use wost::mm::slab::{Blank, Hold, Released, Removal};
+use wost::mm::{DmaSegment, Sealing, SharedBytes};
 use wost::sync::{Leaf, SpinLock};
 use x86_paging::PAGE_SIZE;
 
@@ -140,6 +140,7 @@ impl Mappers {
 #[derive(Debug)]
 enum Frame {
     Writable(ArenaFrame),
+    Dma(SharedBytes),
     Sealing(Sealing<SealedFrame>),
     Sealed(SealedFrame),
 }
@@ -200,6 +201,7 @@ pub(crate) struct MemoryObject {
     kind: Kind,
     pages: u32,
     frames: SpinLock<rank::Object, Pages<Block>>,
+    dma: SpinLock<Leaf, Option<[DmaSegment; 2]>>,
     charged: SpinLock<Leaf, Option<NodeRef>>,
     mappers: SpinLock<Leaf, Mappers>,
 }
@@ -230,6 +232,7 @@ impl MemoryObject {
             kind,
             pages,
             frames: SpinLock::new(blocks),
+            dma: SpinLock::new(None),
             charged: SpinLock::new(None),
             mappers: SpinLock::new(Mappers {
                 block: Pages::build(earmark, u32::from(mappers > 0)),
@@ -238,6 +241,26 @@ impl MemoryObject {
                 doomed: None,
             }),
         }
+    }
+
+    pub(crate) fn new_dma(earmark: &mut Earmark, mappers: u32) -> Self {
+        let mut object = Self::new(earmark, Kind::Shareable, 2, mappers);
+        let mut share = |page| {
+            let slot = slot_mut(object.frames.get_mut(), page);
+            let Some(Frame::Writable(frame)) = slot.take() else {
+                panic!("a new DMA object lost its writable data page");
+            };
+            let Some(home) = earmark.take(FrameKind::ArenaObject) else {
+                panic!("a new DMA object outran the earmark for its page home");
+            };
+            let Some((bytes, segment)) = frame.share(home).into_dma() else {
+                panic!("a new DMA object's writable page was no data frame");
+            };
+            *slot = Some(Frame::Dma(bytes));
+            segment
+        };
+        *object.dma.get_mut() = Some([share(0), share(1)]);
+        object
     }
 
     pub(crate) const fn kind(&self) -> Kind {
@@ -308,6 +331,7 @@ impl MemoryObject {
             let chunk = &mut into[done..done + len];
             let read = match slot_mut(&mut blocks, page) {
                 Some(Frame::Writable(frame)) => frame.read_at(offset, chunk),
+                Some(Frame::Dma(frame)) => frame.read_at(offset, chunk),
                 Some(Frame::Sealing(frame)) => frame.sealed().read_at(offset, chunk),
                 Some(Frame::Sealed(frame)) => frame.read_at(offset, chunk),
                 None => false,
@@ -328,12 +352,15 @@ impl MemoryObject {
         let mut done = 0;
         while done < bytes.len() {
             let (page, offset, len) = span(at, done, bytes.len());
-            let Some(Frame::Writable(frame)) = slot_mut(&mut blocks, page) else {
-                panic!("a memory object with a writer held a page that is not writable");
+            let chunk = &bytes[done..done + len];
+            let written = match slot_mut(&mut blocks, page) {
+                Some(Frame::Writable(frame)) => frame.write_at(offset, chunk),
+                Some(Frame::Dma(frame)) => frame.write_at(offset, chunk),
+                _ => false,
             };
             assert!(
-                frame.write_at(offset, &bytes[done..done + len]),
-                "a covered page of a memory object refused a write"
+                written,
+                "a covered writable page of a memory object refused a write"
             );
             done += len;
         }
@@ -429,6 +456,7 @@ impl MemoryObject {
             };
             let frame = match slot_mut(&mut blocks, page) {
                 Some(Frame::Writable(frame)) => FrameRef::Writable(frame),
+                Some(Frame::Dma(frame)) => frame.frame_ref(),
                 Some(Frame::Sealed(frame)) => FrameRef::Sealed(frame),
                 Some(Frame::Sealing(frame)) => FrameRef::Sealed(frame.sealed()),
                 None => panic!("a memory object lost page {page}"),
@@ -436,6 +464,48 @@ impl MemoryObject {
             visit(index, frame)?;
         }
         Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DmaLoan {
+    world: Hold<World>,
+    local: Local<MemoryObject>,
+    pair: Option<[DmaSegment; 2]>,
+}
+
+impl DmaLoan {
+    pub(crate) fn take(owner: NodeRef, local: Local<MemoryObject>) -> Option<Self> {
+        let world = registry::hold(owner)?;
+        world.memories.acquire(local).ok()?;
+        let pair = world
+            .memories
+            .hold(local)
+            .and_then(|object| object.dma.lock_leaf().take());
+        let loan = Self { world, local, pair };
+        loan.pair.is_some().then_some(loan)
+    }
+
+    pub(crate) fn pair(&mut self) -> &mut [DmaSegment; 2] {
+        let Some(pair) = self.pair.as_mut() else {
+            panic!("a live DMA loan lost its pages");
+        };
+        pair
+    }
+}
+
+impl Drop for DmaLoan {
+    fn drop(&mut self) {
+        if let Some(pair) = self.pair.take()
+            && pair
+                .iter()
+                .all(|page| !page.has_mapping() && !page.is_retained())
+            && let Some(object) = self.world.memories.hold(self.local)
+        {
+            let previous = object.dma.lock_leaf().replace(pair);
+            assert!(previous.is_none(), "DMA pages returned twice");
+        }
+        release(&self.world, self.local);
     }
 }
 

@@ -3,11 +3,11 @@ use native_abi::witness::behaviour::{ECHO, FAULT};
 use native_abi::{wait, witness, world};
 use witness_rt::Entry;
 
-use crate::boot_directory;
 use crate::boot_program::{BootGrants, BootProgram, Child, Failure, STACK_PAGES};
 use crate::handoff;
+use crate::{block_driver, boot_directory};
 
-const CHILD_FRAMES_PER_COLOUR: u32 = 128;
+pub(super) const CHILD_FRAMES_PER_COLOUR: u32 = 128;
 const SMALL_FRAMES_PER_COLOUR: u32 = 8;
 const INVALID_OPCODE_VECTOR: u64 = 6;
 
@@ -33,6 +33,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         CHILD_FRAMES_PER_COLOUR,
         |program, successor| handoff::give(program, successor, endpoints),
     )?;
+    let restarted = block_driver::exercise(&mut program)?;
     let verdict = if let Some(handle) = program.grants.directory {
         boot_directory::list(
             &mut program.session,
@@ -40,7 +41,11 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             handle,
             |_, _, _, _| Ok(()),
         )?;
-        witness::SUPERVISOR_AGREED
+        if restarted {
+            witness::SUPERVISOR_BLOCK_RESTART_AGREED
+        } else {
+            witness::SUPERVISOR_AGREED
+        }
     } else {
         witness::SUPERVISOR_NO_DIRECTORY
     };
@@ -61,7 +66,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     Ok(verdict)
 }
 
-fn with_world<T>(
+pub(super) fn with_world<T>(
     program: &mut BootProgram,
     frames_per_colour: u32,
     run: impl FnOnce(&mut BootProgram, u64) -> Result<T, Failure>,

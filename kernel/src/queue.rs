@@ -27,6 +27,7 @@ use crate::timepage::WorldClock;
 use crate::wait::WaitQueue;
 use crate::world::{QueuePool, World, registry};
 
+mod block;
 mod call;
 mod channel;
 mod memory;
@@ -503,6 +504,9 @@ impl Queue {
             Opcode::ChannelRead => return channel::read(self, process, submission),
             Opcode::ChannelCall => return call::call(self, process, submission),
             Opcode::Reply => call::reply(self, process, submission),
+            Opcode::VirtioBlockAttach => block::attach(process, submission),
+            Opcode::VirtioBlockQueue => block::queue(process, submission),
+            Opcode::VirtioBlockNotify => block::notify(process, submission),
             Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
         })
     }
@@ -891,11 +895,20 @@ impl Fields {
             flags: 0,
         };
         Some(match opcode {
-            Opcode::Echo | Opcode::Timer | Opcode::Cancel => Self {
+            Opcode::Echo
+            | Opcode::Timer
+            | Opcode::Cancel
+            | Opcode::VirtioBlockQueue
+            | Opcode::VirtioBlockNotify => Self {
                 argument: true,
                 ..none
             },
             Opcode::Uptime | Opcode::ChannelCreate | Opcode::SpaceCreate => none,
+            Opcode::VirtioBlockAttach => Self {
+                handle: true,
+                second: true,
+                ..none
+            },
             Opcode::Duplicate | Opcode::BufferRegister => Self {
                 handle: true,
                 argument: true,
@@ -937,7 +950,7 @@ impl Fields {
             Opcode::MemoryCreate => Self {
                 second: true,
                 argument: true,
-                flags: flags::SHAREABLE,
+                flags: flags::SHAREABLE | flags::BLOCK_QUEUE,
                 ..none
             },
             Opcode::MemoryCopy => Self {

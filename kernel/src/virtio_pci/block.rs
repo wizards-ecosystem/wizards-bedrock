@@ -3,6 +3,7 @@ use core::sync::atomic::{Ordering, fence};
 
 use pci_config::EnableError;
 use timebase::PollLimit;
+use virtio::block::queue::{AVAILABLE, COMPLETION_BYTES, DATA, DEPTH, REQUEST, STATUS};
 use virtio::{Notification, Transport, block, common, split};
 use wost::arch::current::pci::MappedBar;
 use wost::mm::DmaSegment;
@@ -14,12 +15,7 @@ use crate::pci::{self, MemoryBarAdmission};
 use crate::thread::ThreadContext;
 use crate::{iommu, warn};
 
-const QUEUE_DEPTH: u16 = 4;
-const AVAILABLE: usize = QUEUE_DEPTH as usize * split::DESCRIPTOR_BYTES;
-const REQUEST: usize = AVAILABLE + 16;
-const DATA: usize = 64;
-const STATUS: usize = DATA + block::SECTOR_BYTES as usize;
-const COMPLETION_BYTES: u32 = block::SECTOR_BYTES + 1;
+pub(crate) mod driver;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum ReadOutcome {
@@ -107,8 +103,14 @@ fn transfer(
         iommu::EstablishOutcome::Unavailable => return ReadOutcome::Refused,
         iommu::EstablishOutcome::Quarantined => return ReadOutcome::Retained,
     }
-    let result = queue.admit(device, registers.mapping).and_then(|()| {
-        let notify_offset = queue.activate(registers, notify)?;
+    let result = admit(
+        device,
+        registers.mapping,
+        &mut queue.outbound,
+        &mut queue.inbound,
+    )
+    .and_then(|()| {
+        let notify_offset = activate(registers, notify, &queue.outbound, &queue.inbound, false)?;
         let doorbell = extra.unwrap_or(&mut *registers.mapping);
         let mut all_zero = true;
         for &sector in sectors {
@@ -120,22 +122,7 @@ fn transfer(
     if let Err(reason) = result {
         warn!("virtio: {at} block read refused: {reason}");
     }
-    let fenced = device.disable_bus_master_for_retirement();
-    let reset = registers.reset();
-    if let Err(reason) = fenced {
-        warn!("virtio: {at} block requester fence refused: {reason}");
-    }
-    if let Err(reason) = reset {
-        warn!("virtio: {at} block requester reset refused: {reason}");
-    }
-    if fenced.is_err() {
-        return ReadOutcome::Retained;
-    }
-    if !iommu::release_candidate(device, &mut [&mut queue.outbound, &mut queue.inbound]) {
-        warn!("virtio: {at} block DMA retirement was quarantined");
-        return ReadOutcome::Retained;
-    }
-    if reset.is_err() {
+    if !retire(device, registers, &mut queue.outbound, &mut queue.inbound) {
         return ReadOutcome::Retained;
     }
     if let Ok(all_zero) = result {
@@ -146,6 +133,31 @@ fn transfer(
     } else {
         ReadOutcome::Refused
     }
+}
+
+fn retire(
+    device: &mut pci::Device,
+    registers: &mut Common<'_>,
+    outbound: &mut DmaSegment,
+    inbound: &mut DmaSegment,
+) -> bool {
+    let at = device.at();
+    let fenced = device.disable_bus_master_for_retirement();
+    let reset = registers.reset();
+    if let Err(reason) = fenced {
+        warn!("virtio: {at} block requester fence refused: {reason}");
+    }
+    if let Err(reason) = reset {
+        warn!("virtio: {at} block requester reset refused: {reason}");
+    }
+    if fenced.is_err() {
+        return false;
+    }
+    if !iommu::release_candidate(device, &mut [outbound, inbound]) {
+        warn!("virtio: {at} block DMA retirement was quarantined");
+        return false;
+    }
+    reset.is_ok()
 }
 
 #[derive(Debug)]
@@ -194,72 +206,13 @@ impl BlockQueue {
             && self.outbound.write_u16_at(AVAILABLE, split::NO_INTERRUPT)
     }
 
-    fn admit(&mut self, device: &mut pci::Device, mapping: &MappedBar) -> Result<(), Error> {
-        let mut installed = iommu::installed();
-        let mut isolation = installed
-            .as_mut()
-            .and_then(|unit| unit.space(device.at()))
-            .ok_or(Error::Isolation)?;
-        isolation
-            .map_segment_for_device_read(&mut self.outbound)
-            .map_err(|_| Error::Isolation)?;
-        isolation
-            .map_segment_for_device_write(&mut self.inbound)
-            .map_err(|_| Error::Isolation)?;
-        let domain = isolation.domain().ok_or(Error::Isolation)?;
-        let interrupts = isolation.interrupt_isolation().ok_or(Error::Isolation)?;
-        iommu::admit_upstream_bus_master(&domain, &interrupts).map_err(Error::Admission)?;
-        device
-            .admit_virtio_block_bus_master(mapping, domain, interrupts)
-            .map_err(Error::Admission)
-    }
-
-    fn activate(&self, registers: &mut Common<'_>, notify: Notification) -> Result<usize, Error> {
-        let outbound = self.outbound.address().ok_or(Error::Memory)?.get();
-        let inbound = self.inbound.address().ok_or(Error::Memory)?.get();
-        registers.negotiate(
-            common::VERSION_1 | common::ACCESS_PLATFORM,
-            block::READ_ONLY,
-        )?;
-        let base = registers.base;
-        let count = registers.mapping.read_u16(base + common::NUM_QUEUES)?;
-        let queue = registers.queue(0, count, notify)?;
-        if queue.depth < QUEUE_DEPTH {
-            return Err(Error::Queue);
-        }
-        let mapping = &mut *registers.mapping;
-        mapping.write_u16(base + common::QUEUE_SIZE, QUEUE_DEPTH)?;
-        write_address(mapping, base + common::QUEUE_DESCRIPTORS, outbound)?;
-        write_address(
-            mapping,
-            base + common::QUEUE_AVAILABLE,
-            outbound + AVAILABLE as u64,
-        )?;
-        write_address(mapping, base + common::QUEUE_USED, inbound)?;
-        fence(Ordering::Release);
-        mapping.write_u16(base + common::QUEUE_ENABLE, 1)?;
-        if mapping.read_u16(base + common::QUEUE_SIZE)? != QUEUE_DEPTH
-            || mapping.read_u16(base + common::QUEUE_ENABLE)? != 1
-        {
-            return Err(Error::Queue);
-        }
-        let status_register = base + common::DEVICE_STATUS;
-        let ready = common::ACKNOWLEDGE | common::DRIVER | common::FEATURES_OK | common::DRIVER_OK;
-        mapping.write_u8(status_register, ready)?;
-        let status = mapping.read_u8(status_register)?;
-        if status & (ready | common::NEEDS_RESET | common::FAILED) != ready {
-            return Err(Error::Probe(ProbeError::Status(status)));
-        }
-        Ok(queue.notify_offset)
-    }
-
     fn read_sector(
         &mut self,
         sector: u64,
         doorbell: &mut MappedBar,
         notify_offset: usize,
     ) -> Result<bool, Error> {
-        let slot = usize::from(self.completed % QUEUE_DEPTH);
+        let slot = usize::from(self.completed % DEPTH);
         let available = AVAILABLE + split::RING_ELEMENTS + slot * size_of::<u16>();
         if !self
             .outbound
@@ -323,6 +276,78 @@ impl BlockQueue {
         }
         Err(Error::Timeout)
     }
+}
+
+fn admit(
+    device: &mut pci::Device,
+    mapping: &MappedBar,
+    outbound: &mut DmaSegment,
+    inbound: &mut DmaSegment,
+) -> Result<(), Error> {
+    let mut installed = iommu::installed();
+    let mut isolation = installed
+        .as_mut()
+        .and_then(|unit| unit.space(device.at()))
+        .ok_or(Error::Isolation)?;
+    isolation
+        .map_segment_for_device_read(outbound)
+        .map_err(|_| Error::Isolation)?;
+    isolation
+        .map_segment_for_device_write(inbound)
+        .map_err(|_| Error::Isolation)?;
+    let domain = isolation.domain().ok_or(Error::Isolation)?;
+    let interrupts = isolation.interrupt_isolation().ok_or(Error::Isolation)?;
+    iommu::admit_upstream_bus_master(&domain, &interrupts).map_err(Error::Admission)?;
+    device
+        .admit_virtio_block_bus_master(mapping, domain, interrupts)
+        .map_err(Error::Admission)
+}
+
+fn activate(
+    registers: &mut Common<'_>,
+    notify: Notification,
+    outbound: &DmaSegment,
+    inbound: &DmaSegment,
+    read_only: bool,
+) -> Result<usize, Error> {
+    let outbound = outbound.address().ok_or(Error::Memory)?.get();
+    let inbound = inbound.address().ok_or(Error::Memory)?.get();
+    let features = common::VERSION_1 | common::ACCESS_PLATFORM;
+    if read_only {
+        registers.negotiate(features | block::READ_ONLY, 0)?;
+    } else {
+        registers.negotiate(features, block::READ_ONLY)?;
+    }
+    let base = registers.base;
+    let count = registers.mapping.read_u16(base + common::NUM_QUEUES)?;
+    let queue = registers.queue(0, count, notify)?;
+    if queue.depth < DEPTH {
+        return Err(Error::Queue);
+    }
+    let mapping = &mut *registers.mapping;
+    mapping.write_u16(base + common::QUEUE_SIZE, DEPTH)?;
+    write_address(mapping, base + common::QUEUE_DESCRIPTORS, outbound)?;
+    write_address(
+        mapping,
+        base + common::QUEUE_AVAILABLE,
+        outbound + AVAILABLE as u64,
+    )?;
+    write_address(mapping, base + common::QUEUE_USED, inbound)?;
+    fence(Ordering::Release);
+    mapping.write_u16(base + common::QUEUE_ENABLE, 1)?;
+    if mapping.read_u16(base + common::QUEUE_SIZE)? != DEPTH
+        || mapping.read_u16(base + common::QUEUE_ENABLE)? != 1
+    {
+        return Err(Error::Queue);
+    }
+    let status_register = base + common::DEVICE_STATUS;
+    let ready = common::ACKNOWLEDGE | common::DRIVER | common::FEATURES_OK | common::DRIVER_OK;
+    mapping.write_u8(status_register, ready)?;
+    let status = mapping.read_u8(status_register)?;
+    if status & (ready | common::NEEDS_RESET | common::FAILED) != ready {
+        return Err(Error::Probe(ProbeError::Status(status)));
+    }
+    Ok(queue.notify_offset)
 }
 
 fn write_address(mapping: &mut MappedBar, offset: usize, value: u64) -> Result<(), MmioError> {

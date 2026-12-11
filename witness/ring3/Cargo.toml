@@ -25,4 +25,5 @@ bench = false
 [dependencies]
 elf64.workspace = true
 native-abi.workspace = true
+virtio.workspace = true
 witness-rt.workspace = true

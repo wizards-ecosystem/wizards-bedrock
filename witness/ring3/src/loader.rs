@@ -31,7 +31,9 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
     if kind != wait::EXITED
         || !matches!(
             code,
-            witness::SUPERVISOR_AGREED | witness::SUPERVISOR_NO_DIRECTORY
+            witness::SUPERVISOR_AGREED
+                | witness::SUPERVISOR_BLOCK_RESTART_AGREED
+                | witness::SUPERVISOR_NO_DIRECTORY
         )
     {
         return Err(Failure::Child);

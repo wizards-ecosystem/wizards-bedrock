@@ -1,11 +1,12 @@
 use core::fmt;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
 use ring_proto::SharedLayout;
 
 use super::direct::DirectSpan;
+use super::dma::DmaSegment;
 use super::frame::{Segment, release_sealed_run, seal_run};
 use super::pool::{ArenaFrame, FrameKind};
 use super::{PhysicalAddress, direct_pointer};
@@ -129,6 +130,7 @@ impl Drop for SealedSegment {
 // sharing a frame takes nothing from the kernel heap.
 struct Home {
     holders: AtomicUsize,
+    quarantined: AtomicBool,
     frame: ArenaFrame,
     page: ManuallyDrop<ArenaFrame>,
 }
@@ -159,6 +161,7 @@ impl SharedAllocation {
         unsafe {
             home.write(Home {
                 holders: AtomicUsize::new(1),
+                quarantined: AtomicBool::new(false),
                 frame,
                 page: ManuallyDrop::new(page),
             });
@@ -181,6 +184,10 @@ impl SharedAllocation {
         self.home().frame.address()
     }
 
+    pub(super) fn quarantine(&self) {
+        self.home().quarantined.store(true, Ordering::Relaxed);
+    }
+
     pub(super) const LEN: u64 = frame_space::FRAME_SIZE;
 }
 
@@ -192,8 +199,17 @@ impl Drop for SharedAllocation {
         fence(Ordering::Acquire);
         // SAFETY: this was the last holder, so no other reference to the home remains, and this
         // read moves it out once; the home's own frame is then dropped last.
-        let Home { frame, page, .. } = unsafe { self.0.as_ptr().read() };
-        drop(frame);
+        let Home {
+            frame,
+            page,
+            quarantined,
+            ..
+        } = unsafe { self.0.as_ptr().read() };
+        if quarantined.into_inner() {
+            frame.quarantine();
+        } else {
+            drop(frame);
+        }
         drop(ManuallyDrop::into_inner(page));
     }
 }
@@ -232,6 +248,14 @@ impl SharedFrame {
 pub struct Shared(SharedAllocation);
 
 impl Shared {
+    pub fn into_dma(self) -> Option<(SharedBytes, DmaSegment)> {
+        if self.0.home().frame.kind() != FrameKind::ArenaData {
+            return None;
+        }
+        let dma = DmaSegment::shared(self.0.another());
+        Some((SharedBytes(self.0), dma))
+    }
+
     pub fn into_bytes(self) -> SharedBytes {
         SharedBytes(self.0)
     }
@@ -254,6 +278,10 @@ impl Shared {
 pub struct SharedBytes(SharedAllocation);
 
 impl SharedBytes {
+    pub fn frame_ref(&self) -> FrameRef<'_> {
+        FrameRef::Writable(&self.0.home().frame)
+    }
+
     pub fn address(&self) -> PhysicalAddress {
         self.0.address()
     }

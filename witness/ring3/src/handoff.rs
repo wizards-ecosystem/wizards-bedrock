@@ -1,6 +1,6 @@
 use native_abi::ring::{Opcode, status};
 use native_abi::witness::behaviour::{HANDOFF_SOURCE, HANDOFF_SUCCESSOR};
-use native_abi::{message, wait, witness};
+use native_abi::{Rights, message, wait, witness};
 use witness_rt::{Data, Entry};
 
 use crate::ENDPOINT;
@@ -29,7 +29,7 @@ pub(super) fn give(
         &mut program.data,
         transport,
         HANDOFF,
-        &endpoints,
+        &endpoints.map(|endpoint| (endpoint, ENDPOINT)),
     );
     let closed = program.handle(Opcode::Close, transport);
     sent?;
@@ -69,7 +69,7 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
             &mut data,
             transport,
             HANDOFF,
-            &[pair.value, pair.extra],
+            &[(pair.value, ENDPOINT), (pair.extra, ENDPOINT)],
         );
     }
 
@@ -91,21 +91,21 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
     Ok(())
 }
 
-fn send(
+pub(super) fn send(
     session: &mut Session,
     data: &mut Data,
     to: u64,
     number: u64,
-    handles: &[u64],
+    handles: &[(u64, Rights)],
 ) -> Result<(), Failure> {
     let mut packet = [0; message::BYTES_AT + 8];
     put_word(&mut packet, message::VERSION_AT, message::VERSION);
     put_word(&mut packet, message::BYTES, 8);
     put_word(&mut packet, message::HANDLES, handles.len() as u32);
-    for (index, handle) in handles.iter().enumerate() {
+    for (index, (handle, rights)) in handles.iter().enumerate() {
         let at = message::ENTRIES_AT + index * message::ENTRY_BYTES;
         packet[at..][..8].copy_from_slice(&handle.to_le_bytes());
-        put_word(&mut packet, at + 8, ENDPOINT.bits());
+        put_word(&mut packet, at + 8, rights.bits());
     }
     packet[message::BYTES_AT..].copy_from_slice(&number.to_le_bytes());
     data.write(0, &packet);
@@ -113,12 +113,24 @@ fn send(
     Ok(())
 }
 
-fn receive<const N: usize>(
+pub(super) fn receive<const N: usize>(
     session: &mut Session,
     data: &mut Data,
     from: u64,
     expected: u64,
 ) -> Result<[u64; N], Failure> {
+    let (value, handles) = read(session, data, from)?;
+    if value != expected {
+        return Err(Failure::Child);
+    }
+    Ok(handles)
+}
+
+pub(super) fn read<const N: usize>(
+    session: &mut Session,
+    data: &mut Data,
+    from: u64,
+) -> Result<(u64, [u64; N]), Failure> {
     let mut header = [0; message::ENTRIES_AT];
     put_word(&mut header, message::VERSION_AT, message::VERSION);
     put_word(&mut header, message::BYTE_CAPACITY, 8);
@@ -127,7 +139,7 @@ fn receive<const N: usize>(
     let answer = session.simple(Opcode::ChannelRead, from)?;
     let mut payload = [0; 8];
     data.read(message::BYTES_AT, &mut payload);
-    if answer.value != 8 || answer.extra != N as u64 || u64::from_le_bytes(payload) != expected {
+    if answer.value != 8 || answer.extra != N as u64 {
         return Err(Failure::Child);
     }
     let mut handles = [0; N];
@@ -137,7 +149,7 @@ fn receive<const N: usize>(
         data.read(at, &mut entry);
         *handle = u64::from_le_bytes(entry);
     }
-    Ok(handles)
+    Ok((u64::from_le_bytes(payload), handles))
 }
 
 fn put_word(bytes: &mut [u8], at: usize, value: u32) {

@@ -486,7 +486,7 @@ impl Session {
         .map(|_| ())
     }
 
-    fn map(
+    pub(super) fn map(
         &mut self,
         space: u64,
         memory: u64,

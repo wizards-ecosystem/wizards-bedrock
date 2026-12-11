@@ -6,6 +6,7 @@ use super::PhysicalAddress;
 use super::direct::DirectSpan;
 use super::frame::{Segment, allocate_contiguous};
 use super::pool::{ArenaFrame, FrameKind};
+use super::shared::SharedAllocation;
 
 // A mapped or uncertain segment never returns its frames: the device may still write them.
 #[derive(Debug)]
@@ -18,6 +19,7 @@ pub struct DmaSegment {
 enum Backing {
     Run(Segment),
     Arena(ArenaFrame),
+    Shared(SharedAllocation),
 }
 
 #[repr(transparent)]
@@ -58,6 +60,13 @@ impl DmaSegment {
         segment.zero().then_some(segment)
     }
 
+    pub(super) const fn shared(allocation: SharedAllocation) -> Self {
+        Self {
+            segment: Some(Backing::Shared(allocation)),
+            mapping_owner: None,
+        }
+    }
+
     pub(crate) fn begin_mapping(&mut self, owner: DmaMappingOwner) -> bool {
         if self.segment.is_none() || self.mapping_owner.is_some() {
             return false;
@@ -78,10 +87,11 @@ impl DmaSegment {
         true
     }
 
-    pub const fn address(&self) -> Option<PhysicalAddress> {
+    pub fn address(&self) -> Option<PhysicalAddress> {
         match &self.segment {
             Some(Backing::Run(segment)) => Some(segment.address()),
             Some(Backing::Arena(frame)) => Some(frame.address()),
+            Some(Backing::Shared(allocation)) => Some(allocation.address()),
             None => None,
         }
     }
@@ -93,7 +103,7 @@ impl DmaSegment {
     pub const fn len(&self) -> Option<u64> {
         match &self.segment {
             Some(Backing::Run(segment)) => Some(segment.len()),
-            Some(Backing::Arena(_)) => Some(frame_space::FRAME_SIZE),
+            Some(Backing::Arena(_) | Backing::Shared(_)) => Some(frame_space::FRAME_SIZE),
             None => None,
         }
     }
@@ -110,6 +120,7 @@ impl DmaSegment {
         match self.segment.as_ref()? {
             Backing::Run(segment) => DirectSpan::from_segment(segment),
             Backing::Arena(frame) => Some(frame.span()),
+            Backing::Shared(allocation) => DirectSpan::from_shared(allocation),
         }
     }
 
@@ -147,6 +158,7 @@ impl DmaSegment {
         match self.segment.take() {
             Some(Backing::Run(segment)) => core::mem::forget(segment),
             Some(Backing::Arena(frame)) => frame.quarantine(),
+            Some(Backing::Shared(allocation)) => allocation.quarantine(),
             None => {}
         }
     }

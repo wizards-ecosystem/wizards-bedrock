@@ -239,10 +239,9 @@ Phase 9:
   table it carved (`wost/src/arch/x86_64/vtd.rs`).
 - Conventional PCI capabilities, VirtIO transport ranges and MSI-X geometry are discovered
   through CF8/CFC (D-785). Drivers still need ECAM and MSI-X vector installation.
-- VirtIO block and network negotiate the modern interface and read their required queue
-  limits through the mapped BAR. The block probe reads sector zero twice, fences and resets the
-  device, then uses the same root-world pages to read again in a fresh DMA domain while NVMe
-  keeps its domain (D-793). Driver-world execution is open.
+- VirtIO block runs one read-only queue in a driver process. The root supervisor keeps the
+  queue pages, kills the driver with a read outstanding and reconnects a new process to replay
+  it (D-794). NVMe retains its domain. VirtIO network still probes queue limits at boot.
 - Claims are linear tokens never dropped, and uncertain outcomes park in write-only statics
   (`kernel/src/pci.rs`, `kernel/src/iommu.rs`, `kernel/src/nvme.rs`). Restartable drivers need a
   revoke that cannot be refused.

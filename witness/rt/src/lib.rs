@@ -432,6 +432,27 @@ impl Data {
         }
     }
 
+    pub fn read_u16(&self, at: usize) -> u16 {
+        let word = ptr::with_exposed_provenance::<u16>(self.word_address(at));
+        // SAFETY: the aligned word lies within the mapped data page.
+        u16::from_le(unsafe { word.read_volatile() })
+    }
+
+    pub fn write_u16(&mut self, at: usize, value: u16) {
+        let word = ptr::with_exposed_provenance_mut::<u16>(self.word_address(at));
+        // SAFETY: the aligned word lies within the writable data page.
+        unsafe { word.write_volatile(value.to_le()) };
+    }
+
+    fn word_address(&self, at: usize) -> usize {
+        let Some(address) = self.base.checked_add(at).filter(|address| {
+            at <= DATA_BYTES - size_of::<u16>() && address.is_multiple_of(align_of::<u16>())
+        }) else {
+            panic!("unaligned or out-of-range data word");
+        };
+        address
+    }
+
     pub fn write(&mut self, at: usize, bytes: &[u8]) {
         assert!(at + bytes.len() <= DATA_BYTES, "a data write left buffer 0");
         for (offset, byte) in bytes.iter().enumerate() {

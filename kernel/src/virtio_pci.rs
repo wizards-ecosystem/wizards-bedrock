@@ -13,6 +13,8 @@ use crate::{info, mem, time, warn};
 
 mod block;
 
+pub(crate) use block::driver;
+
 pub(crate) fn discover(context: &mut ThreadContext, arena: Option<ArenaId>) {
     let _ = pci::enumerate(|function| {
         let (vendor, product) = function.identity();
@@ -58,12 +60,28 @@ fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, arena
         pci::retain_failed_release(device);
         return;
     }
-    if let Some((reason, retained)) = device.release().into_retained() {
-        warn!("virtio: {at} pci lease return refused: {reason}");
-        pci::retain_failed_release(retained);
-        return;
-    }
-    if let (Some(transport), Discovery::Ready { queues, read }) = (transport, discovered) {
+    let ready = match (transport, discovered) {
+        (
+            Some(transport),
+            Discovery::Ready {
+                queues,
+                read,
+                driver_bar,
+            },
+        ) => {
+            if let Some((mapping, base)) = driver_bar {
+                driver::register(context, device, mapping, transport, base);
+            } else if !release(at, device) {
+                return;
+            }
+            Some((transport, queues, read))
+        }
+        _ => {
+            let _released = release(at, device);
+            None
+        }
+    };
+    if let Some((transport, queues, read)) = ready {
         report(at, kind, transport, queues);
         if let Some((all_zero, active_domains)) = read {
             info!(
@@ -77,11 +95,22 @@ fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, arena
     }
 }
 
+fn release(at: pci_config::Address, device: pci::Device) -> bool {
+    if let Some((reason, retained)) = device.release().into_retained() {
+        warn!("virtio: {at} pci lease return refused: {reason}");
+        pci::retain_failed_release(retained);
+        false
+    } else {
+        true
+    }
+}
+
 #[derive(Debug)]
 enum Discovery {
     Ready {
         queues: Queues,
         read: Option<(bool, usize)>,
+        driver_bar: Option<(config::MappedBar, usize)>,
     },
     Refused,
     Retained,
@@ -150,7 +179,18 @@ fn probe(
                 }
             }
         }
-        Discovery::Ready { queues, read }
+        if read.is_some() && queues.features & virtio::block::READ_ONLY != 0 {
+            return Discovery::Ready {
+                queues,
+                read,
+                driver_bar: Some((mapping, base)),
+            };
+        }
+        Discovery::Ready {
+            queues,
+            read,
+            driver_bar: None,
+        }
     } else {
         Discovery::Refused
     };

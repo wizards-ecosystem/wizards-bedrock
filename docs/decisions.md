@@ -1241,6 +1241,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-794** The root supervisor loans two shareable queue pages to a read-only VirtIO block
+  connection. The kernel keeps its PCI lease and exposes only queue addresses and a doorbell
+  to the bound process. Process exit or world teardown closes the generation, fences and drains
+  the requester before returning the loan. If retirement is uncertain, the device is quarantined
+  and the last CPU holder detaches any retained DMA page.
+
 - **D-793** The VirtIO block probe reuses the root world's queue pages across a fenced reset.
   If retirement fails, the pages become device-owned after their CPU mappings retire. The
   allocator keeps each frame taken while the world's used and reserved counts fall together.

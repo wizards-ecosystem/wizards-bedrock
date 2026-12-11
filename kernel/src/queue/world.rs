@@ -119,7 +119,11 @@ pub(super) fn inspect(mut process: Process<'_, '_>, submission: Submission) -> C
     }
 }
 
-fn resolve(process: &mut Process<'_, '_>, handle: u64, wanted: Rights) -> Result<NodeRef, u32> {
+pub(super) fn resolve(
+    process: &mut Process<'_, '_>,
+    handle: u64,
+    wanted: Rights,
+) -> Result<NodeRef, u32> {
     let (object, rights) = process
         .table
         .resolve(process.context, handle)

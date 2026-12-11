@@ -813,7 +813,7 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 8 | `Random` | fills `length` bytes of `buffer` from `at` with output of the caller's world stream; completes with the byte count, or `UNAVAILABLE` before the generator is seeded |
 | 9 | `Close` | ends `handle`; its object goes once no handle or kernel reference holds it |
 | 10 | `BufferRegister` | makes the shareable memory object `handle` (`READ WRITE`) buffer `argument`, 1 to 15 (`BAD_BUFFER` otherwise); a sealable object answers `DENIED`, a registered index `BUSY` |
-| 11 | `MemoryCreate` | makes an object of `argument` zeroed pages in the caller's world; flag bit 0 makes it shareable, and `second` gives a shareable object that many mapper slots, at most 64 (`limits::MAPPERS`, `LIMIT` past it; `DENIED` on a sealable object), paid for by the caller. Completes with a handle: sealable `TRANSFER READ WRITE MAP`, shareable adds `DUPLICATE` |
+| 11 | `MemoryCreate` | makes an object of `argument` zeroed pages in the caller's world; flag bit 0 makes it shareable, and flag bit 1 lets the root create a two-page shareable VirtIO block queue when a read-only device is available. The field `second` gives a shareable object that many mapper slots, at most 64 (`limits::MAPPERS`, `LIMIT` past it; `DENIED` on a sealable object), paid for by the caller. Completes with a handle: sealable `TRANSFER READ WRITE MAP`, shareable adds `DUPLICATE` |
 | 12 | `MemoryCopy` | copies `length` bytes from object `second` at byte `argument` into object `handle` at byte `offset`; needs `READ` and `WRITE`, and both ranges inside their objects (`BAD_BUFFER` otherwise) |
 | 13 | `MemorySeal` | with flag bit 0, seals the sealable object `handle` read-only, or with bit 1 for execution against the code quota `second` (`MODIFY`, `NO_QUOTA` past it); needs `WRITE` and no writer (`BUSY`), and a writable mapping is a writer. Completes with the new handle `DUPLICATE TRANSFER READ MAP`; the old value is gone |
 | 14 | `SpaceCreate` | makes an empty staged space in the caller's world; completes with a handle `TRANSFER MAP` that `Reserve`, `Map`, `Unmap` and `ProcessSpawn` name. `NO_MEMORY` when the arena cannot cover its tables |
@@ -1210,8 +1210,18 @@ It checks the required queue limits and notification addresses. On a block devic
 `ACCESS_PLATFORM`, the boot probe reads sector zero twice through one split queue, then resets
 the device and reads again in a fresh DMA domain. The device can read the descriptor, request and
 available-ring frame and write the separate completion and data frame. The probe fences bus
-mastering, resets the device, revokes the DMA mappings and retires the lease. The shipped QEMU
-boot requires the VirtIO reads with NVMe's domain active and then mounts FAT32 through NVMe.
+mastering, resets the device and retires the domain. A read-only device keeps its PCI lease
+and BAR mappings available for the root supervisor.
+
+The root attaches its two-page memory object to a child world using `VirtioBlockAttach` (32).
+The world handle needs `KILL` and the local memory handle needs `READ WRITE MAP`. The kernel
+returns a connection generation. `VirtioBlockQueue` (33) takes that generation as `argument`,
+binds the caller's process and returns the two DMA addresses. `VirtioBlockNotify` (34) accepts
+the same generation from the bound process and rings queue zero. The process writes descriptors
+and reads completions through the shared pages. Exit or world teardown disables notification,
+fences bus mastering, resets the device and drains DMA before returning the pages to the client.
+The shipped QEMU boot requires the supervisor to kill a driver with an outstanding read and
+verify its replay through a replacement process while NVMe retains its domain.
 
 ## 9. Storage and the VFS
 

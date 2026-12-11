@@ -258,6 +258,7 @@ pub mod witness {
     pub const AGREED: u64 = 0;
     pub const LOADER_AGREED: u64 = 0x4c4f_4144;
     pub const SUPERVISOR_AGREED: u64 = 0x5355_5052;
+    pub const SUPERVISOR_BLOCK_RESTART_AGREED: u64 = 0x5355_424c;
     pub const SUPERVISOR_NO_DIRECTORY: u64 = 0x5355_504e;
 
     // Far above any call the kernel serves, so adding a call cannot make this one real.
@@ -292,6 +293,8 @@ pub mod witness {
         pub const TERMINAL: u64 = 20;
         pub const HANDOFF_SOURCE: u64 = 21;
         pub const HANDOFF_SUCCESSOR: u64 = 22;
+        pub const BLOCK_PENDING: u64 = 23;
+        pub const BLOCK_REPLAY: u64 = 24;
     }
 
     // `SERVED` exits with its draw and this bit, so no failure status can pass for one.

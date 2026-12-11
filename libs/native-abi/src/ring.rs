@@ -88,6 +88,7 @@ pub mod status {
 pub mod flags {
     // `MemoryCreate`: the object may be duplicated and shared, and is never sealed.
     pub const SHAREABLE: u64 = 1 << 0;
+    pub const BLOCK_QUEUE: u64 = 1 << 1;
     // `MemorySeal`: sealed read-only, or executable against the code quota in `second`.
     pub const SEAL_READ: u64 = 1 << 0;
     pub const SEAL_EXECUTE: u64 = 1 << 1;
@@ -132,6 +133,9 @@ pub enum Opcode {
     ReadDirectory,
     WriteConsole,
     ReadInput,
+    VirtioBlockAttach,
+    VirtioBlockQueue,
+    VirtioBlockNotify,
     Unknown(u32),
 }
 
@@ -169,6 +173,9 @@ impl Opcode {
             29 => Self::ReadDirectory,
             30 => Self::WriteConsole,
             31 => Self::ReadInput,
+            32 => Self::VirtioBlockAttach,
+            33 => Self::VirtioBlockQueue,
+            34 => Self::VirtioBlockNotify,
             other => Self::Unknown(other),
         }
     }
@@ -206,6 +213,9 @@ impl Opcode {
             Self::ReadDirectory => 29,
             Self::WriteConsole => 30,
             Self::ReadInput => 31,
+            Self::VirtioBlockAttach => 32,
+            Self::VirtioBlockQueue => 33,
+            Self::VirtioBlockNotify => 34,
             Self::Unknown(other) => other,
         }
     }

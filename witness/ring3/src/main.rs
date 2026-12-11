@@ -3,6 +3,7 @@
 // Denied, since `forbid` would refuse the `#[allow(unsafe_code)]` glue `witness_rt::entry!` expands.
 #![deny(unsafe_code)]
 
+mod block_driver;
 mod boot_directory;
 mod boot_program;
 mod handoff;
@@ -89,6 +90,15 @@ enum Failure {
 }
 
 fn behave(entry: &Entry) -> u64 {
+    if matches!(
+        entry.argument(),
+        witness::behaviour::BLOCK_PENDING | witness::behaviour::BLOCK_REPLAY
+    ) {
+        return match block_driver::run(entry) {
+            Ok(()) => AGREED,
+            Err(failure) => failure.exit_status(),
+        };
+    }
     if matches!(
         entry.argument(),
         witness::behaviour::HANDOFF_SOURCE | witness::behaviour::HANDOFF_SUCCESSOR
