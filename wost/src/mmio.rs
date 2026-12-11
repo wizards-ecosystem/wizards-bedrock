@@ -74,11 +74,7 @@ impl MmioRegion {
     }
 
     pub(crate) fn write_u8(&mut self, offset: usize, value: u8) -> Result<(), MmioError> {
-        let offset = self.range(offset, 1, size_of::<u8>())?.offset();
-        let byte = self.base.wrapping_add(offset);
-        // SAFETY: the range check confines this access to the live device mapping.
-        unsafe { byte.write_volatile(value) };
-        Ok(())
+        self.write_values(offset, core::iter::once(value))
     }
 
     pub(crate) fn read_u16(&self, offset: usize) -> Result<u16, MmioError> {
@@ -89,11 +85,7 @@ impl MmioRegion {
     }
 
     pub(crate) fn write_u16(&mut self, offset: usize, value: u16) -> Result<(), MmioError> {
-        let offset = self.range(offset, 1, size_of::<u16>())?.offset();
-        let half = self.base.wrapping_add(offset).cast::<u16>();
-        // SAFETY: the range check confines this aligned access to the live device mapping.
-        unsafe { half.write_volatile(value) };
-        Ok(())
+        self.write_values(offset, core::iter::once(value))
     }
 
     pub fn write_u32(&mut self, offset: usize, value: u32) -> Result<(), MmioError> {
@@ -129,15 +121,15 @@ impl MmioRegion {
         clippy::needless_pass_by_ref_mut,
         reason = "the write goes through a raw pointer into the device mapping this borrow owns"
     )]
-    fn write_values(
+    fn write_values<T: Copy>(
         &mut self,
         offset: usize,
-        values: impl ExactSizeIterator<Item = u32>,
+        values: impl ExactSizeIterator<Item = T>,
     ) -> Result<(), MmioError> {
-        let range = self.range_of_words(offset, values.len())?;
+        let range = self.range(offset, values.len(), size_of::<T>())?;
         for (cursor, value) in range.offsets().zip(values) {
-            let word = self.base.wrapping_add(cursor).cast::<u32>();
-            // SAFETY: `range` proves each word aligned and contained by this unique device mapping.
+            let word = self.base.wrapping_add(cursor).cast::<T>();
+            // SAFETY: the u8, u16 and u32 callers use widths covered by the base alignment and range.
             unsafe { word.write_volatile(value) };
         }
         Ok(())
