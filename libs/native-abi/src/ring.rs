@@ -166,7 +166,7 @@ impl Opcode {
         }
     }
 
-    const fn number(self) -> u32 {
+    pub const fn number(self) -> u32 {
         match self {
             Self::Echo => 1,
             Self::Uptime => 2,

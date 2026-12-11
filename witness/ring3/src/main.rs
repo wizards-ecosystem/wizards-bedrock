@@ -3,6 +3,9 @@
 // Denied, since `forbid` would refuse the `#[allow(unsafe_code)]` glue `witness_rt::entry!` expands.
 #![deny(unsafe_code)]
 
+mod boot_program;
+mod supervisor;
+
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use native_abi::ring::{Completion, Opcode, Submission, flags, status};
@@ -83,6 +86,12 @@ enum Failure {
 }
 
 fn behave(entry: &Entry) -> u64 {
+    if entry.argument() == witness::behaviour::SUPERVISOR {
+        return match supervisor::run(entry) {
+            Ok(()) => witness::SUPERVISOR_AGREED,
+            Err(failure) => failure.exit_status(),
+        };
+    }
     match run(entry) {
         Ok(()) => AGREED,
         Err(failure) => failure as u64,

@@ -145,6 +145,9 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
                     status: witness::AGREED,
                 }),
                 Record::Exit(Exit {
+                    status: witness::SUPERVISOR_AGREED,
+                }),
+                Record::Exit(Exit {
                     status: witness::LOADER_AGREED,
                 }),
             ] {

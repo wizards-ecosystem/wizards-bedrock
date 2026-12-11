@@ -1126,6 +1126,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   loader bounds reads by the file size even when the backing object is rounded to a page. Relocation
   remains separate because the first witness links as a static executable. The kernel's ELF path
   is limited to self-test fixtures.
+- **D-777** The flat loader starts the supervisor as an entry mode of `witness.elf` and passes the
+  image and the code quota through its bootstrap endpoint. One ELF supplies the supervisor and the
+  child behaviours, so the build produces one linked witness image. The supervisor drives spawn,
+  wait and world teardown through the native ring. An arena refusal names the `ProcessSpawn`
+  operation so a refusal during staging cannot stand in for a refusal in the child world.
 
 ## Storage
 

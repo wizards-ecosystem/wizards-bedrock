@@ -1061,12 +1061,19 @@ takes a strong reference of its own for each write, so whichever of it and the s
 removes the observation. The status lands there once: an exit becomes `Exited(status)`, a fault
 `Faulted(vector)`, and an end with no recorded reason `Killed`. A second write is refused.
 
-The ring 3 loader (`witness/ring3/src/loader.rs`, over `libs/elf64`) reads the first page of
-`witness.elf` and uses the module's exact byte count to bound segment copies. It accepts static ELF
-images with headers in the first page. It stages each segment at its link address, refuses overlaps
-and writable executable segments, and checks that the entry lies in an executable segment. It
-spawns the witness with a guarded stack, then waits for the child and reports its own agreement only
-after the child exits successfully. The in-kernel ELF loader builds isolated self-test fixtures only.
+The boot programs (`witness/ring3/src/boot_program.rs`, over `libs/elf64`) read the first page of
+`witness.elf` and use the module's exact byte count to bound segment copies. They stage static ELF
+at its linked addresses, reject overlaps and writable executable segments, and require the entry to
+lie in an executable segment. Each child starts on a guarded stack. The in-kernel ELF loader builds
+isolated self-test fixtures only.
+
+The flat loader starts the supervisor from `witness.elf` in the root world. It transfers the image
+and code quota through the supervisor's bootstrap endpoint and waits for its result. The supervisor
+creates child worlds and sends a staged stack larger than one world's entire frame reservation.
+It requires `ProcessSpawn` to return `NO_MEMORY` and `WorldInspect` to report unchanged counts for
+that world and its sibling. It then observes a successful echo in the sibling and an invalid-opcode
+fault in a separate world. Every child world is killed and its handle closed before the supervisor
+reports agreement.
 
 `witness.elf` is the ring 3 witness, the Rust program `witness/ring3` over the runtime
 `witness/rt`, which alone outside `wost` may write `unsafe`. Its entry block argument picks a

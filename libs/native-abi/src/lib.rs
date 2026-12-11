@@ -244,6 +244,7 @@ pub mod entry {
 pub mod witness {
     pub const AGREED: u64 = 0;
     pub const LOADER_AGREED: u64 = 0x4c4f_4144;
+    pub const SUPERVISOR_AGREED: u64 = 0x5355_5052;
 
     // Far above any call the kernel serves, so adding a call cannot make this one real.
     pub const UNSERVED_CALL: u64 = 0x0BAD_0BAD;
@@ -273,6 +274,7 @@ pub mod witness {
         pub const CALLS: u64 = 16;
         pub const SERVED: u64 = 17;
         pub const CALL_ECHO: u64 = 18;
+        pub const SUPERVISOR: u64 = 19;
     }
 
     // `SERVED` exits with its draw and this bit, so no failure status can pass for one.

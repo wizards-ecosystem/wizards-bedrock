@@ -190,8 +190,7 @@ Phase 7:
   its creator prepaid; the owner takes every such mapping down before its frames go, and a dying
   world takes its own down before any of its processes releases its handles.
 - The ring 3 loader parses and stages the named `witness.elf` module through the native ring. The
-  shipped kernel maps the flat loader and keeps its
-  mapper checks.
+  shipped kernel maps the flat loader and keeps its mapper checks.
 - A process runs many threads, each holding a binding its space counts
   (`wost/src/arch/x86_64/paging.rs`, `kernel/src/process.rs`), and one space operation runs at a
   time: a second answers `BUSY`.
@@ -209,8 +208,8 @@ Phase 7:
   them (`kernel/src/process/spawn.rs`, `kernel/src/queue/process.rs`). A spawn is not infallible
   past its checks: thread records, kernel stacks and task slots are not earmarked with the world's
   frames, so a thread that cannot start unwinds the spawn. The kernel copies the named Limine
-  modules under D-775 and boots the ring 3 loader. The loader stages the echo witness and waits
-  for it. The Phase 7 supervisor with a faulting child and a refused arena overfill remains open.
+  modules under D-775 and boots the ring 3 loader. The loader starts the supervisor, which observes
+  the arena refusal, checks the sibling's frame counts and observes both echo and fault endings.
 
 Phase 8:
 - An `Unmapped` from a generic `unmap` settles its shootdown when dropped, so one dropped under a
