@@ -23,7 +23,7 @@ impl<const N: usize> Descendants<N> {
             assert forall|slot: int| !#[trigger] empty.member(slot) by {
                 if 0 <= slot < 64 * N {
                     assert(empty.words@[slot / 64] == 0);
-                    let bit = u64::from(slot % 64);
+                    let bit = (slot % 64) as u64;
                     assert(0u64 & (1u64 << bit) == 0) by (bit_vector);
                 }
             }
