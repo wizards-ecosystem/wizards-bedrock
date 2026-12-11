@@ -144,18 +144,6 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
     if generation == 0 {
         return Err(Failure::Child);
     }
-    if replay
-        && !matches!(
-            session.submit(Submission::simple(
-                Opcode::VirtioBlockNotify,
-                0,
-                generation - 1
-            )),
-            Err(Failure::Refused(Opcode::VirtioBlockNotify, status::DENIED))
-        )
-    {
-        return Err(Failure::Child);
-    }
     map(&mut session, memory, flags::MAP_WRITE)?;
     if !replay {
         submit_read(&mut session, generation, queues - 1, false)?;
@@ -181,6 +169,19 @@ fn submit_read(
         length: shard as u32,
         ..Submission::simple(Opcode::VirtioBlockQueue, 0, generation)
     })?;
+    if interrupt
+        && shard == 0
+        && !matches!(
+            session.submit(Submission::simple(
+                Opcode::VirtioBlockNotify,
+                0,
+                generation - 1
+            )),
+            Err(Failure::Refused(Opcode::VirtioBlockNotify, status::DENIED))
+        )
+    {
+        return Err(Failure::Child);
+    }
     let base = queue_base(shard);
     let mut outbound = Data::mapped(base);
     let mut inbound = Data::mapped(base + PAGE_BYTES as u64);

@@ -88,6 +88,11 @@ impl MmioRegion {
         self.write_values(offset, core::iter::once(value))
     }
 
+    pub(crate) fn halfword_address(&self, offset: usize) -> Result<usize, MmioError> {
+        let offset = self.range(offset, 1, size_of::<u16>())?.offset();
+        Ok(self.base.wrapping_add(offset).addr())
+    }
+
     pub fn write_u32(&mut self, offset: usize, value: u32) -> Result<(), MmioError> {
         self.write_values(offset, core::iter::once(value))
     }

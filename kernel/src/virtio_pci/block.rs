@@ -4,7 +4,7 @@ use core::sync::atomic::{Ordering, fence};
 use pci_config::EnableError;
 use virtio::block::queue::{AVAILABLE, DEPTH, PAGES};
 use virtio::{Notification, block, common};
-use wost::arch::current::pci::MappedBar;
+use wost::arch::current::pci::{DoorbellRefusal, MappedBar};
 use wost::arch::current::vtd;
 use wost::mm::DmaSegment;
 use wost::mmio::MmioError;
@@ -123,6 +123,7 @@ enum Error {
     Isolation,
     Memory,
     Interrupt,
+    Doorbell(DoorbellRefusal),
     Route(vtd::Error),
     Probe(ProbeError),
     Queue,
@@ -147,6 +148,7 @@ impl fmt::Display for Error {
             Self::Isolation => formatter.write_str("the DMA domain refused a queue buffer"),
             Self::Memory => formatter.write_str("a queue buffer is unavailable"),
             Self::Interrupt => formatter.write_str("the MSI-X route could not be established"),
+            Self::Doorbell(error) => write!(formatter, "queue doorbells: {error}"),
             Self::Route(error) => write!(formatter, "MSI-X remapping: {error}"),
             Self::Probe(error) => write!(formatter, "{error}"),
             Self::Queue => formatter.write_str("the device refused the split queue"),

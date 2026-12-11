@@ -17,8 +17,10 @@ use crate::mmio::MmioError;
 use crate::sync::{Leaf, SpinLock};
 
 mod config;
+mod doorbell;
 
 pub use config::{EcamMapping, EcamRefusal};
+pub use doorbell::{Doorbell, DoorbellBank, DoorbellLoan, DoorbellRefusal};
 
 use self::config::{Access, LegacyPorts};
 use super::port::{self, Port, PortBlock};

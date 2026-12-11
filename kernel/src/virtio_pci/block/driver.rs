@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use boot_record::{Fact, Record};
 use native_abi::ring::status;
@@ -7,7 +7,11 @@ use pci_config::{BARS, Msix, MsixControl};
 use virtio::block::queue::PAGES;
 use virtio::{Transport, block, common};
 use world_tree::{NodeRef, WorldState};
-use wost::arch::current::{pci::MappedBar, percpu, vtd::INTERRUPTS_PER_DOMAIN};
+use wost::arch::current::{
+    pci::{Doorbell, DoorbellBank, DoorbellLoan, MappedBar},
+    percpu,
+    vtd::INTERRUPTS_PER_DOMAIN,
+};
 use wost::mm::DmaSegment;
 use wost::sync::{Leaf, SpinLock, ThreadLock};
 
@@ -32,6 +36,8 @@ static DRIVER: ThreadLock<rank::Storage, Driver> = ThreadLock::new(Driver {
     generation: 0,
 });
 
+static DOORBELLS: DoorbellBank<Connection, MAX_PROCESSORS> = DoorbellBank::new();
+
 static INTERRUPTS: [CompletionSignal; MAX_PROCESSORS] = [const {
     CompletionSignal {
         sequence: AtomicU64::new(0),
@@ -53,11 +59,40 @@ struct Driver {
 
 struct Active {
     owner: NodeRef,
+    connection: Connection,
+    count: usize,
+    doorbells: Doorbells,
+    loan: DmaLoan,
+}
+
+type Doorbells = DoorbellLoan<'static, Connection, MAX_PROCESSORS>;
+
+#[derive(Clone, Copy)]
+struct Connection {
     world: NodeRef,
     process: Option<ProcessRef>,
     generation: u64,
-    shards: Vec<Shard>,
-    loan: DmaLoan,
+    processors: [usize; MAX_PROCESSORS],
+}
+
+impl Connection {
+    fn check(&self, process: ProcessRef, generation: u64) -> Result<(), u32> {
+        if self.world != process.world()
+            || self.generation != generation
+            || self.process.is_some_and(|bound| bound != process)
+        {
+            return Err(status::DENIED);
+        }
+        if registry::state(process.world()) != Some(WorldState::Live) {
+            return Err(status::DEAD);
+        }
+        Ok(())
+    }
+
+    fn check_bound(&self, process: ProcessRef, generation: u64) -> Result<(), u32> {
+        self.check(process, generation)?;
+        self.process.is_some().then_some(()).ok_or(status::DENIED)
+    }
 }
 
 struct Shard {
@@ -67,7 +102,6 @@ struct Shard {
 
 struct Device {
     lease: pci::Device,
-    common: MappedBar,
     bars: [Option<MappedBar>; BARS],
     msix: Msix,
     transport: Transport,
@@ -91,6 +125,7 @@ pub(in crate::virtio_pci) fn register(
         return;
     };
     let mut bars = core::array::from_fn(|_| None);
+    bars[common_bar] = Some(common);
     let notify_bar = usize::from(transport.notify.region.bar());
     let table_bar = usize::from(msix.table().bar());
     let config = transport.device.filter(|region| {
@@ -101,14 +136,13 @@ pub(in crate::virtio_pci) fn register(
         .into_iter()
         .chain(config.map(|region| usize::from(region.bar())))
     {
-        if bar == common_bar || bars[bar].is_some() {
+        if bars[bar].is_some() {
             continue;
         }
         match pci::open_memory_bar(&mut lease, context, bar) {
             MemoryBarAdmission::Admitted(mapping) => bars[bar] = Some(mapping),
             failed => {
-                let mut reusable = retire_bar(context, at, common_bar, common)
-                    && matches!(failed, MemoryBarAdmission::Refused);
+                let mut reusable = matches!(failed, MemoryBarAdmission::Refused);
                 for (bar, mapping) in bars.into_iter().enumerate() {
                     if let Some(mapping) = mapping {
                         reusable &= retire_bar(context, at, bar, mapping);
@@ -121,7 +155,6 @@ pub(in crate::virtio_pci) fn register(
     }
     let mut device = Device {
         lease,
-        common,
         bars,
         msix,
         transport,
@@ -159,8 +192,11 @@ pub(crate) fn attach(
     let generation = driver.generation.checked_add(1).ok_or(status::LIMIT)?;
     let device = driver.device.as_mut().ok_or(status::UNAVAILABLE)?;
     let mut loan = DmaLoan::take(owner, memory).ok_or(status::BAD_HANDLE)?;
-    let shards = match device.start(loan.segments()) {
-        Ok(shards) => shards,
+    let ready = device
+        .start(loan.segments())
+        .and_then(|shards| device.lend_doorbells(world, generation, &shards));
+    let (doorbells, connection, count) = match ready {
+        Ok(ready) => ready,
         Err(reason) => {
             warn!(
                 "virtio: {} driver admission refused: {reason}",
@@ -172,7 +208,6 @@ pub(crate) fn attach(
             return Err(status::IO);
         }
     };
-    let count = shards.len();
     let domains = iommu::domain_count();
     info!(
         "virtio: {} block driver generation {generation} admitted with {domains} DMA domain(s), {count} queue(s)",
@@ -187,10 +222,9 @@ pub(crate) fn attach(
     driver.generation = generation;
     driver.active = Some(Active {
         owner,
-        world,
-        process: None,
-        generation,
-        shards,
+        connection,
+        count,
+        doorbells,
         loan,
     });
     Ok((generation, count))
@@ -204,7 +238,7 @@ pub(crate) fn addresses(
 ) -> Result<(u64, u64), u32> {
     let mut critical = DRIVER.lock();
     let active = live(&mut critical, process, generation)?;
-    if shard >= active.shards.len() {
+    if shard >= active.count {
         return Err(status::BAD_HANDLE);
     }
     let (queues, _) = active.loan.segments().as_chunks::<PAGES>();
@@ -212,33 +246,22 @@ pub(crate) fn addresses(
     let (Some(outbound), Some(inbound)) = (outbound.address(), inbound.address()) else {
         return Err(status::IO);
     };
-    if active.process.is_none() {
-        active.process = Some(process);
-        for shard in &active.shards {
-            *INTERRUPTS[shard.cpu].target.lock_leaf() = Some(queue);
+    if active.connection.process.is_none() {
+        active.connection.process = Some(process);
+        for &cpu in &active.connection.processors[..active.count] {
+            *INTERRUPTS[cpu].target.lock_leaf() = Some(queue);
         }
+        active.doorbells.set(active.connection);
     }
     Ok((outbound.get(), inbound.get()))
 }
 
 pub(crate) fn notify(process: ProcessRef, generation: u64, index: usize) -> Result<u64, u32> {
-    let mut critical = DRIVER.lock();
-    let active = live(&mut critical, process, generation)?;
-    if active.process.is_none() {
-        return Err(status::DENIED);
-    }
-    let shard = active.shards.get(index).ok_or(status::BAD_HANDLE)?;
-    let (cpu, offset) = (shard.cpu, shard.doorbell);
-    let device = critical.device.as_mut().ok_or(status::DEAD)?;
-    let doorbell = device
-        .bar(device.transport.notify.region.bar())
-        .ok_or(status::DEAD)?;
-    let before = interrupt_sequence(cpu);
-    fence(Ordering::SeqCst);
-    doorbell
-        .write_u16(offset, index as u16)
-        .map_err(|_| status::IO)?;
-    Ok(before)
+    access_shard(process, generation, index, |cpu, doorbell| {
+        let before = interrupt_sequence(cpu);
+        doorbell.ring();
+        before
+    })
 }
 
 pub(crate) fn on_interrupt() {
@@ -263,56 +286,67 @@ pub(crate) fn authorized_sequence(
     generation: u64,
     index: usize,
 ) -> Result<(usize, u64), u32> {
-    let mut driver = DRIVER.lock();
-    let active = live(&mut driver, process, generation)?;
-    if active.process != Some(process) {
-        return Err(status::DENIED);
+    access_shard(process, generation, index, |cpu, _| {
+        (cpu, interrupt_sequence(cpu))
+    })
+}
+
+fn access_shard<R>(
+    process: ProcessRef,
+    generation: u64,
+    index: usize,
+    apply: impl FnOnce(usize, Doorbell<'_>) -> R,
+) -> Result<R, u32> {
+    if let Some(result) = DOORBELLS.access(index, |connection, doorbell| {
+        connection.check_bound(process, generation)?;
+        Ok(apply(connection.processors[index], doorbell))
+    }) {
+        return result;
     }
-    let cpu = active.shards.get(index).ok_or(status::BAD_HANDLE)?.cpu;
-    Ok((cpu, interrupt_sequence(cpu)))
+    let mut driver = DRIVER.lock();
+    let active = driver.active.as_mut().ok_or(status::DEAD)?;
+    active.connection.check_bound(process, generation)?;
+    Err(status::BAD_HANDLE)
 }
 
 fn live(driver: &mut Driver, process: ProcessRef, generation: u64) -> Result<&mut Active, u32> {
     let active = driver.active.as_mut().ok_or(status::DEAD)?;
-    if active.world != process.world()
-        || active.generation != generation
-        || active.process.is_some_and(|bound| bound != process)
-    {
-        return Err(status::DENIED);
-    }
-    if registry::state(process.world()) != Some(WorldState::Live) {
-        return Err(status::DEAD);
-    }
+    active.connection.check(process, generation)?;
     Ok(active)
 }
 
 pub(crate) fn stop_world(world: NodeRef) {
-    stop(|active| active.world == world || active.owner == world);
+    stop(|active| active.connection.world == world || active.owner == world);
 }
 
 pub(crate) fn stop_process(process: ProcessRef) {
-    stop(|active| active.process == Some(process));
+    stop(|active| active.connection.process == Some(process));
 }
 
 fn stop(matches: impl FnOnce(&Active) -> bool) {
     let mut driver = DRIVER.lock();
     let Some(Active {
-        mut loan, shards, ..
+        mut loan,
+        connection,
+        count,
+        doorbells,
+        ..
     }) = driver.active.take_if(|active| matches(active))
     else {
         return;
     };
-    for shard in shards {
-        let signal = &INTERRUPTS[shard.cpu];
+    let Some(device) = driver.device.as_mut() else {
+        panic!("an active driver lost its PCI device");
+    };
+    device.return_notify_bar(doorbells.reclaim());
+    for &cpu in &connection.processors[..count] {
+        let signal = &INTERRUPTS[cpu];
         let target = signal.target.lock_leaf().take();
         if let Some(queue) = target {
             signal.sequence.fetch_add(1, Ordering::Release);
             queue.signal_device_completion();
         }
     }
-    let Some(device) = driver.device.as_mut() else {
-        panic!("an active driver lost its PCI device");
-    };
     if !device.stop(loan.segments()) {
         quarantine(&mut driver);
     }
@@ -320,11 +354,7 @@ fn stop(matches: impl FnOnce(&Active) -> bool) {
 
 impl Device {
     fn bar(&mut self, index: u8) -> Option<&mut MappedBar> {
-        if index == self.transport.common.bar() {
-            Some(&mut self.common)
-        } else {
-            self.bars[usize::from(index)].as_mut()
-        }
+        self.bars[usize::from(index)].as_mut()
     }
 
     fn configured_queues(&mut self) -> Result<u16, Error> {
@@ -332,12 +362,21 @@ impl Device {
         let offset = config
             .offset_for(block::NUM_QUEUES, 2)
             .ok_or(Error::Queue)?;
-        let generation = self.common.read_u8(self.base + common::CONFIG_GENERATION)?;
+        let common = usize::from(self.transport.common.bar());
+        let generation_offset = self.base + common::CONFIG_GENERATION;
+        let generation = self.bars[common]
+            .as_ref()
+            .ok_or(Error::Queue)?
+            .read_u8(generation_offset)?;
         let count = self
             .bar(config.bar())
             .ok_or(Error::Queue)?
             .read_u16(offset)?;
-        if count == 0 || self.common.read_u8(self.base + common::CONFIG_GENERATION)? != generation {
+        let current = self.bars[common]
+            .as_ref()
+            .ok_or(Error::Queue)?
+            .read_u8(generation_offset)?;
+        if count == 0 || current != generation {
             return Err(Error::Queue);
         }
         Ok(count)
@@ -378,16 +417,19 @@ impl Device {
         ) {
             return Err(Error::Isolation);
         }
-        admit(&mut self.lease, &self.common, queues)?;
+        let common_bar = usize::from(self.transport.common.bar());
+        let mapping = self.bars[common_bar].as_ref().ok_or(Error::Queue)?;
+        admit(&mut self.lease, mapping, queues)?;
         self.program_interrupts(&destinations[..shards.len()])?;
         let multiqueue = shards.len() > 1;
         let required = REQUIRED_FEATURES | if multiqueue { block::MULTIQUEUE } else { 0 };
+        let mapping = self.bars[common_bar].as_mut().ok_or(Error::Queue)?;
         Common {
-            mapping: &mut self.common,
+            mapping,
             base: self.base,
         }
         .negotiate(required, 0)?;
-        let count = self.common.read_u16(self.base + common::NUM_QUEUES)?;
+        let count = mapping.read_u16(self.base + common::NUM_QUEUES)?;
         let count = count.min(if multiqueue {
             self.configured_queues()?
         } else {
@@ -397,7 +439,7 @@ impl Device {
             return Err(Error::Queue);
         }
         let mut registers = Common {
-            mapping: &mut self.common,
+            mapping: self.bars[common_bar].as_mut().ok_or(Error::Queue)?,
             base: self.base,
         };
         let config_vector = self.base + common::CONFIG_MSIX_VECTOR;
@@ -421,6 +463,37 @@ impl Device {
             .set_msix(self.msix, MsixControl::Enabled)
             .ok_or(Error::Interrupt)?;
         Ok(shards)
+    }
+
+    fn lend_doorbells(
+        &mut self,
+        world: NodeRef,
+        generation: u64,
+        shards: &[Shard],
+    ) -> Result<(Doorbells, Connection, usize), Error> {
+        let mut connection = Connection {
+            world,
+            generation,
+            process: None,
+            processors: [0; MAX_PROCESSORS],
+        };
+        let mut offsets = [0; MAX_PROCESSORS];
+        for (index, shard) in shards.iter().enumerate() {
+            connection.processors[index] = shard.cpu;
+            offsets[index] = shard.doorbell;
+        }
+        let count = shards.len();
+        let bar = &mut self.bars[usize::from(self.transport.notify.region.bar())];
+        let doorbells = DOORBELLS
+            .lend(bar, &offsets[..count], connection)
+            .map_err(Error::Doorbell)?;
+        Ok((doorbells, connection, count))
+    }
+
+    fn return_notify_bar(&mut self, bar: MappedBar) {
+        let slot = &mut self.bars[usize::from(self.transport.notify.region.bar())];
+        assert!(slot.is_none(), "a loaned notify BAR was replaced");
+        *slot = Some(bar);
     }
 
     fn program_interrupts(&mut self, destinations: &[u32]) -> Result<(), Error> {
@@ -474,8 +547,11 @@ impl Device {
                 self.lease.at()
             );
         }
+        let Some(mapping) = self.bars[usize::from(self.transport.common.bar())].as_mut() else {
+            return false;
+        };
         let mut registers = Common {
-            mapping: &mut self.common,
+            mapping,
             base: self.base,
         };
         retire(&mut self.lease, &mut registers, segments) && masked
@@ -487,7 +563,7 @@ fn quarantine(driver: &mut Driver) {
         return;
     };
     pci::retain_failed_release(device.lease);
-    for mapping in core::iter::once(device.common).chain(device.bars.into_iter().flatten()) {
+    for mapping in device.bars.into_iter().flatten() {
         pci::retain_mapping(pci::MappingQuarantine::Bar {
             _bar: mapping.into_releasable(),
         });

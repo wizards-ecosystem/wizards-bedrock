@@ -405,6 +405,10 @@ impl ReleasableDevice {
         self.registers.read_u16(offset)
     }
 
+    pub(crate) fn halfword_address(&self, offset: usize) -> Result<usize, crate::mmio::MmioError> {
+        self.registers.halfword_address(offset)
+    }
+
     pub(crate) fn write_u16(
         &mut self,
         offset: usize,

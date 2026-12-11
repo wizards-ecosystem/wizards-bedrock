@@ -1224,13 +1224,14 @@ The world handle needs `KILL` and the local memory handle needs `READ WRITE MAP`
 returns a connection generation and the queue count. `VirtioBlockQueue` (33) takes the generation
 as `argument` and a zero-based shard as `length`, binds the caller's process and returns the two
 DMA addresses for that shard. `VirtioBlockNotify` (34) accepts the same fields and rings the
-selected queue, returning its interrupt sequence
-from before the notification. `VirtioBlockInterrupt` (35) takes the generation as `argument`, the
+selected queue, returning its interrupt sequence from before the notification. The kernel checks
+the process and generation under the addressed doorbell's lock. Queues with distinct notification
+registers can submit independently. `VirtioBlockInterrupt` (35) takes the generation as `argument`, the
 last sequence as `second`, the shard as `length`, and a world-time timeout in nanoseconds as
-`offset`. Its ring completion
-reports a newer sequence. The process checks the shared used ring to confirm the I/O result.
-Exit or world teardown closes the generation, masks MSI-X, fences bus mastering and resets the
-device. The unit drains cached interrupt requests and DMA before reusing the slot or returning the
+`offset`. Its ring completion reports a newer sequence. The process checks the shared used ring to
+confirm the I/O result. Exit or world teardown withdraws every doorbell and waits for in-flight
+stores before reclaiming the BAR, masking MSI-X, fencing bus mastering and resetting the device.
+The unit drains cached interrupt requests and DMA before reusing the slot or returning the
 pages to the client.
 The shipped QEMU boot requires the supervisor to kill a driver with an outstanding read and
 verify interrupt-driven reads on each shard through a replacement process while NVMe retains its domain.

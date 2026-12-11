@@ -1241,6 +1241,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-800** A VirtIO connection lends the notify BAR to `wost`, which exposes aligned 16-bit
+  doorbells by queue number. A distinct register has its own lock, and queues sharing a register
+  serialize at that register. Process and generation checks use the same lock as the store.
+  Retirement withdraws all queue routes and takes their locks before returning the BAR for reset
+  (amends D-799).
+
 - **D-799** VirtIO block configures one split queue per available processor up to the device's
   negotiated queue limit, its MSI-X entries and the client's loan. Each queue uses separate pages
   and a requester-validated MSI-X entry addressed to that processor. Completion sequences are
