@@ -26,7 +26,13 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
         stack_pages: STACK_PAGES,
         pass_image: true,
     })?;
-    if program.wait(supervisor)? != (wait::EXITED, witness::SUPERVISOR_AGREED) {
+    let (kind, code) = program.wait(supervisor)?;
+    if kind != wait::EXITED
+        || !matches!(
+            code,
+            witness::SUPERVISOR_AGREED | witness::SUPERVISOR_NO_DIRECTORY
+        )
+    {
         return Err(Failure::Child);
     }
     Ok(())

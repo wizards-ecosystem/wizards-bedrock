@@ -69,6 +69,17 @@ pub mod message {
     pub const BYTES_AT: usize = ENTRIES_AT + super::limits::MESSAGE_HANDLES as usize * ENTRY_BYTES;
 }
 
+pub mod directory {
+    pub const BYTES: usize = 512;
+    pub const CURSOR_BYTES: usize = 16;
+    pub const COOKIE_BYTES: usize = 32;
+    pub const FLAGS_AT: usize = COOKIE_BYTES;
+    pub const COUNT_AT: usize = FLAGS_AT + 1;
+    pub const ENTRIES_AT: usize = COUNT_AT + 3;
+    pub const END: u8 = 1;
+    pub const IS_DIRECTORY: u8 = 1;
+}
+
 // The world descriptor `WorldCreate` reads from a buffer, 8-byte aligned.
 pub mod world {
     pub const VERSION: u32 = 2;
@@ -245,6 +256,7 @@ pub mod witness {
     pub const AGREED: u64 = 0;
     pub const LOADER_AGREED: u64 = 0x4c4f_4144;
     pub const SUPERVISOR_AGREED: u64 = 0x5355_5052;
+    pub const SUPERVISOR_NO_DIRECTORY: u64 = 0x5355_504e;
 
     // Far above any call the kernel serves, so adding a call cannot make this one real.
     pub const UNSERVED_CALL: u64 = 0x0BAD_0BAD;

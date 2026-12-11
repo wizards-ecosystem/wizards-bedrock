@@ -96,6 +96,7 @@ pub mod flags {
     // `Map`: the mapping is writable, or executable; never both.
     pub const MAP_WRITE: u64 = 1 << 0;
     pub const MAP_EXECUTE: u64 = 1 << 1;
+    pub const DIRECTORY_RESUME: u64 = 1;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,6 +129,7 @@ pub enum Opcode {
     ChannelRead,
     ChannelCall,
     Reply,
+    ReadDirectory,
     Unknown(u32),
 }
 
@@ -162,6 +164,7 @@ impl Opcode {
             26 => Self::ChannelRead,
             27 => Self::ChannelCall,
             28 => Self::Reply,
+            29 => Self::ReadDirectory,
             other => Self::Unknown(other),
         }
     }
@@ -196,6 +199,7 @@ impl Opcode {
             Self::ChannelRead => 26,
             Self::ChannelCall => 27,
             Self::Reply => 28,
+            Self::ReadDirectory => 29,
             Self::Unknown(other) => other,
         }
     }

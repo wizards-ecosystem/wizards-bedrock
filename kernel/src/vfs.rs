@@ -1,6 +1,7 @@
 use core::fmt;
 
 use fat32::FatError;
+use native_abi::directory as page;
 use native_abi::limits::PATH_DEPTH;
 use path_walk::PathError;
 
@@ -9,6 +10,100 @@ pub(crate) enum Directory {
     Fat { cluster: u32 },
     Tmp { index: usize },
     Dev,
+}
+
+impl Directory {
+    pub(crate) fn scope(self) -> (u8, u64) {
+        match self {
+            Self::Fat { cluster } => (1, u64::from(cluster)),
+            Self::Tmp { index } => (2, index as u64),
+            Self::Dev => (3, 0),
+        }
+    }
+}
+
+pub(crate) struct DirectoryPage {
+    pub(crate) bytes: [u8; page::BYTES],
+    pub(crate) len: usize,
+    pub(crate) next: Option<[u32; 4]>,
+}
+
+impl DirectoryPage {
+    fn entry(&mut self, name: &[u8], directory: bool) -> bool {
+        let end = self.len + 2 + name.len();
+        let Some(record) = self.bytes.get_mut(self.len..end) else {
+            return false;
+        };
+        let Ok(length) = u8::try_from(name.len()) else {
+            return false;
+        };
+        record[0] = length;
+        record[1] = if directory { page::IS_DIRECTORY } else { 0 };
+        record[2..].copy_from_slice(name);
+        self.bytes[page::COUNT_AT] += 1;
+        self.len = end;
+        true
+    }
+
+    fn indexed<'a>(&mut self, start: u32, entries: impl Iterator<Item = (&'a [u8], bool)>) {
+        for (index, (name, directory)) in entries.enumerate().skip(start as usize) {
+            if !self.entry(name, directory) {
+                self.next = Some([index as u32, 0, 0, 0]);
+                break;
+            }
+        }
+    }
+}
+
+pub(crate) fn directory_page(
+    directory: Directory,
+    cursor: Option<[u32; 4]>,
+) -> Result<DirectoryPage, Error> {
+    let mut result = DirectoryPage {
+        bytes: [0; page::BYTES],
+        len: page::ENTRIES_AT,
+        next: None,
+    };
+    let index = cursor.map_or(0, |words| words[0]);
+    match directory {
+        Directory::Fat { cluster } => {
+            let mut volume = crate::fs::mount().ok_or(Error::NoVolume)??;
+            let mut cursor = cursor.map_or_else(
+                || fat32::DirectoryCursor::new(cluster),
+                fat32::DirectoryCursor::resume,
+            );
+            let chunk = volume.directory_chunk(&mut cursor)?;
+            for entry in chunk.entries() {
+                assert!(
+                    result.entry(entry.name(), entry.is_directory()),
+                    "FAT sector exceeds a directory packet"
+                );
+            }
+            result.next = cursor.continuation();
+        }
+        Directory::Tmp { index: directory } => {
+            let listing = crate::tmpfs::list(directory).ok_or(Error::NotFound)?;
+            result.indexed(
+                index,
+                listing
+                    .entries()
+                    .iter()
+                    .map(|entry| (entry.name(), entry.is_directory())),
+            );
+        }
+        Directory::Dev => {
+            result.indexed(
+                index,
+                crate::devfs::DEVICES
+                    .into_iter()
+                    .map(|device| (device.name(), false)),
+            );
+        }
+    }
+    if result.next.is_none() {
+        result.bytes[page::FLAGS_AT] = page::END;
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

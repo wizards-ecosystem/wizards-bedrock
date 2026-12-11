@@ -1,8 +1,8 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use native_abi::Rights;
 use native_abi::limits::{PATH_BYTES, READ_BYTES};
-use native_abi::ring::{Completion, Submission, status};
+use native_abi::ring::{Completion, Submission, flags, status};
+use native_abi::{Rights, directory};
 use wost::sync::{Leaf, SpinLock};
 
 use super::ring::buffer_bounds;
@@ -21,9 +21,7 @@ pub(super) struct Work {
     queue: QueueRef,
     pending: usize,
     expected: Pending,
-    tag: WorkTag,
-    // Inline, so trap-side admission makes no heap allocation.
-    open_at: Option<OpenRequest>,
+    payload: WorkPayload,
 }
 
 #[derive(Debug)]
@@ -35,17 +33,44 @@ struct OpenRequest {
     reservation: SlotReservation,
 }
 
+#[derive(Debug)]
+struct DirectoryRequest {
+    directory: vfs::Directory,
+    cursor: Option<[u32; 4]>,
+    at: usize,
+}
+
+#[derive(Debug)]
+enum WorkPayload {
+    OpenAt(OpenRequest),
+    Read,
+    ReadDirectory(DirectoryRequest),
+}
+
+impl WorkPayload {
+    const fn tag(&self) -> WorkTag {
+        match self {
+            Self::OpenAt(_) => WorkTag::OpenAt,
+            Self::Read => WorkTag::Read,
+            Self::ReadDirectory(_) => WorkTag::ReadDirectory,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WorkTag {
     OpenAt,
     Read,
+    ReadDirectory,
 }
 
 impl WorkTag {
     const fn matches(self, kind: PendingKind) -> bool {
         matches!(
             (self, kind),
-            (Self::OpenAt, PendingKind::OpenAt { .. }) | (Self::Read, PendingKind::Read { .. })
+            (Self::OpenAt, PendingKind::OpenAt { .. })
+                | (Self::Read, PendingKind::Read { .. })
+                | (Self::ReadDirectory, PendingKind::ReadDirectory { .. })
         )
     }
 }
@@ -247,8 +272,7 @@ impl Work {
             queue,
             pending,
             expected,
-            tag: WorkTag::OpenAt,
-            open_at: Some(request),
+            payload: WorkPayload::OpenAt(request),
         }
     }
 
@@ -257,8 +281,7 @@ impl Work {
             queue,
             pending,
             expected,
-            tag: WorkTag::Read,
-            open_at: None,
+            payload: WorkPayload::Read,
         }
     }
 
@@ -267,7 +290,7 @@ impl Work {
             queue: self.queue,
             pending: self.pending,
             expected: self.expected,
-            tag: self.tag,
+            tag: self.payload.tag(),
         }
     }
 
@@ -275,7 +298,7 @@ impl Work {
         self.queue == key.queue
             && self.pending == key.pending
             && self.expected == key.expected
-            && self.tag == key.tag
+            && self.payload.tag() == key.tag
     }
 
     fn remove_queued(self, queue: &Queue) {
@@ -421,6 +444,67 @@ impl Queue {
         None
     }
 
+    pub(super) fn read_directory(
+        &self,
+        process: Process<'_, '_>,
+        submission: Submission,
+    ) -> Option<Completion> {
+        let token = submission.token;
+        let (object, rights) = match process.table.resolve(process.context, submission.handle) {
+            Ok(resolved) => resolved,
+            Err(error) => return Some(refuse(token, unresolved(error))),
+        };
+        let Some(directory) = object.as_directory().copied() else {
+            return Some(refuse(token, status::BAD_HANDLE));
+        };
+        if !rights.contains(Rights::ENUMERATE) {
+            return Some(refuse(token, status::DENIED));
+        }
+        let Some((at, directory::BYTES)) = buffer_bounds(&submission) else {
+            return Some(refuse(token, status::BAD_BUFFER));
+        };
+        let cursor = if submission.flags == flags::DIRECTORY_RESUME {
+            let mut cookie = [0; directory::COOKIE_BYTES];
+            let input = Submission {
+                length: directory::COOKIE_BYTES as u32,
+                ..submission
+            };
+            if self.read_data(&input, &mut cookie).is_none() {
+                return Some(refuse(token, status::BAD_BUFFER));
+            }
+            let Some(cursor) = read_cookie(process.world, directory, &cookie) else {
+                return Some(refuse(token, status::BAD_BUFFER));
+            };
+            Some(cursor)
+        } else {
+            None
+        };
+        let inserted = self.pending.lock_leaf().insert(
+            token,
+            PendingKind::ReadDirectory {
+                phase: WorkPhase::Queued,
+            },
+        );
+        let Some((pending, expected)) = inserted else {
+            return Some(refuse(token, status::NO_ROOM));
+        };
+        let work = Work {
+            queue: process.here,
+            pending,
+            expected,
+            payload: WorkPayload::ReadDirectory(DirectoryRequest {
+                directory,
+                cursor,
+                at,
+            }),
+        };
+        if let Some(work) = FILE_WORK.submit(work) {
+            work.remove_queued(self);
+            return Some(refuse(token, status::NO_ROOM));
+        }
+        None
+    }
+
     fn defer_open_at(&self, token: u32) -> Option<(usize, Pending)> {
         self.pending.lock_leaf().insert(
             token,
@@ -460,7 +544,9 @@ impl Queue {
             return WorkClaim::Stale;
         }
         let phase = match &mut entry.kind {
-            PendingKind::OpenAt { phase } | PendingKind::Read { phase, .. } => phase,
+            PendingKind::OpenAt { phase }
+            | PendingKind::Read { phase, .. }
+            | PendingKind::ReadDirectory { phase } => phase,
             PendingKind::Timer { .. }
             | PendingKind::Kill
             | PendingKind::ChannelRead { .. }
@@ -542,12 +628,9 @@ fn service(context: &mut ThreadContext, mut running: RunningWork) {
     let Some(queue) = running.work.queue.hold() else {
         return;
     };
-    let (status, value) = match running.work.tag {
-        WorkTag::Read => {
-            assert!(
-                running.work.open_at.is_none(),
-                "read file work carried an OpenAt payload"
-            );
+    let payload = core::mem::replace(&mut running.work.payload, WorkPayload::Read);
+    let (status, value) = match payload {
+        WorkPayload::Read => {
             let request = running.read_request();
             let mut scratch = [0u8; READ_BYTES];
             match vfs::read(request.file, request.offset, &mut scratch[..request.wanted]) {
@@ -561,18 +644,14 @@ fn service(context: &mut ThreadContext, mut running: RunningWork) {
                 Err(_) => (status::IO, 0),
             }
         }
-        WorkTag::OpenAt => {
-            let OpenRequest {
-                directory,
-                held,
-                path,
-                len,
-                reservation,
-            } = running
-                .work
-                .open_at
-                .take()
-                .unwrap_or_else(|| panic!("OpenAt file work lost its request"));
+        WorkPayload::ReadDirectory(request) => serve_directory(&queue, request),
+        WorkPayload::OpenAt(OpenRequest {
+            directory,
+            held,
+            path,
+            len,
+            reservation,
+        }) => {
             let node = match vfs::resolve(directory, &path[..len]) {
                 Ok(node) => node,
                 Err(error) => {
@@ -604,4 +683,49 @@ fn service(context: &mut ThreadContext, mut running: RunningWork) {
     };
 
     running.finish(&queue, status, value);
+}
+
+fn read_cookie(
+    world: &crate::world::World,
+    directory: vfs::Directory,
+    cookie: &[u8; directory::COOKIE_BYTES],
+) -> Option<[u32; 4]> {
+    let (cursor, tag) = cookie.split_at(directory::CURSOR_BYTES);
+    let cursor: &[u8; directory::CURSOR_BYTES] = cursor.try_into().ok()?;
+    let wanted = world.directory_tag(directory.scope(), cursor);
+    let differences = tag
+        .iter()
+        .zip(wanted)
+        .fold(0, |bits, (left, right)| bits | (*left ^ right));
+    if differences != 0 {
+        return None;
+    }
+    let mut words = [0; 4];
+    for (word, bytes) in words.iter_mut().zip(cursor.chunks_exact(4)) {
+        *word = u32::from_le_bytes(bytes.try_into().ok()?);
+    }
+    Some(words)
+}
+
+fn serve_directory(queue: &Queue, request: DirectoryRequest) -> (u32, u64) {
+    let Ok(mut page) = vfs::directory_page(request.directory, request.cursor) else {
+        return (status::IO, 0);
+    };
+    if let Some(words) = page.next {
+        let Some(world) = crate::world::registry::hold(queue.world) else {
+            return (status::DEAD, 0);
+        };
+        let mut cursor = [0; directory::CURSOR_BYTES];
+        for (bytes, word) in cursor.chunks_exact_mut(4).zip(words) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        let tag = world.directory_tag(request.directory.scope(), &cursor);
+        page.bytes[..directory::CURSOR_BYTES].copy_from_slice(&cursor);
+        page.bytes[directory::CURSOR_BYTES..directory::COOKIE_BYTES].copy_from_slice(&tag);
+    }
+    assert!(
+        queue.write_data(request.at, &page.bytes[..page.len]),
+        "partial directory page escaped its buffer"
+    );
+    (status::OK, page.len as u64)
 }

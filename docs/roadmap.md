@@ -210,6 +210,8 @@ Phase 7:
   frames, so a thread that cannot start unwinds the spawn. The kernel copies the named Limine
   modules under D-775 and boots the ring 3 loader. The loader starts the supervisor, which observes
   the arena refusal, checks the sibling's frame counts and observes both echo and fault endings.
+- The supervisor enumerates the mounted FAT root through `ReadDirectory`. One FAT sector advances
+  per request, and each continuation belongs to the directory and world that received it.
 
 Phase 8:
 - An `Unmapped` from a generic `unmap` settles its shootdown when dropped, so one dropped under a

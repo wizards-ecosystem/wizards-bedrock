@@ -1161,6 +1161,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   eight-slot queue does the VFS and device work, and a full queue answers `STATUS_NO_ROOM`. OpenAt
   reserves its handle and copies its path at admission and the worker installs through that
   reservation, because a FAT mount may take a `ThreadLock` that trap context refuses (D-381).
+- **D-778** `ReadDirectory` uses the file worker and requires `ENUMERATE`. The caller holds an
+  opaque authenticated continuation bound to its world and directory. The worker walks one FAT
+  sector per request and retains the cluster-cycle check across calls. This avoids a new stateful
+  kernel object per scan and repeated walks from the directory root. The loader grants the mounted
+  FAT root to the supervisor with enumeration authority.
 
 ## Devices
 

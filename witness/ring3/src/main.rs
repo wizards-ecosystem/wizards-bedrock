@@ -88,7 +88,7 @@ enum Failure {
 fn behave(entry: &Entry) -> u64 {
     if entry.argument() == witness::behaviour::SUPERVISOR {
         return match supervisor::run(entry) {
-            Ok(()) => witness::SUPERVISOR_AGREED,
+            Ok(code) => code,
             Err(failure) => failure.exit_status(),
         };
     }

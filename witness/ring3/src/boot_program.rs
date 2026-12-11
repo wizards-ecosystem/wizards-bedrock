@@ -42,9 +42,9 @@ pub(super) struct Child {
 }
 
 pub(super) struct BootProgram {
-    session: Session,
-    data: Data,
-    image: BootImage,
+    pub(super) session: Session,
+    pub(super) data: Data,
+    pub(super) image: BootImage,
 }
 
 impl BootProgram {
@@ -213,17 +213,20 @@ fn stage(
 }
 
 #[derive(Clone, Copy, Debug)]
-struct BootImage {
+pub(super) struct BootImage {
     image: u64,
     quota: u64,
     size: usize,
+    pub(super) directory: Option<u64>,
 }
 
 impl BootImage {
     fn send(self, session: &mut Session, data: &mut Data, endpoint: u64) -> Result<(), Failure> {
         let mut payload = [0; 128];
+        let count = 2 + usize::from(self.directory.is_some());
+        let roles = [role::IMAGE, role::CODE_QUOTA, role::ROOT_DIRECTORY];
         let length = bootstrap::encode(
-            &[role::IMAGE, role::CODE_QUOTA],
+            &roles[..count],
             &[b"witness.elf"],
             &[self.size as u64],
             &mut payload,
@@ -232,15 +235,17 @@ impl BootImage {
         let mut message_bytes = [0; message::BYTES_AT];
         message_bytes[..4].copy_from_slice(&message::VERSION.to_le_bytes());
         message_bytes[message::BYTES..][..4].copy_from_slice(&(length as u32).to_le_bytes());
-        message_bytes[message::HANDLES..][..4].copy_from_slice(&2u32.to_le_bytes());
+        message_bytes[message::HANDLES..][..4].copy_from_slice(&(count as u32).to_le_bytes());
         for (index, (handle, rights)) in [
             (
                 self.image,
                 Rights::TRANSFER.union(Rights::READ).union(Rights::MAP),
             ),
             (self.quota, Rights::TRANSFER.union(Rights::MODIFY)),
+            (self.directory.unwrap_or(0), Rights::ENUMERATE),
         ]
         .into_iter()
+        .take(count)
         .enumerate()
         {
             let at = message::ENTRIES_AT + index * message::ENTRY_BYTES;
@@ -292,6 +297,7 @@ impl BootImage {
         let mut sizes = sizes.chunks_exact(bootstrap::IMAGE_SIZE_BYTES);
         let mut image = None;
         let mut quota = None;
+        let mut directory = None;
         for at in (first..sizes_at).step_by(bootstrap::ROLE_BYTES) {
             let index = usize::from(half(at + 2)?);
             if index >= handles {
@@ -321,6 +327,11 @@ impl BootImage {
                         return None;
                     }
                 }
+                role::ROOT_DIRECTORY => {
+                    if directory.replace(handle()).is_some() {
+                        return None;
+                    }
+                }
                 _ => {}
             }
         }
@@ -332,6 +343,7 @@ impl BootImage {
             image,
             quota: quota?,
             size,
+            directory,
         })
     }
 }
@@ -340,7 +352,7 @@ fn get<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
     bytes.get(at..at.checked_add(N)?)?.try_into().ok()
 }
 
-struct Session {
+pub(super) struct Session {
     ring: Ring,
     next: u32,
 }
@@ -354,7 +366,7 @@ impl Session {
         Ok(Self { ring, next: 0 })
     }
 
-    fn submit(&mut self, submission: Submission) -> Result<Completion, Failure> {
+    pub(super) fn submit(&mut self, submission: Submission) -> Result<Completion, Failure> {
         let sequence = self.next;
         self.next = sequence.wrapping_add(1);
         self.ring.submit(

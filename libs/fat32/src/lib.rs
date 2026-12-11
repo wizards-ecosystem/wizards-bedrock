@@ -317,6 +317,25 @@ impl DirectoryCursor {
     pub const fn is_done(&self) -> bool {
         self.done
     }
+
+    pub fn continuation(&self) -> Option<[u32; 4]> {
+        (!self.done).then_some([
+            self.cluster,
+            self.sector,
+            self.visited,
+            self.hare.unwrap_or(0),
+        ])
+    }
+
+    pub fn resume([cluster, sector, visited, hare]: [u32; 4]) -> Self {
+        Self {
+            cluster,
+            sector,
+            visited,
+            hare: (hare != 0).then_some(hare),
+            done: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -72,6 +72,9 @@ enum PendingKind {
         request: ReadRequest,
         phase: WorkPhase,
     },
+    ReadDirectory {
+        phase: WorkPhase,
+    },
     // Ends when the world's teardown credits its frames; a cancel ends only the wait.
     Kill,
     // Armed on its endpoint until a write readies it; served at the next ring wait.
@@ -113,6 +116,8 @@ impl PendingKind {
             } | Self::Read {
                 phase: WorkPhase::Queued,
                 ..
+            } | Self::ReadDirectory {
+                phase: WorkPhase::Queued
             }
         )
     }
@@ -125,6 +130,7 @@ impl PendingKind {
             }
             Self::OpenAt { .. }
             | Self::Read { .. }
+            | Self::ReadDirectory { .. }
             | Self::Kill
             | Self::ChannelRead { .. }
             | Self::ChannelCall { .. }
@@ -465,6 +471,7 @@ impl Queue {
             Opcode::Cancel => self.cancel(process.here, submission),
             Opcode::OpenAt => return self.open_at(process, submission),
             Opcode::Read => return self.read(process, submission),
+            Opcode::ReadDirectory => return self.read_directory(process, submission),
             Opcode::Random => self.random(process, submission),
             Opcode::MemoryCreate => memory::create(process, submission),
             Opcode::MemoryCopy => memory::copy(process, submission),
@@ -886,6 +893,13 @@ impl Fields {
                 offset: true,
                 length: true,
                 buffer: true,
+                ..none
+            },
+            Opcode::ReadDirectory => Self {
+                handle: true,
+                length: true,
+                buffer: true,
+                flags: flags::DIRECTORY_RESUME,
                 ..none
             },
             Opcode::Random => Self {

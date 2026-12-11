@@ -237,6 +237,17 @@ impl World {
         let ordinal = self.spaces.fetch_add(1, Ordering::Relaxed);
         entropy::derive(&self.key.0, b"space", ordinal, mm::wipe)
     }
+
+    pub(crate) fn directory_tag(&self, scope: (u8, u64), cursor: &[u8; 16]) -> [u8; 16] {
+        let mut domain = [0; 25];
+        domain[..8].copy_from_slice(b"dir-page");
+        domain[8] = scope.0;
+        domain[9..].copy_from_slice(cursor);
+        let digest = entropy::derive(&self.key.0, &domain, scope.1, mm::wipe);
+        let mut tag = [0; 16];
+        tag.copy_from_slice(&digest[..16]);
+        tag
+    }
 }
 
 // A spawn into a world, counted only while it is Live, so its teardown's Quiesce waits for it.

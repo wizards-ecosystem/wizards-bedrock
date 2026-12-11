@@ -1,6 +1,6 @@
-use native_abi::ring::{Opcode, status};
+use native_abi::ring::{Opcode, Submission, flags, status};
 use native_abi::witness::behaviour::{ECHO, FAULT};
-use native_abi::{wait, witness, world};
+use native_abi::{directory, wait, witness, world};
 use witness_rt::Entry;
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES};
@@ -9,7 +9,7 @@ const CHILD_FRAMES_PER_COLOUR: u32 = 128;
 const SMALL_FRAMES_PER_COLOUR: u32 = 8;
 const INVALID_OPCODE_VECTOR: u64 = 6;
 
-pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
+pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
     with_world(&mut program, CHILD_FRAMES_PER_COLOUR, |program, sibling| {
         with_world(program, SMALL_FRAMES_PER_COLOUR, |program, constrained| {
@@ -24,7 +24,50 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
             FAULT,
             (wait::FAULTED, INVALID_OPCODE_VECTOR),
         )
-    })
+    })?;
+    let Some(handle) = program.image.directory else {
+        return Ok(witness::SUPERVISOR_NO_DIRECTORY);
+    };
+    list_directory(&mut program, handle)?;
+    Ok(witness::SUPERVISOR_AGREED)
+}
+
+fn list_directory(program: &mut BootProgram, handle: u64) -> Result<(), Failure> {
+    let mut mode = 0;
+    let mut bytes = [0; directory::BYTES];
+    loop {
+        let answer = program.session.submit(Submission {
+            flags: mode,
+            ..Submission::about(Opcode::ReadDirectory, 0, handle, 0).bytes(
+                0,
+                0,
+                directory::BYTES as u32,
+            )
+        })?;
+        let filled = bytes
+            .get_mut(..answer.value as usize)
+            .ok_or(Failure::Bootstrap)?;
+        program.data.read(0, filled);
+        let count = *filled.get(directory::COUNT_AT).ok_or(Failure::Bootstrap)?;
+        let mut entries = filled
+            .get(directory::ENTRIES_AT..)
+            .ok_or(Failure::Bootstrap)?;
+        for _ in 0..count {
+            let ([length, kind], tail) =
+                entries.split_first_chunk::<2>().ok_or(Failure::Bootstrap)?;
+            if *length == 0 || *kind & !directory::IS_DIRECTORY != 0 {
+                return Err(Failure::Bootstrap);
+            }
+            entries = tail.get(usize::from(*length)..).ok_or(Failure::Bootstrap)?;
+        }
+        if !entries.is_empty() {
+            return Err(Failure::Bootstrap);
+        }
+        if filled[directory::FLAGS_AT] & directory::END != 0 {
+            return Ok(());
+        }
+        mode = flags::DIRECTORY_RESUME;
+    }
 }
 
 fn with_world(

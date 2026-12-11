@@ -26,6 +26,7 @@ const WORLD_RIGHTS: Rights = Rights::DUPLICATE
     .union(Rights::SPAWN);
 
 const QUOTA_RIGHTS: Rights = Rights::TRANSFER.union(Rights::MODIFY);
+const DIRECTORY_RIGHTS: Rights = Rights::TRANSFER.union(Rights::ENUMERATE);
 
 // A boot module handed to the loader: an image role named by its argument.
 #[derive(Clone, Copy, Debug)]
@@ -45,10 +46,11 @@ pub(crate) fn spawn_loader(
 ) -> Result<ObservationRef, Refusal> {
     let root = world::root().ok_or(Refusal::Dead)?;
     let world = registry::hold(root).ok_or(Refusal::Dead)?;
+    let directory = crate::vfs::root();
     let mut roles = [0u16; MESSAGE_HANDLES as usize];
     let mut arguments: [&[u8]; MESSAGE_HANDLES as usize] = [&[]; MESSAGE_HANDLES as usize];
     let mut sizes = [0u64; MESSAGE_HANDLES as usize];
-    let count = images.len() + 2;
+    let count = images.len() + 2 + usize::from(directory.is_some());
     if count > roles.len() {
         return Err(Refusal::Limit);
     }
@@ -59,6 +61,9 @@ pub(crate) fn spawn_loader(
     }
     roles[images.len()] = role::WORLD;
     roles[images.len() + 1] = role::CODE_QUOTA;
+    if directory.is_some() {
+        roles[images.len() + 2] = role::ROOT_DIRECTORY;
+    }
     let mut message = [0u8; MESSAGE_BYTES as usize];
     let length = bootstrap::encode(
         &roles[..count],
@@ -85,6 +90,9 @@ pub(crate) fn spawn_loader(
         }
         moved[images.len()] = Some((ObjectRef::World(root), WORLD_RIGHTS));
         moved[images.len() + 1] = Some((ObjectRef::CodeQuota(root), QUOTA_RIGHTS));
+        if let Some(directory) = directory {
+            moved[images.len() + 2] = Some((ObjectRef::Directory(directory), DIRECTORY_RIGHTS));
+        }
         if !channel::post_alone(&world, lone, &message[..length], &mut moved) {
             release_moved(&world, &mut moved);
             return Err(Refusal::Limit);

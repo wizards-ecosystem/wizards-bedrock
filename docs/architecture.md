@@ -821,6 +821,7 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 21 | `ProcessSpawn` | spawns a process from the 64-byte spawn descriptor in buffer `buffer` at `at` (8-byte aligned, `native_abi::spawn`) into the caller's world or a descendant (`SPAWN`); consumes the staged space and moves the bootstrap endpoint (both `TRANSFER`). Completes with a process handle `DUPLICATE TRANSFER WAIT INSPECT`; `DENIED` for a bad start or stack, `NO_QUOTA`, `NO_MEMORY`, `LIMIT`, `DEAD` |
 | 22 | `Wait` | needs `WAIT` on a process handle; completes when the process has ended with the detail as value and the kind (1 exited, 2 faulted, 3 killed) as `extra`; `LIMIT` past 4 pending waits |
 | 23 | `ThreadCreate` | starts a thread of the calling process at `argument` with its stack top in `offset` and `second` in `rdi`, and no entry block. The entry must lie in an executable record of a sealed executable object and the top, 16-byte aligned, just above a writable object record, in the caller's space (`DENIED` otherwise); `LIMIT` past the world's threads limit, `BUSY` while another thread's operation has the space, `DEAD` once the process is ending |
+| 29 | `ReadDirectory` | needs `ENUMERATE` on a directory handle. Reads one page into a 512-byte region of buffer 0 and returns the number of bytes produced. With flag bit 0, resumes from the cookie at the start of that region |
 
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
 (4), `CANCELLED` (5), `NOT_FOUND` (6, a cancel that named nothing in flight), `NO_ROOM` (7),
@@ -833,9 +834,17 @@ A pending operation stays
 in its slot until its completion is posted, and ring pages are reclaimed only once the queue is
 quiet. Cancellation is advisory.
 
-`OpenAt`, `Read` and `Random` move data through buffer 0, so the kernel validates no user pointer
-for them. A file opened from a directory gets `READ` plus the directory's universal rights. No
-program can hold a directory handle today, because spawn installs only the birth endpoint.
+`OpenAt`, `Read`, `ReadDirectory` and `Random` move data through buffer 0, so the kernel validates
+no user pointer for them. A file opened from a directory gets `READ` plus the directory's universal
+rights. The boot loader passes the mounted FAT root to the supervisor with `ENUMERATE` alone.
+
+Directory pages begin with a 32-byte cookie, a flags byte, an entry count and two reserved bytes.
+Each entry contains its name length, a directory flag and the name bytes. End of directory sets
+flag bit 0. Otherwise the caller copies the cookie into the next request. A successful page can
+contain zero names and still advance, for example when a FAT sector contains only deleted entries.
+The worker advances at most one FAT sector per request. A keyed tag binds the cookie to its
+world and directory, so only an issued continuation can choose a later position. A fresh
+request starts at the beginning. A cookie from another directory or world returns `BAD_BUFFER`.
 
 ### Calls
 
@@ -1052,7 +1061,7 @@ world: it copies the loader module into an object sealed for execution, mapped w
 `address::LOADER` and entered at its first byte, gives it a stack, and posts one bootstrap message
 (`native_abi::bootstrap`) into an endpoint with no peer. Each image role carries a sealed
 read-only handle, an exact byte count and a filename. The message also carries the root world
-without `KILL` and the root's code quota.
+without `KILL`, the root's code quota and the FAT root directory if mounted.
 
 The observation (`kernel/src/process/observation.rs`) is an object in the spawner's world, the root
 for a kernel spawn, paid from the spawner's arena. The spawner holds it strongly and the process
@@ -1198,7 +1207,7 @@ names `storage` and `console` (`kernel/src/devfs.rs`). A device is its own `Node
 paths, escapes and over-long names are refused, and there is no root. Reads have no cursor: each
 `Read` names its offset.
 
-`RingEnter` only validates and admits `OpenAt` and `Read`. One kernel worker fed by a fixed
+`RingEnter` only validates and admits `OpenAt`, `Read` and `ReadDirectory`. One kernel worker fed by a fixed
 eight-slot queue (`kernel/src/queue/work.rs`) does the VFS and device work and posts the
 completion; a full queue answers `NO_ROOM`. `OpenAt` reserves its handle slot and copies its path
 at admission. The in-kernel FAT reader and file worker are temporary until Phase 10's object store
