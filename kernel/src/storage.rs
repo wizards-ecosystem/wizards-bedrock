@@ -364,7 +364,7 @@ fn retire_candidate(mut device: pci::Device, ordinal: usize) -> Selection {
             return Selection::Halted;
         }
     }
-    if !iommu::release_candidate(&device) {
+    if !iommu::release_candidate(&device, &mut []) {
         warn!("nvme: candidate {ordinal} could not return its dma domain; selection halted");
         pci::retain_failed_release(device);
         return Selection::Halted;

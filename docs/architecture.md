@@ -1172,11 +1172,11 @@ the whole DMAR.
 
 The VT-d unit provides eight DMA domains. Requesters on one bus share its context table, and
 each requester gets its own second-level tables and domain ID. A mapping binds its frames to a
-non-repeating owner identity. A failed map, unmap or invalidation retains uncertainty, and
-retirement refuses live mappings. Retirement clears the requester's context and drains DMA
-before reusing its domain ID. Other requesters keep their contexts. Admission spends the
-function's `DmaDomain` proof and enables the upstream bridges, whose leases last while a live
-domain depends on them.
+non-repeating owner identity. A failed map, unmap or invalidation retains the affected frames.
+Retirement checks the complete set of live mappings, clears the requester's context and drains
+DMA before releasing those frames or reusing the domain ID. Other requesters keep their contexts.
+Admission spends the function's `DmaDomain` proof and enables the upstream bridges. A bridge
+lease lasts while a live domain depends on it.
 
 The remapping unit keeps queued invalidation enabled from takeover. Context, IOTLB and interrupt
 entry invalidations share a 4 KiB descriptor ring with a completion word in separate memory.
@@ -1207,11 +1207,11 @@ notification and interrupt ranges against those windows. MSI-X table and pending
 are checked alongside the transport ranges. Boot then enables memory decode for the common
 configuration, verifies the bus-master fence, resets the device and negotiates VirtIO 1.0.
 It checks the required queue limits and notification addresses. On a block device with
-`ACCESS_PLATFORM`, the boot probe attaches the VT-d domain and reads sector zero twice through one
-split queue. The device can read the descriptor, request and available-ring frame and
-write the separate completion and data frame. The probe fences bus mastering, resets the
-device, revokes the DMA mappings and retires the lease. The shipped QEMU boot requires a
-successful VirtIO read with NVMe's domain active and then mounts FAT32 through NVMe.
+`ACCESS_PLATFORM`, the boot probe reads sector zero twice through one split queue, then resets
+the device and reads again in a fresh DMA domain. The device can read the descriptor, request and
+available-ring frame and write the separate completion and data frame. The probe fences bus
+mastering, resets the device, revokes the DMA mappings and retires the lease. The shipped QEMU
+boot requires the VirtIO reads with NVMe's domain active and then mounts FAT32 through NVMe.
 
 ## 9. Storage and the VFS
 

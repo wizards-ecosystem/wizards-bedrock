@@ -66,7 +66,7 @@ fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, dma_r
         report(at, kind, transport, queues);
         if let Some((all_zero, active_domains)) = read {
             info!(
-                "virtio: {at} read sector 0 twice through one split queue with {active_domains} DMA domain(s) active, all zero={all_zero}"
+                "virtio: {at} read sector 0 twice and again after reset with {active_domains} DMA domain(s) active, all zero={all_zero}"
             );
             info!("{}", Record::Fact(Fact::VirtioBlockRead));
             if active_domains >= 2 {

@@ -60,7 +60,7 @@ pub enum Error {
     InterruptBoundaryLost,
     NoActiveDomain,
     DomainStillActive,
-    DomainHasMappings,
+    MappingSetMismatch,
     InvalidationQueueRefused,
     InvalidationQueueUnavailable,
     InvalidationQueueFault { status: u32 },
@@ -131,8 +131,8 @@ impl fmt::Display for Error {
             }
             Self::NoActiveDomain => formatter.write_str("the unit has no active DMA domain"),
             Self::DomainStillActive => formatter.write_str("the prior DMA domain is still active"),
-            Self::DomainHasMappings => {
-                formatter.write_str("the DMA domain still owns mapped frames")
+            Self::MappingSetMismatch => {
+                formatter.write_str("the supplied segments do not cover the DMA domain's mappings")
             }
             Self::InvalidationQueueRefused => {
                 formatter.write_str("the invalidation queue did not read back as configured")
@@ -677,13 +677,25 @@ impl Vtd {
         })
     }
 
-    pub fn park(&mut self, function: Address) -> Result<(), Error> {
+    pub fn park(
+        &mut self,
+        function: Address,
+        segments: &mut [&mut DmaSegment],
+    ) -> Result<(), Error> {
         if !self.is_boundary_active() {
             return Err(Error::InterruptBoundaryLost);
         }
         let slot = self.slot(function).ok_or(Error::NoActiveDomain)?;
-        if self.active_mut(slot).mappings != 0 {
-            return Err(Error::DomainHasMappings);
+        let domain = self.domains[slot].ok_or(Error::NoActiveDomain)?;
+        let mut mapped = 0;
+        for segment in segments.iter().filter(|segment| segment.has_mapping()) {
+            if !segment.is_mapped_by(domain.owner) {
+                return Err(Error::MappingSetMismatch);
+            }
+            mapped += 1;
+        }
+        if mapped != domain.mappings {
+            return Err(Error::MappingSetMismatch);
         }
         let bus = function.bus();
         let context = self.context_slot(bus).ok_or(Error::NoActiveDomain)?;
@@ -697,6 +709,12 @@ impl Vtd {
         self.invalidate(Invalidation::ContextAndDrainDma)?;
         if !self.is_boundary_active() {
             return Err(Error::InterruptBoundaryLost);
+        }
+        for segment in segments.iter_mut().filter(|segment| segment.has_mapping()) {
+            assert!(
+                segment.release_mapping(domain.owner),
+                "a retiring domain lost a checked mapping"
+            );
         }
         self.domains[slot] = None;
         if !shared {

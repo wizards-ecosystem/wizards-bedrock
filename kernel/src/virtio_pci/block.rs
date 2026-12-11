@@ -52,7 +52,31 @@ pub(super) fn read(
         mapping: common,
         base,
     };
-    let outcome = transfer(device, &mut registers, transport.notify, extra.as_mut());
+    let mut run = |sectors: &[u64]| {
+        transfer(
+            device,
+            &mut registers,
+            transport.notify,
+            extra.as_mut(),
+            sectors,
+        )
+    };
+    let outcome = match run(&[0, 0]) {
+        ReadOutcome::Read {
+            all_zero,
+            active_domains,
+        } => match run(&[0]) {
+            ReadOutcome::Read {
+                all_zero: restarted_zero,
+                active_domains: restarted_domains,
+            } => ReadOutcome::Read {
+                all_zero: all_zero && restarted_zero,
+                active_domains: active_domains.min(restarted_domains),
+            },
+            failure => failure,
+        },
+        failure => failure,
+    };
     if let Some(mapping) = extra
         && !retire_bar(context, at, usize::from(index), mapping)
     {
@@ -66,6 +90,7 @@ fn transfer(
     registers: &mut Common<'_>,
     notify: Notification,
     extra: Option<&mut MappedBar>,
+    sectors: &[u64],
 ) -> ReadOutcome {
     let at = device.at();
     let Some(mut queue) = BlockQueue::new() else {
@@ -80,9 +105,11 @@ fn transfer(
     let result = queue.admit(device, registers.mapping).and_then(|()| {
         let notify_offset = queue.activate(registers, notify)?;
         let doorbell = extra.unwrap_or(&mut *registers.mapping);
-        let first = queue.read_sector(0, doorbell, notify_offset)?;
-        let second = queue.read_sector(0, doorbell, notify_offset)?;
-        Ok(first && second)
+        let mut all_zero = true;
+        for &sector in sectors {
+            all_zero &= queue.read_sector(sector, doorbell, notify_offset)?;
+        }
+        Ok(all_zero)
     });
     let active_domains = iommu::domain_count();
     if let Err(reason) = result {
@@ -96,11 +123,14 @@ fn transfer(
     if let Err(reason) = reset {
         warn!("virtio: {at} block requester reset refused: {reason}");
     }
-    if fenced.is_err() || reset.is_err() {
+    if fenced.is_err() {
         return ReadOutcome::Retained;
     }
-    if !queue.revoke(at) || !iommu::release_candidate(device) {
+    if !iommu::release_candidate(device, &mut [&mut queue.outbound, &mut queue.inbound]) {
         warn!("virtio: {at} block DMA retirement was quarantined");
+        return ReadOutcome::Retained;
+    }
+    if reset.is_err() {
         return ReadOutcome::Retained;
     }
     if let Ok(all_zero) = result {
@@ -268,18 +298,6 @@ impl BlockQueue {
             return Ok(data.iter().all(|byte| *byte == 0));
         }
         Err(Error::Timeout)
-    }
-
-    fn revoke(&mut self, function: pci_config::Address) -> bool {
-        let mut installed = iommu::installed();
-        let Some(mut isolation) = installed.as_mut().and_then(|unit| unit.space(function)) else {
-            return false;
-        };
-        let outbound =
-            !self.outbound.has_mapping() || isolation.unmap_segment(&mut self.outbound).is_ok();
-        let inbound =
-            !self.inbound.has_mapping() || isolation.unmap_segment(&mut self.inbound).is_ok();
-        outbound && inbound
     }
 }
 

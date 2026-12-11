@@ -17,6 +17,7 @@ use wost::arch::current::vtd::{
     DmaDomain, DmaSpace, Establishment, InterruptIsolation, Retargeting, Vtd,
 };
 use wost::boot::BootInfo;
+use wost::mm::DmaSegment;
 use wost::sync::{Leaf, SpinLock, ThreadLock, ThreadLockGuard};
 
 use crate::mem::{self, DeviceRetirement};
@@ -642,15 +643,15 @@ fn install(unit: InstalledUnit) {
     *installed = Some(unit);
 }
 
-pub(crate) fn release_candidate(device: &pci::Device) -> bool {
+pub(crate) fn release_candidate(device: &pci::Device, segments: &mut [&mut DmaSegment]) -> bool {
     let mut installed = INSTALLED.lock();
-    let Some(unit) = installed.as_mut() else {
-        return true;
-    };
     let at = device.at().function_base();
-    if !unit.isolation.functions().any(|function| function == at) {
-        return true;
-    }
+    let Some(unit) = installed
+        .as_mut()
+        .filter(|unit| unit.isolation.functions().any(|function| function == at))
+    else {
+        return segments.iter().all(|segment| !segment.has_mapping());
+    };
     if unit.state != InstalledState::Ready {
         return false;
     }
@@ -658,7 +659,7 @@ pub(crate) fn release_candidate(device: &pci::Device) -> bool {
         warn!("iommu: requester {at} could not prove retirement fencing: {reason}");
         return false;
     }
-    if let Err(reason) = unit.isolation.park(at) {
+    if let Err(reason) = unit.isolation.park(at, segments) {
         warn!("iommu: requester {at} could not retire its domain: {reason}");
         unit.state = InstalledState::Quarantined;
         return false;
