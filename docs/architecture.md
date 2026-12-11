@@ -1203,11 +1203,12 @@ so the retirement path runs on every boot.
 The driver (`kernel/src/nvme.rs`, over `libs/nvme`) brings up one controller with one I/O queue
 pair, polled and read-only. Queue size, doorbell stride, timeouts and page sizes come from `CAP`,
 and every poll is bounded. Controller interrupts are masked through `INTMS`. A namespace must use
-512-byte blocks with no metadata, and one command is outstanding at a time. A command with an
-uncertain outcome is resolved by clearing `CC.EN` and
-observing `CSTS.RDY = 0`; otherwise every queue and buffer frame is withheld for the boot. A
-timeout or protocol anomaly stops the controller for the rest of the boot with one logged reason,
-and later reads complete with `IO`.
+512-byte blocks with no metadata, and one command is outstanding at a time. The controller owns a
+write-only DMA page for Identify Namespace and block reads. Admission maps it before enabling bus
+mastering. The queue and transfer mappings stay installed while the controller runs, so command
+polling keeps the IOMMU lock free. A timeout or protocol anomaly clears `CC.EN`. Once
+`CSTS.RDY = 0` is observed, the driver revokes all DMA mappings and drains the IOMMU. An uncertain
+stop or revocation withholds the affected frames for the boot. Later reads complete with `IO`.
 
 `libs/fat32` is a read-only, allocation-free FAT32 reader over any `Sectors` source, the same crate
 on the host and in the kernel. The volume starts at sector 2048 of the namespace

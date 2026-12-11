@@ -221,6 +221,8 @@ Phase 7:
 Phase 8:
 - Generic `unmap` returns an `Unmapped` token that holds the detached frames. The caller releases
   the token after unlocking, as it does for task stacks and device ranges.
+- Paired roots retain PCID pairs on processors with PCID and INVPCID. Shootdowns cover both tags
+  on processors retaining the address space (D-783).
 - A cross-world channel write pins its peer's world through a per-processor publication slot
   (D-782). `cargo xtask ipc-bench` builds a separate machine with the former shared count for
   comparison. Add `--per-cpu-pins` for the kernel's publication slots or `--quiescent-pins` for
@@ -244,11 +246,9 @@ Phase 9:
 - Claims are linear tokens never dropped, and uncertain outcomes park in write-only statics
   (`kernel/src/pci.rs`, `kernel/src/iommu.rs`, `kernel/src/nvme.rs`). Restartable drivers need a
   revoke that cannot be refused.
-- NVMe runs one command at a time with no reset path, maps each buffer per command with a global
-  invalidation and holds the IOMMU lock across the wait (`kernel/src/nvme.rs`,
-  `kernel/src/nvme/io.rs`). It maps the buffer before checking that a command may start and ignores
-  a failed unmap on that path. A fenced driver needs per-core queues, long-lived mappings and a
-  bring-up a reset can rerun.
+- NVMe polls one command at a time on long-lived queue and transfer mappings
+  (`kernel/src/nvme.rs`, `kernel/src/nvme/io.rs`). It revokes all its DMA mappings after observing
+  a stop. A fenced driver needs per-core queues and a bring-up it can rerun after reset.
 
 Phase 10:
 - The NVMe path is read-only: no Identify Controller, PRP lists, Write, Flush, shutdown

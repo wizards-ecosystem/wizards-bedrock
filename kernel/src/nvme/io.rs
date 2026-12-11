@@ -1,9 +1,9 @@
+use core::sync::atomic::{Ordering, fence};
+
 use nvme::{
     Capabilities, Capacity, Command, Completion, NAMESPACE_IDENTIFY_BYTES, Namespace, PollLimit,
     ReadTransfer,
 };
-use wost::arch::current::vtd::Vtd;
-use wost::mm::{self, DmaSegment};
 use x86_paging::PAGE_SIZE;
 
 use super::{
@@ -24,17 +24,14 @@ impl Controller {
     }
 
     pub(super) fn identify_namespace(&mut self, capacity: Capacity) -> Result<(), BringUpError> {
-        let mut buffer = mm::allocate_contiguous(1, 1)
-            .and_then(DmaSegment::zeroed)
-            .ok_or(BringUpError::NoMemory)?;
-        let address = buffer.address().ok_or(BringUpError::NoMemory)?.get();
+        let address = self.data.address().ok_or(BringUpError::NoMemory)?.get();
 
         let command = Command::identify_namespace(self.take_id(), NAMESPACE, address, PAGE_SIZE)
             .ok_or(BringUpError::NotReady)?;
-        self.submit_admin(command, Some(&mut buffer))?;
+        self.submit_admin(command)?;
 
         let mut identify = [0u8; NAMESPACE_IDENTIFY_BYTES];
-        if !buffer.read_at(0, &mut identify) {
+        if !self.data.read_at(0, &mut identify) {
             return Err(BringUpError::NoMemory);
         }
         self.configure_namespace(&identify, capacity)
@@ -55,7 +52,7 @@ impl Controller {
     fn create_io_queues(&mut self, capacity: Capacity) -> Result<(), BringUpError> {
         let negotiation =
             Command::number_of_queues(self.take_id(), 1, 1).ok_or(BringUpError::QueueSize)?;
-        self.submit_admin(negotiation, None)?;
+        self.submit_admin(negotiation)?;
 
         let pair = QueuePair::new(IO_QUEUE, capacity).ok_or(BringUpError::NoMemory)?;
         // Owned before the first fallible domain transition, so retirement sees a partial map.
@@ -89,7 +86,7 @@ impl Controller {
             PAGE_SIZE,
         )
         .ok_or(BringUpError::QueueSize)?;
-        self.submit_admin(completion, None)?;
+        self.submit_admin(completion)?;
 
         let submission = Command::create_submission_queue(
             self.take_id(),
@@ -100,28 +97,21 @@ impl Controller {
             PAGE_SIZE,
         )
         .ok_or(BringUpError::QueueSize)?;
-        self.submit_admin(submission, None)?;
+        self.submit_admin(submission)?;
 
         Ok(())
     }
 
-    pub(crate) fn read_blocks(
-        &mut self,
-        lba: u64,
-        blocks: u32,
-        into: &mut DmaSegment,
-    ) -> Result<(), BringUpError> {
-        let buffer_bytes = into.len().ok_or(BringUpError::NotReady)?;
-        let request = self.validate_read(lba, blocks, buffer_bytes)?;
-        self.submit_read(request, into)
+    pub(crate) fn read_blocks(&mut self, lba: u64, blocks: u32) -> Result<(), BringUpError> {
+        if !self.data.has_mapping() {
+            return Err(BringUpError::NotReady);
+        }
+        let request = self.validate_read(lba, blocks)?;
+        self.submit_read(request)
     }
 
-    fn validate_read(
-        &self,
-        lba: u64,
-        blocks: u32,
-        buffer_bytes: u64,
-    ) -> Result<ReadTransfer, BringUpError> {
+    fn validate_read(&self, lba: u64, blocks: u32) -> Result<ReadTransfer, BringUpError> {
+        let buffer_bytes = self.data.len().ok_or(BringUpError::NotReady)?;
         ReadTransfer::new(
             lba,
             blocks,
@@ -133,19 +123,12 @@ impl Controller {
         .map_err(BringUpError::InvalidTransfer)
     }
 
-    fn submit_read(
-        &mut self,
-        request: ReadTransfer,
-        into: &mut DmaSegment,
-    ) -> Result<(), BringUpError> {
-        if self.io.is_none() {
-            return Err(BringUpError::NotReady);
-        }
-        let address = into.address().ok_or(BringUpError::NotReady)?.get();
+    fn submit_read(&mut self, request: ReadTransfer) -> Result<(), BringUpError> {
+        let address = self.data.address().ok_or(BringUpError::NotReady)?.get();
         let command = Command::read(self.take_id(), NAMESPACE, address, PAGE_SIZE, request)
             .ok_or(BringUpError::NotReady)?;
 
-        self.submit_on(IO_QUEUE, command, Some(into)).map(|_| ())
+        self.submit_on(IO_QUEUE, command).map(|_| ())
     }
 
     fn take_id(&mut self) -> u16 {
@@ -154,21 +137,11 @@ impl Controller {
         id
     }
 
-    fn submit_admin(
-        &mut self,
-        command: Command,
-        data: Option<&mut DmaSegment>,
-    ) -> Result<Completion, BringUpError> {
-        self.submit_on(0, command, data)
+    fn submit_admin(&mut self, command: Command) -> Result<Completion, BringUpError> {
+        self.submit_on(0, command)
     }
 
-    // The buffer enters the domain before the doorbell and leaves once a completion proves it idle.
-    fn submit_on(
-        &mut self,
-        queue_id: u16,
-        command: Command,
-        mut data: Option<&mut DmaSegment>,
-    ) -> Result<Completion, BringUpError> {
+    fn submit_on(&mut self, queue_id: u16, command: Command) -> Result<Completion, BringUpError> {
         let expected = command.id();
         let capabilities = self.capabilities;
         let submission_doorbell =
@@ -184,24 +157,7 @@ impl Controller {
         if self.registers.is_none() {
             return Err(BringUpError::NotMapped);
         }
-        let mut installed = crate::iommu::installed();
-        let isolation = installed.as_mut().ok_or(BringUpError::Isolation)?;
-        #[cfg(feature = "selftest")]
-        let mapping = if self.leave_data_unmapped {
-            DataMapping::Unmapped
-        } else {
-            DataMapping::Mapped
-        };
-        #[cfg(not(feature = "selftest"))]
-        let mapping = DataMapping::Mapped;
-        if mapping == DataMapping::Mapped
-            && let Some(buffer) = data.as_deref_mut()
-            && isolation.map_segment_for_device_write(buffer).is_err()
-        {
-            return Err(BringUpError::Isolation);
-        }
         if !self.dma.reserve() {
-            let _unmapped = unmap_data(isolation, data.as_deref_mut(), mapping);
             return Err(BringUpError::NotReady);
         }
 
@@ -213,11 +169,11 @@ impl Controller {
                     self.dma.cancel_unpublished(),
                     "an unpublished DMA reservation must be cancellable"
                 );
-                let _unmapped = unmap_data(isolation, data.as_deref_mut(), mapping);
                 return Err(reason);
             }
         };
         let registers = &mut self.registers;
+        fence(Ordering::Release);
         let Some(rung) = self.dma.publish_with(|publication| {
             registers
                 .as_mut()
@@ -229,7 +185,7 @@ impl Controller {
             panic!("a prepared DMA reservation must publish exactly once");
         };
         if let Err(error) = rung {
-            return self.fail_submitted(error, data.as_deref_mut(), isolation, mapping);
+            return self.fail_controller(error);
         }
         let mut limit = PollLimit::after_ms(clock_ns(), COMMAND_TIMEOUT_MS, POLL_ATTEMPTS);
         #[cfg(feature = "selftest")]
@@ -240,22 +196,18 @@ impl Controller {
             let found = match self.poll_completion(queue_id) {
                 Ok(found) => found,
                 Err(reason) => {
-                    return self.fail_submitted(reason, data.as_deref_mut(), isolation, mapping);
+                    return self.fail_controller(reason);
                 }
             };
 
             if let Some(entry) = found {
                 if let Err(reason) = self.accept_completion(queue_id, expected, &entry) {
-                    return self.fail_submitted(reason, data.as_deref_mut(), isolation, mapping);
+                    return self.fail_controller(reason);
                 }
                 assert!(
                     self.dma.complete(),
                     "a matching completion must finish one published command"
                 );
-                // The buffer leaves the domain before the completion is acknowledged.
-                if !unmap_data(isolation, data.as_deref_mut(), mapping) {
-                    return self.fail_controller(BringUpError::Isolation);
-                }
                 if let Err(error) = self.acknowledge_completion(queue_id) {
                     return self.fail_controller(error);
                 }
@@ -266,7 +218,7 @@ impl Controller {
             }
             core::hint::spin_loop();
         }
-        self.fail_submitted(BringUpError::Timeout, data, isolation, mapping)
+        self.fail_controller(BringUpError::Timeout)
     }
 
     fn stage_submission(&mut self, queue_id: u16, command: &Command) -> Result<u32, BringUpError> {
@@ -292,6 +244,7 @@ impl Controller {
         if Completion::from_bytes(bytes).phase != queue.phase {
             return Ok(None);
         }
+        fence(Ordering::Acquire);
         if !queue.completion.read_at(at, &mut bytes) {
             return Err(BringUpError::NoMemory);
         }
@@ -341,29 +294,16 @@ impl Controller {
             .and_then(|registers| write(registers, doorbell, head))
     }
 
-    // A retained buffer stays mapped, as the device may still reach it.
-    fn fail_submitted<T>(
-        &mut self,
-        error: BringUpError,
-        mut data: Option<&mut DmaSegment>,
-        isolation: &mut Vtd,
-        mapping: DataMapping,
-    ) -> Result<T, BringUpError> {
+    fn fail_controller<T>(&mut self, error: BringUpError) -> Result<T, BringUpError> {
         warn!("nvme: {error}; the controller is stopped for the rest of the boot");
-        self.stop_dma(data.as_deref_mut());
-        if !self.dma.must_retain() && !unmap_data(isolation, data, mapping) {
-            warn!("nvme: a quiesced transfer buffer stays mapped in the dma domain");
+        self.stop_dma();
+        if self.dma.is_quiesced() && !self.revoke_dma() {
+            warn!("nvme: a quiesced controller still has a dma mapping");
         }
         Err(error)
     }
 
-    fn fail_controller<T>(&mut self, error: BringUpError) -> Result<T, BringUpError> {
-        warn!("nvme: {error}; the controller is stopped for the rest of the boot");
-        self.stop_dma(None);
-        Err(error)
-    }
-
-    pub(super) fn stop_dma(&mut self, data: Option<&mut DmaSegment>) {
+    pub(super) fn stop_dma(&mut self) {
         if !self.dma.is_settled() {
             match stop_controller(self) {
                 Ok(stopped) => stopped.quiesce(),
@@ -376,24 +316,26 @@ impl Controller {
             if let Some(queue) = self.io.as_mut() {
                 queue.retain();
             }
-            if let Some(segment) = data {
-                segment.retain();
-            }
+            self.data.retain();
         }
     }
 
-    // Every queue leaves the domain before its frames drop.
-    fn unmap_queues(&mut self) -> bool {
-        let io_mapped = self.io.as_ref().is_some_and(QueuePair::has_mappings);
-        if !self.admin.has_mappings() && !io_mapped {
+    fn has_dma_mappings(&self) -> bool {
+        self.admin.has_mappings()
+            || self.io.as_ref().is_some_and(QueuePair::has_mappings)
+            || self.data.has_mapping()
+    }
+
+    fn revoke_dma(&mut self) -> bool {
+        assert!(
+            self.dma.is_quiesced(),
+            "the controller must stop before revoking its DMA mappings"
+        );
+        if !self.has_dma_mappings() {
             return true;
         }
         let mut installed = crate::iommu::installed();
         let Some(isolation) = installed.as_mut() else {
-            self.admin.retain_mapped();
-            if let Some(queue) = self.io.as_mut() {
-                queue.retain_mapped();
-            }
             return false;
         };
         let admin = self.admin.unmap_from(isolation);
@@ -401,7 +343,8 @@ impl Controller {
             .io
             .as_mut()
             .is_none_or(|queue| queue.unmap_from(isolation));
-        admin && io
+        let data = !self.data.has_mapping() || isolation.unmap_segment(&mut self.data).is_ok();
+        admin && io && data
     }
 
     pub(crate) fn retire(
@@ -411,15 +354,15 @@ impl Controller {
     ) -> ControllerRetirement {
         if let Err(reason) = device.disable_bus_master_for_retirement() {
             warn!("nvme: bus-master retirement fence refused: {reason}");
-            self.stop_dma(None);
+            self.stop_dma();
             return quarantine_controller(self);
         }
-        self.stop_dma(None);
+        self.stop_dma();
         if !self.dma.is_quiesced() {
             return quarantine_controller(self);
         }
-        if !self.unmap_queues() {
-            warn!("nvme: a queue mapping stayed reachable during retirement");
+        if !self.revoke_dma() {
+            warn!("nvme: a dma mapping stayed reachable during retirement");
             return quarantine_controller(self);
         }
         let Some(registers) = self.registers.take() else {
@@ -436,14 +379,25 @@ impl Controller {
     }
 
     #[cfg(feature = "selftest")]
-    pub(crate) fn a_timeout_quiesces_before_dma_returns(&mut self, data: &mut DmaSegment) -> bool {
+    pub(super) fn a_timeout_quiesces_before_dma_returns(&mut self) -> bool {
         self.force_timeout = true;
-        let result = self.read_blocks(0, 1, data);
+        let result = self.read_blocks(0, 1);
         self.force_timeout = false;
 
         matches!(result, Err(BringUpError::Timeout))
             && self.dma.is_quiesced()
-            && !data.is_retained()
+            && !self.has_dma_mappings()
+            && !self.data.is_retained()
+    }
+
+    #[cfg(feature = "selftest")]
+    pub(super) fn read_unmapped_for_test(&mut self) -> Result<(), BringUpError> {
+        assert!(
+            !self.data.has_mapping(),
+            "the isolation witness requires a revoked transfer page"
+        );
+        let request = self.validate_read(0, 1)?;
+        self.submit_read(request)
     }
 
     fn queue_mut(&mut self, queue_id: u16) -> Option<&mut QueuePair> {
@@ -452,15 +406,4 @@ impl Controller {
         }
         self.io.as_mut().filter(|queue| queue.id == queue_id)
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DataMapping {
-    Mapped,
-    Unmapped,
-}
-
-fn unmap_data(isolation: &mut Vtd, data: Option<&mut DmaSegment>, mapping: DataMapping) -> bool {
-    mapping == DataMapping::Unmapped
-        || data.is_none_or(|segment| isolation.unmap_segment(segment).is_ok())
 }

@@ -1,5 +1,6 @@
 use nvme::{Capabilities, Capacity, configuration, register};
 use wost::arch::current::pci::MappedBar;
+use wost::mm::{self, DmaSegment};
 use x86_paging::PAGE_SIZE;
 
 use super::{
@@ -24,6 +25,9 @@ pub(crate) fn prepare(context: &mut ThreadContext, mut registers: MappedBar) -> 
         Ok(allocated) => allocated,
         Err(reason) => return PrepareOutcome::Failed(retire_disabled(context, registers, reason)),
     };
+    let Some(data) = mm::allocate_contiguous(1, 1).and_then(DmaSegment::zeroed) else {
+        return PrepareOutcome::Failed(retire_disabled(context, registers, BringUpError::NoMemory));
+    };
     if let Err(reason) = program_admin_registers(&mut registers, &admin, capacity) {
         return PrepareOutcome::Failed(retire_disabled(context, registers, reason));
     }
@@ -41,12 +45,11 @@ pub(crate) fn prepare(context: &mut ThreadContext, mut registers: MappedBar) -> 
         capabilities,
         admin,
         io: None,
+        data,
         next_id: 1,
         dma: DmaState::idle(),
         #[cfg(feature = "selftest")]
         force_timeout: false,
-        #[cfg(feature = "selftest")]
-        leave_data_unmapped: false,
         blocks: 0,
         block_bytes: 0,
     };

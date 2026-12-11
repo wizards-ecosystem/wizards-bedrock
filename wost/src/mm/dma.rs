@@ -84,6 +84,10 @@ impl DmaSegment {
         self.segment.is_none()
     }
 
+    pub const fn has_mapping(&self) -> bool {
+        self.mapping_owner.is_some()
+    }
+
     #[must_use = "a refused DMA-segment fill changed no bytes"]
     pub fn fill(&mut self, byte: u8) -> bool {
         let Some(segment) = self.segment.as_mut() else {

@@ -290,11 +290,6 @@ fn admit_candidate(
     CandidateStage::Admitted(device, admitted)
 }
 
-#[inline(never)]
-fn allocate_cleared_startup_buffer() -> Option<wost::mm::DmaSegment> {
-    wost::mm::DmaSegment::zeroed(wost::mm::allocate_contiguous(1, 1)?)
-}
-
 fn start_candidate(
     stage: &mut CandidateStage,
     context: &mut thread::ThreadContext,
@@ -321,18 +316,7 @@ fn start_candidate(
         }
     };
 
-    let Some(mut buffer) = allocate_cleared_startup_buffer() else {
-        warn!("nvme: no cleared memory for a read buffer");
-        match controller.retire(&mut device, context) {
-            nvme::ControllerRetirement::Retired => {}
-            nvme::ControllerRetirement::Quarantined(quarantine) => {
-                nvme::keep_controller_quarantine(quarantine, device);
-                return CandidateStage::Settled(Selection::Halted);
-            }
-        }
-        return CandidateStage::Retire(device);
-    };
-    match controller.read_blocks(0, 1, &mut buffer) {
+    match controller.read_blocks(0, 1) {
         Ok(()) => info!("nvme: read block 0"),
         Err(reason) => {
             warn!("nvme: block 0 could not be read: {reason}");
@@ -342,21 +326,19 @@ fn start_candidate(
                 nvme::ControllerRetirement::Retired => {}
                 nvme::ControllerRetirement::Quarantined(quarantine) => {
                     nvme::keep_controller_quarantine(quarantine, device);
-                    drop(buffer);
                     return CandidateStage::Settled(Selection::Halted);
                 }
             }
-            drop(buffer);
             return CandidateStage::Retire(device);
         }
     }
     if let Err(reason) = device.commit() {
         warn!("nvme: pci command commit refused: {reason}");
         pci::retain_failed_commit(device);
-        nvme::keep_uncommitted(controller, buffer);
+        nvme::keep_uncommitted(controller);
         return CandidateStage::Settled(Selection::Halted);
     }
-    nvme::keep(controller, buffer);
+    nvme::keep(controller);
     CandidateStage::Settled(Selection::Selected)
 }
 

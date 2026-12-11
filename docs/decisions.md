@@ -1178,6 +1178,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   `CSTS.RDY = 0`, or else every queue and buffer frame is withheld for ever. DMA ownership is one
   linear `Idle`, `Reserved`, `InFlight` transaction, and ringing the doorbell consumes the borrowed
   `DmaPublication` (D-339).
+- **D-784** NVMe owns one direction-limited transfer page for Identify Namespace and reads.
+  Admission installs the page alongside the admin queues before bus mastering. Commands reuse
+  the page without taking the IOMMU lock. A verified controller stop revokes and drains all
+  mappings, and uncertainty retains the affected frames.
 - **D-199** Storage selection holds a function, its windows and its mapping as a lease, committed
   after a smoke read or retired by exact rollback; the next controller is tried only after complete
   retirement, and a stop that cannot be verified ends fallback.

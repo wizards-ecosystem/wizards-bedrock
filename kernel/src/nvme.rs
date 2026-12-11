@@ -52,13 +52,12 @@ pub(crate) struct Controller {
     capabilities: Capabilities,
     admin: QueuePair,
     io: Option<QueuePair>,
+    data: DmaSegment,
     // Wrapping is safe while one command is outstanding at a time.
     next_id: u16,
     dma: DmaState,
     #[cfg(feature = "selftest")]
     force_timeout: bool,
-    #[cfg(feature = "selftest")]
-    leave_data_unmapped: bool,
     blocks: u64,
     block_bytes: u32,
 }
@@ -165,6 +164,7 @@ pub(crate) struct BusMasterAdmissionFailure {
 pub(crate) enum BusMasterAdmissionError {
     Unisolated,
     QueuesUnreachable,
+    TransferUnreachable,
     NotMapped,
     Observation(wost::arch::current::pci::NvmeObservationError),
     Command(pci_config::EnableError),
@@ -176,6 +176,9 @@ impl fmt::Display for BusMasterAdmissionError {
             Self::Unisolated => formatter.write_str("no DMA domain isolates the function"),
             Self::QueuesUnreachable => {
                 formatter.write_str("the admin queues could not enter the DMA domain")
+            }
+            Self::TransferUnreachable => {
+                formatter.write_str("the transfer page could not enter the DMA domain")
             }
             Self::NotMapped => formatter.write_str("register BAR is absent"),
             Self::Observation(reason) => write!(formatter, "controller observation: {reason}"),
@@ -270,12 +273,9 @@ pub(crate) struct ControllerQuarantine {
 
 #[derive(Debug)]
 #[must_use = "controller preparation returns ownership in both outcomes"]
-#[cfg_attr(
-    feature = "selftest",
-    expect(
-        clippy::large_enum_variant,
-        reason = "the self-test hooks widen the controller, which moves by value without a heap"
-    )
+#[expect(
+    clippy::large_enum_variant,
+    reason = "storage selection moves the prepared controller by value before committing its PCI lease"
 )]
 pub(crate) enum PrepareOutcome {
     Prepared(DisabledController),
@@ -346,7 +346,7 @@ impl StartFailure {
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        self.stop_dma(None);
+        self.stop_dma();
     }
 }
 
@@ -494,6 +494,9 @@ impl DisabledController {
         if !self.controller.admin.map_into(isolation) {
             return Err(BusMasterAdmissionError::QueuesUnreachable);
         }
+        isolation
+            .map_segment_for_device_write(&mut self.controller.data)
+            .map_err(|_| BusMasterAdmissionError::TransferUnreachable)?;
         let domain = isolation
             .domain()
             .ok_or(BusMasterAdmissionError::Unisolated)?;
@@ -536,11 +539,9 @@ impl DisabledController {
     }
 }
 
-static CONTROLLER: ThreadLock<rank::Storage, Option<(Controller, DmaSegment)>> =
-    ThreadLock::new(None);
+static CONTROLLER: ThreadLock<rank::Storage, Option<Controller>> = ThreadLock::new(None);
 
-static UNCOMMITTED: ThreadLock<rank::Storage, Option<(Controller, DmaSegment)>> =
-    ThreadLock::new(None);
+static UNCOMMITTED: ThreadLock<rank::Storage, Option<Controller>> = ThreadLock::new(None);
 
 static PREPARE_QUARANTINE: ThreadLock<
     rank::Storage,
@@ -561,17 +562,17 @@ struct RetainedController {
     device: Option<crate::pci::Device>,
 }
 
-pub(crate) fn keep(controller: Controller, buffer: DmaSegment) {
-    *CONTROLLER.lock() = Some((controller, buffer));
+pub(crate) fn keep(controller: Controller) {
+    *CONTROLLER.lock() = Some(controller);
 }
 
-pub(crate) fn keep_uncommitted(controller: Controller, buffer: DmaSegment) {
+pub(crate) fn keep_uncommitted(controller: Controller) {
     let mut retained = UNCOMMITTED.lock();
     assert!(
         retained.is_none(),
         "two NVMe controllers were retained after refused PCI commits"
     );
-    *retained = Some((controller, buffer));
+    *retained = Some(controller);
 }
 
 pub(crate) fn keep_prepare_quarantine(quarantine: PrepareQuarantine, device: crate::pci::Device) {
@@ -625,15 +626,15 @@ pub(crate) fn namespace_blocks() -> Option<u64> {
     CONTROLLER
         .lock()
         .as_ref()
-        .map(|(controller, _)| controller.blocks)
+        .map(|controller| controller.blocks)
 }
 
 pub(crate) fn read_sector(sector: u64, into: &mut [u8; fat32::SECTOR_BYTES]) -> Result<(), ()> {
     let mut held = CONTROLLER.lock();
-    let (controller, buffer) = held.as_mut().ok_or(())?;
+    let controller = held.as_mut().ok_or(())?;
     if controller.block_bytes as usize != fat32::SECTOR_BYTES {
         return Err(());
     }
-    controller.read_blocks(sector, 1, buffer).map_err(|_| ())?;
-    buffer.read_at(0, into).then_some(()).ok_or(())
+    controller.read_blocks(sector, 1).map_err(|_| ())?;
+    controller.data.read_at(0, into).then_some(()).ok_or(())
 }
