@@ -28,19 +28,17 @@ impl ObjectType {
     pub(crate) const fn per_type_rights(self) -> Rights {
         match self {
             Self::Endpoint => Rights::READ.union(Rights::WRITE),
-            Self::File => Rights::READ,
+            Self::File | Self::Input => Rights::READ,
             Self::Directory => Rights::TRAVERSE.union(Rights::ENUMERATE),
             Self::Memory => Rights::READ
                 .union(Rights::WRITE)
                 .union(Rights::EXECUTE)
                 .union(Rights::MAP),
             Self::World => Rights::SPAWN.union(Rights::KILL),
-            Self::Reply => Rights::WRITE,
+            Self::Reply | Self::Console => Rights::WRITE,
             Self::Space => Rights::MAP,
             Self::Process => Rights::NONE,
             Self::CodeQuota => Rights::MODIFY,
-            Self::Console => Rights::WRITE,
-            Self::Input => Rights::READ,
         }
     }
 
