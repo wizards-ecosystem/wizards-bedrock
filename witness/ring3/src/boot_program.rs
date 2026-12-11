@@ -377,7 +377,7 @@ impl BootGrants {
                 );
                 u64::from_le_bytes(handle)
             };
-            match half(at)? {
+            let slot = match half(at)? {
                 role::IMAGE => {
                     let name = names.next()?.strip_suffix(&[0])?;
                     let size =
@@ -387,28 +387,16 @@ impl BootGrants {
                     {
                         return None;
                     }
+                    continue;
                 }
-                role::CODE_QUOTA => {
-                    if quota.replace(handle()).is_some() {
-                        return None;
-                    }
-                }
-                role::ROOT_DIRECTORY => {
-                    if directory.replace(handle()).is_some() {
-                        return None;
-                    }
-                }
-                role::CONSOLE => {
-                    if console.replace(handle()).is_some() {
-                        return None;
-                    }
-                }
-                role::INPUT => {
-                    if input.replace(handle()).is_some() {
-                        return None;
-                    }
-                }
-                _ => {}
+                role::CODE_QUOTA => &mut quota,
+                role::ROOT_DIRECTORY => &mut directory,
+                role::CONSOLE => &mut console,
+                role::INPUT => &mut input,
+                _ => continue,
+            };
+            if slot.replace(handle()).is_some() {
+                return None;
             }
         }
         if sizes.next().is_some() || !sizes.remainder().is_empty() || names.next().is_some() {
