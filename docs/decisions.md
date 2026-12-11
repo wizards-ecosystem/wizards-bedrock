@@ -249,6 +249,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   wrap. Teardown may wait for an unrelated pin that was active at the snapshot, and later
   traffic cannot extend that wait. This exchanges the named publication in D-780 for a
   processor sequence. It uses the same pin guard and sequentially consistent publication.
+- **D-782** The kernel uses D-780's publication slots for world pins. In the four-processor
+  comparison the two per-processor protocols had similar three-sender throughput. Publication
+  slots let teardown wait only for pins that name the closing world and generation. The shared
+  count and quiescent protocol are available in the IPC benchmark.
 - **D-577** A direct-map upgrade to writable sends no shootdown; a write through the stale entry
   faults and the kernel's fault path resumes it when the live leaf is writable. A wait for a
   shootdown happens only with interrupts on and no spin lock held, and a drop that cannot wait

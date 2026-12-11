@@ -48,11 +48,11 @@ struct Lane {
 }
 
 pub(crate) fn run(context: &mut ThreadContext) {
-    #[cfg(all(feature = "ipc-per-cpu-pins", not(feature = "ipc-quiescent-pins")))]
+    #[cfg(not(any(feature = "ipc-counted-pins", feature = "ipc-quiescent-pins")))]
     info!("ipc-bench: per-cpu image marker v1");
     #[cfg(feature = "ipc-quiescent-pins")]
     info!("ipc-bench: quiescent image marker v1");
-    #[cfg(not(any(feature = "ipc-per-cpu-pins", feature = "ipc-quiescent-pins")))]
+    #[cfg(all(feature = "ipc-counted-pins", not(feature = "ipc-quiescent-pins")))]
     info!("ipc-bench: image marker v1");
     let Some(root) = world::root().filter(|_| time::is_calibrated()) else {
         warn!("ipc-bench: needs a root world and a calibrated clock");

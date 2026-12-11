@@ -12,12 +12,12 @@ use crate::rank;
 use crate::thread::ThreadContext;
 use crate::timepage::WorldClock;
 
-#[cfg(all(feature = "ipc-per-cpu-pins", feature = "ipc-quiescent-pins"))]
+#[cfg(all(feature = "ipc-counted-pins", feature = "ipc-quiescent-pins"))]
 compile_error!("an IPC benchmark must select one world pin protocol");
 
-#[cfg(all(feature = "ipc-per-cpu-pins", not(feature = "ipc-quiescent-pins")))]
+#[cfg(not(any(feature = "ipc-counted-pins", feature = "ipc-quiescent-pins")))]
 mod cpu_pins;
-#[cfg(all(feature = "ipc-per-cpu-pins", not(feature = "ipc-quiescent-pins")))]
+#[cfg(not(any(feature = "ipc-counted-pins", feature = "ipc-quiescent-pins")))]
 use cpu_pins::Registration;
 #[cfg(feature = "ipc-quiescent-pins")]
 mod quiescence;
@@ -83,7 +83,7 @@ impl Entry {
         Local::from_bits(self.record.load(Ordering::Relaxed))
     }
 
-    // Moves the state and keeps the pin count; `false` unless the state was `from`.
+    // Moves the state without changing the benchmark's shared count.
     fn turn(&self, from: WorldState, to: WorldState) -> bool {
         self.word
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
@@ -291,7 +291,7 @@ pub(super) fn close(node: NodeRef) -> u64 {
         );
     };
     entry.turn(WorldState::Dying, WorldState::Closed);
-    #[cfg(all(feature = "ipc-per-cpu-pins", not(feature = "ipc-quiescent-pins")))]
+    #[cfg(not(any(feature = "ipc-counted-pins", feature = "ipc-quiescent-pins")))]
     {
         cpu_pins::count(node)
     }
@@ -299,15 +299,15 @@ pub(super) fn close(node: NodeRef) -> u64 {
     {
         entry.grace_period.pending()
     }
-    #[cfg(not(any(feature = "ipc-per-cpu-pins", feature = "ipc-quiescent-pins")))]
+    #[cfg(all(feature = "ipc-counted-pins", not(feature = "ipc-quiescent-pins")))]
     {
         entry.word.load(Ordering::SeqCst) & PINS
     }
 }
 
 // `leave` reads a closed world's record held alone, then it drops in its slot; `false` while
-// borrowed. `hold` and `unpublished` read Closed under the record pool's lock and refuse; a pin is
-// counted before Closed and drained by `ClosePins`; the creator's holds touch only Free worlds.
+// borrowed. `hold` and `unpublished` refuse Closed under the pool lock, after `ClosePins` drains
+// admitted pins. The creator's holds touch only Free worlds.
 pub(super) fn retire(node: NodeRef, leave: impl FnOnce(&World)) -> bool {
     let Some(entry) =
         entry(node).filter(|entry| entry.is(node) && entry.state() == WorldState::Closed)
@@ -378,10 +378,10 @@ pub(crate) struct Pin {
     _guard: PinGuard<rank::Pin>,
 }
 
-#[cfg(not(any(feature = "ipc-per-cpu-pins", feature = "ipc-quiescent-pins")))]
+#[cfg(all(feature = "ipc-counted-pins", not(feature = "ipc-quiescent-pins")))]
 struct Registration(&'static Entry);
 
-#[cfg(not(any(feature = "ipc-per-cpu-pins", feature = "ipc-quiescent-pins")))]
+#[cfg(all(feature = "ipc-counted-pins", not(feature = "ipc-quiescent-pins")))]
 impl Registration {
     fn take(entry: &'static Entry, node: NodeRef, admission: Admission) -> Option<Self> {
         entry
@@ -395,7 +395,7 @@ impl Registration {
     }
 }
 
-#[cfg(not(any(feature = "ipc-per-cpu-pins", feature = "ipc-quiescent-pins")))]
+#[cfg(all(feature = "ipc-counted-pins", not(feature = "ipc-quiescent-pins")))]
 impl Drop for Registration {
     fn drop(&mut self) {
         self.0.word.fetch_sub(1, Ordering::SeqCst);

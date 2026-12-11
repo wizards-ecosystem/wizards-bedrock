@@ -15,7 +15,7 @@ workspace = true
 # Enabled only by `cargo xtask test-boot`; never in a shipped image.
 selftest = ["wost/selftest"]
 ipc-bench = []
-ipc-per-cpu-pins = ["ipc-bench"]
+ipc-counted-pins = ["ipc-bench"]
 ipc-quiescent-pins = ["ipc-bench"]
 
 [dependencies]

@@ -40,8 +40,8 @@ impl Kernel {
         match self {
             Self::Shipped => &[],
             Self::SelfTest => &[paths::SELFTEST_FEATURE],
-            Self::IpcBench(PinMode::Shared) => &["ipc-bench"],
-            Self::IpcBench(PinMode::PerCpu) => &["ipc-per-cpu-pins"],
+            Self::IpcBench(PinMode::Shared) => &["ipc-counted-pins"],
+            Self::IpcBench(PinMode::PerCpu) => &["ipc-bench"],
             Self::IpcBench(PinMode::Quiescent) => &["ipc-quiescent-pins"],
         }
     }

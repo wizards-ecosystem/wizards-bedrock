@@ -42,14 +42,14 @@ const CARGO_PASSES: &[CargoPass] = &[
         features: Some(paths::SELFTEST_FEATURE_SPEC),
     },
     CargoPass {
-        name: "kernel IPC benchmark",
+        name: "kernel IPC benchmark with per-processor pins",
         packages: Packages::Kernel,
         features: Some("wizard-kernel/ipc-bench"),
     },
     CargoPass {
-        name: "kernel IPC benchmark with per-processor pins",
+        name: "kernel IPC benchmark with shared counts",
         packages: Packages::Kernel,
-        features: Some("wizard-kernel/ipc-per-cpu-pins"),
+        features: Some("wizard-kernel/ipc-counted-pins"),
     },
     CargoPass {
         name: "kernel IPC benchmark with quiescent pins",

@@ -319,7 +319,7 @@ empties closes, and its ordinal keeps the least generation above every one the p
 reused ordinal never repeats a generation and an exhausted one retires.
 
 The world registry (`kernel/src/world/registry.rs`) has one entry per arena node: the generation, a
-word with the world's state (Free, Live, Dying, Closed) and pin count, the record pool that holds
+word with the world's state (Free, Live, Dying, Closed), the record pool that holds
 the world's record in its own arena, and the world's clock (section 6), which threads and queues of
 the world resolve by node and generation without holding the record. A `NodeRef` is the node index
 and its arena generation. After the generator is seeded, `world::start_root` draws the root world's
@@ -331,10 +331,11 @@ A world record holds its key, its stream, its counter access (`Raw` only for the
 child whose creator holds it and grants it), its path of at most 16 ancestors, its colour mask, its
 limits (descendants, threads, handles per table) and, under its life lock (rank `Object`), its
 remaining budgets and the flat set of its descendants, at most 63, so at most 64 worlds live at
-once. Another world is reached only under a pin (rank `Pin`, below every object lock): interrupts
-off, the registry word counted from an admitted state with the generation checked before and after,
-for one bounded step; a pin that fails answers `DEAD`. A world's own threads and the reaper hold its
-record without a pin while it is Live or Dying.
+once. Another world is reached only under a pin (rank `Pin`, below every object lock). The pin
+disables interrupts and publishes the world and generation in the current processor's slot. It
+then rechecks admission and generation before taking its hold, which it drops before clearing the
+slot. A pin serves one bounded step and answers `DEAD` when admission fails. A world's own threads
+and the reaper hold its record without a pin while it is Live or Dying.
 
 `world::create` (`kernel/src/world/create.rs`) runs the `libs/world-tree` creation protocol: debit
 the parent's budgets and donate the child an arena of the requested frames per colour in a mask
@@ -359,10 +360,10 @@ worlds' spaces, waiting at most for the operation that has such a space out and 
 then takes down; waits until the reaper has released every thread, record and stack, every
 process's own teardown has released it and no spawn into it is in flight; repoints every record
 that still names one of its forwarded endpoints, while other worlds can still pin it; ends every
-memory object it still has, those in transit included; closes the pin word and waits for the counted pins to drain; once no hold
-borrows the record, holds it alone (`hold` and `unpublished` read the state under the record
-pool's lock and refuse Closed, a pin is counted before Closed and drained by `ClosePins`, and the
-creator's holds touch only Free worlds), leaves every ancestor's set and only then credits the
+memory object it still has, those in transit included; publishes Closed and waits for any slot that
+names its node and generation; once no hold borrows the record, holds it alone (`hold` and
+`unpublished` read the state under the record pool's lock and refuse Closed, and the creator's
+holds touch only Free worlds), leaves every ancestor's set and only then credits the
 nearest ancestor still holding a set with its own slot and unspent budgets, releases every object
 page, drops the record in its slot and bumps the node's generation; and then dissolves the arena,
 popping its surrendered list 512 frames at a time, each frame zeroed and credited once to the
@@ -1295,9 +1296,10 @@ wake and a timeout over two waits: a blocked thread stays reachable by a waker, 
 once, by a claim on that wait. `models/Shootdown.tla` checks `libs/tlb-generation` on three CPUs
 with two concurrent unmaps: a frame is freed only when every CPU that holds its translation is off
 the space with a slot seen below the flush, and every flush wait ends. `models/Pin.tla` checks the
-counted pin on a world node: no pinned world's frames are reused, and no pin is counted after the
-pin word closes. `models/PinPerCpu.tla` checks the benchmark's per-processor publication scheme
-over two processors and three generations. It checks frame lifetime and that a closed world drains
+benchmark's counted pin on a world node. A world's frames stay allocated while it is pinned, and
+no pin is counted after the pin word closes. `models/PinPerCpu.tla` checks the kernel's
+per-processor publication scheme over two processors and three generations. It checks frame
+lifetime and that a closed world drains
 while admission races with slot publication and the scan. `models/PinQuiescence.tla` checks the
 same obligations when teardown snapshots each processor's sequence and unrelated worlds keep
 taking pins. `models/Call.tla` checks the `libs/channel-state` call cell over two calls on one
