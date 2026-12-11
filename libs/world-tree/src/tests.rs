@@ -9,19 +9,9 @@ fn ancestor(distance: u8) -> NodeRef {
     }
 }
 
-fn sibling(distance: u8) -> NodeRef {
-    NodeRef {
-        node: SIBLING + u32::from(distance),
-        generation: 3,
-    }
-}
-
 #[test]
 fn a_creation_enters_every_ancestor_set_or_leaves_each_unchanged() {
-    let child = NodeRef {
-        node: 9,
-        generation: 1,
-    };
+    let child = 9;
     for depth in 1..=MAX_DEPTH {
         for failing in 0..=depth {
             let mut path = Path::ROOT;
@@ -31,10 +21,10 @@ fn a_creation_enters_every_ancestor_set_or_leaves_each_unchanged() {
                     .expect("depth is within the limit");
             }
             let mut states = vec![WorldState::Live; usize::from(depth)];
-            let mut sets: Vec<Descendants<4>> = Vec::new();
+            let mut sets: Vec<Descendants<16>> = Vec::new();
             for distance in 0..depth {
-                let mut set = Descendants::EMPTY;
-                set.insert(WorldState::Live, sibling(distance))
+                let mut set = Descendants::empty();
+                set.insert(WorldState::Live, SIBLING + u32::from(distance))
                     .expect("room for a sibling");
                 sets.push(set);
             }
@@ -77,18 +67,7 @@ fn a_creation_enters_every_ancestor_set_or_leaves_each_unchanged() {
                     CreationStep::Unwound(CreationRefusal::Dead),
                     "depth {depth} failing at {failing}"
                 );
-                for (set, old) in sets.iter().zip(&before) {
-                    assert_eq!(
-                        set.count(),
-                        old.count(),
-                        "depth {depth} failing at {failing}"
-                    );
-                    for position in 0..old.count() {
-                        let entry = old.get(position).expect("within the old count");
-                        assert!(set.contains(entry), "depth {depth} failing at {failing}");
-                    }
-                    assert!(!set.contains(child), "depth {depth} failing at {failing}");
-                }
+                assert_eq!(sets, before, "depth {depth} failing at {failing}");
             } else {
                 assert_eq!(creation.step(), CreationStep::Published, "depth {depth}");
                 for set in &sets {

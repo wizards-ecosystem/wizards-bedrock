@@ -112,18 +112,18 @@ pub(super) fn a_world_past_its_reservation_is_refused_alone(context: &mut Thread
         && creates_after_a_kill_fit_every_set(context, root, initial)
 }
 
-// Children enough to fill the root's set beside their parent and grandparent.
-const FANOUT: u32 = 61;
+const FANOUT: u32 = pool::capacity() - 3;
 
 fn tree_child(
     context: &mut ThreadContext,
     parent: NodeRef,
     per_colour: u32,
     descendants: u32,
+    mask: u64,
 ) -> Option<NodeRef> {
     let request = Request {
         per_colour,
-        mask: 1,
+        mask,
         limits: Limits {
             descendants,
             threads: 0,
@@ -141,12 +141,24 @@ fn creates_after_a_kill_fit_every_set(
     root: NodeRef,
     initial: usize,
 ) -> bool {
-    let Some(top) = tree_child(context, root, PER_COLOUR * (FANOUT + 4), FANOUT + 1) else {
+    // Spread the leaf reservations across colours so the test fills slots before frames.
+    let colours = pool::colours();
+    let groups = (colours / PER_COLOUR).max(1);
+    let grant = PER_COLOUR.div_ceil(colours);
+    let per_colour = grant * (FANOUT.div_ceil(groups) + 1);
+    let Some(top) = tree_child(context, root, per_colour + 3 * grant, FANOUT + 1, 0) else {
         return false;
     };
-    let middle = tree_child(context, top, PER_COLOUR * (FANOUT + 1), FANOUT);
+    let middle = tree_child(context, top, per_colour, FANOUT, 0);
     let filled = middle.is_some_and(|middle| {
-        (0..FANOUT).all(|_| tree_child(context, middle, PER_COLOUR, 0).is_some())
+        (0..FANOUT).all(|i| {
+            let mask = if groups == 1 {
+                0
+            } else {
+                ((1u64 << PER_COLOUR) - 1) << (PER_COLOUR * (i % groups))
+            };
+            tree_child(context, middle, grant, 0, mask).is_some()
+        }) && tree_child(context, middle, grant, 0, 0).is_none()
     });
     let detached = filled
         && middle.is_some_and(|middle| {
@@ -154,10 +166,19 @@ fn creates_after_a_kill_fit_every_set(
         });
     if detached {
         for _ in 0..2 {
-            let _ = tree_child(context, top, PER_COLOUR, 0);
+            let _ = tree_child(context, top, grant, 0, 0);
         }
     }
-    killed(context, top, root, initial) && detached
+    if !killed(context, top, root, initial) || !detached {
+        return false;
+    }
+    let Some(next) = tree_child(context, root, PER_COLOUR, 0, 1) else {
+        return false;
+    };
+    let fresh = registry::hold(root).is_some_and(|parent| {
+        next.node == top.node && parent.governs(next) && !parent.governs(top)
+    });
+    killed(context, next, root, initial) && fresh
 }
 
 // Each sibling's frames carry only the colours of its own mask.

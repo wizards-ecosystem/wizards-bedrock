@@ -186,7 +186,7 @@ impl Child {
             return CreationEvent::Halted(CreationRefusal::Dead);
         };
         let mut life = ancestor.life.lock_leaf();
-        match life.descendants.insert(ancestor.state(), self.node()) {
+        match life.descendants.insert(ancestor.state(), self.node().node) {
             Ok(()) => CreationEvent::Done,
             Err(world_tree::DescendantRefusal::Frozen) => {
                 CreationEvent::Halted(CreationRefusal::Dead)
@@ -197,7 +197,11 @@ impl Child {
 
     fn remove(&self, distance: u8) -> CreationEvent {
         if let Some(ancestor) = registry::pin(self.ancestor(distance), Admission::Teardown) {
-            let removed = ancestor.life.lock_leaf().descendants.remove(self.node());
+            let removed = ancestor
+                .life
+                .lock_leaf()
+                .descendants
+                .remove(self.node().node);
             assert!(
                 removed.is_ok(),
                 "an unwinding child was missing from its ancestor"

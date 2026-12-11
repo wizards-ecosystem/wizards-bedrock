@@ -35,8 +35,7 @@ const ROOT_HANDLES: u32 = 64;
 
 const CODE_PAGES: u32 = 65536;
 
-// Every world but the root can be a descendant of the root, so this bounds the worlds alive at once.
-const DESCENDANTS: usize = 63;
+const WORDS: usize = pool::capacity().div_ceil(u64::BITS) as usize;
 
 struct WorldKey([u8; 32]);
 
@@ -66,7 +65,7 @@ pub(crate) struct Time {
 #[derive(Debug)]
 struct Life {
     budgets: Budgets,
-    descendants: Descendants<DESCENDANTS>,
+    descendants: Descendants<WORDS>,
     spawns: u32,
 }
 
@@ -134,7 +133,7 @@ impl World {
             limits,
             life: SpinLock::new(Life {
                 budgets: Budgets::new(limits),
-                descendants: Descendants::EMPTY,
+                descendants: Descendants::empty(),
                 spawns: 0,
             }),
             ordinals: AtomicU64::new(0),
@@ -171,7 +170,16 @@ impl World {
 
     // This world or one of its descendants, which a handle into this world may name.
     pub(crate) fn governs(&self, node: NodeRef) -> bool {
-        node == self.node() || self.life.lock_leaf().descendants.contains(node)
+        if node == self.node() {
+            return true;
+        }
+        let life = self.life.lock_leaf();
+        life.descendants.contains(node.node)
+            && registry::state(node).is_some()
+            && matches!(
+                registry::state(self.node()),
+                Some(WorldState::Live | WorldState::Dying)
+            )
     }
 
     pub(crate) const fn handles(&self) -> u32 {
@@ -328,7 +336,7 @@ fn create_root(context: &mut ThreadContext) -> Result<NodeRef, RootRefusal> {
     random::fill(&mut key.0).map_err(RootRefusal::Randomness)?;
     let arena = pool::reserve_root(context, MARGIN_DIVISOR).map_err(RootRefusal::Arena)?;
     let limits = Limits {
-        descendants: DESCENDANTS as u32,
+        descendants: pool::capacity() - 1,
         threads: u32::MAX,
         handles: ROOT_HANDLES,
     };

@@ -60,20 +60,31 @@ pub open spec fn heir_is_nearest_live_ancestor(
 }
 
 impl<const N: usize> Descendants<N> {
-    #[verifier::type_invariant]
-    pub(crate) open spec fn holds_a_set(self) -> bool {
-        &&& self.count <= N
-        &&& forall|i: int, j: int|
-            0 <= i < j < self.count ==> self.entries@[i] != self.entries@[j]
+    pub open(crate) spec fn spec_word(self, at: usize) -> u64 {
+        if at < N { self.words@[at as int] } else { 0u64 }
     }
 
-    pub open(crate) spec fn members(self) -> Seq<NodeRef> {
-        self.entries@.subrange(0, self.count as int)
+    pub open(crate) spec fn member(self, slot: int) -> bool {
+        &&& 0 <= slot < 64 * N
+        &&& self.words@[slot / 64] & (1u64 << ((slot % 64) as u64)) != 0
     }
+}
 
-    pub open(crate) spec fn tail_clear(self) -> bool {
-        forall|at: int| self.count <= at < N ==> self.entries@[at] == crate::UNUSED
-    }
+pub(crate) proof fn lemma_change(word: u64, bit: u64, b: u64, present: bool)
+    requires
+        bit < 64,
+        b < 64,
+    ensures
+        ((if present { word | (1u64 << bit) } else { word & !(1u64 << bit) })
+            & (1u64 << b) != 0) == (if b == bit { present } else { word & (1u64 << b) != 0 }),
+{
+    assert(((if present { word | (1u64 << bit) } else { word & !(1u64 << bit) })
+        & (1u64 << b) != 0) == (if b == bit { present } else { word & (1u64 << b) != 0 }))
+        by (bit_vector)
+        requires
+            bit < 64,
+            b < 64,
+    ;
 }
 
 // Tree: once a world is dying nothing joins its descendants.

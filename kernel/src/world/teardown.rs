@@ -3,7 +3,7 @@ use core::sync::atomic::Ordering;
 use world_tree::{Admission, Limits, MAX_DEPTH, NodeRef, Path, Progress, WorldState, WorldStep};
 use wost::mm::pool::{self, ArenaId, Dissolved};
 
-use super::{DESCENDANTS, Killer, registry};
+use super::{Killer, WORDS, registry};
 use crate::thread::ThreadContext;
 use crate::{memory, reaper, space, thread};
 
@@ -118,23 +118,33 @@ pub(crate) fn step(context: &mut ThreadContext, node: NodeRef, step: WorldStep) 
     }
 }
 
-// The descendant set is frozen once the world is Dying; each descendant tears down by itself, and
-// one read unpublished is left to its creation, whose publish then refuses and unwinds.
+// A dying set can only shrink. Capture each generation before releasing the life lock.
 fn kill_descendants(node: NodeRef) -> Progress {
     let Some(world) = registry::hold(node) else {
         panic!("dying world {} lost its record", node.node);
     };
-    let mut descendants = [None; DESCENDANTS];
-    {
-        let life = world.life.lock_leaf();
-        for (position, slot) in (0..life.descendants.count()).zip(&mut descendants) {
-            *slot = life.descendants.get(position);
+    let snapshot = world.life.lock_leaf().descendants;
+    for group in 0..WORDS {
+        if snapshot.word(group) == 0 {
+            continue;
         }
-    }
-    drop(world);
-    for descendant in descendants.into_iter().flatten() {
-        if !registry::unpublished(descendant) {
-            kill(descendant);
+        let mut members = [None; 64];
+        {
+            let life = world.life.lock_leaf();
+            let mut bits = life.descendants.word(group);
+            for member in &mut members {
+                if bits == 0 {
+                    break;
+                }
+                let index = group * 64 + bits.trailing_zeros() as usize;
+                *member = Some(registry::member(index));
+                bits &= bits - 1;
+            }
+        }
+        for descendant in members.into_iter().map_while(core::convert::identity) {
+            if !registry::unpublished(descendant) {
+                kill(descendant);
+            }
         }
     }
     Progress::Done
@@ -163,7 +173,7 @@ fn detach(node: NodeRef) -> Progress {
                 .nearest(distance)
                 .and_then(|ancestor| registry::pin(ancestor, Admission::Teardown))
             {
-                let removed = ancestor.life.lock_leaf().descendants.remove(node);
+                let removed = ancestor.life.lock_leaf().descendants.remove(node.node);
                 assert!(
                     removed.is_ok(),
                     "world {} was missing from an ancestor",

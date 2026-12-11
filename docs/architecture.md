@@ -289,8 +289,9 @@ free frames, so the kernel's own allocations take only unreserved frames and a r
 always be taken. An operation calls `pool::earmark` first and then takes `ArenaFrame`s that cannot
 fail; each arrives zeroed and is zeroed when released. `pool::dissolve` pops the arena's surrendered
 list in bounded steps, zeroing and freeing each frame, and then returns the reservation to the heir
-with its `used` counts at zero. There are 256 nodes; a node's generation is in every `ArenaId`, and
-a node whose generation reaches the maximum is retired. Each node counts its outstanding
+with its `used` counts at zero. A two-level bitmap finds an available arena slot under the same
+lock. One word names full groups and each group holds 64 occupied or retired slots. Every
+`ArenaId` includes the generation. The last generation retires its slot. Each node counts its outstanding
 `ArenaFrame` and `SealedFrame` tokens, and dissolve refuses with no change while that count or an
 earmark is not zero, so no safe handle reaches a frame it frees. A holder ends a token either by
 releasing it (zeroed and credited at once) or by `surrender`, which costs constant time and leaves
@@ -330,8 +331,16 @@ leaving the registry stops it.
 A world record holds its key, its stream, its counter access (`Raw` only for the root and for a
 child whose creator holds it and grants it), its path of at most 16 ancestors, its colour mask, its
 limits (descendants, threads, handles per table) and, under its life lock (rank `Object`), its
-remaining budgets and the flat set of its descendants, at most 63, so at most 64 worlds live at
-once. Another world is reached only under a pin (rank `Pin`, below every object lock). The pin
+remaining budgets and a bitmap of descendant arena slots. The root can delegate every slot
+except its own. A membership lookup checks the registry generation while holding the life lock.
+A closed ancestor can retain stale bits and cannot grant access through them. Detach and creation
+rollback clear each open ancestor's bit before the slot becomes reusable.
+
+A dying world's bitmap can only shrink. Teardown skips empty words and reads each populated word
+again under the life lock. It captures the generations of the remaining members under that lock
+and releases it before killing any of them. A replacement in the same slot has a different name.
+
+Another world is reached only under a pin (rank `Pin`, below every object lock). The pin
 disables interrupts and publishes the world and generation in the current processor's slot. It
 then rechecks admission and generation before taking its hold, which it drops before clearing the
 slot. A pin serves one bounded step and answers `DEAD` when admission fails. A world's own threads
@@ -1139,6 +1148,8 @@ opens the SMAP window, for one copy. Each first walks every page and requires ef
 permission, checks the range against the user limit by comparison, and recovers a fault at a
 linker fixup that only the trap adapter writes.
 
+The service worker clears a shared wake flag before each round of the reaper. One round takes
+all work pending at its start. A submission during the round sets the flag for another pass.
 Every exiting thread joins the reaper's list (`kernel/src/reaper.rs`), which the service worker
 serves in order with the world teardowns, so no path running on that stack frees or reuses it. The
 reaper waits until the thread is dead and `on_cpu` is clear, then gives the thread's binding back

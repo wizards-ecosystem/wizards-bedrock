@@ -51,7 +51,6 @@ struct Entry {
     // Beside the record, since threads and queues of the world name it for as long as they live.
     clock: WorldClock,
     remains: SpinLock<Leaf, Option<Remains>>,
-    killers: SpinLock<Leaf, [Option<Killer>; KILLERS]>,
     #[cfg(feature = "ipc-quiescent-pins")]
     grace_period: GracePeriod,
 }
@@ -65,7 +64,6 @@ impl Entry {
             records: Pool::new(),
             clock: WorldClock::new(),
             remains: SpinLock::new(None),
-            killers: SpinLock::new([None; KILLERS]),
             #[cfg(feature = "ipc-quiescent-pins")]
             grace_period: GracePeriod::new(),
         }
@@ -270,6 +268,14 @@ pub(crate) fn hold(node: NodeRef) -> Option<Hold<World>> {
     (world.node() == node).then_some(world)
 }
 
+// A dying ancestor holds its life lock, so a member cannot detach and reuse this slot.
+pub(super) fn member(index: usize) -> NodeRef {
+    NodeRef {
+        node: index as u32,
+        generation: ENTRIES[index].generation.load(Ordering::SeqCst),
+    }
+}
+
 pub(crate) fn state(node: NodeRef) -> Option<WorldState> {
     let entry = entry(node)?;
     let state = entry.state();
@@ -338,8 +344,11 @@ pub(super) fn enlist(node: NodeRef, killer: Killer) -> bool {
     let Some(entry) = entry(node).filter(|entry| entry.is(node)) else {
         return false;
     };
-    let mut killers = entry.killers.lock_leaf();
-    let Some(free) = killers.iter_mut().find(|killer| killer.is_none()) else {
+    let mut remains = entry.remains.lock_leaf();
+    let Some(free) = remains
+        .as_mut()
+        .and_then(|record| record.killers.iter_mut().find(|killer| killer.is_none()))
+    else {
         return false;
     };
     *free = Some(killer);
@@ -354,10 +363,6 @@ pub(super) fn reclaim(node: NodeRef) {
     let Ok(reclaimed) = entry.state().reclaim(node.generation) else {
         panic!("world {} was reclaimed before it closed", node.node);
     };
-    let killers = core::mem::replace(&mut *entry.killers.lock_leaf(), [None; KILLERS]);
-    if let Some(remains) = entry.remains.lock_leaf().as_mut() {
-        remains.killers = killers;
-    }
     #[cfg(feature = "ipc-quiescent-pins")]
     entry.grace_period.clear();
     if let Reclaimed::Free { generation } = reclaimed {

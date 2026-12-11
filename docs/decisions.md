@@ -720,6 +720,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Processes
 
+- **D-808** The root can delegate every other arena slot. A descendant costs one bit in each
+  ancestor's record. The life lock protects membership through the registry generation read.
+  Detach clears the bit before slot reuse, and a closed ancestor stops answering membership
+  queries. Teardown takes generation snapshots one word at a time. This keeps one record page
+  per world and bounds stack use independently of the number of descendants (amends D-545).
+
 - **D-07** Native process creation is spawn-only with explicit grants and no fork, because fork is
   an implicit inheritance path beside the grants the kernel audits.
 - **D-100** Until the user-space loader of `docs/roadmap.md` replaces it, the initial program is a

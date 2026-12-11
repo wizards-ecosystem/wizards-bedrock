@@ -258,23 +258,7 @@ pub(super) static FILE_WORK: FileWorkQueue = FileWorkQueue::new();
 
 static WORKER_READY: AtomicBool = AtomicBool::new(false);
 
-static REAP_REQUESTS: AtomicUsize = AtomicUsize::new(0);
-
-fn add_reap_request(requests: &AtomicUsize) -> bool {
-    requests
-        .fetch_update(Ordering::Release, Ordering::Relaxed, |pending| {
-            pending.checked_add(1)
-        })
-        .is_ok()
-}
-
-fn take_reap_request(requests: &AtomicUsize) -> bool {
-    requests
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-            pending.checked_sub(1)
-        })
-        .is_ok()
-}
+static REAP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 impl Work {
     fn open_at(queue: QueueRef, pending: usize, expected: Pending, request: OpenRequest) -> Self {
@@ -636,11 +620,9 @@ pub(crate) fn worker_is_ready() -> bool {
 }
 
 pub(crate) fn request_reap() {
-    assert!(
-        add_reap_request(&REAP_REQUESTS),
-        "process reap request accounting overflowed"
-    );
-    FILE_WORK.waiters.wake_all();
+    if !REAP_REQUESTED.swap(true, Ordering::Release) {
+        FILE_WORK.waiters.wake_all();
+    }
 }
 
 pub(crate) fn request_reports() {
@@ -658,7 +640,7 @@ fn work_forever(context: &mut ThreadContext, _: usize) {
                 crate::thread::yield_now(context);
             }
         }
-        if retry_reap || take_reap_request(&REAP_REQUESTS) {
+        if REAP_REQUESTED.swap(false, Ordering::Acquire) || retry_reap {
             retry_reap = crate::reaper::run(context);
         }
         if let Some(work) = FILE_WORK.take() {
@@ -673,7 +655,7 @@ fn work_forever(context: &mut ThreadContext, _: usize) {
         FILE_WORK.waiters.wait_unless(context, || {
             retry_reap
                 || FILE_WORK.queued.load(Ordering::Acquire) > 0
-                || REAP_REQUESTS.load(Ordering::Acquire) > 0
+                || REAP_REQUESTED.load(Ordering::Acquire)
                 || crate::thread::reports_pending()
         });
     }

@@ -13,7 +13,9 @@ use super::{FRAMES, Frames, Sealing, table};
 use crate::arch::current::paging::{DirectAccess, Flush, set_direct_access};
 use crate::sync::ThreadContext;
 
-const CAPACITY: usize = 256;
+const GROUPS: usize = 32;
+const CAPACITY: usize = GROUPS * u64::BITS as usize;
+const _: () = assert!(GROUPS <= u64::BITS as usize, "group index exceeds one word");
 
 const FRAME_BYTES: usize = frame_space::FRAME_SIZE as usize;
 
@@ -93,6 +95,8 @@ impl Node {
 
 pub(super) struct Nodes {
     nodes: [Node; CAPACITY],
+    occupied: [u64; GROUPS],
+    full: u64,
     root: bool,
 }
 
@@ -104,6 +108,8 @@ impl Nodes {
     pub(super) const fn new() -> Self {
         Self {
             nodes: [const { Node::FREE }; CAPACITY],
+            occupied: [0; GROUPS],
+            full: 0,
             root: false,
         }
     }
@@ -116,13 +122,23 @@ impl Nodes {
 
     // A node whose generation reached the maximum is retired, so no stale id can name it again.
     fn vacant(&self) -> Option<usize> {
-        self.nodes
-            .iter()
-            .position(|node| !node.live && node.generation != u32::MAX)
+        let group = self.full.trailing_ones() as usize;
+        let slots = self.occupied.get(group)?;
+        Some(group * 64 + slots.trailing_ones() as usize)
     }
 
     fn publish(&mut self, index: usize, reservation: Reservation) -> ArenaId {
+        let group = index / 64;
+        let slots = &mut self.occupied[group];
+        *slots |= 1 << (index % 64);
+        if *slots == u64::MAX {
+            self.full |= 1 << group;
+        }
         let node = &mut self.nodes[index];
+        assert!(
+            !node.live && node.generation != u32::MAX,
+            "arena slot is unavailable"
+        );
         node.live = true;
         node.dying = false;
         node.earmarked = 0;
@@ -708,6 +724,11 @@ pub fn dissolve(arena: ArenaId, heir: ArenaId, budget: u32) -> Result<Dissolved,
     node.live = false;
     node.dying = false;
     node.generation = node.generation.saturating_add(1);
+    if node.generation != u32::MAX {
+        let index = arena.index as usize;
+        nodes.occupied[index / 64] &= !(1 << (index % 64));
+        nodes.full &= !(1 << (index / 64));
+    }
     Ok(Dissolved::Done)
 }
 
