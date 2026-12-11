@@ -1321,6 +1321,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
   or types, never tests that read source text. A release is `cargo xtask ci` green, a VMware boot
   of both images read by `cargo xtask qualify-vmware`, and a person reading the release diff;
   `cargo mutants` and fuzzing are on-demand laptop work that never blocks a commit.
+- **D-786** The release owner may publish once the exact commit passes CI, both fresh VMware
+  boots pass qualification, and the uploaded artifact digests match. Automated release ownership
+  is sufficient (amends D-454).
 - **D-473** Proofs are Verus over the shipped `libs/` source, so the checked code is the built code.
   Exec functions carry `#[verus_spec]` attributes, a function with a loop sits whole in `verus! {}`
   because stable Rust refuses attributes on loops, and specifications and lemmas sit in one

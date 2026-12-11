@@ -1353,5 +1353,5 @@ Rehome.cfg Rehome.tla`, once per `Rehome.*.cfg`.
   answers its backdoor port from any privilege unless the machine sets
   `monitor_control.restrict_backdoor = "TRUE"`, which the generated `.vmx` does. A self-test
   requires that the probe faults.
-- A VMware boot is read by a person and checked by `qualify-vmware`. Its transcript carries no
-  per-boot challenge, so a copied earlier transcript would pass.
+- `qualify-vmware` checks the transcript from a fresh VMware boot. The release owner captures
+  that transcript from the exact build because the guest lacks a per-boot challenge.

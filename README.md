@@ -82,11 +82,10 @@ on the exact commit.
 | 8 | `boot-check --release` | the shipped image settles with no panic, runs ring 3 and reads an injected key |
 | 9 | `degraded-check --release` | a machine without x2APIC and one without an IOMMU each refuse what they must |
 
-Outside the gate, because each needs a tool or a person: `model-check` (TLC over `models/`, needs
-Java), `verify` (Verus over the proven `libs/` crates, needs the build `tools/verus/VERSION`
-pins), `vmware` and `qualify-vmware` (a VMware boot, then a check of its serial transcript), and
-`debug`. The hosted workflow in `.github/workflows/` runs a subset of the gate only when started
-by hand from the Actions tab, and boots nothing.
+Outside the gate are `model-check` (TLC over `models/`, needs Java), `verify` (Verus over the proven
+`libs/` crates, needs the build `tools/verus/VERSION` pins), `vmware` and `qualify-vmware` (generate,
+boot and check the VMware machines), and `debug`. The hosted workflow in `.github/workflows/` runs
+a subset of the gate when started from the Actions tab. It covers the source and build checks.
 
 ## Layout
 

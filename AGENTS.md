@@ -53,13 +53,14 @@ cargo xtask help               every task
 - The owner chooses when tests run. An agent never runs `cargo xtask ci`, `test`, `test-boot`,
   `boot-check`, `degraded-check`, `verify` or `model-check`, before a push or after one, unless the
   owner asks for that run. Compiling with `build`, `check`, `clippy` or `cargo kcheck` stays open.
-- `model-check`, `verify`, `vmware`, `qualify-vmware` and `debug` are outside `ci` because each
-  needs a tool or a person. The owner runs `model-check` when a file in `models/` has changed, and
-  `verify` when a proven crate has changed and at every milestone.
+- `model-check`, `verify`, `vmware`, `qualify-vmware` and `debug` are outside `ci` because they
+  need additional tools or a recorded VMware boot. The owner runs `model-check` when a file in
+  `models/` has changed, and `verify` when a proven crate has changed and at every milestone.
 - Hardware behaviour is verified by booting, not by tests. QEMU is the loop; a VMware boot of the
   self-test and shipped machines closes a phase.
-- A release is `cargo xtask ci` green on the exact commit, a VMware boot of both generated machines
-  accepted by `cargo xtask qualify-vmware`, and a person reading the release diff.
+- Publish a release after `cargo xtask ci` passes on the exact commit and `cargo xtask qualify-vmware`
+  accepts fresh boots of both generated machines. Verify the uploaded artifact digests before
+  publishing. The release owner may complete and publish the release directly.
 
 ## Commits
 
