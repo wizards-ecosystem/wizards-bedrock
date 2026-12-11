@@ -1241,6 +1241,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-806** A bound VirtIO block producer can notify its shard and wait for its interrupt
+  through synchronous calls, so producers in one process can work independently. Both calls
+  use the existing generation and process checks. Each benchmark sample uses four producers in
+  each execution mode on the same read-only device in one QEMU boot. The host reports every
+  sample and checks the median paired throughput ratio (amends D-799 and D-805).
+
 - **D-805** The VirtIO block benchmark image starts four scheduled kernel workers on the
   read-only device. Each worker holds one DMA queue and uses source-validated MSI-X with the
   shared batch code. Timing begins after every worker is ready, ends at the last completion,

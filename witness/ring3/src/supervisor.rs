@@ -13,6 +13,9 @@ const INVALID_OPCODE_VECTOR: u64 = 6;
 
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
+    if entry.argument() == witness::behaviour::SUPERVISOR_BLOCK_BENCH {
+        return block_driver::exercise_bench(&mut program);
+    }
     with_world(&mut program, CHILD_FRAMES_PER_COLOUR, |program, sibling| {
         with_world(program, SMALL_FRAMES_PER_COLOUR, |program, constrained| {
             refuse_overfill(program, constrained, sibling)
@@ -71,11 +74,20 @@ pub(super) fn with_world<T>(
     frames_per_colour: u32,
     run: impl FnOnce(&mut BootProgram, u64) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
+    with_world_threads(program, frames_per_colour, 1, run)
+}
+
+pub(super) fn with_world_threads<T>(
+    program: &mut BootProgram,
+    frames_per_colour: u32,
+    threads: u32,
+    run: impl FnOnce(&mut BootProgram, u64) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     let mut request = [0; world::BYTES];
     for (at, value) in [
         (world::offset::VERSION, world::VERSION),
         (world::offset::FRAMES_PER_COLOUR, frames_per_colour),
-        (world::offset::THREADS, 1),
+        (world::offset::THREADS, threads),
         (world::offset::HANDLES, 8),
     ] {
         request[at..][..4].copy_from_slice(&value.to_le_bytes());

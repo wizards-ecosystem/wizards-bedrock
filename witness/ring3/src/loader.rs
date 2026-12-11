@@ -21,9 +21,14 @@ fn start(entry: &Entry) -> u64 {
 fn launch(entry: &Entry) -> Result<(), Failure> {
     let mut program = BootProgram::open(entry)?;
     let grants = program.grants;
+    let argument = if entry.operand() == witness::behaviour::SUPERVISOR_BLOCK_BENCH {
+        witness::behaviour::SUPERVISOR_BLOCK_BENCH
+    } else {
+        witness::behaviour::SUPERVISOR
+    };
     let supervisor = program.spawn(Child {
         world: 0,
-        argument: witness::behaviour::SUPERVISOR,
+        argument,
         stack_pages: STACK_PAGES,
         grants: Some(grants),
     })?;
@@ -34,7 +39,9 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
             witness::SUPERVISOR_AGREED
                 | witness::SUPERVISOR_BLOCK_RESTART_AGREED
                 | witness::SUPERVISOR_NO_DIRECTORY
-        ) || witness::block_write::Recovery::decode(code).is_some())
+        ) || witness::block_write::Recovery::decode(code).is_some()
+            || (argument == witness::behaviour::SUPERVISOR_BLOCK_BENCH
+                && witness::block_bench::decode(code).is_some()))
     {
         return Err(Failure::Child);
     }

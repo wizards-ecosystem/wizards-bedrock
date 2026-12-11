@@ -32,7 +32,7 @@ CHECK TASKS:
 
 NOT IN CI:
     ipc-bench         generate a channel throughput machine, or run it in QEMU with --
-    block-bench       measure VirtIO block reads in the kernel on four QEMU processors
+    block-bench       compare kernel and fenced VirtIO block reads on four QEMU processors
     model-check       run TLC over the models (needs java)
     verify            run Verus over the proven crates (needs verus)
     qualify-vmware    check the serial log of a VMware boot of the generated machine

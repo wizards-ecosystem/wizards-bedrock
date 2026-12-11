@@ -253,3 +253,13 @@ pub fn verify_batch(
     }
     true
 }
+
+pub fn verify_data(
+    memory: &impl Memory,
+    slot: Slot,
+    expected: &[u8; SECTOR_BYTES as usize],
+) -> bool {
+    let (pair, offset) = slot.payload();
+    let mut data = [0; SECTOR_BYTES as usize];
+    memory.read(pair * 2 + 1, offset, &mut data) && data == *expected
+}

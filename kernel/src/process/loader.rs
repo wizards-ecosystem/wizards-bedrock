@@ -129,7 +129,11 @@ pub(crate) fn spawn_loader(
             entry: LOADER,
             stack: top,
             argument: 0,
-            operand: 0,
+            operand: if cfg!(feature = "block-bench") {
+                native_abi::witness::behaviour::SUPERVISOR_BLOCK_BENCH
+            } else {
+                0
+            },
         };
         let bootstrap = Peer {
             world: root,

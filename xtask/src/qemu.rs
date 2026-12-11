@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::paths::{self, RunDirectory};
+use crate::paths::{self, Paths, RunDirectory};
 use crate::qmp::Qmp;
 
 pub(crate) use self::boot::{boot_check, degraded_check};
@@ -272,7 +272,30 @@ pub(crate) fn run(run: &RunDirectory, extra: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn block_bench(run: &RunDirectory) -> Result<()> {
+pub(crate) fn block_bench(paths: &Paths, image: &Path) -> Result<()> {
+    let mut ratios = [0.0; 3];
+    for ratio in &mut ratios {
+        let run = RunDirectory::create(paths)?;
+        std::fs::copy(image, run.image()).context("copying the block benchmark image")?;
+        *ratio = block_sample(&run)?;
+    }
+    ratios.sort_by(f64::total_cmp);
+    let median = ratios[1];
+    println!(
+        "[xtask] median fenced throughput: {:.2}% of kernel",
+        median * 100.0
+    );
+    ensure!(
+        (0.9..=1.1).contains(&median),
+        "median fenced throughput was outside 90% to 110% of the kernel baseline"
+    );
+    Ok(())
+}
+
+fn block_sample(run: &RunDirectory) -> Result<f64> {
+    use boot_record::Record;
+    use native_abi::witness::{LOADER_AGREED, block_bench};
+
     let command = Installation::locate()?.command(
         run,
         Remapping::Present,
@@ -281,6 +304,9 @@ pub(crate) fn block_bench(run: &RunDirectory) -> Result<()> {
     )?;
     let mut machine = Machine::launch(command, Control::None)?;
     let deadline = Instant::now() + Duration::from_secs(120);
+    let mut kernel = None;
+    let mut fenced = None;
+    let mut producers = None;
     loop {
         match machine.next(deadline)? {
             Event::Line(line) => {
@@ -297,22 +323,47 @@ pub(crate) fn block_bench(run: &RunDirectory) -> Result<()> {
                         .context("reading the block request count")?;
                     let elapsed: u64 = elapsed
                         .parse()
-                        .context("reading the block benchmark duration")?;
+                        .context("reading the kernel sample duration")?;
+                    let expected = (block_bench::LANES * block_bench::ROUNDS * 32) as u64;
                     ensure!(
-                        requests > 0 && elapsed > 0,
-                        "block benchmark reported an empty sample"
+                        requests == expected && elapsed > 0,
+                        "invalid kernel block sample"
                     );
-                    println!(
-                        "[xtask] kernel: {:.0} reads/s",
-                        requests as f64 * 1e9 / elapsed as f64
+                    kernel = Some((requests, elapsed));
+                }
+                if let Some(mask) = line.strip_prefix("[info ] block-bench: fenced processors=0x") {
+                    producers = Some(
+                        u64::from_str_radix(mask, 16)
+                            .context("reading the fenced processor mask")?,
                     );
-                    return Ok(());
+                }
+                if let Some(Record::Exit(exit)) = read_record(&line)? {
+                    if let Some(elapsed) = block_bench::decode(exit.status) {
+                        fenced = Some(elapsed);
+                    }
+                    if exit.status == LOADER_AGREED {
+                        let (requests, kernel) = kernel.context("missing kernel block sample")?;
+                        let fenced = fenced.context("missing fenced block sample")?;
+                        let producers = producers.context("missing fenced processor mask")?;
+                        ensure!(
+                            producers.count_ones() as usize == block_bench::LANES,
+                            "fenced workers did not measure on four processors"
+                        );
+                        let ratio = kernel as f64 / fenced as f64;
+                        println!(
+                            "[xtask] batch 32: kernel {:.0} reads/s, fenced {:.0} reads/s ({:.2}% of kernel)",
+                            requests as f64 * 1e9 / kernel as f64,
+                            requests as f64 * 1e9 / fenced as f64,
+                            ratio * 100.0,
+                        );
+                        return Ok(ratio);
+                    }
                 }
             }
             Event::Exited(status) => {
-                anyhow::bail!("QEMU exited before the block sample ({status})")
+                anyhow::bail!("QEMU exited before the block comparison ({status})")
             }
-            Event::TimedOut => anyhow::bail!("timed out waiting for the kernel block sample"),
+            Event::TimedOut => anyhow::bail!("timed out waiting for the block comparison"),
         }
     }
 }

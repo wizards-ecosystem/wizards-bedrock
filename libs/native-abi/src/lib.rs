@@ -261,6 +261,23 @@ pub mod witness {
     pub const SUPERVISOR_BLOCK_RESTART_AGREED: u64 = 0x5355_424c;
     pub const SUPERVISOR_NO_DIRECTORY: u64 = 0x5355_504e;
 
+    pub mod block_bench {
+        pub const LANES: usize = 4;
+        pub const WARMUP_ROUNDS: usize = 128;
+        pub const ROUNDS: usize = 2048;
+        const TAG: u64 = 0x4242;
+        const TIME_MASK: u64 = (1 << 48) - 1;
+
+        pub fn encode(elapsed_ns: u64) -> Option<u64> {
+            (elapsed_ns > 0 && elapsed_ns <= TIME_MASK).then_some((TAG << 48) | elapsed_ns)
+        }
+
+        pub fn decode(status: u64) -> Option<u64> {
+            let time = status & TIME_MASK;
+            (status >> 48 == TAG && time > 0).then_some(time)
+        }
+    }
+
     pub mod block_write {
         const REPORT: u64 = 0x4257 << 48;
         const SAMPLE_BITS: usize = 10;
@@ -353,6 +370,8 @@ pub mod witness {
         pub const HANDOFF_SUCCESSOR: u64 = 22;
         pub const BLOCK_PENDING: u64 = 23;
         pub const BLOCK_REPLAY: u64 = 24;
+        pub const SUPERVISOR_BLOCK_BENCH: u64 = 25;
+        pub const BLOCK_BENCH: u64 = 26;
     }
 
     // `SERVED` exits with its draw and this bit, so no failure status can pass for one.
@@ -387,6 +406,9 @@ pub enum Call {
     Call,
     Receive,
     ReplyReceive,
+    Uptime,
+    BlockNotify,
+    BlockWait,
     Unknown(u64),
 }
 
@@ -401,6 +423,9 @@ impl Call {
             5 => Self::Call,
             6 => Self::Receive,
             7 => Self::ReplyReceive,
+            8 => Self::Uptime,
+            9 => Self::BlockNotify,
+            10 => Self::BlockWait,
             other => Self::Unknown(other),
         }
     }
@@ -415,6 +440,9 @@ impl Call {
             Self::Call => 5,
             Self::Receive => 6,
             Self::ReplyReceive => 7,
+            Self::Uptime => 8,
+            Self::BlockNotify => 9,
+            Self::BlockWait => 10,
             Self::Unknown(other) => other,
         }
     }

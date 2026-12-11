@@ -18,7 +18,7 @@ use frame_space::{Colours, FRAME_SIZE, FrameSpace, Pool, words_for};
 pub use address::PhysicalAddress;
 
 pub(crate) use dma::{DmaMappingOwner, IommuTable, PublishedIommuTable};
-pub use dma::{DmaSegment, TableWalks};
+pub use dma::{DmaSegment, DmaView, TableWalks};
 pub use firmware::{EarlyFirmwareMemory, FirmwareMemory, firmware_memory};
 pub use frame::{Frame, Segment, allocate, allocate_contiguous};
 pub(crate) use frame::{allocate_table, is_sealed, release_sealed_run};

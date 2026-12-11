@@ -28,8 +28,9 @@ use crate::processors::MAX_PROCESSORS;
 use crate::queue::QueueRef;
 use crate::thread::ThreadContext;
 use crate::virtio_pci::Queues;
+use crate::wait::WaitQueue;
 use crate::world::registry;
-use crate::{info, iommu, rank, warn};
+use crate::{info, iommu, rank, time, warn};
 
 #[cfg(feature = "block-bench")]
 pub(crate) mod bench;
@@ -46,31 +47,22 @@ static INTERRUPTS: [CompletionSignal; MAX_PROCESSORS] = [const {
     CompletionSignal {
         sequence: AtomicU64::new(0),
         target: SpinLock::new(None),
+        waiters: WaitQueue::new(),
+        #[cfg(feature = "block-bench")]
+        producers: AtomicU64::new(0),
     }
 }; MAX_PROCESSORS];
 
 #[repr(align(64))]
 struct CompletionSignal {
     sequence: AtomicU64,
-    target: SpinLock<Leaf, Option<InterruptTarget>>,
-}
-
-#[derive(Clone, Copy)]
-enum InterruptTarget {
-    Process(QueueRef),
+    target: SpinLock<Leaf, Option<QueueRef>>,
+    waiters: WaitQueue,
     #[cfg(feature = "block-bench")]
-    Kernel(&'static crate::wait::WaitQueue),
+    producers: AtomicU64,
 }
 
-impl InterruptTarget {
-    fn signal(self) {
-        match self {
-            Self::Process(queue) => queue.signal_device_completion(),
-            #[cfg(feature = "block-bench")]
-            Self::Kernel(queue) => queue.wake_one(),
-        }
-    }
-}
+pub(crate) const SEQUENCE_MASK: u64 = i64::MAX as u64;
 
 struct Driver {
     device: Option<Device>,
@@ -282,7 +274,7 @@ pub(crate) fn addresses(
     if active.connection.process.is_none() {
         active.connection.process = Some(process);
         for &cpu in &active.connection.processors[..active.count] {
-            *INTERRUPTS[cpu].target.lock_leaf() = Some(InterruptTarget::Process(queue));
+            *INTERRUPTS[cpu].target.lock_leaf() = Some(queue);
         }
         active.doorbells.set(active.connection);
     }
@@ -291,6 +283,10 @@ pub(crate) fn addresses(
 
 pub(crate) fn notify(process: ProcessRef, generation: u64, index: usize) -> Result<u64, u32> {
     access_shard(process, generation, index, |cpu, doorbell| {
+        #[cfg(feature = "block-bench")]
+        INTERRUPTS[cpu]
+            .producers
+            .fetch_or(1 << percpu::processor(), Ordering::Relaxed);
         let before = interrupt_sequence(cpu);
         doorbell.ring();
         before
@@ -303,11 +299,13 @@ pub(crate) fn on_interrupt() {
     };
     let target = {
         let target = signal.target.lock_leaf();
-        let Some(target) = *target else { return };
         signal.sequence.fetch_add(1, Ordering::Release);
-        target
+        *target
     };
-    target.signal();
+    signal.waiters.wake_one();
+    if let Some(target) = target {
+        target.signal_device_completion();
+    }
 }
 
 pub(crate) fn interrupt_sequence(cpu: usize) -> u64 {
@@ -322,6 +320,40 @@ pub(crate) fn authorized_sequence(
     access_shard(process, generation, index, |cpu, _| {
         (cpu, interrupt_sequence(cpu))
     })
+}
+
+pub(crate) fn wait(
+    context: &mut ThreadContext,
+    process: ProcessRef,
+    generation: u64,
+    shard: usize,
+    after: u64,
+    world_deadline: u64,
+) -> Result<u64, u32> {
+    let clock = registry::clock(process.world()).ok_or(status::DEAD)?;
+    let deadline = clock.to_host_ns(world_deadline);
+    loop {
+        if process.is_ending() {
+            return Err(status::DEAD);
+        }
+        let (cpu, sequence) = authorized_sequence(process, generation, shard)?;
+        let sequence = sequence & SEQUENCE_MASK;
+        if sequence != after {
+            INTERRUPTS[cpu].waiters.wake_one();
+            return Ok(sequence);
+        }
+        if !time::is_calibrated() {
+            return Err(status::UNAVAILABLE);
+        }
+        if time::now_ns() >= deadline {
+            return Err(status::TIMED_OUT);
+        }
+        INTERRUPTS[cpu]
+            .waiters
+            .wait_until(context, Some(deadline), || {
+                interrupt_sequence(cpu) & SEQUENCE_MASK != after
+            });
+    }
 }
 
 fn access_shard<R>(
@@ -372,15 +404,29 @@ fn stop(matches: impl FnOnce(&Active) -> bool) {
         panic!("an active driver lost its PCI device");
     };
     device.return_notify_bar(doorbells.reclaim());
+    #[cfg(feature = "block-bench")]
+    let mut producers = 0;
     for &cpu in &connection.processors[..count] {
         let signal = &INTERRUPTS[cpu];
+        #[cfg(feature = "block-bench")]
+        {
+            producers |= signal.producers.swap(0, Ordering::Relaxed);
+        }
         let target = signal.target.lock_leaf().take();
+        signal.sequence.fetch_add(1, Ordering::Release);
+        signal.waiters.wake_all();
         if let Some(target) = target {
-            signal.sequence.fetch_add(1, Ordering::Release);
-            target.signal();
+            target.signal_device_completion();
         }
     }
-    if !device.stop(loan.segments()) {
+    let stopped = device.stop(loan.segments());
+    #[cfg(feature = "block-bench")]
+    if stopped {
+        info!("block-bench: fenced processors={producers:#x}");
+    } else {
+        warn!("block-bench: failed fenced device retirement");
+    }
+    if !stopped {
         quarantine(&mut driver);
     }
 }

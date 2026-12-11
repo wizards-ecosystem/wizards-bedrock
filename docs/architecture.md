@@ -867,6 +867,12 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 5 | `Call` | calls endpoint `rdi` with the descriptor in buffer `rsi` at `rdx`, deadline `r10` in world nanoseconds (`u64::MAX` none); returns the status, the reply in the same descriptor |
 | 6 | `Receive` | reads endpoint `rdi`'s head message into the descriptor in buffer `rsi` at `rdx`, waiting until deadline `r10`; returns the status, with the reply right of a call in the descriptor |
 | 7 | `ReplyReceive` | replies through right `rdi` with the descriptor in buffer `rdx` at `r10`, then receives on endpoint `rsi` into it until deadline `r8`; a refused reply sets descriptor flag `REPLY_REFUSED` |
+| 8 | `Uptime` | reads the caller's world clock in nanoseconds |
+| 9 | `BlockNotify` | rings the bound VirtIO block shard in `rsi` under generation `rdi` and returns the 63-bit interrupt sequence before the notification |
+| 10 | `BlockWait` | waits on the same generation and shard for a sequence other than `rdx` until the absolute world deadline in `r10` and returns the observed sequence |
+
+The block calls return the negated ring status on refusal. They authorize the caller against the
+queue lease and its generation. A waiter rechecks that lease when it wakes.
 
 An unknown number answers `-ENOSYS` (`-38`) and is counted for the service worker to report. Calls
 run in the calling thread's context with interrupts on.

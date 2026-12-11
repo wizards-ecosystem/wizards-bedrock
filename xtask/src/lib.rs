@@ -63,7 +63,7 @@ pub fn run(task: Task) -> Result<()> {
                 &run.image(),
                 None,
             )?;
-            qemu::block_bench(&run)
+            qemu::block_bench(&paths, &run.image())
         }
         Task::QualifyVmware { kernel } => vmware::qualify(&paths, kernel),
         Task::Check { message_format } => tasks::check(&paths, message_format.as_deref()),

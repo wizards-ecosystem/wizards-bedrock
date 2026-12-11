@@ -53,6 +53,7 @@ impl<'authority> DirectSpan<'authority> {
         true
     }
 
+    #[cfg(feature = "selftest")]
     fn read_byte(&self, offset: usize) -> Option<u8> {
         if offset >= self.len {
             return None;
@@ -74,10 +75,19 @@ impl<'authority> DirectSpan<'authority> {
         let Ok(range) = AccessRange::repeated(offset, bytes.len(), 1, self.len) else {
             return false;
         };
-        range
-            .offsets()
-            .zip(bytes.iter().copied())
-            .all(|(offset, byte)| self.write_byte(offset, byte))
+        let (words, tail) = bytes.as_chunks::<8>();
+        let mut target = self.base.wrapping_add(range.offset());
+        for word in words {
+            // SAFETY: each byte-aligned word lies inside the checked live range.
+            unsafe { target.cast::<[u8; 8]>().write_volatile(*word) };
+            target = target.wrapping_add(8);
+        }
+        for &byte in tail {
+            // SAFETY: the tail lies inside the same checked live range.
+            unsafe { target.write_volatile(byte) };
+            target = target.wrapping_add(1);
+        }
+        true
     }
 
     pub(super) fn write_u16(&self, offset: usize, value: u16) -> bool {
@@ -132,11 +142,17 @@ impl<'authority> DirectSpan<'authority> {
         let Ok(range) = AccessRange::repeated(offset, into.len(), 1, self.len) else {
             return false;
         };
-        for (offset, byte) in range.offsets().zip(into) {
-            let Some(value) = self.read_byte(offset) else {
-                return false;
-            };
-            *byte = value;
+        let (words, tail) = into.as_chunks_mut::<8>();
+        let mut source = self.base.wrapping_add(range.offset());
+        for word in words {
+            // SAFETY: each byte-aligned word lies inside the checked live range.
+            *word = unsafe { source.cast::<[u8; 8]>().read_volatile() };
+            source = source.wrapping_add(8);
+        }
+        for byte in tail {
+            // SAFETY: the tail lies inside the same checked live range.
+            *byte = unsafe { source.read_volatile() };
+            source = source.wrapping_add(1);
         }
         true
     }

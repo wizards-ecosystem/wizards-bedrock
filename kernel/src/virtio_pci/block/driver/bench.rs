@@ -1,23 +1,20 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
+use native_abi::witness::block_bench::{LANES, ROUNDS, WARMUP_ROUNDS};
 use virtio::block::SECTOR_BYTES;
-use virtio::block::queue::{Memory, Operation, PAGES, PAIRS, Queue, REQUESTS, Slot};
+use virtio::block::queue::{Memory, Operation, PAGES, PAIRS, Queue, REQUESTS, verify_data};
 use virtio::split;
 use world_tree::NodeRef;
 use wost::arch::current::percpu;
-use wost::mm::{DmaSegment, allocate_contiguous};
+use wost::mm::{DmaSegment, DmaView, allocate_contiguous};
 use wost::sync::{Leaf, SpinLock};
 
-use super::{
-    DOORBELLS, DRIVER, Device, INTERRUPTS, InterruptTarget, Shard, interrupt_sequence, quarantine,
-};
+use super::{DOORBELLS, DRIVER, Device, INTERRUPTS, Shard, interrupt_sequence, quarantine};
 use crate::thread::{self, ThreadContext};
 use crate::wait::WaitQueue;
 use crate::{info, time, warn, world};
 
-const LANES: usize = 4;
-const ROUNDS: usize = 512;
 const IO_TIMEOUT_NS: u64 = 1_000_000_000;
 const WAITING: u8 = 0;
 const RUN: u8 = 1;
@@ -26,7 +23,6 @@ const ABORT: u8 = 2;
 static LANES_STATE: [Lane; LANES] = [const {
     Lane {
         work: SpinLock::new(None),
-        completion: WaitQueue::new(),
     }
 }; LANES];
 static START: AtomicU8 = AtomicU8::new(WAITING);
@@ -37,11 +33,10 @@ static FINISHED: AtomicUsize = AtomicUsize::new(0);
 
 struct Lane {
     work: SpinLock<Leaf, Option<Work>>,
-    completion: WaitQueue,
 }
 
 struct Work {
-    pages: Pages,
+    pages: [DmaSegment; PAGES],
     queue: Queue,
     cpu: usize,
     sample: Result<Sample, &'static str>,
@@ -119,14 +114,12 @@ fn execute(
     {
         let mut pages = segments.drain(..);
         for ((lane, shard), addresses) in LANES_STATE.iter().zip(&shards).zip(addresses) {
-            *INTERRUPTS[shard.cpu].target.lock_leaf() =
-                Some(InterruptTarget::Kernel(&lane.completion));
             *lane.work.lock_leaf() = Some(Work {
-                pages: Pages(core::array::from_fn(|_| {
+                pages: core::array::from_fn(|_| {
                     pages
                         .next()
                         .unwrap_or_else(|| panic!("a benchmark lane lost a DMA page"))
-                })),
+                }),
                 queue: Queue::new(addresses),
                 cpu: shard.cpu,
                 sample: Err("worker did not start"),
@@ -152,14 +145,13 @@ fn execute(
         finished: start,
         processors: 0,
     });
-    for (lane, shard) in LANES_STATE.iter().zip(shards) {
-        INTERRUPTS[shard.cpu].target.lock_leaf().take();
+    for lane in &LANES_STATE {
         let work = lane
             .work
             .lock_leaf()
             .take()
             .unwrap_or_else(|| panic!("a benchmark worker did not return its DMA pages"));
-        segments.extend(work.pages.0);
+        segments.extend(work.pages);
         result = result.and_then(|total| {
             work.sample.map(|sample| Sample {
                 finished: total.finished.max(sample.finished),
@@ -186,13 +178,14 @@ fn worker(context: &mut ThreadContext, index: usize) {
         .lock_leaf()
         .take()
         .unwrap_or_else(|| panic!("a benchmark worker started without DMA pages"));
+    let warmed = read_batches(context, index, &mut work, WARMUP_ROUNDS);
     READY.fetch_add(1, Ordering::Release);
     CONTROL.wake_one();
     while START.load(Ordering::Acquire) == WAITING {
         START_WAIT.wait_unless(context, || START.load(Ordering::Acquire) != WAITING);
     }
     if START.load(Ordering::Acquire) == RUN {
-        work.sample = read_batches(context, index, &mut work);
+        work.sample = warmed.and_then(|_| read_batches(context, index, &mut work, ROUNDS));
     }
     *lane.work.lock_leaf() = Some(work);
     FINISHED.fetch_add(1, Ordering::Release);
@@ -203,15 +196,24 @@ fn read_batches(
     context: &mut ThreadContext,
     index: usize,
     work: &mut Work,
+    rounds: usize,
 ) -> Result<Sample, &'static str> {
     let operations: [Operation<'_>; REQUESTS] =
         core::array::from_fn(|member| Operation::Read((index * REQUESTS + member) as u64));
+    let mut views = Vec::new();
+    views
+        .try_reserve_exact(PAGES)
+        .map_err(|_| "DMA view allocation failed")?;
+    for page in &mut work.pages {
+        views.push(page.access().ok_or("DMA page unavailable")?);
+    }
+    let mut memory = Pages(views.try_into().map_err(|_| "DMA page count changed")?);
     let mut processors = 0;
-    for _ in 0..ROUNDS {
+    for _ in 0..rounds {
         processors |= 1 << percpu::processor();
         let batch = work
             .queue
-            .submit(&mut work.pages, &operations, true)
+            .submit(&mut memory, &operations, true)
             .ok_or("submit failed")?;
         let mut sequence = DOORBELLS
             .access(index, |_, doorbell| {
@@ -223,14 +225,14 @@ fn read_batches(
         let deadline = time::now_ns().saturating_add(IO_TIMEOUT_NS);
         while !work
             .queue
-            .poll(&work.pages, batch)
+            .poll(&memory, batch)
             .ok_or("invalid completion")?
         {
             if !time::is_calibrated() || time::now_ns() >= deadline {
                 return Err("completion timed out");
             }
-            LANES_STATE[index]
-                .completion
+            INTERRUPTS[work.cpu]
+                .waiters
                 .wait_until(context, Some(deadline), || {
                     interrupt_sequence(work.cpu) != sequence
                 });
@@ -238,7 +240,7 @@ fn read_batches(
         }
         for member in 0..REQUESTS {
             let slot = batch.read_slot(member).ok_or("missing read slot")?;
-            if !work.pages.verify_read(slot) {
+            if !verify_data(&memory, slot, &[0; SECTOR_BYTES as usize]) {
                 return Err("invalid read payload");
             }
         }
@@ -249,17 +251,9 @@ fn read_batches(
     })
 }
 
-struct Pages([DmaSegment; PAGES]);
+struct Pages<'segment>([DmaView<'segment>; PAGES]);
 
-impl Pages {
-    fn verify_read(&self, slot: Slot) -> bool {
-        let (pair, offset) = slot.payload();
-        let mut bytes = [0; SECTOR_BYTES as usize];
-        self.read(pair * 2 + 1, offset, &mut bytes) && bytes.iter().all(|&byte| byte == 0)
-    }
-}
-
-impl Memory for Pages {
+impl Memory for Pages<'_> {
     fn write(&mut self, page: usize, offset: usize, bytes: &[u8]) -> bool {
         self.0
             .get_mut(page)

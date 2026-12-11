@@ -100,6 +100,35 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
         }
         Call::RingEnter => registers.set_return(serve_ring(context)),
         Call::RingWait => registers.set_return(wait_ring(context)),
+        Call::Uptime => registers.set_return(
+            thread::current_process()
+                .and_then(|process| crate::world::registry::clock(process.world()))
+                .map_or(ENOSYS, crate::timepage::WorldClock::now_ns),
+        ),
+        Call::BlockNotify => {
+            let answer = block_caller().and_then(|process| {
+                crate::virtio_pci::driver::notify(
+                    process,
+                    registers.rdi(),
+                    registers.rsi() as usize,
+                )
+                .map(|sequence| sequence & crate::virtio_pci::driver::SEQUENCE_MASK)
+            });
+            registers.set_return(block_answer(answer));
+        }
+        Call::BlockWait => {
+            let answer = block_caller().and_then(|process| {
+                crate::virtio_pci::driver::wait(
+                    context,
+                    process,
+                    registers.rdi(),
+                    registers.rsi() as usize,
+                    registers.rdx(),
+                    registers.r10(),
+                )
+            });
+            registers.set_return(block_answer(answer));
+        }
         Call::ThreadBase => {
             // Refused, not faulted: `wrmsr` of a non-canonical base is a `#GP` in kernel context.
             let answer = if task::set_thread_base(registers.rdi()) {
@@ -117,6 +146,14 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
             LAST_REFUSED.store(number as usize, Ordering::Relaxed);
         }
     }
+}
+
+fn block_caller() -> Result<ProcessRef, u32> {
+    thread::current_process().ok_or(native_abi::ring::status::DENIED)
+}
+
+fn block_answer(answer: Result<u64, u32>) -> u64 {
+    answer.unwrap_or_else(|status| (-i64::from(status)) as u64)
 }
 
 fn serve_ring(context: &mut thread::ThreadContext) -> u64 {

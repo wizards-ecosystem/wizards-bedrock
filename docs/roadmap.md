@@ -246,9 +246,10 @@ Phase 9:
   scratch witness streams writes and measures three recoveries with kills a second apart. It keeps a client-owned
   journal and checks acknowledged data after reconnect (D-802). NVMe retains its domain. VirtIO
   network still probes queue limits at boot.
-- `cargo xtask block-bench` measures the in-kernel VirtIO block executor on a four-processor
-  QEMU guest. Four workers use the same batch submission and completion code as the fenced
-  driver and return their DMA pages for the normal device retirement (D-805).
+- `cargo xtask block-bench` compares the kernel and fenced VirtIO block paths in three
+  four-processor QEMU boots. Each mode runs four producers using the same batch code. The
+  kernel executor retires the read-only device before the fenced driver acquires it (D-805,
+  D-806). The median paired throughput ratio must be within ten percent at batch 32.
 - Claims are linear tokens never dropped, and uncertain outcomes park in write-only statics
   (`kernel/src/pci.rs`, `kernel/src/iommu.rs`, `kernel/src/nvme.rs`). Restartable drivers need a
   revoke that cannot be refused.

@@ -92,10 +92,12 @@ enum Failure {
 fn behave(entry: &Entry) -> u64 {
     if matches!(
         entry.argument(),
-        witness::behaviour::BLOCK_PENDING | witness::behaviour::BLOCK_REPLAY
+        witness::behaviour::BLOCK_PENDING
+            | witness::behaviour::BLOCK_REPLAY
+            | witness::behaviour::BLOCK_BENCH
     ) {
         return match block_driver::run(entry) {
-            Ok(()) => AGREED,
+            Ok(status) => status,
             Err(failure) => failure.exit_status(),
         };
     }
@@ -114,7 +116,10 @@ fn behave(entry: &Entry) -> u64 {
             Err(failure) => failure.exit_status(),
         };
     }
-    if entry.argument() == witness::behaviour::SUPERVISOR {
+    if matches!(
+        entry.argument(),
+        witness::behaviour::SUPERVISOR | witness::behaviour::SUPERVISOR_BLOCK_BENCH
+    ) {
         return match supervisor::run(entry) {
             Ok(code) => code,
             Err(failure) => failure.exit_status(),
@@ -688,7 +693,10 @@ fn map_lent(ring: &mut Session, data: &mut Data, served: u64) -> Result<(), Fail
 
 // The second thread: each call it receives is answered with its own descriptor, which echoes its
 // bytes and moves its handle back. A wrong answer ends the whole process, so the client sees it.
-fn serve_synchronously(_: u64) -> u64 {
+fn serve_synchronously(argument: u64) -> u64 {
+    if argument != 0 {
+        return block_driver::bench::thread(argument);
+    }
     let endpoint = SYNC_ENDPOINT.load(Ordering::Acquire);
     let mut data = Data::mapped(SYNC_DATA.load(Ordering::Acquire));
     ask_room(&mut data);

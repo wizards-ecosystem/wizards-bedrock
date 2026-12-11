@@ -1,6 +1,6 @@
-use native_abi::PAGE_BYTES;
 use native_abi::ring::{Opcode, Submission};
-use virtio::block::queue::{self, Batch, Memory, PAIRS, REQUESTS, Slot, verify_batch};
+use native_abi::{Call, PAGE_BYTES};
+use virtio::block::queue::{self, Batch, Memory, PAIRS, REQUESTS, Slot, verify_batch, verify_data};
 use virtio::{block, split};
 use witness_rt::Data;
 
@@ -29,6 +29,15 @@ impl Queue {
         generation: u64,
         shard: usize,
     ) -> Result<Self, Failure> {
+        let addresses = Self::addresses(session, generation, shard)?;
+        Ok(Self::new(addresses, generation, shard))
+    }
+
+    pub(super) fn addresses(
+        session: &mut Session,
+        generation: u64,
+        shard: usize,
+    ) -> Result<[[u64; 2]; PAIRS], Failure> {
         let mut addresses = [[0; 2]; PAIRS];
         for (pair, slot) in addresses.iter_mut().enumerate() {
             let address = session.submit(Submission {
@@ -38,16 +47,19 @@ impl Queue {
             })?;
             *slot = [address.value, address.extra];
         }
-        Ok(Self {
+        Ok(addresses)
+    }
+
+    pub(super) fn new(addresses: [[u64; 2]; PAIRS], generation: u64, shard: usize) -> Self {
+        Self {
             queue: queue::Queue::new(addresses),
             generation,
             shard: shard as u32,
-        })
+        }
     }
 
     pub(super) fn submit(
         &mut self,
-        session: &mut Session,
         operations: &[Operation<'_>],
         interrupt: bool,
     ) -> Result<Posted, Failure> {
@@ -55,25 +67,12 @@ impl Queue {
             .queue
             .submit(&mut Pages(self.shard as usize), operations, interrupt)
             .ok_or(Failure::Child)?;
-        let sequence = session
-            .submit(Submission {
-                length: self.shard,
-                ..Submission::simple(Opcode::VirtioBlockNotify, 0, self.generation)
-            })?
-            .value;
+        let sequence = notify(self.generation, self.shard)?;
         Ok(Posted { sequence, batch })
     }
 
-    pub(super) fn complete(
-        &mut self,
-        session: &mut Session,
-        posted: Posted,
-    ) -> Result<(), Failure> {
-        let uptime = Submission::simple(Opcode::Uptime, 0, 0);
-        let deadline = session
-            .submit(uptime)?
-            .value
-            .saturating_add(INTERRUPT_TIMEOUT_NS);
+    pub(super) fn complete(&mut self, posted: Posted) -> Result<(), Failure> {
+        let deadline = uptime()?.saturating_add(INTERRUPT_TIMEOUT_NS);
         let memory = Pages(self.shard as usize);
         let mut sequence = posted.sequence;
         while !self
@@ -81,18 +80,17 @@ impl Queue {
             .poll(&memory, posted.batch)
             .ok_or(Failure::Child)?
         {
-            let remaining = deadline.saturating_sub(session.submit(uptime)?.value);
-            if remaining == 0 {
-                return Err(Failure::Child);
-            }
-            sequence = session
-                .submit(Submission {
-                    second: sequence,
-                    offset: remaining,
-                    length: self.shard,
-                    ..Submission::simple(Opcode::VirtioBlockInterrupt, 0, self.generation)
-                })?
-                .value;
+            sequence = call(
+                Call::BlockWait,
+                Opcode::VirtioBlockInterrupt,
+                [
+                    self.generation,
+                    u64::from(self.shard),
+                    sequence,
+                    deadline,
+                    0,
+                ],
+            )?;
         }
         Ok(())
     }
@@ -104,7 +102,31 @@ impl Queue {
         expected: &[u8; SECTOR_BYTES],
     ) -> Result<(), Failure> {
         let slot = posted.batch.read_slot(member).ok_or(Failure::Child)?;
-        verify_data(self.shard as usize, slot, expected)
+        verify_data(&Pages(self.shard as usize), slot, expected)
+            .then_some(())
+            .ok_or(Failure::Child)
+    }
+}
+
+pub(super) fn notify(generation: u64, shard: u32) -> Result<u64, Failure> {
+    call(
+        Call::BlockNotify,
+        Opcode::VirtioBlockNotify,
+        [generation, u64::from(shard), 0, 0, 0],
+    )
+}
+
+pub(super) fn uptime() -> Result<u64, Failure> {
+    call(Call::Uptime, Opcode::Uptime, [0; 5])
+}
+
+fn call(call: Call, opcode: Opcode, arguments: [u64; 5]) -> Result<u64, Failure> {
+    let answer = witness_rt::call_with(call, arguments) as i64;
+    if answer >= 0 {
+        Ok(answer as u64)
+    } else {
+        let status = u32::try_from(answer.unsigned_abs()).map_err(|_| Failure::Child)?;
+        Err(Failure::Refused(opcode, status))
     }
 }
 
@@ -119,16 +141,11 @@ pub(super) fn verify_read_batch(shard: usize) -> Result<(), Failure> {
         return Err(Failure::Child);
     }
     for index in 0..REQUESTS as u16 {
-        verify_data(shard, Slot::at(index), &[0; SECTOR_BYTES])?;
+        if !verify_data(&memory, Slot::at(index), &[0; SECTOR_BYTES]) {
+            return Err(Failure::Child);
+        }
     }
     Ok(())
-}
-
-fn verify_data(shard: usize, slot: Slot, expected: &[u8; SECTOR_BYTES]) -> Result<(), Failure> {
-    let (pair, offset) = slot.payload();
-    let mut data = [0; SECTOR_BYTES];
-    Pages(shard).page(pair * 2 + 1).read(offset, &mut data);
-    (data == *expected).then_some(()).ok_or(Failure::Child)
 }
 
 struct Pages(usize);
