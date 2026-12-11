@@ -270,8 +270,9 @@ Phase 10:
   buffers mapped once.
 - The VFS, tmpfs, devfs and file worker run in the kernel (`kernel/src/vfs.rs`,
   `kernel/src/queue/work.rs`). They are replaced, not extended.
-- One global eight-slot file-work queue serves every program, so one program can fill it and
-  starve the others (`kernel/src/queue/work.rs`).
+- Each world funds eight file-work slots. The worker gives each ready world one request per
+  pass (D-809). Request costs vary and a subtree can have many ready worlds. The object store
+  needs budgets for device work across the subtree.
 
 Later phases:
 - The platform is two hypervisors gated by a private `WZDH` table and their CPUID identity, with one

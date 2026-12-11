@@ -1,26 +1,25 @@
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use native_abi::limits::{PATH_BYTES, READ_BYTES};
 use native_abi::ring::{Completion, Submission, flags, status};
 use native_abi::{CONSOLE_BYTES, Rights, directory};
-use wost::sync::{Leaf, SpinLock};
+use wost::mm::pool::{self, FrameKind};
+use wost::mm::slab::{Blank, ObjectPage};
+use wost::sync::SpinLock;
 
 use super::ring::buffer_bounds;
-use super::{
-    Pending, PendingKind, Process, Queue, QueueRef, ReadRequest, WorkPhase, refuse, unresolved,
-};
+use super::{PendingKind, Process, Queue, QueueRef, WorkPhase, refuse, unresolved};
 use crate::handle::SlotReservation;
 use crate::thread::ThreadContext;
-use crate::vfs;
 use crate::wait::WaitQueue;
+use crate::world::{World, registry};
+use crate::{rank, vfs};
 
 const WORK_DEPTH: usize = 8;
 
 #[derive(Debug)]
-pub(super) struct Work {
-    queue: QueueRef,
-    pending: usize,
-    expected: Pending,
+struct Work {
+    key: WorkKey,
     payload: WorkPayload,
 }
 
@@ -49,299 +48,246 @@ struct ConsoleRequest {
 #[derive(Debug)]
 enum WorkPayload {
     OpenAt(OpenRequest),
-    Read,
+    Read(ReadRequest),
     ReadDirectory(DirectoryRequest),
     WriteConsole(ConsoleRequest),
 }
 
-impl WorkPayload {
-    const fn tag(&self) -> WorkTag {
-        match self {
-            Self::OpenAt(_) => WorkTag::OpenAt,
-            Self::Read => WorkTag::Read,
-            Self::ReadDirectory(_) => WorkTag::ReadDirectory,
-            Self::WriteConsole(_) => WorkTag::WriteConsole,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum WorkTag {
-    OpenAt,
-    Read,
-    ReadDirectory,
-    WriteConsole,
-}
-
-impl WorkTag {
-    const fn matches(self, kind: PendingKind) -> bool {
-        matches!(
-            (self, kind),
-            (Self::OpenAt, PendingKind::OpenAt { .. })
-                | (Self::Read, PendingKind::Read { .. })
-                | (Self::ReadDirectory, PendingKind::ReadDirectory { .. })
-                | (Self::WriteConsole, PendingKind::WriteConsole { .. })
-        )
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum WorkClaim {
-    Claimed(Pending),
-    Retry,
-    Stale,
+struct ReadRequest {
+    file: vfs::File,
+    offset: u32,
+    at: usize,
+    wanted: usize,
 }
 
 #[derive(Debug)]
 struct WorkKey {
     queue: QueueRef,
     pending: usize,
-    expected: Pending,
-    tag: WorkTag,
-}
-
-#[derive(Debug)]
-struct RunningWork {
-    work: Work,
+    id: u64,
 }
 
 #[derive(Debug)]
 struct WorkState {
     slots: [Option<Work>; WORK_DEPTH],
     head: usize,
-    tail: usize,
     len: usize,
 }
 
+impl Blank for WorkState {
+    const BLANK: Self = Self {
+        slots: [const { None }; WORK_DEPTH],
+        head: 0,
+        len: 0,
+    };
+}
+
 impl WorkState {
-    const fn new() -> Self {
-        Self {
-            slots: [const { None }; WORK_DEPTH],
-            head: 0,
-            tail: 0,
-            len: 0,
-        }
+    fn index(&self, offset: usize) -> usize {
+        (self.head + offset) % WORK_DEPTH
     }
 
-    fn push(&mut self, work: Work) -> Option<Work> {
-        self.assert_invariants();
-        if self.len == WORK_DEPTH {
-            return Some(work);
-        }
-        assert!(
-            self.slots[self.tail].is_none(),
-            "file work tail points at an occupied slot"
-        );
-        self.slots[self.tail] = Some(work);
-        self.tail = (self.tail + 1) % WORK_DEPTH;
+    fn push(&mut self, work: Work) {
+        let tail = self.index(self.len);
+        assert!(self.slots[tail].is_none(), "occupied file work slot");
+        self.slots[tail] = Some(work);
         self.len += 1;
-        self.assert_invariants();
-        None
     }
 
-    fn front(&self) -> Option<&Work> {
-        self.slots.get(self.head).and_then(Option::as_ref)
-    }
-
-    fn remove(&mut self, wanted: impl Fn(&Work) -> bool) -> Option<Work> {
-        self.assert_invariants();
-        let position = (0..self.len).find(|offset| {
-            self.slots[(self.head + offset) % WORK_DEPTH]
-                .as_ref()
-                .is_some_and(&wanted)
-        })?;
-        let index = (self.head + position) % WORK_DEPTH;
-        let removed = self.slots[index].take();
-        for offset in position..self.len - 1 {
-            let from = (self.head + offset + 1) % WORK_DEPTH;
-            let to = (self.head + offset) % WORK_DEPTH;
-            self.slots[to] = self.slots[from].take();
-        }
-        self.len -= 1;
-        self.tail = (self.head + self.len) % WORK_DEPTH;
-        self.assert_invariants();
-        removed
-    }
-
-    fn assert_invariants(&self) {
-        assert!(
-            self.is_consistent(),
-            "file work queue state is inconsistent"
-        );
-    }
-
-    fn is_consistent(&self) -> bool {
-        if self.head >= WORK_DEPTH || self.tail >= WORK_DEPTH || self.len > WORK_DEPTH {
-            return false;
-        }
-        self.tail == (self.head + self.len) % WORK_DEPTH
-            && (0..WORK_DEPTH).all(|offset| {
-                self.slots[(self.head + offset) % WORK_DEPTH].is_some() == (offset < self.len)
-            })
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct FileWorkQueue {
-    state: SpinLock<Leaf, WorkState>,
-    pub(super) queued: AtomicUsize,
-    pub(super) waiters: WaitQueue,
-}
-
-impl FileWorkQueue {
-    const fn new() -> Self {
-        Self {
-            state: SpinLock::new(WorkState::new()),
-            queued: AtomicUsize::new(0),
-            waiters: WaitQueue::new(),
-        }
-    }
-
-    fn submit(&self, work: Work) -> Option<Work> {
-        let mut state = self.state.lock_leaf();
-        let refused = state.push(work);
-        if refused.is_some() {
-            return refused;
-        }
-        self.queued.store(state.len, Ordering::Release);
-        drop(state);
-        self.waiters.wake_all();
-        None
-    }
-
-    fn take(&self) -> Option<RunningWork> {
-        loop {
-            // The pending entry is claimed only after this guard is gone: it takes the ring's leaf.
-            let key = {
-                let state = self.state.lock_leaf();
-                state.front().map(Work::key)
-            }?;
-            let claim = key
-                .queue
-                .hold()
-                .map_or(WorkClaim::Stale, |queue| queue.begin_work(&key));
-            match claim {
-                WorkClaim::Retry => return None,
-                WorkClaim::Stale => {
-                    let mut state = self.state.lock_leaf();
-                    let work = state.remove(|work| work.matches(&key));
-                    self.queued.store(state.len, Ordering::Release);
-                    drop(state);
-                    drop(work);
-                }
-                WorkClaim::Claimed(expected) => {
-                    let mut state = self.state.lock_leaf();
-                    let work = state.remove(|work| work.matches(&key));
-                    self.queued.store(state.len, Ordering::Release);
-                    drop(state);
-                    let Some(mut work) = work else {
-                        panic!("claimed file work vanished from the bounded queue");
-                    };
-                    work.expected = expected;
-                    return Some(RunningWork { work });
-                }
+    fn remove(&mut self, offset: usize) -> Work {
+        let index = self.index(offset);
+        let work = self.slots[index]
+            .take()
+            .unwrap_or_else(|| panic!("empty file work slot"));
+        if offset == 0 {
+            self.head = self.index(1);
+        } else {
+            for i in offset..self.len - 1 {
+                let to = self.index(i);
+                self.slots[to] = self.slots[self.index(i + 1)].take();
             }
         }
-    }
-
-    pub(super) fn remove(&self, queue: QueueRef, pending: usize, id: u64) -> Option<Work> {
-        let mut state = self.state.lock_leaf();
-        let work = state.remove(|work| {
-            work.queue == queue && work.pending == pending && work.expected.id == id
-        });
-        self.queued.store(state.len, Ordering::Release);
+        self.len -= 1;
         work
     }
 }
 
-pub(super) static FILE_WORK: FileWorkQueue = FileWorkQueue::new();
+type Page = ObjectPage<WorkState, 1>;
+
+fn contents(page: &mut Page) -> &mut WorkState {
+    page.get_mut(0, 0)
+        .unwrap_or_else(|| panic!("file work page lost its queue"))
+}
+
+pub(crate) struct FileQueue(SpinLock<rank::Reap, Option<Page>>);
+
+impl FileQueue {
+    pub(crate) const fn new() -> Self {
+        Self(SpinLock::new(None))
+    }
+
+    pub(crate) fn assert_empty(&self) {
+        assert!(
+            self.0.lock_ranked().is_none(),
+            "a world retired with queued file work"
+        );
+    }
+
+    fn submit(
+        &self,
+        process: Process<'_, '_>,
+        queue: &Queue,
+        token: u32,
+        payload: WorkPayload,
+    ) -> Option<Completion> {
+        let mut spare = None;
+        loop {
+            let mut page = self.0.lock_ranked();
+            if page.is_none() && spare.is_none() {
+                drop(page);
+                let Some(frame) = pool::earmark(process.context, process.world.arena(), 1)
+                    .ok()
+                    .and_then(|mut frames| frames.take(FrameKind::ArenaObject))
+                else {
+                    return Some(refuse(token, status::NO_ROOM));
+                };
+                let mut fresh = Page::open(frame, 0);
+                assert!(
+                    fresh.insert_blank().is_some(),
+                    "a fresh file work page was full"
+                );
+                spare = Some(fresh);
+                continue;
+            }
+            if page.as_mut().is_some_and(|p| contents(p).len == WORK_DEPTH) {
+                return Some(refuse(token, status::NO_ROOM));
+            }
+            let Some((pending, expected)) = queue
+                .pending
+                .lock_leaf()
+                .insert(token, PendingKind::FileWork(WorkPhase::Queued))
+            else {
+                return Some(refuse(token, status::NO_ROOM));
+            };
+            if page.is_none() {
+                *page = spare.take();
+            }
+            let state = contents(
+                page.as_mut()
+                    .unwrap_or_else(|| panic!("missing file work page")),
+            );
+            state.push(Work {
+                key: WorkKey {
+                    queue: process.here,
+                    pending,
+                    id: expected.id,
+                },
+                payload,
+            });
+            if state.len == 1 {
+                let (word, bit) = ready_bit(process.world);
+                word.fetch_or(bit, Ordering::Release);
+                drop(page);
+                WORKER.wake_one();
+            }
+            return None;
+        }
+    }
+
+    fn remove(
+        &self,
+        world: &World,
+        select: impl FnOnce(&WorkState) -> Option<usize>,
+    ) -> Option<Work> {
+        let mut page = self.0.lock_ranked();
+        let state = contents(page.as_mut()?);
+        let offset = select(state)?;
+        let work = state.remove(offset);
+        if state.len == 0 {
+            let (word, bit) = ready_bit(world);
+            word.fetch_and(!bit, Ordering::Release);
+            let empty = page.take();
+            drop(page);
+            drop(empty);
+        }
+        Some(work)
+    }
+}
+
+const WORDS: usize = pool::capacity().div_ceil(u64::BITS) as usize;
+static READY: [AtomicU64; WORDS] = [const { AtomicU64::new(0) }; WORDS];
+static WORKER: WaitQueue = WaitQueue::new();
+
+fn ready_bit(world: &World) -> (&'static AtomicU64, u64) {
+    let slot = world.node().node as usize;
+    (&READY[slot / 64], 1 << (slot % 64))
+}
+
+fn ready_worlds() -> impl Iterator<Item = usize> {
+    READY.iter().enumerate().flat_map(|(group, word)| {
+        let mut bits = word.load(Ordering::Acquire);
+        core::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let bit = bits.trailing_zeros();
+            bits &= bits - 1;
+            Some(group * 64 + bit as usize)
+        })
+    })
+}
+
+pub(super) fn cancel(queue: QueueRef, pending: usize, id: u64) {
+    if let Some(world) = registry::hold(queue.world) {
+        drop(world.files.remove(&world, |state| {
+            (0..state.len).find(|&i| {
+                state.slots[state.index(i)].as_ref().is_some_and(|work| {
+                    work.key.queue == queue && work.key.pending == pending && work.key.id == id
+                })
+            })
+        }));
+    }
+}
+
+fn take(slot: usize) -> Option<Work> {
+    let world = registry::hold(registry::occupant(slot))?;
+    world.files.remove(&world, |state| {
+        let front = &state.slots[state.head].as_ref()?.key;
+        let queue = world.queues.hold(front.queue.queue)?;
+        let mut pending = queue.pending.lock_leaf();
+        let entry = pending.slots.get_mut(front.pending)?.as_mut()?;
+        if entry.settling || entry.id != front.id || !entry.kind.is_queued_work() {
+            return None;
+        }
+        entry.kind = PendingKind::FileWork(WorkPhase::Running);
+        Some(0)
+    })
+}
 
 static WORKER_READY: AtomicBool = AtomicBool::new(false);
 
 static REAP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-impl Work {
-    fn open_at(queue: QueueRef, pending: usize, expected: Pending, request: OpenRequest) -> Self {
-        Self {
-            queue,
-            pending,
-            expected,
-            payload: WorkPayload::OpenAt(request),
-        }
-    }
-
-    fn read(queue: QueueRef, pending: usize, expected: Pending) -> Self {
-        Self {
-            queue,
-            pending,
-            expected,
-            payload: WorkPayload::Read,
-        }
-    }
-
-    fn key(&self) -> WorkKey {
-        WorkKey {
-            queue: self.queue,
-            pending: self.pending,
-            expected: self.expected,
-            tag: self.payload.tag(),
-        }
-    }
-
-    fn matches(&self, key: &WorkKey) -> bool {
-        self.queue == key.queue
-            && self.pending == key.pending
-            && self.expected == key.expected
-            && self.payload.tag() == key.tag
-    }
-
-    fn remove_queued(self, queue: &Queue) {
-        let mut pending = queue.pending.lock_leaf();
-        let Some(current) = pending.slots.get(self.pending).copied().flatten() else {
-            panic!("refused file work lost its pending entry");
-        };
-        assert!(
-            !self.expected.settling
-                && self.expected.kind.is_queued_work()
-                && current == self.expected,
-            "refused file work no longer owns its queued operation"
-        );
-        pending.slots[self.pending] = None;
-    }
-}
-
-impl RunningWork {
-    fn read_request(&self) -> ReadRequest {
-        let PendingKind::Read {
-            request,
-            phase: WorkPhase::Running,
-        } = self.work.expected.kind
-        else {
-            unreachable!("running file work was made without a running read");
-        };
-        request
-    }
-
+impl WorkKey {
     // The queue outlives running work: its owner's teardown waits until the pending entry is gone.
     fn finish(self, queue: &Queue, status: u32, value: u64) {
         let entry = {
             let mut pending = queue.pending.lock_leaf();
-            let Some(entry) = pending
-                .slots
-                .get_mut(self.work.pending)
-                .and_then(Option::as_mut)
-            else {
+            let Some(entry) = pending.slots.get_mut(self.pending).and_then(Option::as_mut) else {
                 panic!("running file work lost its pending entry");
             };
             assert!(
-                !entry.settling && *entry == self.work.expected,
+                !entry.settling
+                    && entry.id == self.id
+                    && entry.kind == PendingKind::FileWork(WorkPhase::Running),
                 "running file work no longer owns its operation"
             );
             entry.settling = true;
             *entry
         };
 
-        queue.settle_pending(self.work.pending, entry, status, value);
+        queue.settle_pending(self.pending, entry, status, value);
         queue.served.fetch_add(1, Ordering::Release);
         queue.wake_from_outside();
     }
@@ -374,26 +320,18 @@ impl Queue {
             return Some(refuse(token, status::DENIED));
         }
 
-        let Some((pending, expected)) = self.defer_open_at(token) else {
-            return Some(refuse(token, status::NO_ROOM));
-        };
-        let work = Work::open_at(
-            process.here,
-            pending,
-            expected,
-            OpenRequest {
+        process.world.files.submit(
+            process,
+            self,
+            token,
+            WorkPayload::OpenAt(OpenRequest {
                 directory,
                 held,
                 path,
                 len,
                 reservation,
-            },
-        );
-        if let Some(work) = FILE_WORK.submit(work) {
-            work.remove_queued(self);
-            return Some(refuse(token, status::NO_ROOM));
-        }
-        None
+            }),
+        )
     }
 
     pub(super) fn read(
@@ -427,15 +365,10 @@ impl Queue {
             at: bounds.0,
             wanted,
         };
-        let Some((pending, expected)) = self.defer_read(token, request) else {
-            return Some(refuse(token, status::NO_ROOM));
-        };
-        let work = Work::read(process.here, pending, expected);
-        if let Some(work) = FILE_WORK.submit(work) {
-            work.remove_queued(self);
-            return Some(refuse(token, status::NO_ROOM));
-        }
-        None
+        process
+            .world
+            .files
+            .submit(process, self, token, WorkPayload::Read(request))
     }
 
     pub(super) fn read_directory(
@@ -473,30 +406,16 @@ impl Queue {
         } else {
             None
         };
-        let inserted = self.pending.lock_leaf().insert(
+        process.world.files.submit(
+            process,
+            self,
             token,
-            PendingKind::ReadDirectory {
-                phase: WorkPhase::Queued,
-            },
-        );
-        let Some((pending, expected)) = inserted else {
-            return Some(refuse(token, status::NO_ROOM));
-        };
-        let work = Work {
-            queue: process.here,
-            pending,
-            expected,
-            payload: WorkPayload::ReadDirectory(DirectoryRequest {
+            WorkPayload::ReadDirectory(DirectoryRequest {
                 directory,
                 cursor,
                 at,
             }),
-        };
-        if let Some(work) = FILE_WORK.submit(work) {
-            work.remove_queued(self);
-            return Some(refuse(token, status::NO_ROOM));
-        }
-        None
+        )
     }
 
     pub(super) fn write_console(
@@ -520,86 +439,12 @@ impl Queue {
         if core::str::from_utf8(&bytes[..length]).is_err() {
             return Some(refuse(token, status::BAD_BUFFER));
         }
-        let inserted = self.pending.lock_leaf().insert(
+        process.world.files.submit(
+            process,
+            self,
             token,
-            PendingKind::WriteConsole {
-                phase: WorkPhase::Queued,
-            },
-        );
-        let Some((pending, expected)) = inserted else {
-            return Some(refuse(token, status::NO_ROOM));
-        };
-        let work = Work {
-            queue: process.here,
-            pending,
-            expected,
-            payload: WorkPayload::WriteConsole(ConsoleRequest { bytes, length }),
-        };
-        if let Some(work) = FILE_WORK.submit(work) {
-            work.remove_queued(self);
-            return Some(refuse(token, status::NO_ROOM));
-        }
-        None
-    }
-
-    fn defer_open_at(&self, token: u32) -> Option<(usize, Pending)> {
-        self.pending.lock_leaf().insert(
-            token,
-            PendingKind::OpenAt {
-                phase: WorkPhase::Queued,
-            },
+            WorkPayload::WriteConsole(ConsoleRequest { bytes, length }),
         )
-    }
-
-    fn defer_read(&self, token: u32, request: ReadRequest) -> Option<(usize, Pending)> {
-        self.pending.lock_leaf().insert(
-            token,
-            PendingKind::Read {
-                request,
-                phase: WorkPhase::Queued,
-            },
-        )
-    }
-
-    fn begin_work(&self, key: &WorkKey) -> WorkClaim {
-        let mut pending = self.pending.lock_leaf();
-        let Some(entry) = pending.slots.get_mut(key.pending).and_then(Option::as_mut) else {
-            return WorkClaim::Stale;
-        };
-        if entry.settling {
-            let live = Pending {
-                settling: false,
-                ..*entry
-            };
-            return if live == key.expected {
-                WorkClaim::Retry
-            } else {
-                WorkClaim::Stale
-            };
-        }
-        if *entry != key.expected || !key.tag.matches(entry.kind) {
-            return WorkClaim::Stale;
-        }
-        let phase = match &mut entry.kind {
-            PendingKind::OpenAt { phase }
-            | PendingKind::Read { phase, .. }
-            | PendingKind::ReadDirectory { phase }
-            | PendingKind::WriteConsole { phase } => phase,
-            PendingKind::Timer { .. }
-            | PendingKind::Kill
-            | PendingKind::ChannelRead { .. }
-            | PendingKind::ChannelCall { .. }
-            | PendingKind::Wait { .. }
-            | PendingKind::VirtioBlockInterrupt { .. }
-            | PendingKind::ReadInput => {
-                return WorkClaim::Stale;
-            }
-        };
-        if *phase != WorkPhase::Queued {
-            return WorkClaim::Stale;
-        }
-        *phase = WorkPhase::Running;
-        WorkClaim::Claimed(*entry)
     }
 }
 
@@ -607,7 +452,7 @@ pub(crate) fn start_worker(context: &mut ThreadContext) {
     match crate::thread::spawn(context, "service-worker", work_forever, 0) {
         Ok(_) => {
             WORKER_READY.store(true, Ordering::Release);
-            crate::info!("kernel: service worker ready; file queue has {WORK_DEPTH} slots");
+            crate::info!("kernel: service worker ready; {WORK_DEPTH} file slots per world");
         }
         Err(reason) => crate::warn!(
             "kernel: no service worker: {reason}; file operations and user launch are unavailable"
@@ -621,12 +466,12 @@ pub(crate) fn worker_is_ready() -> bool {
 
 pub(crate) fn request_reap() {
     if !REAP_REQUESTED.swap(true, Ordering::Release) {
-        FILE_WORK.waiters.wake_all();
+        WORKER.wake_one();
     }
 }
 
 pub(crate) fn request_reports() {
-    FILE_WORK.waiters.wake_all();
+    WORKER.wake_one();
 }
 
 fn work_forever(context: &mut ThreadContext, _: usize) {
@@ -643,33 +488,38 @@ fn work_forever(context: &mut ThreadContext, _: usize) {
         if REAP_REQUESTED.swap(false, Ordering::Acquire) || retry_reap {
             retry_reap = crate::reaper::run(context);
         }
-        if let Some(work) = FILE_WORK.take() {
-            service(context, work);
+        let mut progress = false;
+        for slot in ready_worlds() {
+            if let Some(work) = take(slot) {
+                service(context, work);
+                progress = true;
+            }
+            if REAP_REQUESTED.swap(false, Ordering::Acquire) {
+                retry_reap = crate::reaper::run(context);
+            }
+        }
+        if ready_worlds().next().is_some() {
+            if !progress {
+                crate::thread::yield_now(context);
+            }
             continue;
         }
-        // Queued work that `take` refused is being settled by a context this worker preempted.
-        if FILE_WORK.queued.load(Ordering::Acquire) > 0 {
-            crate::thread::yield_now(context);
-            continue;
-        }
-        FILE_WORK.waiters.wait_unless(context, || {
+        WORKER.wait_unless(context, || {
             retry_reap
-                || FILE_WORK.queued.load(Ordering::Acquire) > 0
+                || ready_worlds().next().is_some()
                 || REAP_REQUESTED.load(Ordering::Acquire)
                 || crate::thread::reports_pending()
         });
     }
 }
 
-fn service(context: &mut ThreadContext, mut running: RunningWork) {
+fn service(context: &mut ThreadContext, Work { key, payload }: Work) {
     // A queue that is gone took its pending entry with it, so there is nothing to complete.
-    let Some(queue) = running.work.queue.hold() else {
+    let Some(queue) = key.queue.hold() else {
         return;
     };
-    let payload = core::mem::replace(&mut running.work.payload, WorkPayload::Read);
     let (status, value) = match payload {
-        WorkPayload::Read => {
-            let request = running.read_request();
+        WorkPayload::Read(request) => {
             let mut scratch = [0u8; READ_BYTES];
             match vfs::read(request.file, request.offset, &mut scratch[..request.wanted]) {
                 Ok(read) => {
@@ -707,7 +557,7 @@ fn service(context: &mut ThreadContext, mut running: RunningWork) {
                         vfs::Error::NotADirectory | vfs::Error::NotFound => status::NO_ENTRY,
                         vfs::Error::Backend(_) | vfs::Error::NoVolume => status::IO,
                     };
-                    return running.finish(&queue, status, 0);
+                    return key.finish(&queue, status, 0);
                 }
             };
             let (produced, offered) = match node {
@@ -718,7 +568,7 @@ fn service(context: &mut ThreadContext, mut running: RunningWork) {
                 vfs::Node::Directory(directory) => (crate::object::directory(directory), held),
                 vfs::Node::Device(_) => {
                     drop(reservation);
-                    return running.finish(&queue, status::DENIED, 0);
+                    return key.finish(&queue, status::DENIED, 0);
                 }
             };
             match reservation.install(context, produced, offered, offered) {
@@ -728,11 +578,11 @@ fn service(context: &mut ThreadContext, mut running: RunningWork) {
         }
     };
 
-    running.finish(&queue, status, value);
+    key.finish(&queue, status, value);
 }
 
 fn read_cookie(
-    world: &crate::world::World,
+    world: &World,
     directory: vfs::Directory,
     cookie: &[u8; directory::COOKIE_BYTES],
 ) -> Option<[u32; 4]> {
@@ -758,7 +608,7 @@ fn serve_directory(queue: &Queue, request: DirectoryRequest) -> (u32, u64) {
         return (status::IO, 0);
     };
     if let Some(words) = page.next {
-        let Some(world) = crate::world::registry::hold(queue.world) else {
+        let Some(world) = registry::hold(queue.world) else {
             return (status::DEAD, 0);
         };
         let mut cursor = [0; directory::CURSOR_BYTES];

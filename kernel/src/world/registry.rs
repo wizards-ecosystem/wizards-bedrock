@@ -268,8 +268,8 @@ pub(crate) fn hold(node: NodeRef) -> Option<Hold<World>> {
     (world.node() == node).then_some(world)
 }
 
-// A dying ancestor holds its life lock, so a member cannot detach and reuse this slot.
-pub(super) fn member(index: usize) -> NodeRef {
+// Only a candidate unless an ancestor's life lock keeps the member from detaching.
+pub(crate) fn occupant(index: usize) -> NodeRef {
     NodeRef {
         node: index as u32,
         generation: ENTRIES[index].generation.load(Ordering::SeqCst),

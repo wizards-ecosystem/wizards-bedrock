@@ -1304,11 +1304,14 @@ names `storage` and `console` (`kernel/src/devfs.rs`). A device is its own `Node
 paths, escapes and over-long names are refused, and there is no root. Reads have no cursor: each
 `Read` names its offset.
 
-`RingEnter` only validates and admits `OpenAt`, `Read` and `ReadDirectory`. One kernel worker fed by a fixed
-eight-slot queue (`kernel/src/queue/work.rs`) does the VFS and device work and posts the
-completion; a full queue answers `NO_ROOM`. `OpenAt` reserves its handle slot and copies its path
-at admission. The in-kernel FAT reader and file worker are temporary until Phase 10's object store
-replaces them.
+`RingEnter` admits file operations and console writes to an eight-slot FIFO in the submitting
+world (`kernel/src/queue/work.rs`). Its first queued request pays one arena frame, returned when
+the last request is claimed or cancelled. A full queue or a missing frame answers `NO_ROOM`.
+`OpenAt` reserves its handle slot and copies its path at admission. One worker visits ready
+worlds in slot order, claiming at most one request per world per pass. The bitmap only directs
+the search. The worker checks the queue generation and pending operation before claiming a request
+and runs it outside the locks. A running request keeps its pending slot until completion.
+Phase 10's object store replaces the in-kernel FAT reader and file worker.
 
 ## 10. Console and input
 

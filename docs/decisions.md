@@ -1200,6 +1200,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   sector per request and retains the cluster-cycle check across calls. This avoids a new stateful
   kernel object per scan and repeated walks from the directory root. The loader grants the mounted
   FAT root to the supervisor with enumeration authority.
+- **D-809** File work has eight queued slots per world in one arena frame held only while the
+  FIFO is nonempty (amends D-200). A global FIFO let one program deny admission to unrelated
+  worlds. The worker takes one request per ready world per pass. It checks the pending operation
+  under the world's work lock so cancellation can release an unclaimed request exactly once.
+  No operation holds that lock over device work.
 
 ## Devices
 

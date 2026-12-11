@@ -20,7 +20,7 @@ use crate::channel::Endpoint;
 use crate::handle::Table;
 use crate::memory::{CodeQuota, MemoryObject};
 use crate::process::{Observation, Process};
-use crate::queue::Queue;
+use crate::queue::{FileQueue, Queue};
 use crate::space::Staged;
 use crate::thread::{Thread, ThreadContext};
 use crate::{info, random, rank, thread, timepage, warn};
@@ -96,6 +96,7 @@ pub(crate) struct World {
     pub(crate) code: CodeQuota,
     pub(crate) tables: TablePool,
     pub(crate) queues: QueuePool,
+    pub(crate) files: FileQueue,
     pub(crate) endpoints: EndpointPool,
     pub(crate) processes: ProcessPool,
     pub(crate) threads: ThreadPool,
@@ -147,6 +148,7 @@ impl World {
             code: CodeQuota::new(CODE_PAGES),
             tables: Pool::new(),
             queues: Pool::new(),
+            files: FileQueue::new(),
             endpoints: Pool::new(),
             processes: Pool::new(),
             threads: Pool::new(),
@@ -224,6 +226,7 @@ impl World {
     fn release(&self) {
         self.tables.close();
         self.queues.close();
+        self.files.assert_empty();
         self.endpoints.close();
         self.processes.close();
         self.observations.close();

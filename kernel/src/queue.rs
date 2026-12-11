@@ -44,8 +44,7 @@ pub(crate) use selftest::TestQueue;
 
 pub(crate) use call::{CallCell, CallSlot, Caller, abandon, close_call};
 use ring::write_u32;
-use work::FILE_WORK;
-pub(crate) use work::{request_reap, request_reports, start_worker, worker_is_ready};
+pub(crate) use work::{FileQueue, request_reap, request_reports, start_worker, worker_is_ready};
 
 const PUBLICATION_WORDS: usize = 4;
 
@@ -67,19 +66,7 @@ enum PendingKind {
     Timer {
         deadline_ns: u64,
     },
-    OpenAt {
-        phase: WorkPhase,
-    },
-    Read {
-        request: ReadRequest,
-        phase: WorkPhase,
-    },
-    ReadDirectory {
-        phase: WorkPhase,
-    },
-    WriteConsole {
-        phase: WorkPhase,
-    },
+    FileWork(WorkPhase),
     ReadInput,
     VirtioBlockInterrupt {
         generation: u64,
@@ -124,19 +111,7 @@ impl PendingKind {
     }
 
     const fn is_queued_work(self) -> bool {
-        matches!(
-            self,
-            Self::OpenAt {
-                phase: WorkPhase::Queued
-            } | Self::Read {
-                phase: WorkPhase::Queued,
-                ..
-            } | Self::ReadDirectory {
-                phase: WorkPhase::Queued
-            } | Self::WriteConsole {
-                phase: WorkPhase::Queued
-            }
-        )
+        matches!(self, Self::FileWork(WorkPhase::Queued))
     }
 
     const fn deadline(self) -> Option<u64> {
@@ -147,10 +122,7 @@ impl PendingKind {
             Self::ChannelCall { deadline_ns, .. } if deadline_ns != call::NEVER => {
                 Some(deadline_ns)
             }
-            Self::OpenAt { .. }
-            | Self::Read { .. }
-            | Self::ReadDirectory { .. }
-            | Self::WriteConsole { .. }
+            Self::FileWork(_)
             | Self::ReadInput
             | Self::Kill
             | Self::ChannelRead { .. }
@@ -158,14 +130,6 @@ impl PendingKind {
             | Self::Wait { .. } => None,
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct ReadRequest {
-    file: crate::vfs::File,
-    offset: u32,
-    at: usize,
-    wanted: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -708,7 +672,9 @@ impl Queue {
         Self::disarm(here, index, entry);
         Self::unwait(here, entry);
         // Unclaimed work goes now, so a queued OpenAt returns its slot promise before this reports.
-        drop(FILE_WORK.remove(here, index, entry.id));
+        if entry.kind.is_queued_work() {
+            work::cancel(here, index, entry.id);
+        }
         self.served.fetch_add(1, Ordering::Release);
         answer(submission.token, u64::from(entry.token))
     }
@@ -773,7 +739,9 @@ impl Queue {
             self.settle_pending(index, entry, status::CANCELLED, 0);
             Self::disarm(here, index, entry);
             Self::unwait(here, entry);
-            drop(FILE_WORK.remove(here, index, entry.id));
+            if entry.kind.is_queued_work() {
+                work::cancel(here, index, entry.id);
+            }
             ended += 1;
         }
 

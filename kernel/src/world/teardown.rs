@@ -137,7 +137,7 @@ fn kill_descendants(node: NodeRef) -> Progress {
                     break;
                 }
                 let index = group * 64 + bits.trailing_zeros() as usize;
-                *member = Some(registry::member(index));
+                *member = Some(registry::occupant(index));
                 bits &= bits - 1;
             }
         }
