@@ -54,6 +54,17 @@ pub fn run(task: Task) -> Result<()> {
             image::build(&paths, cargo::Profile::Release, kernel, &run.image(), None)?;
             qemu::run(&run, &qemu_args)
         }
+        Task::BlockBench => {
+            let run = RunDirectory::create(&paths)?;
+            image::build(
+                &paths,
+                cargo::Profile::Release,
+                Kernel::BlockBench,
+                &run.image(),
+                None,
+            )?;
+            qemu::block_bench(&run)
+        }
         Task::QualifyVmware { kernel } => vmware::qualify(&paths, kernel),
         Task::Check { message_format } => tasks::check(&paths, message_format.as_deref()),
         Task::Clippy => tasks::clippy(&paths),

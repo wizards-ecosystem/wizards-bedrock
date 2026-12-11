@@ -80,6 +80,22 @@ impl<'authority> DirectSpan<'authority> {
             .all(|(offset, byte)| self.write_byte(offset, byte))
     }
 
+    pub(super) fn write_u16(&self, offset: usize, value: u16) -> bool {
+        let Some(word) = self.word::<u16>(offset) else {
+            return false;
+        };
+        // SAFETY: the span keeps this checked, aligned word live without Rust references.
+        unsafe { word.write_volatile(value.to_le()) };
+        true
+    }
+
+    pub(super) fn read_u16(&self, offset: usize) -> Option<u16> {
+        let word = self.word::<u16>(offset)?;
+        // SAFETY: the span keeps this checked, aligned word live without Rust references.
+        let value = unsafe { word.read_volatile() };
+        Some(u16::from_le(value))
+    }
+
     pub(super) fn write_u64(&self, offset: usize, value: u64) -> bool {
         let Some(word) = self.word::<u64>(offset) else {
             return false;

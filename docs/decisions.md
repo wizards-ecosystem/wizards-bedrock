@@ -1241,6 +1241,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-805** The VirtIO block benchmark image starts four scheduled kernel workers on the
+  read-only device. Each worker holds one DMA queue and uses source-validated MSI-X with the
+  shared batch code. Timing begins after every worker is ready, ends at the last completion,
+  and requires activity on all four processors. The benchmark retires the same device lease
+  before the ordinary loader starts.
+
 - **D-804** A VT-d domain clears its root before publishing the context and clears each child
   page before linking it into the tree. The remaining arena pages stay unlinked until allocated.
   Noncoherent walks flush each cleared cache line once before the page is published (amends D-797).

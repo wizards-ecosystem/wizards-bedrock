@@ -272,6 +272,51 @@ pub(crate) fn run(run: &RunDirectory, extra: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn block_bench(run: &RunDirectory) -> Result<()> {
+    let command = Installation::locate()?.command(
+        run,
+        Remapping::Present,
+        Processors::Four,
+        BlockFixture::ReadOnly,
+    )?;
+    let mut machine = Machine::launch(command, Control::None)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match machine.next(deadline)? {
+            Event::Line(line) => {
+                serial::require_no_panic(&line, "block benchmark")?;
+                if let Some(reason) = line.strip_prefix("[warn ] block-bench: failed ") {
+                    anyhow::bail!("block benchmark failed: {reason}");
+                }
+                if let Some(fields) =
+                    line.strip_prefix("[info ] block-bench: kernel queues=4 batch=32 requests=")
+                    && let Some((requests, elapsed)) = fields.split_once(" elapsed_ns=")
+                {
+                    let requests: u64 = requests
+                        .parse()
+                        .context("reading the block request count")?;
+                    let elapsed: u64 = elapsed
+                        .parse()
+                        .context("reading the block benchmark duration")?;
+                    ensure!(
+                        requests > 0 && elapsed > 0,
+                        "block benchmark reported an empty sample"
+                    );
+                    println!(
+                        "[xtask] kernel: {:.0} reads/s",
+                        requests as f64 * 1e9 / elapsed as f64
+                    );
+                    return Ok(());
+                }
+            }
+            Event::Exited(status) => {
+                anyhow::bail!("QEMU exited before the block sample ({status})")
+            }
+            Event::TimedOut => anyhow::bail!("timed out waiting for the kernel block sample"),
+        }
+    }
+}
+
 pub(crate) fn debug(run: &RunDirectory, port: u16) -> Result<Child> {
     let installation = Installation::locate()?;
     installation

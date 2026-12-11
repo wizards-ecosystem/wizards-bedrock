@@ -31,6 +31,9 @@ use crate::virtio_pci::Queues;
 use crate::world::registry;
 use crate::{info, iommu, rank, warn};
 
+#[cfg(feature = "block-bench")]
+pub(crate) mod bench;
+
 static DRIVER: ThreadLock<rank::Storage, Driver> = ThreadLock::new(Driver {
     device: None,
     active: None,
@@ -49,7 +52,24 @@ static INTERRUPTS: [CompletionSignal; MAX_PROCESSORS] = [const {
 #[repr(align(64))]
 struct CompletionSignal {
     sequence: AtomicU64,
-    target: SpinLock<Leaf, Option<QueueRef>>,
+    target: SpinLock<Leaf, Option<InterruptTarget>>,
+}
+
+#[derive(Clone, Copy)]
+enum InterruptTarget {
+    Process(QueueRef),
+    #[cfg(feature = "block-bench")]
+    Kernel(&'static crate::wait::WaitQueue),
+}
+
+impl InterruptTarget {
+    fn signal(self) {
+        match self {
+            Self::Process(queue) => queue.signal_device_completion(),
+            #[cfg(feature = "block-bench")]
+            Self::Kernel(queue) => queue.wake_one(),
+        }
+    }
 }
 
 struct Driver {
@@ -262,7 +282,7 @@ pub(crate) fn addresses(
     if active.connection.process.is_none() {
         active.connection.process = Some(process);
         for &cpu in &active.connection.processors[..active.count] {
-            *INTERRUPTS[cpu].target.lock_leaf() = Some(queue);
+            *INTERRUPTS[cpu].target.lock_leaf() = Some(InterruptTarget::Process(queue));
         }
         active.doorbells.set(active.connection);
     }
@@ -281,13 +301,13 @@ pub(crate) fn on_interrupt() {
     let Some(signal) = INTERRUPTS.get(percpu::processor()) else {
         return;
     };
-    let queue = {
+    let target = {
         let target = signal.target.lock_leaf();
-        let Some(queue) = *target else { return };
+        let Some(target) = *target else { return };
         signal.sequence.fetch_add(1, Ordering::Release);
-        queue
+        target
     };
-    queue.signal_device_completion();
+    target.signal();
 }
 
 pub(crate) fn interrupt_sequence(cpu: usize) -> u64 {
@@ -355,9 +375,9 @@ fn stop(matches: impl FnOnce(&Active) -> bool) {
     for &cpu in &connection.processors[..count] {
         let signal = &INTERRUPTS[cpu];
         let target = signal.target.lock_leaf().take();
-        if let Some(queue) = target {
+        if let Some(target) = target {
             signal.sequence.fetch_add(1, Ordering::Release);
-            queue.signal_device_completion();
+            target.signal();
         }
     }
     if !device.stop(loan.segments()) {

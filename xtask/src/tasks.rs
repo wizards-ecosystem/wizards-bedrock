@@ -42,6 +42,11 @@ const CARGO_PASSES: &[CargoPass] = &[
         features: Some(paths::SELFTEST_FEATURE_SPEC),
     },
     CargoPass {
+        name: "kernel VirtIO block benchmark",
+        packages: Packages::Kernel,
+        features: Some("wizard-kernel/block-bench"),
+    },
+    CargoPass {
         name: "kernel IPC benchmark with per-processor pins",
         packages: Packages::Kernel,
         features: Some("wizard-kernel/ipc-bench"),

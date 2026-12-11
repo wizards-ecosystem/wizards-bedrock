@@ -168,7 +168,9 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
                 ],
             )?;
         }
-        Kernel::IpcBench(_) => bail!("IPC benchmarks are outside VMware release qualification"),
+        Kernel::IpcBench(_) | Kernel::BlockBench => {
+            bail!("benchmarks are outside VMware release qualification")
+        }
     }
     require_records(
         &records,
@@ -259,6 +261,9 @@ fn print_checklist(kernel: Kernel) {
         }
         Kernel::IpcBench(_) => {
             println!("[xtask] look for `ipc-bench: online=` samples in the fresh serial log");
+        }
+        Kernel::BlockBench => {
+            println!("[xtask] look for `block-bench: kernel` in the fresh serial log");
         }
     }
 }

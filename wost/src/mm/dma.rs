@@ -126,6 +126,16 @@ impl DmaSegment {
         self.span().is_some_and(|span| span.write_at(offset, bytes))
     }
 
+    #[must_use = "a refused DMA-segment write changed no bytes"]
+    pub fn write_u16(&mut self, offset: usize, value: u16) -> bool {
+        self.span()
+            .is_some_and(|span| span.write_u16(offset, value))
+    }
+
+    pub fn read_u16(&self, offset: usize) -> Option<u16> {
+        self.span()?.read_u16(offset)
+    }
+
     #[must_use = "a refused DMA-segment read copied no bytes"]
     pub fn read_at(&self, offset: usize, into: &mut [u8]) -> bool {
         self.span().is_some_and(|span| span.read_at(offset, into))

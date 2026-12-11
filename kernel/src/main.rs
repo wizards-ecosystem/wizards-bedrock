@@ -294,6 +294,9 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     #[cfg(feature = "ipc-bench")]
     ipc_bench::run(context);
 
+    #[cfg(feature = "block-bench")]
+    virtio_pci::driver::bench::run(context);
+
     #[cfg(feature = "selftest")]
     selftest::run(context);
 

@@ -19,6 +19,7 @@ const SELFTEST_IMAGE_MARKER: &str = "selftest: image marker v1";
 const IPC_BENCH_IMAGE_MARKER: &str = "ipc-bench: image marker v1";
 const IPC_PER_CPU_IMAGE_MARKER: &str = "ipc-bench: per-cpu image marker v1";
 const IPC_QUIESCENT_IMAGE_MARKER: &str = "ipc-bench: quiescent image marker v1";
+const BLOCK_BENCH_IMAGE_MARKER: &str = "block-bench: image marker v1";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PinMode {
@@ -33,6 +34,7 @@ pub enum Kernel {
     Shipped,
     SelfTest,
     IpcBench(PinMode),
+    BlockBench,
 }
 
 impl Kernel {
@@ -43,6 +45,7 @@ impl Kernel {
             Self::IpcBench(PinMode::Shared) => &["ipc-counted-pins"],
             Self::IpcBench(PinMode::PerCpu) => &["ipc-bench"],
             Self::IpcBench(PinMode::Quiescent) => &["ipc-quiescent-pins"],
+            Self::BlockBench => &["block-bench"],
         }
     }
 
@@ -55,6 +58,7 @@ impl Kernel {
                 Self::IpcBench(PinMode::Quiescent),
             ),
             (SELFTEST_IMAGE_MARKER, Self::SelfTest),
+            (BLOCK_BENCH_IMAGE_MARKER, Self::BlockBench),
         ] {
             let marker = marker.as_bytes();
             if bytes.windows(marker.len()).any(|window| window == marker) {
@@ -71,6 +75,7 @@ impl Kernel {
             Self::IpcBench(PinMode::Shared) => "ipc-bench",
             Self::IpcBench(PinMode::PerCpu) => "ipc-bench-per-cpu",
             Self::IpcBench(PinMode::Quiescent) => "ipc-bench-quiescent",
+            Self::BlockBench => "block-bench",
         }
     }
 }
