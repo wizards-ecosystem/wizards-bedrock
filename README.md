@@ -97,7 +97,7 @@ libs/            hardware-free no_std libraries, tested on the host
 xtask/           build, image, QEMU and VMware runners, the gate
 witness/         the ring 3 programs and their runtime
 boot/            limine.conf and the digest-pinned Limine UEFI binary
-models/          TLA+ models of the ring, call, wakeup, shootdown, pin and re-home protocols
+models/          TLA+ models of rings, file work, calls, wakeup, shootdown, pins and re-homing
 tools/tla/       the digest-pinned TLC jar
 tools/verus/     the Verus pin `cargo xtask verify` checks and the recipe that builds it from source
 supply-chain/    license inventory, third-party notices and license texts

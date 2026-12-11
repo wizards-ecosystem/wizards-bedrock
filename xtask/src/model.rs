@@ -31,6 +31,12 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         "RingMemory.duplicate-terminal.cfg",
         Some("OneCompletionPerOperation"),
     ),
+    ("FileTurns.tla", "FileTurns.cfg", None),
+    (
+        "FileTurns.tla",
+        "FileTurns.stale-slot.cfg",
+        Some("RunningOwnsRequest"),
+    ),
     ("Wakeup.tla", "Wakeup.cfg", None),
     (
         "Wakeup.tla",

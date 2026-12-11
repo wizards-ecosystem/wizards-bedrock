@@ -1391,7 +1391,12 @@ self-test name failures for the message only.
 
 `models/Ring.tla` checks ring admission: no dropped completion, reservations equal to unreported
 operations, and never more completions than operations. `models/RingMemory.tla` checks index
-publication with terminal ownership. `models/Wakeup.tla` checks the `libs/wake-state` word against a
+publication with terminal ownership. `models/FileTurns.tla` checks a world FIFO with two slots,
+three requests and at most one yield per request. Cancellation can release a pending slot before
+removing its work. Every running turn owns the pending operation it names, and each admission
+ends if the worker and cancellation steps make progress.
+
+`models/Wakeup.tla` checks the `libs/wake-state` word against a
 wake and a timeout over two waits: a blocked thread stays reachable by a waker, and a wait completes
 once, by a claim on that wait. `models/Shootdown.tla` checks `libs/tlb-generation` on three CPUs
 with two concurrent unmaps: a frame is freed only when every CPU that holds its translation is off

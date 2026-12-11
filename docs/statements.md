@@ -94,6 +94,9 @@ against them. A statement changes only together with the code it governs.
 - **Kill.** Killing a world takes a number of steps bounded by what that world holds, whatever any
   other world does. No step can refuse, and one teardown never waits on another. Each frame returns
   once, zeroed, to the nearest live ancestor.
+- **File work.** Each world's queued and running requests fit its own FIFO. Only the matching
+  operation can claim a turn. It keeps its slot across a partial seek, and a cancelled turn
+  cannot complete against a reused pending slot. The frame returns after the last turn leaves.
 
 ## Arenas
 
