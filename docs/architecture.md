@@ -445,9 +445,10 @@ publishes its root with a sequentially consistent store before the `CR3` load, a
 before it reads the roots, so a processor that loads after the read walks the cleared entry. The
 handler in `wost` reloads `CR3`, a whole flush with PCID off, and records the newest generation
 through `libs/tlb-generation`'s `catch_up`. A `Flush` is complete once each target has recorded its
-generation. `Flush::wait` and the drop of an `Unmapped` wait only with interrupts on and no spin
-lock held; anywhere else they refuse by panic rather than release a frame or table early. The kernel
-space's lock is a spin lock, so nothing under it waits: a stack is checked for its guard before it
+generation. `Unmapped::release` waits for that generation before returning its frames. Dropping
+the token requires that its flush has already settled. `Flush::wait` can await a pending shootdown
+only with interrupts on and no spin lock held. The kernel space's lock is a spin lock, so nothing
+under it waits. A stack is checked for its guard before it
 is mapped, and `unmap_device` returns a `RetiringDevice` whose range the ledger keeps until the
 caller has waited for its flush after the lock and handed it to `release_device`. With PCID off, a
 processor that loaded another root holds none of the space's translations, so leaving the space

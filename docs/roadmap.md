@@ -217,10 +217,8 @@ Phase 7:
   `WriteConsole`.
 
 Phase 8:
-- An `Unmapped` from a generic `unmap` settles its shootdown when dropped, so one dropped under a
-  spin lock while another processor may hold the translation refuses by panic
-  (`wost/src/arch/x86_64/paging/map.rs`). Task stacks and device ranges wait outside the lock;
-  Phase 8 needs `Unmapped` to hand its flush back the same way.
+- Generic `unmap` returns an `Unmapped` token that holds the detached frames. The caller releases
+  the token after unlocking, as it does for task stacks and device ranges.
 - A cross-world channel write pins its peer's world through the registry. Acquiring and releasing
   the pin both write the same atomic, so senders on different processors can contend on one cache
   line even without a shared lock. Measure messages per second to one server world as the number

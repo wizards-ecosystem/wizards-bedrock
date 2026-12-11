@@ -13,6 +13,7 @@ use super::{
 };
 use crate::mm::pool::Earmark;
 use crate::mm::{self, PhysicalAddress, SealedSegment, Segment, USegment};
+use crate::sync::ThreadContext;
 
 impl AddressSpace {
     pub fn unmap(&mut self, virtual_base: u64, len: u64) -> Result<Unmapped, MapError> {
@@ -515,7 +516,7 @@ impl BootRegion {
 }
 
 #[derive(Debug)]
-#[must_use = "the detached frames remain held until this token is consumed or dropped"]
+#[must_use = "release the detached frames after the address-space lock is gone"]
 pub struct Unmapped {
     pages: u64,
     frames: ManuallyDrop<Segment>,
@@ -527,12 +528,18 @@ impl Unmapped {
     pub const fn pages(&self) -> u64 {
         self.pages
     }
+
+    pub fn release(self, context: &mut ThreadContext) {
+        self.flush.duplicate().wait(context);
+    }
 }
 
 impl Drop for Unmapped {
     fn drop(&mut self) {
-        // No frame returns to its pool while a processor may still reach it.
-        core::mem::replace(&mut self.flush, Flush::none()).settle();
+        assert!(
+            self.flush.is_complete(),
+            "unmapped frames returned before their shootdown finished"
+        );
         if self.sealed {
             // SAFETY: this is the one move out of `frames`, and nothing reads the field after it.
             let frames = unsafe { ManuallyDrop::take(&mut self.frames) };

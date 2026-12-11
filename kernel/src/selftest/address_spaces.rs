@@ -75,13 +75,13 @@ pub(super) fn the_image_obeys_write_xor_execute() -> bool {
 pub(super) fn in_reclaimed_space(
     context: &mut ThreadContext,
     make: impl FnOnce(&mut ThreadContext) -> Option<AddressSpace>,
-    check: impl FnOnce(&mut AddressSpace) -> bool,
+    check: impl FnOnce(&mut AddressSpace, &mut ThreadContext) -> bool,
 ) -> bool {
     let allocator_before = AllocatorSnapshot::capture();
     let Some(mut space) = make(context) else {
         return false;
     };
-    let checked = check(&mut space);
+    let checked = check(&mut space, context);
     let reclaimed = space.reclaim(None).is_ok();
     drop(space);
     checked && reclaimed && AllocatorSnapshot::capture().has_same_ownership(&allocator_before)
@@ -105,13 +105,18 @@ pub(super) fn two_spaces_map_one_address_to_different_memory(context: &mut Threa
     let (Some(mut first), Some(mut second)) = (user_space(context), user_space(context)) else {
         return false;
     };
-    let checked = first.root() != second.root() && one_address_maps_apart(&mut first, &mut second);
+    let checked =
+        first.root() != second.root() && one_address_maps_apart(context, &mut first, &mut second);
     let reclaimed = first.reclaim(None).is_ok() && second.reclaim(None).is_ok();
     drop((first, second));
     checked && reclaimed && AllocatorSnapshot::capture().has_same_ownership(&allocator_before)
 }
 
-fn one_address_maps_apart(first: &mut AddressSpace, second: &mut AddressSpace) -> bool {
+fn one_address_maps_apart(
+    context: &mut ThreadContext,
+    first: &mut AddressSpace,
+    second: &mut AddressSpace,
+) -> bool {
     const SHARED: u64 = user::CODE + 0x10_0000;
 
     let writable = Flags::WRITABLE.union(Flags::NO_EXECUTE);
@@ -137,8 +142,14 @@ fn one_address_maps_apart(first: &mut AddressSpace, second: &mut AddressSpace) -
     let shared_kernel = kernel.is_some_and(|(_, flags)| !flags.contains(Flags::USER))
         && second.lookup(text) == kernel;
 
-    let unmapped = first.unmap(SHARED, PAGE_SIZE).map(drop).is_ok()
-        && second.unmap(SHARED, PAGE_SIZE).map(drop).is_ok();
+    let unmapped = first
+        .unmap(SHARED, PAGE_SIZE)
+        .map(|retired| retired.release(context))
+        .is_ok()
+        && second
+            .unmap(SHARED, PAGE_SIZE)
+            .map(|retired| retired.release(context))
+            .is_ok();
     separate && shared_kernel && unmapped
 }
 
@@ -157,7 +168,7 @@ pub(super) fn a_user_page_comes_back_cleared(context: &mut ThreadContext) -> boo
     const AT: u64 = SCRATCH + 0xA0_0000;
     const OUTSIDE_USER_HALF: u64 = 0xffff_8000_0010_0000;
 
-    let unmapped = in_reclaimed_space(context, user_space, |space| {
+    let unmapped = in_reclaimed_space(context, user_space, |space, context| {
         let Some((run, address)) = marked_page(0xde) else {
             return false;
         };
@@ -170,7 +181,7 @@ pub(super) fn a_user_page_comes_back_cleared(context: &mut ThreadContext) -> boo
         let Ok(taken) = space.unmap(AT, PAGE_SIZE) else {
             return false;
         };
-        drop(taken);
+        taken.release(context);
         mm::is_freed_run_zero(address, 1)
     });
 
@@ -179,7 +190,7 @@ pub(super) fn a_user_page_comes_back_cleared(context: &mut ThreadContext) -> boo
         mm::is_freed_run_zero(address, 1)
     });
 
-    let refused = in_reclaimed_space(context, user_space, |space| {
+    let refused = in_reclaimed_space(context, user_space, |space, _| {
         let Some((run, address)) = marked_page(0xc3) else {
             return false;
         };
@@ -223,18 +234,18 @@ pub(super) fn an_active_unmap_exposes_only_its_replacement(context: &mut ThreadC
     };
 
     let Some(mut second) = user_page() else {
-        drop(first_taken);
+        first_taken.release(context);
         return false;
     };
     if !second.write_at(0, &SECOND) {
-        drop(first_taken);
+        first_taken.release(context);
         return false;
     }
     let second_physical = second.address();
     let Some(Ok(second_mapping)) =
         mem::map_user_page_for_test(context, AT, second, Flags::NO_EXECUTE)
     else {
-        drop(first_taken);
+        first_taken.release(context);
         return false;
     };
 
@@ -255,9 +266,9 @@ pub(super) fn an_active_unmap_exposes_only_its_replacement(context: &mut ThreadC
         Err(UserCopyError::ReadOnly(found)) if found == AT
     );
 
-    let second_removed =
-        mem::unmap_for_test(context, second_mapping).is_some_and(|result| result.map(drop).is_ok());
-    drop(first_taken);
+    let second_removed = mem::unmap_for_test(context, second_mapping)
+        .is_some_and(|result| result.map(|retired| retired.release(context)).is_ok());
+    first_taken.release(context);
 
     warmed_first
         && replacement_is_distinct
@@ -319,7 +330,7 @@ pub(super) fn a_refused_mapping_leaves_no_trace(context: &mut ThreadContext) -> 
     const BASE: u64 = SCRATCH + 0xC0_0000;
     const BLOCKER: u64 = BASE + PAGE_SIZE;
 
-    in_reclaimed_space(context, user_space, |space| {
+    in_reclaimed_space(context, user_space, |space, context| {
         let wanted = Flags::WRITABLE.union(Flags::NO_EXECUTE);
         let (Some(blocker), Some(run)) =
             (mm::allocate_contiguous(1, 1), mm::allocate_contiguous(2, 1))
@@ -335,7 +346,10 @@ pub(super) fn a_refused_mapping_leaves_no_trace(context: &mut ThreadContext) -> 
         let no_trace = space.lookup(BASE).is_none();
         let returned = mm::free_frames() == free_with_blocker;
         let blocker_intact = space.lookup(BLOCKER).is_some();
-        let cleaned = space.unmap(BLOCKER, PAGE_SIZE).map(drop).is_ok();
+        let cleaned = space
+            .unmap(BLOCKER, PAGE_SIZE)
+            .map(|retired| retired.release(context))
+            .is_ok();
 
         rejected && no_trace && returned && blocker_intact && cleaned
     })
@@ -350,7 +364,7 @@ pub(super) fn a_user_space_cannot_reach_the_kernel_half(context: &mut ThreadCont
     const BESIDE_SUPERVISOR: u64 = SUPERVISOR + PAGE_SIZE;
     const WRITE_EXECUTE_USER: u64 = 0x0000_0700_0000_0000;
 
-    in_reclaimed_space(context, user_space, |space| {
+    in_reclaimed_space(context, user_space, |space, context| {
         let page = || mm::allocate_contiguous(1, 1);
         let no_execute = Flags::NO_EXECUTE;
 
@@ -371,7 +385,10 @@ pub(super) fn a_user_space_cannot_reach_the_kernel_half(context: &mut ThreadCont
             && space.lookup(TOP).is_none();
         let last_admitted = space.map_user(LAST_USER, last, Flags::NO_EXECUTE).is_ok()
             && space.lookup(LAST_USER).is_some()
-            && space.unmap(LAST_USER, PAGE_SIZE).map(drop).is_ok();
+            && space
+                .unmap(LAST_USER, PAGE_SIZE)
+                .map(|retired| retired.release(context))
+                .is_ok();
 
         let Some(published) = page() else {
             return false;
@@ -392,7 +409,10 @@ pub(super) fn a_user_space_cannot_reach_the_kernel_half(context: &mut ThreadCont
             .map_user(BESIDE_SUPERVISOR, beside, no_execute)
             .err()
             .is_some_and(|error| error.reason() == MapError::Conflict(BESIDE_SUPERVISOR));
-        let supervisor_removed = space.unmap(SUPERVISOR, PAGE_SIZE).map(drop).is_ok();
+        let supervisor_removed = space
+            .unmap(SUPERVISOR, PAGE_SIZE)
+            .map(|retired| retired.release(context))
+            .is_ok();
 
         let Some(executable) = user_page() else {
             return false;
@@ -418,7 +438,7 @@ pub(super) fn device_mappings_refuse_allocatable_ram(context: &mut ThreadContext
     in_reclaimed_space(
         context,
         |_| AddressSpace::new().ok(),
-        |space| {
+        |space, _| {
             let Some(frame) = mm::allocate() else {
                 return false;
             };
