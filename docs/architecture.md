@@ -1190,9 +1190,11 @@ both need a non-duplicable isolation proof, so a hostile MSI cannot inject a vec
 line stays masked, and NVMe and the keyboard are polled. Without a usable unit, storage does not
 start and the log says `storage: no DMA isolation`.
 
-Configuration access is CF8/CFC only, 256 bytes per function. Enumeration walks bridges with a
-worklist, because q35 and VMware place functions behind them (`kernel/src/pci.rs`). A driver
-claims a function, not a port range, and the claim mints one non-duplicable authority bound to the
+Early takeover uses CF8/CFC. Before taking any PCI function claims, Bedrock admits the
+segment-zero windows from ACPI MCFG and checks their conventional configuration against the
+ports. Covered buses then use ECAM for discovery, command writes and BAR sizing. Uncovered buses
+use CF8/CFC. Enumeration walks bridges with a worklist because q35 and VMware place functions
+behind them (`kernel/src/pci.rs`). A driver claims a function with one non-duplicable authority bound to the
 registry, address and generation; every decode, bus-master, command and BAR transition borrows
 it. BAR sizing is one restored transaction in `libs/pci-config`, and memory decode follows a
 `MAXPHYADDR`-checked, page-rounded admitted range. Permission that depends on hardware state is a

@@ -182,6 +182,7 @@ fn kernel_main(boot: BootInfo, mut context: ThreadContext) -> ! {
     *HANDOFF.lock_leaf() = Some(Handoff {
         serial,
         interrupts,
+        rsdp: boot.rsdp.ok(),
         witness: boot
             .modules
             .as_ref()
@@ -211,6 +212,7 @@ fn kernel_main(boot: BootInfo, mut context: ThreadContext) -> ! {
 struct Handoff {
     serial: Result<(), UartError>,
     interrupts: Option<acpi::Interrupts>,
+    rsdp: Option<u64>,
     witness: Result<&'static [u8], wost::boot::HandoffError>,
     loader: Result<&'static [u8], wost::boot::HandoffError>,
     processors: Result<wost::boot::Processors, wost::boot::HandoffError>,
@@ -242,6 +244,7 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     let Some(Handoff {
         serial,
         interrupts,
+        rsdp,
         witness,
         loader,
         dma_non_requester,
@@ -256,7 +259,7 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     dev::attach_back_buffer();
     let masked = routing::mask_external_controllers(context, interrupts);
 
-    storage::survey_the_bus(context, dma_non_requester, dma_quiesced);
+    storage::survey_the_bus(context, rsdp, dma_non_requester, dma_quiesced);
     storage::survey_the_filesystems();
     interrupts::start(masked.as_ref());
     match random::seed() {

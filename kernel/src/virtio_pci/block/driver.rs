@@ -231,11 +231,11 @@ fn quarantine(driver: &mut Driver) {
         return;
     };
     pci::retain_failed_release(device.lease);
-    pci::retain_bar(pci::BarQuarantine::Releasable {
+    pci::retain_mapping(pci::MappingQuarantine::Bar {
         _bar: device.common.into_releasable(),
     });
     if let Some(notify) = device.notify {
-        pci::retain_bar(pci::BarQuarantine::Releasable {
+        pci::retain_mapping(pci::MappingQuarantine::Bar {
             _bar: notify.into_releasable(),
         });
     }

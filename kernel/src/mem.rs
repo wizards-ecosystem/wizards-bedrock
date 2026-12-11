@@ -126,7 +126,7 @@ pub(crate) fn unmap_pci_bar_exact(
     let mut active = SPACE.lock(context);
     let Some(space) = active.as_mut() else {
         drop(active);
-        pci::retain_bar(pci::BarQuarantine::Releasable { _bar: bar });
+        pci::retain_mapping(pci::MappingQuarantine::Bar { _bar: bar });
         return PciBarRetirement::Quarantined;
     };
     let unmapped = unmap_pci_bar_twice(space, bar);
@@ -178,7 +178,7 @@ fn release_unmapped_pci_bar(
             authority
         }
         BarUnmapOutcome::Refused(failure) => {
-            pci::retain_bar(pci::BarQuarantine::Releasable { _bar: failure.bar });
+            pci::retain_mapping(pci::MappingQuarantine::Bar { _bar: failure.bar });
             return PciBarRetirement::Quarantined;
         }
     };

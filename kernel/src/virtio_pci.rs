@@ -168,7 +168,7 @@ fn retire_bar(
         }
         mem::MappedPciBarRetirement::Retained(mapping) => {
             warn!("virtio: {at} BAR{bar} mapping could not be retired");
-            pci::retain_bar(pci::BarQuarantine::Releasable {
+            pci::retain_mapping(pci::MappingQuarantine::Bar {
                 _bar: mapping.into_releasable(),
             });
             false

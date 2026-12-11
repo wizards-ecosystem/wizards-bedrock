@@ -1,5 +1,9 @@
 use core::fmt;
 
+mod ecam;
+
+pub(crate) use ecam::activate_ecam;
+
 use pci_config::{
     Address, Bar, BarEnableError, Class, CommandState, EnableError, FunctionObservation,
     HeaderType, PciTopology, ProbeError, ProbeRetry, ProbedBars, QualifiedNonRequester,
@@ -862,38 +866,44 @@ fn retain_failed_function(function: pci::FunctionClaim) {
     *slot = Some(function);
 }
 
-static RETAINED_BARS: SpinLock<
+static RETAINED_MAPPINGS: SpinLock<
     Leaf,
-    [Option<BarQuarantine>; FUNCTION_AUTHORITY_LIMIT * pci_config::BARS],
+    [Option<MappingQuarantine>; FUNCTION_AUTHORITY_LIMIT * pci_config::BARS],
 > = SpinLock::new([const { None }; FUNCTION_AUTHORITY_LIMIT * pci_config::BARS]);
 
 #[derive(Debug)]
-pub(crate) enum BarQuarantine {
-    Mapping {
+pub(crate) enum MappingQuarantine {
+    Unclaimed {
+        _mapping: paging::DeviceMapping,
+    },
+    Registers {
+        _region: paging::ReleasableDevice,
+    },
+    BarMapping {
         _mapping: pci::BarMapping,
     },
-    Releasable {
+    Bar {
         _bar: pci::ReleasableBar,
     },
-    Authority {
+    BarAuthority {
         _failure: pci_config::BarAuthorityFailure,
     },
 }
 
-pub(crate) fn retain_bar(quarantine: BarQuarantine) {
-    let mut retained = RETAINED_BARS.lock_leaf();
+pub(crate) fn retain_mapping(quarantine: MappingQuarantine) {
+    let mut retained = RETAINED_MAPPINGS.lock_leaf();
     let Some(slot) = retained.iter_mut().find(|slot| slot.is_none()) else {
-        panic!("retained BAR authority exceeds every BAR of the PCI function registry");
+        panic!("the PCI mapping quarantine is full");
     };
     *slot = Some(quarantine);
 }
 
 pub(crate) fn retain_bar_mapping(mapping: pci::BarMapping) {
-    retain_bar(BarQuarantine::Mapping { _mapping: mapping });
+    retain_mapping(MappingQuarantine::BarMapping { _mapping: mapping });
 }
 
 pub(crate) fn retain_bar_authority(failure: pci_config::BarAuthorityFailure) {
-    retain_bar(BarQuarantine::Authority { _failure: failure });
+    retain_mapping(MappingQuarantine::BarAuthority { _failure: failure });
 }
 
 pub(crate) fn lease(at: Address) -> Result<Device, ClaimError> {

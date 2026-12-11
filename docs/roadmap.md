@@ -237,8 +237,9 @@ Phase 9:
   need a sized table and per-device entries.
 - The second-level table arena never returns a table: an unmap clears the leaf and keeps every
   table it carved (`wost/src/arch/x86_64/vtd.rs`).
-- Conventional PCI capabilities, VirtIO transport ranges and MSI-X geometry are discovered
-  through CF8/CFC (D-785). Drivers still need ECAM and MSI-X vector installation.
+- Segment-zero PCI configuration uses verified MCFG windows after early takeover (D-795).
+  VirtIO transport and MSI-X geometry are discovered through conventional capabilities.
+  Drivers still need MSI-X vector installation.
 - VirtIO block runs one read-only queue in a driver process. The root supervisor keeps the
   queue pages, kills the driver with a read outstanding and reconnects a new process to replay
   it (D-794). NVMe retains its domain. VirtIO network still probes queue limits at boot.

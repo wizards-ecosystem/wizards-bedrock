@@ -7,6 +7,7 @@
 mod attestation;
 mod dmar;
 mod madt;
+mod mcfg;
 mod requesters;
 
 pub use attestation::{DmaCoverage, DmaCoverageError, DmaHandoff, DmaHandoffError};
@@ -15,6 +16,7 @@ pub use madt::{
     InterruptError, IoApic, LocalNmi, MadtInterrupts, MadtProcessors, Processor, ProcessorError,
     ProcessorState,
 };
+pub use mcfg::{Mcfg, McfgAllocation};
 pub use requesters::{
     Dmar, DmarError, GoverningUnit, RequesterInventory, RequesterInventoryError, ReservedRegions,
 };
@@ -246,6 +248,7 @@ impl Sdt {
     pub const MADT: [u8; 4] = *b"APIC";
 
     pub const DMAR: [u8; 4] = *b"DMAR";
+    pub const MCFG: [u8; 4] = *b"MCFG";
 
     pub const DMA_COVERAGE: [u8; 4] = *b"WZDM";
 

@@ -308,6 +308,10 @@ impl DeviceMapping {
         self.address
     }
 
+    pub(crate) fn describes(&self, physical: u64, bytes: u64) -> bool {
+        self.physical == physical && usize::try_from(bytes).ok() == Some(self.len)
+    }
+
     pub fn claim_releasable(self) -> Result<ReleasableDevice, Self> {
         if !self.is_live() {
             return Err(self);

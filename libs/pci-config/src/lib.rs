@@ -30,6 +30,7 @@ pub use command_state::{
     disable_bus_master_for_retirement, fence_bus_master, release_function, restore_command,
     verify_bus_master_fence,
 };
+pub use ecam::EcamWindow;
 pub use fence::{
     FUNCTION_AUTHORITY_LIMIT, HandoffAccess, HandoffFenceError, HandoffFencePolicy,
     HandoffFenceReport, ISA_DMA_PENDING_REQUESTS, fence_dma_handoff,
@@ -44,6 +45,8 @@ pub use probe::{
     retry_probe,
 };
 pub use topology::{BridgeRange, PciTopology, TopologyError};
+
+mod ecam;
 
 pub const DEVICES: u8 = 32;
 
@@ -121,6 +124,10 @@ impl Address {
 
     pub const fn device(self) -> u8 {
         ((self.0 >> 11) & 0x1F) as u8
+    }
+
+    pub const fn offset(self) -> u16 {
+        (self.0 & 0xff) as u16
     }
 
     pub const fn function(self) -> u8 {

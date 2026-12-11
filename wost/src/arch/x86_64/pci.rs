@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use nvme::{ControllerStateError, DisabledRegisters, register};
 use pci_config::{
     Address, Bar, BarAuthority, BarAuthorityError, BarAuthorityFailure, BarEnableAccess,
@@ -14,20 +16,25 @@ use crate::arch::current::vtd::{DmaDomain, InterruptIsolation};
 use crate::mmio::MmioError;
 use crate::sync::{Leaf, SpinLock};
 
+mod config;
+
+pub use config::{EcamMapping, EcamRefusal};
+
+use self::config::{Access, LegacyPorts};
 use super::port::{self, Port, PortBlock};
 
 const FUNCTION_CLAIMS: usize = pci_config::FUNCTION_AUTHORITY_LIMIT;
 
 #[derive(Debug)]
 struct Configuration {
-    ports: Option<(Port<u32>, Port<u32>)>,
+    access: Access,
     functions: FunctionClaims<FUNCTION_CLAIMS>,
 }
 
 impl Configuration {
     const fn new() -> Self {
         Self {
-            ports: None,
+            access: Access::new(),
             functions: FunctionClaims::new(),
         }
     }
@@ -51,14 +58,14 @@ pub fn init() -> bool {
     };
 
     let mut configuration = CONFIGURATION.lock_leaf();
-    if configuration.ports.is_none() {
-        configuration.ports = Some(pair);
+    if configuration.access.ports.is_none() {
+        configuration.access.ports = Some(pair);
     }
     true
 }
 
 pub fn is_available() -> bool {
-    CONFIGURATION.lock_leaf().ports.is_some()
+    CONFIGURATION.lock_leaf().access.ports.is_some()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,7 +114,7 @@ pub fn fence_dma_handoff(
             }
         })
         .map_err(DmaHandoffFenceError::Fence);
-        CONFIGURATION.lock_leaf().ports = Some(ports);
+        CONFIGURATION.lock_leaf().access.ports = Some(ports);
         fenced
     });
     if let Some(controllers) = isa_dma {
@@ -117,12 +124,13 @@ pub fn fence_dma_handoff(
 }
 
 // The walk spans every bus, so it owns the ports instead of a guard, and no claim begins meanwhile.
-fn take_ports_for_fence() -> Result<(Port<u32>, Port<u32>), DmaHandoffFenceError> {
+fn take_ports_for_fence() -> Result<LegacyPorts, DmaHandoffFenceError> {
     let mut configuration = CONFIGURATION.lock_leaf();
-    if configuration.functions.len() != 0 {
+    if configuration.functions.len() != 0 || configuration.access.has_ecam() {
         return Err(DmaHandoffFenceError::Busy);
     }
     configuration
+        .access
         .ports
         .take()
         .ok_or(DmaHandoffFenceError::Unavailable)
@@ -175,10 +183,15 @@ pub fn isa_dma_quiet() -> bool {
 
 // An absent function answers all ones, which `pci_config::is_absent` reads; never an error.
 pub fn read(at: Address) -> Option<u32> {
+    CONFIGURATION.lock_leaf().access.read(at)
+}
+
+pub fn install_ecam(mappings: Vec<EcamMapping>) -> Result<(), (EcamRefusal, Vec<EcamMapping>)> {
     let mut configuration = CONFIGURATION.lock_leaf();
-    let (address, data) = configuration.ports.as_mut()?;
-    Port::write(address, at.bits());
-    Some(Port::read(data))
+    if configuration.functions.len() != 0 || configuration.access.has_ecam() {
+        return Err((EcamRefusal::Busy, mappings));
+    }
+    configuration.access.install(mappings)
 }
 
 #[derive(Debug)]
@@ -438,19 +451,15 @@ impl core::error::Error for ClaimError {}
 
 pub fn claim_function(at: Address) -> Result<FunctionClaim, ClaimError> {
     let mut configuration = CONFIGURATION.lock_leaf();
-    let Configuration {
-        ports, functions, ..
-    } = &mut *configuration;
-    let (address, data) = ports.as_mut().ok_or(ClaimError::Unavailable)?;
+    let Configuration { access, functions } = &mut *configuration;
     let at = at.function_base();
-    Port::write(address, at.bits());
-    let identity = Port::read(data);
+    let identity = access.read(at).ok_or(ClaimError::Unavailable)?;
     if pci_config::is_absent(u16_halves(identity).0) {
         return Err(ClaimError::Absent);
     }
     let header_at = at.at(header::HEADER_TYPE).ok_or(ClaimError::Unavailable)?;
-    Port::write(address, header_at.bits());
-    let header = HeaderType::from_bits(Port::read(data).to_le_bytes()[2]);
+    let header_bits = access.read(header_at).ok_or(ClaimError::Unavailable)?;
+    let header = HeaderType::from_bits(header_bits.to_le_bytes()[2]);
     let authority = functions.claim(at, header).map_err(|reason| match reason {
         FunctionClaimError::Taken => ClaimError::Taken,
         FunctionClaimError::NoRoom => ClaimError::NoRoom,
@@ -536,23 +545,13 @@ fn admit_reset_device(
         return Err(EnableError::Stale);
     }
     let mut configuration = CONFIGURATION.lock_leaf();
-    let Configuration { ports, functions } = &mut *configuration;
+    let Configuration { access, functions } = &mut *configuration;
     pci_config::admit_mapped_bus_master(
         functions,
         &bar.authority,
         domain.function(),
         state,
-        |at, access| {
-            let (address, data) = ports.as_mut()?;
-            Port::write(address, at.bits());
-            match access {
-                CommandAccess::Read => Some(Port::read(data)),
-                CommandAccess::Write(value) => {
-                    Port::write(data, u32::from(value));
-                    Some(0)
-                }
-            }
-        },
+        |at, operation| access.command(at, operation),
     )
 }
 
@@ -567,23 +566,13 @@ pub fn admit_bridge_bus_master(
         return Err(EnableError::Stale);
     }
     let mut configuration = CONFIGURATION.lock_leaf();
-    let Configuration { ports, functions } = &mut *configuration;
+    let Configuration { access, functions } = &mut *configuration;
     pci_config::admit_bridge_bus_master(
         functions,
         &bridge.authority,
         domain.function(),
         state,
-        |at, access| {
-            let (address, data) = ports.as_mut()?;
-            Port::write(address, at.bits());
-            match access {
-                CommandAccess::Read => Some(Port::read(data)),
-                CommandAccess::Write(value) => {
-                    Port::write(data, u32::from(value));
-                    Some(0)
-                }
-            }
-        },
+        |at, operation| access.command(at, operation),
     )
 }
 
@@ -592,7 +581,7 @@ pub fn disable_bus_master_for_retirement(
     state: &mut CommandState,
 ) -> Result<(), EnableError> {
     let mut configuration = CONFIGURATION.lock_leaf();
-    let Configuration { ports, functions } = &mut *configuration;
+    let Configuration { access, functions } = &mut *configuration;
     if !functions.holds(&function.authority) {
         return pci_config::disable_bus_master_for_retirement(
             functions,
@@ -605,36 +594,18 @@ pub fn disable_bus_master_for_retirement(
         functions,
         &function.authority,
         state,
-        |at, access| {
-            let (address, data) = ports.as_mut()?;
-            Port::write(address, at.bits());
-            match access {
-                CommandAccess::Read => Some(Port::read(data)),
-                CommandAccess::Write(value) => {
-                    Port::write(data, u32::from(value));
-                    Some(0)
-                }
-            }
-        },
+        |at, operation| access.command(at, operation),
     )
 }
 
 pub fn fence_bus_master(function: &FunctionClaim) -> Result<CommandState, EnableFailure> {
     let mut configuration = CONFIGURATION.lock_leaf();
-    let Configuration { ports, functions } = &mut *configuration;
+    let Configuration { access, functions } = &mut *configuration;
     if !functions.holds(&function.authority) {
         return pci_config::fence_bus_master(functions, &function.authority, |_, _| None);
     }
-    pci_config::fence_bus_master(functions, &function.authority, |at, access| {
-        let (address, data) = ports.as_mut()?;
-        Port::write(address, at.bits());
-        match access {
-            CommandAccess::Read => Some(Port::read(data)),
-            CommandAccess::Write(value) => {
-                Port::write(data, u32::from(value));
-                Some(0)
-            }
-        }
+    pci_config::fence_bus_master(functions, &function.authority, |at, operation| {
+        access.command(at, operation)
     })
 }
 
@@ -643,7 +614,7 @@ pub fn verify_bus_master_fence(
     state: &CommandState,
 ) -> Result<(), EnableError> {
     let mut configuration = CONFIGURATION.lock_leaf();
-    let Configuration { ports, functions } = &mut *configuration;
+    let Configuration { access, functions } = &mut *configuration;
     if !functions.holds(&function.authority) {
         return pci_config::verify_bus_master_fence(
             functions,
@@ -652,16 +623,8 @@ pub fn verify_bus_master_fence(
             |_, _| None,
         );
     }
-    pci_config::verify_bus_master_fence(functions, &function.authority, state, |at, access| {
-        let (address, data) = ports.as_mut()?;
-        Port::write(address, at.bits());
-        match access {
-            CommandAccess::Read => Some(Port::read(data)),
-            CommandAccess::Write(value) => {
-                Port::write(data, u32::from(value));
-                Some(0)
-            }
-        }
+    pci_config::verify_bus_master_fence(functions, &function.authority, state, |at, operation| {
+        access.command(at, operation)
     })
 }
 
@@ -670,51 +633,35 @@ pub fn restore_command(
     state: CommandState,
 ) -> Result<(), RestoreFailure> {
     let mut configuration = CONFIGURATION.lock_leaf();
-    let Configuration { ports, functions } = &mut *configuration;
+    let Configuration { access, functions } = &mut *configuration;
     if !functions.holds(&function.authority) {
         return pci_config::restore_command(functions, &function.authority, state, |_, _| None);
     }
-    pci_config::restore_command(functions, &function.authority, state, |at, access| {
-        let (address, data) = ports.as_mut()?;
-        Port::write(address, at.bits());
-        match access {
-            CommandAccess::Read => Some(Port::read(data)),
-            CommandAccess::Write(value) => {
-                Port::write(data, u32::from(value));
-                Some(0)
-            }
-        }
+    pci_config::restore_command(functions, &function.authority, state, |at, operation| {
+        access.command(at, operation)
     })
 }
 
 pub fn commit_command(function: &FunctionClaim, state: CommandState) -> Result<(), RestoreFailure> {
     let mut configuration = CONFIGURATION.lock_leaf();
-    let Configuration { ports, functions } = &mut *configuration;
+    let Configuration { access, functions } = &mut *configuration;
     if !functions.holds(&function.authority) {
         return pci_config::commit_command(functions, &function.authority, state, |_, _| None);
     }
-    pci_config::commit_command(functions, &function.authority, state, |at, access| {
-        let (address, data) = ports.as_mut()?;
-        Port::write(address, at.bits());
-        match access {
-            CommandAccess::Read => Some(Port::read(data)),
-            CommandAccess::Write(value) => {
-                Port::write(data, u32::from(value));
-                Some(0)
-            }
-        }
+    pci_config::commit_command(functions, &function.authority, state, |at, operation| {
+        access.command(at, operation)
     })
 }
 
 // The whole probe runs under one hold of the pair, so no one sees a probe value.
 pub fn probe_bars(function: &FunctionClaim) -> Result<StagedProbe, ProbeFailure<()>> {
     let mut configuration = CONFIGURATION.lock_leaf();
-    let Configuration { ports, functions } = &mut *configuration;
+    let Configuration { access, functions } = &mut *configuration;
     if !functions.holds(&function.authority) {
         return Err(ProbeFailure::unavailable(EnableError::Stale));
     }
-    pci_config::probe_bars(functions, &function.authority, |at, access| {
-        configuration_cycle(ports, at, access)
+    pci_config::probe_bars(functions, &function.authority, |at, operation| {
+        configuration_cycle(access, at, operation)
     })
 }
 
@@ -757,24 +704,15 @@ pub fn enable_memory_bar(
 ) -> BarEnableOutcome {
     let DisabledBar { authority, region } = bar;
     let mut configuration = CONFIGURATION.lock_leaf();
-    let Configuration { ports, functions } = &mut *configuration;
+    let Configuration { access, functions } = &mut *configuration;
     let result = pci_config::enable_memory_bar(
         functions,
         &function.authority,
         &authority,
         state,
-        |at, access| {
-            let (address, data) = ports.as_mut()?;
-            Port::write(address, at.bits());
-            match access {
-                BarEnableAccess::ReadBar(_) | BarEnableAccess::Command(CommandAccess::Read) => {
-                    Some(Port::read(data))
-                }
-                BarEnableAccess::Command(CommandAccess::Write(value)) => {
-                    Port::write(data, u32::from(value));
-                    Some(0)
-                }
-            }
+        |at, operation| match operation {
+            BarEnableAccess::ReadBar(_) => access.read(at),
+            BarEnableAccess::Command(command) => access.command(at, command),
         },
     );
     match result {
@@ -797,37 +735,38 @@ pub fn release_admitted_bar(admitted: AdmittedBar) -> Result<(), BarAuthorityFai
 
 pub fn retry_probe(function: &FunctionClaim, retry: ProbeRetry) -> Result<(), ProbeFailure<()>> {
     let mut configuration = CONFIGURATION.lock_leaf();
-    let Configuration { ports, functions } = &mut *configuration;
+    let Configuration { access, functions } = &mut *configuration;
     if !functions.holds(&function.authority) {
         return Err(ProbeFailure::with_retry(
             ProbeError::Unavailable(EnableError::Stale),
             retry,
         ));
     }
-    pci_config::retry_probe(functions, &function.authority, retry, |at, access| {
-        configuration_cycle(ports, at, access)
+    pci_config::retry_probe(functions, &function.authority, retry, |at, operation| {
+        configuration_cycle(access, at, operation)
     })
 }
 
 fn configuration_cycle(
-    ports: &mut Option<(Port<u32>, Port<u32>)>,
+    access: &mut Access,
     function: Address,
-    access: ProbeAccess,
+    operation: ProbeAccess,
 ) -> Result<u32, ()> {
-    let (address, data) = ports.as_mut().ok_or(())?;
-    let (offset, write) = match access {
-        ProbeAccess::ReadCommand => (header::COMMAND, None),
-        ProbeAccess::WriteCommand(value) => (header::COMMAND, Some(u32::from(value))),
-        ProbeAccess::ReadBar(index) => (header::BAR0 + index as u16 * 4, None),
-        ProbeAccess::WriteBar(index, value) => (header::BAR0 + index as u16 * 4, Some(value)),
-    };
-    let register = function.at(offset).ok_or(())?;
-    Port::write(address, register.bits());
-    match write {
-        Some(value) => {
-            Port::write(data, value);
-            Ok(0)
+    let result = match operation {
+        ProbeAccess::ReadCommand => {
+            access.command(function.at(header::COMMAND).ok_or(())?, CommandAccess::Read)
         }
-        None => Ok(Port::read(data)),
-    }
+        ProbeAccess::WriteCommand(value) => access.command(
+            function.at(header::COMMAND).ok_or(())?,
+            CommandAccess::Write(value),
+        ),
+        ProbeAccess::ReadBar(index) => {
+            access.read(function.at(header::BAR0 + index as u16 * 4).ok_or(())?)
+        }
+        ProbeAccess::WriteBar(index, value) => access.write_bar(
+            function.at(header::BAR0 + index as u16 * 4).ok_or(())?,
+            value,
+        ),
+    };
+    result.ok_or(())
 }

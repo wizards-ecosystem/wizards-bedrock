@@ -22,6 +22,7 @@ const DEGRADED_CPU: &str = "qemu64,-x2apic,-smep,-smap,-umip,hypervisor=on,tcg-c
 
 const SHIPPED_REQUIRED: &[Record] = &[
     Record::Fact(Fact::DmaFenceStrict),
+    Record::Fact(Fact::PciEcam),
     Record::Fact(Fact::IsolationShared),
     FULL_PROTECTIONS,
     Record::Fact(Fact::VirtioNetworkTransport),

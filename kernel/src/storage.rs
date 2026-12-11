@@ -5,12 +5,17 @@ use boot_record::{Fact, Record};
 
 pub(crate) fn survey_the_bus(
     context: &mut thread::ThreadContext,
+    rsdp: Option<u64>,
     dma_non_requester: Option<pci_config::QualifiedNonRequester>,
     dma_quiesced: Option<pci_config::QuiescedIsaRequester>,
 ) {
     let dma_ready = iommu::establish_fabric_boundary(context);
     if !dma_ready {
         warn!("iommu: no early default-deny PCI boundary; storage and interrupts stay closed");
+    }
+
+    if let Some(rsdp) = rsdp {
+        pci::activate_ecam(context, rsdp);
     }
 
     let topology_ready = match pci::snapshot_topology(dma_non_requester, dma_quiesced) {

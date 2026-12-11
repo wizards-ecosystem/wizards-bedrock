@@ -86,6 +86,7 @@ pub struct Fault {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fact {
     DmaFenceStrict,
+    PciEcam,
     IsolationShared,
     IsolationPairedForced,
     IommuTranslating,
@@ -110,8 +111,9 @@ pub enum Fact {
 }
 
 impl Fact {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::DmaFenceStrict,
+        Self::PciEcam,
         Self::IsolationShared,
         Self::IsolationPairedForced,
         Self::IommuTranslating,
@@ -138,6 +140,7 @@ impl Fact {
     const fn name(self) -> &'static str {
         match self {
             Self::DmaFenceStrict => "dma-fence-strict",
+            Self::PciEcam => "pci-ecam",
             Self::IsolationShared => "isolation-shared",
             Self::IsolationPairedForced => "isolation-paired-forced",
             Self::IommuTranslating => "iommu-translating",

@@ -1241,6 +1241,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-795** PCI configuration switches to ECAM on admitted segment-zero MCFG windows before any
+  function claims exist. The kernel compares requester identity, command and bridge topology
+  against CF8/CFC, which established the early DMA fence. One PCI registry serializes both
+  backends. A rejected table leaves legacy configuration in use.
+
 - **D-794** The root supervisor loans two shareable queue pages to a read-only VirtIO block
   connection. The kernel keeps its PCI lease and exposes only queue addresses and a doorbell
   to the bound process. Process exit or world teardown closes the generation, fences and drains
