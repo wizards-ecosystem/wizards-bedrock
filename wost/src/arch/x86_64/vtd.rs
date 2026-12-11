@@ -877,11 +877,8 @@ impl Vtd {
         let Some(root) = RootEntry::try_present(self.context_address(context)) else {
             return Retargeting::Refused(Error::Misaligned);
         };
-        let first = slot * TABLE_LIMIT * ENTRIES;
-        for index in first..first + TABLE_LIMIT * ENTRIES {
-            if !self.tables.write_u64(index, 0) {
-                return Retargeting::Refused(Error::OutOfTables);
-            }
+        if !self.tables.clear_page(slot * TABLE_LIMIT) {
+            return Retargeting::Refused(Error::OutOfTables);
         }
         self.domains[slot] = Some(ActiveDomain {
             function,
@@ -932,6 +929,9 @@ impl Vtd {
                     return Err(Error::OutOfTables);
                 }
                 let child = available.trailing_zeros() as usize;
+                if !self.tables.clear_page(first + child) {
+                    return Err(Error::OutOfTables);
+                }
                 let pointer = second_level::table_pointer(self.table_address(domain, child));
                 if !self.tables.write_u64(slot, pointer) {
                     return Err(Error::OutOfTables);

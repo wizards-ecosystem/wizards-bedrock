@@ -1178,8 +1178,10 @@ non-repeating owner identity. A failed map, unmap or invalidation retains the af
 Retirement checks the complete set of live mappings, clears the requester's context and drains
 DMA before releasing those frames or reusing the domain ID. Within a live domain, unmap and
 mapping rollback unlink empty second-level tables. The slots return to the arena after the drain
-completes. Other requesters keep their contexts. Admission spends the function's `DmaDomain` proof and enables the upstream bridges. A bridge
-lease lasts while a live domain on any unit depends on it.
+completes. Admission clears the root before publishing its context and each child table before
+linking it. For noncoherent walks, each clear flushes the page's cache lines once. Other requesters
+keep their contexts. Admission spends the function's `DmaDomain` proof and enables the upstream
+bridges. A bridge lease lasts while a live domain on any unit depends on it.
 
 Each remapping unit keeps queued invalidation enabled from takeover. Context, IOTLB and interrupt
 entry invalidations share a 4 KiB descriptor ring with a completion word in separate memory.

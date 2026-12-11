@@ -2,6 +2,8 @@ use core::mem::ManuallyDrop;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use frame_space::FRAME_SIZE;
+
 use super::PhysicalAddress;
 use super::direct::DirectSpan;
 use super::frame::{Segment, allocate_contiguous};
@@ -209,6 +211,24 @@ impl IommuTable {
         let span = DirectSpan::from_segment(&self.frames)?;
         span.read_u64(index.checked_mul(size_of::<u64>())?)
     }
+
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the clear goes through the direct map into frames this borrow owns"
+    )]
+    fn clear_page(&mut self, page: usize) -> bool {
+        const BYTES: usize = FRAME_SIZE as usize;
+        let Some(start) = page.checked_mul(BYTES) else {
+            return false;
+        };
+        let Some(span) = DirectSpan::from_segment(&self.frames) else {
+            return false;
+        };
+        (0..BYTES)
+            .step_by(size_of::<u64>())
+            .all(|offset| span.write_u64(start + offset, 0))
+            && (self.walks == TableWalks::Coherent || span.flush_range(start, BYTES))
+    }
 }
 
 // A unit may have observed it, so its frames are never freed.
@@ -238,5 +258,9 @@ impl PublishedIommuTable {
 
     pub(crate) fn read_u32_at(&self, offset: usize) -> Option<u32> {
         DirectSpan::from_segment(&self.table.frames)?.read_u32(offset)
+    }
+
+    pub(crate) fn clear_page(&mut self, page: usize) -> bool {
+        self.table.clear_page(page)
     }
 }

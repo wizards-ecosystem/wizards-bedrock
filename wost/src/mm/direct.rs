@@ -137,7 +137,17 @@ impl<'authority> DirectSpan<'authority> {
     }
 
     pub(super) fn flush_all(&self) -> bool {
-        let flushed = (0..self.len)
+        self.flush_range(0, self.len)
+    }
+
+    pub(super) fn flush_range(&self, start: usize, len: usize) -> bool {
+        let Some(end) = start
+            .checked_add(len)
+            .filter(|end| *end <= self.len && start.is_multiple_of(CACHE_LINE))
+        else {
+            return false;
+        };
+        let flushed = (start..end)
             .step_by(CACHE_LINE)
             .all(|offset| self.flush_line_at(offset));
         core::sync::atomic::fence(Ordering::SeqCst);

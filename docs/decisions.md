@@ -1241,6 +1241,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-804** A VT-d domain clears its root before publishing the context and clears each child
+  page before linking it into the tree. The remaining arena pages stay unlinked until allocated.
+  Noncoherent walks flush each cleared cache line once before the page is published (amends D-797).
+
 - **D-803** A VirtIO block shard posts up to 32 requests in a 128-descriptor split queue. Two
   control pages hold the rings, request headers and statuses. Four device-readable and four
   device-writable payload pages keep the DMA directions disjoint. One doorbell signals each
