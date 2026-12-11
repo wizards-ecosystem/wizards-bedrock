@@ -93,10 +93,12 @@ pub trait Store<Id, A: Augment> {
 }
 
 impl<Id: Copy> Tree<Id> {
-    pub exec const EMPTY: Self
+    pub exec const EMPTY: Self = Self::empty();
+
+    pub const fn empty() -> (r: Self)
         ensures
-            Self::EMPTY.spec_root() is None,
-            Self::EMPTY.spec_first() is None,
+            r.spec_root() is None,
+            r.spec_first() is None,
     {
         Self { root: None, first: None }
     }
@@ -1018,6 +1020,7 @@ fn lean_right_once<A: Augment, Id: Copy, S: Store<Id, A>>(
 
 // Two rotations: the right child's left child rises above both.
 #[expect(clippy::too_many_arguments, reason = "a rotation reuses its caller's reads")]
+#[verifier::rlimit(40)]
 fn lean_right_twice<A: Augment, Id: Copy, S: Store<Id, A>>(
     store: &mut S,
     i: Id,
@@ -1264,6 +1267,9 @@ fn insert_at<A: Augment, Id: Copy, S: Store<Id, A>>(
             let m1 = store.view();
             proof::lemma_set_kept(m0, id, fresh, set![id]);
             assert(m1[id] == fresh);
+            reveal_with_fuel(proof::avl, 2);
+            reveal_with_fuel(proof::members, 2);
+            reveal_with_fuel(proof::entries, 2);
             assert(proof::avl::<A, Id>(m1, Some(id), lo, hi));
             assert(proof::members(m1, Some(id)) =~= proof::members(m0, x).insert(id));
             assert(proof::entries(m1, Some(id)) =~= seq![id]);
@@ -1286,6 +1292,14 @@ fn insert_at<A: Augment, Id: Copy, S: Store<Id, A>>(
         assert(n.key != key);
         assert(!proof::members(m0, x).contains(id));
         assert(id != i);
+        assert forall|j: Id| #[trigger] proof::members(m0, n.left).contains(j) implies m0[j].key
+            != key by {
+            assert(proof::members(m0, x).contains(j));
+        }
+        assert forall|j: Id| #[trigger] proof::members(m0, n.right).contains(j) implies m0[j].key
+            != key by {
+            assert(proof::members(m0, x).contains(j));
+        }
     }
     if A::less(key, n.key) {
         let (c, leftmost) = insert_at::<A, Id, S>(

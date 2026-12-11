@@ -176,7 +176,7 @@ pub open spec fn strict_order<A: Augment>(keys: Set<A::Key>) -> bool {
 }
 
 pub open spec fn key_set<Id, K, S>(m: Map<Id, Node<Id, K, S>>, ids: Set<Id>) -> Set<K> {
-    Set::new(|k: K| exists|j: Id| #[trigger] ids.contains(j) && m[j].key == k)
+    ids.map(|j: Id| m[j].key)
 }
 
 pub open spec fn ordered<A: Augment, Id>(
@@ -1003,12 +1003,15 @@ pub proof fn lemma_leaf<A: Augment, Id>(
     let n = m[r];
     assert(avl::<A, Id>(m, n.left, lo, Some(n.key)));
     assert(avl::<A, Id>(m, n.right, Some(n.key), hi));
+    assert(height_of(m, n.left) == 0 && height_of(m, n.right) == 0);
     if let Some(c) = n.left {
         assert(m[c].height as nat >= 1);
     }
     if let Some(c) = n.right {
         assert(m[c].height as nat >= 1);
     }
+    assert(n.left is None && n.right is None);
+    reveal_with_fuel(entries, 2);
     assert(entries(m, Some(r)) =~= seq![r]);
 }
 
@@ -1100,6 +1103,7 @@ pub proof fn lemma_key_set<Id, K, S>(m: Map<Id, Node<Id, K, S>>, ids: Set<Id>, j
     ensures
         key_set(m, ids).contains(m[j].key),
 {
+    ids.lemma_map_contains(|id: Id| m[id].key, m[j].key);
     assert(ids.contains(j) && m[j].key == m[j].key);
 }
 
@@ -1140,6 +1144,7 @@ pub proof fn lemma_min_size_fib(h: nat)
         lemma_min_size_fib((h - 1) as nat);
         lemma_min_size_fib((h - 2) as nat);
     } else {
+        reveal_with_fuel(fib, 3);
         assert(fib(2) == 1);
         assert(fib(3) == 2);
     }
