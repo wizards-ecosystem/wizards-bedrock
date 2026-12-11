@@ -2,6 +2,11 @@ name: Source preview checks
 
 on:
   workflow_dispatch:
+    inputs:
+      quickstart_only:
+        description: Verify the Windows GNU quickstart
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,33 +28,51 @@ jobs:
           persist-credentials: false
       - name: Install the repository-pinned Windows GNU toolchain
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'bedrock-cargo'
+          $env:RUSTUP_HOME = Join-Path $env:RUNNER_TEMP 'bedrock-rustup'
           $manifest = Get-Content rust-toolchain.toml -Raw
           if ($manifest -notmatch '(?m)^channel = "([^"]+)"') { throw 'Missing pinned toolchain' }
           $toolchain = "$($Matches[1])-x86_64-pc-windows-gnu"
+          rustup set default-host x86_64-pc-windows-gnu
           rustup toolchain install $toolchain --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
+          "CARGO_HOME=$env:CARGO_HOME" >> $env:GITHUB_ENV
+          "RUSTUP_HOME=$env:RUSTUP_HOME" >> $env:GITHUB_ENV
+      - name: Verify the Windows GNU quickstart
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber
+          "Source: $env:GITHUB_SHA"
+          $rustupBin = Split-Path (Get-Command rustup.exe).Source
+          $env:Path = "$rustupBin;$env:SystemRoot\System32;$env:SystemRoot"
+          rustup --version
+          rustc -vV
+          cargo -Vv
+          rustup component list --installed
+          cargo fetch --locked
+          cargo xtask build --release
       - name: Check source formatting
+        if: ${{ !inputs.quickstart_only }}
         run: |
           cargo xtask fmt --check
           exit $LASTEXITCODE
       - name: Lint every Cargo graph
+        if: ${{ !inputs.quickstart_only }}
         run: |
           cargo xtask clippy
           exit $LASTEXITCODE
       - name: Run the host tests
+        if: ${{ !inputs.quickstart_only }}
         run: |
           cargo xtask test
           exit $LASTEXITCODE
       - name: Verify supply chain
+        if: ${{ !inputs.quickstart_only }}
         run: |
           cargo xtask supply-chain
           exit $LASTEXITCODE
       - name: Verify vendored inputs
+        if: ${{ !inputs.quickstart_only }}
         run: |
           cargo xtask verify-vendor
-          exit $LASTEXITCODE
-      - name: Compile the shipped kernel
-        run: |
-          cargo xtask build --release
           exit $LASTEXITCODE

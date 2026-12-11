@@ -10,10 +10,6 @@ Bedrock is an experimental Rust kernel for x86_64 and UEFI, run in disposable vi
 installs its own descriptor and page tables, turns on the CPU's supervisor protections, schedules
 threads, fences PCI DMA behind VT-d and reads an NVMe disk. A ring 3 loader starts the boot
 supervisor and terminal. Their access to kernel objects comes through capability handles.
-The workspace version is in `Cargo.toml`.
-
-This repository holds everything Bedrock needs to boot, run Linux in a world and be tested: the
-kernel, its drivers, the native capability ABI and its Rust ring 3 programs.
 
 ## Quick start
 
@@ -85,16 +81,17 @@ on the exact commit.
 Outside the gate are `model-check` (TLC over `models/`, needs Java), `verify` (Verus over the proven
 `libs/` crates, needs the build `tools/verus/VERSION` pins), `vmware` and `qualify-vmware` (generate,
 boot and check the VMware machines), and `debug`. The hosted workflow in `.github/workflows/` runs
-a subset of the gate when started from the Actions tab. It covers the source and build checks.
+a subset of the gate when started from the Actions tab. Set `quickstart_only` to check the Windows
+GNU fetch and release build with empty Cargo and rustup homes.
 
 ## Layout
 
 ```
 kernel/          the kernel binary; no hand-written unsafe
-wost/            the privileged framework, the only crate that writes unsafe
+wost/            the privileged framework for low-level kernel operations
 libs/            hardware-free no_std libraries, tested on the host
 xtask/           build, image, QEMU and VMware runners, the gate
-witness/         the ring 3 witness program and its runtime, the one other crate with unsafe
+witness/         the ring 3 programs and their runtime
 boot/            limine.conf and the digest-pinned Limine UEFI binary
 models/          TLA+ models of the ring, call, wakeup, shootdown, pin and re-home protocols
 tools/tla/       the digest-pinned TLC jar
