@@ -8,7 +8,9 @@
 use core::fmt;
 
 // Bumped with any change to the grammar, the kinds, their fields or the fact names.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
+
+pub const QUALIFICATION_MODULE: &str = "qualify.bin";
 
 // The kernel writes each record as one `info` line, and nothing else it logs opens this way.
 const LEVEL: &str = "[info ] ";
@@ -25,6 +27,7 @@ pub enum Record {
     Ran(Ran),
     Exit(Exit),
     Fault(Fault),
+    Qualification(u128),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -235,6 +238,7 @@ impl Record {
                 address: words.count("address")?,
                 rip: words.count("rip")?,
             }),
+            "qualification" => Self::Qualification(words.count("image")?),
             _ => return Err(Error::UnknownKind),
         };
         words.end()?;
@@ -279,6 +283,7 @@ impl fmt::Display for Record {
                 formatter,
                 "fault vector={vector} error={error} address={address} rip={rip}"
             ),
+            Self::Qualification(image) => write!(formatter, "qualification image={image}"),
         }
     }
 }

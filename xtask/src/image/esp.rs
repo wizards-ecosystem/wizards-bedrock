@@ -31,6 +31,7 @@ pub(crate) fn populate<D: ReadWriteSeek>(
     paths: &Paths,
     kernel: &[u8],
     payloads: &super::witness::Payloads,
+    qualification: Option<u128>,
 ) -> Result<()> {
     let root = filesystem.root_dir();
     let efi_boot = root
@@ -46,8 +47,13 @@ pub(crate) fn populate<D: ReadWriteSeek>(
     write_file(&boot, paths::LOADER_ON_ESP, &payloads.loader)?;
 
     let configuration = paths.limine_conf();
-    let configuration = std::fs::read(&configuration)
+    let mut configuration = std::fs::read(&configuration)
         .with_context(|| format!("reading {}", configuration.display()))?;
+    if let Some(generation) = qualification {
+        let module = boot_record::QUALIFICATION_MODULE;
+        write_file(&boot, module, &generation.to_le_bytes())?;
+        writeln!(configuration, "\n    module_path: boot():/boot/{module}")?;
+    }
     let limine = boot.create_dir("limine").context("creating /boot/limine")?;
     write_file(&limine, "limine.conf", &configuration)
 }

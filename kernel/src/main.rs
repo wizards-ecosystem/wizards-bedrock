@@ -104,6 +104,21 @@ fn kernel_main(boot: BootInfo, mut context: ThreadContext) -> ! {
         count => panic!("DMA-safe boot handoff quiesced {count} ISA requesters"),
     }
 
+    if let Some(generation) = boot
+        .modules
+        .as_ref()
+        .ok()
+        .and_then(|modules| {
+            modules
+                .named(boot_record::QUALIFICATION_MODULE.as_bytes())
+                .ok()
+        })
+        .and_then(|module| module.try_into().ok())
+        .map(u128::from_le_bytes)
+    {
+        info!("{}", Record::Qualification(generation));
+    }
+
     // The fault path exists before anything that can fault.
     segment::init();
     arch::current::trap::init();

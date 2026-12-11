@@ -24,6 +24,7 @@ fn every_record_reads_back_and_a_malformed_one_is_refused() {
             address: 0xffff_ffff_8000_0000,
             rip: 0x40_0123,
         }),
+        Record::Qualification(u128::MAX),
     ]
     .into_iter()
     .chain(Fact::ALL.map(Record::Fact));

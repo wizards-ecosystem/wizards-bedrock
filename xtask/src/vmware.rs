@@ -27,6 +27,10 @@ const HEADS: u64 = 255;
 const SECTORS_PER_TRACK: u64 = 63;
 
 pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("the host clock predates the Unix epoch")?;
+    let generation = (elapsed.as_nanos() << 32) | u128::from(std::process::id());
     let directory = vm_directory(paths, kernel);
     if directory.exists() {
         std::fs::remove_dir_all(&directory)
@@ -36,7 +40,7 @@ pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
         .with_context(|| format!("creating {}", directory.display()))?;
 
     let flat = directory.join(FLAT_NAME);
-    image::build(paths, Profile::Release, kernel, &flat)?;
+    image::build(paths, Profile::Release, kernel, &flat, Some(generation))?;
     let (bytes, digest) = digest(&flat)?;
     write_descriptor(&directory.join(VMDK_NAME), FLAT_NAME, bytes)?;
     write_namespace(&directory.join(NVME_FLAT_NAME))?;
@@ -50,14 +54,7 @@ pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
         &crate::platform_acpi::dma_handoff_table(),
     )?;
 
-    let elapsed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .context("the host clock predates the Unix epoch")?;
-    let serial = format!(
-        "{SERIAL_PREFIX}{:x}-{}{SERIAL_SUFFIX}",
-        elapsed.as_nanos(),
-        std::process::id()
-    );
+    let serial = format!("{SERIAL_PREFIX}{generation:032x}{SERIAL_SUFFIX}");
     let display_name = match kernel {
         Kernel::SelfTest => DISPLAY_NAME.to_string(),
         other => format!("{DISPLAY_NAME} ({})", other.label()),
@@ -97,13 +94,7 @@ pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
 
 pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
     let directory = vm_directory(paths, kernel);
-    let run = RunDirectory::create(paths)?;
-    image::build(paths, Profile::Release, kernel, &run.image())?;
-    ensure!(
-        digest(&directory.join(FLAT_NAME))? == digest(&run.image())?,
-        "the VMware boot image differs from a fresh build"
-    );
-    let transcript = transcript_path(&directory)?;
+    let (transcript, generation) = transcript_path(&directory)?;
     let text = std::fs::read_to_string(&transcript)
         .with_context(|| format!("reading {}", transcript.display()))?
         .replace("\r\n", "\n");
@@ -115,6 +106,26 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
         .lines()
         .filter_map(|line| read_record(line).transpose())
         .collect::<Result<Vec<_>>>()?;
+    let mut generations = records.iter().filter_map(|record| match *record {
+        Record::Qualification(generation) => Some(generation),
+        _ => None,
+    });
+    ensure!(
+        generations.next() == Some(generation) && generations.next().is_none(),
+        "the VMware transcript must contain its generated image identity once"
+    );
+    let run = RunDirectory::create(paths)?;
+    image::build(
+        paths,
+        Profile::Release,
+        kernel,
+        &run.image(),
+        Some(generation),
+    )?;
+    ensure!(
+        digest(&directory.join(FLAT_NAME))? == digest(&run.image())?,
+        "the VMware boot image differs from a fresh build"
+    );
     match kernel {
         Kernel::SelfTest => {
             let verdicts = records
@@ -229,7 +240,7 @@ fn print_checklist(kernel: Kernel) {
     }
 }
 
-fn transcript_path(directory: &Path) -> Result<PathBuf> {
+fn transcript_path(directory: &Path) -> Result<(PathBuf, u128)> {
     let entries =
         std::fs::read_dir(directory).with_context(|| format!("listing {}", directory.display()))?;
     let mut found = Vec::new();
@@ -237,12 +248,17 @@ fn transcript_path(directory: &Path) -> Result<PathBuf> {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(SERIAL_PREFIX) && name.ends_with(SERIAL_SUFFIX) {
-            found.push(entry.path());
+        if let Some(id) = name
+            .strip_prefix(SERIAL_PREFIX)
+            .and_then(|name| name.strip_suffix(SERIAL_SUFFIX))
+        {
+            let generation = u128::from_str_radix(id, 16)
+                .with_context(|| format!("invalid image identity in {name}"))?;
+            found.push((entry.path(), generation));
         }
     }
     match found.as_slice() {
-        [transcript] => Ok(transcript.clone()),
+        [(transcript, generation)] => Ok((transcript.clone(), *generation)),
         _ => bail!(
             "{} holds {} generated serial logs, expected one",
             directory.display(),

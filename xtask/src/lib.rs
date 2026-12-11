@@ -33,10 +33,12 @@ pub fn run(task: Task) -> Result<()> {
             Ok(())
         }
         Task::Build(profile) => cargo::build_kernel(&paths, profile, &[]).map(drop),
-        Task::Image(profile) => image::build(&paths, profile, Kernel::Shipped, &paths.image()),
+        Task::Image(profile) => {
+            image::build(&paths, profile, Kernel::Shipped, &paths.image(), None)
+        }
         Task::Run { profile, qemu_args } => {
             let run = RunDirectory::create(&paths)?;
-            image::build(&paths, profile, Kernel::Shipped, &run.image())?;
+            image::build(&paths, profile, Kernel::Shipped, &run.image(), None)?;
             qemu::run(&run, &qemu_args)
         }
         Task::IpcBench {
@@ -49,7 +51,7 @@ pub fn run(task: Task) -> Result<()> {
             qemu_args: Some(qemu_args),
         } => {
             let run = RunDirectory::create(&paths)?;
-            image::build(&paths, cargo::Profile::Release, kernel, &run.image())?;
+            image::build(&paths, cargo::Profile::Release, kernel, &run.image(), None)?;
             qemu::run(&run, &qemu_args)
         }
         Task::QualifyVmware { kernel } => vmware::qualify(&paths, kernel),

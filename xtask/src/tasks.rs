@@ -101,7 +101,7 @@ pub(crate) fn test(paths: &Paths) -> Result<()> {
 
 pub(crate) fn test_boot(paths: &Paths, profile: Profile) -> Result<()> {
     let run = RunDirectory::create(paths)?;
-    image::build(paths, profile, Kernel::SelfTest, &run.image())?;
+    image::build(paths, profile, Kernel::SelfTest, &run.image(), None)?;
     let processors = match profile {
         Profile::Release => qemu::Processors::Two,
         Profile::Dev => qemu::Processors::One,
@@ -111,13 +111,13 @@ pub(crate) fn test_boot(paths: &Paths, profile: Profile) -> Result<()> {
 
 pub(crate) fn boot_check(paths: &Paths, profile: Profile) -> Result<()> {
     let run = RunDirectory::create(paths)?;
-    image::build(paths, profile, Kernel::Shipped, &run.image())?;
+    image::build(paths, profile, Kernel::Shipped, &run.image(), None)?;
     qemu::boot_check(&run)
 }
 
 pub(crate) fn degraded_check(paths: &Paths, profile: Profile) -> Result<()> {
     let run = RunDirectory::create(paths)?;
-    image::build(paths, profile, Kernel::Shipped, &run.image())?;
+    image::build(paths, profile, Kernel::Shipped, &run.image(), None)?;
     qemu::degraded_check(&run)
 }
 

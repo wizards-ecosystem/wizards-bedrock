@@ -80,6 +80,7 @@ pub(crate) fn build(
     profile: Profile,
     kernel: Kernel,
     destination: &Path,
+    qualification: Option<u128>,
 ) -> Result<()> {
     let bytes = cargo::build_kernel(paths, profile, kernel.features())?;
     let payloads = witness::build(paths)?;
@@ -88,7 +89,7 @@ pub(crate) fn build(
     let assembled = paths::create_read_write(&partial)
         .with_context(|| format!("creating {}", partial.display()))
         .and_then(|mut disk| {
-            assemble(paths, kernel, &bytes, &payloads, &mut disk)?;
+            assemble(paths, kernel, &bytes, &payloads, &mut disk, qualification)?;
             disk.sync_all()
                 .with_context(|| format!("syncing {}", partial.display()))
         });
@@ -106,6 +107,7 @@ fn assemble(
     kernel: &[u8],
     payloads: &witness::Payloads,
     disk: &mut File,
+    qualification: Option<u128>,
 ) -> Result<()> {
     let bytes = paths::DISK_MIB * 1024 * 1024;
     disk.set_len(bytes).context("sizing the disk image")?;
@@ -117,7 +119,7 @@ fn assemble(
     esp::format(&mut volume, FatType::Fat32)?;
     let filesystem =
         FileSystem::new(volume, FsOptions::new()).context("mounting the EFI system partition")?;
-    esp::populate(&filesystem, paths, kernel, payloads)?;
+    esp::populate(&filesystem, paths, kernel, payloads, qualification)?;
     filesystem
         .unmount()
         .context("flushing the EFI system partition")?;

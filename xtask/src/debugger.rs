@@ -13,7 +13,7 @@ const ENTRY_SYMBOL: &str = "kmain";
 pub(crate) fn run(paths: &Paths) -> Result<()> {
     let gdb = std::env::var_os("GDB").unwrap_or_else(|| OsString::from("gdb"));
     let run = RunDirectory::create(paths)?;
-    image::build(paths, Profile::Dev, Kernel::Shipped, &run.image())?;
+    image::build(paths, Profile::Dev, Kernel::Shipped, &run.image(), None)?;
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .context("choosing a GDB port")?

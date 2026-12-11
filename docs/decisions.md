@@ -1276,6 +1276,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Build, gate and release
 
+- **D-790** Each generated VMware image carries a boot module with its generation ID. The kernel
+  reports it once in the transcript. Qualification requires that ID in the transcript and rebuilds
+  the image with the same ID before comparing digests. A transcript copied from a different
+  generation cannot qualify the current image.
+
 - **D-16** The build is self-contained: `xtask` writes the MBR, the FAT32 ESP and the VMware
   descriptors in Rust with no external imaging tool, uses the GNU host toolchain on Windows and runs
   whole on Linux (D-450), and a new system-level install needs the owner's approval.

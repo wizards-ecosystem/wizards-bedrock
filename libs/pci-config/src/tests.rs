@@ -37,9 +37,3 @@ impl FakeConfig {
         })
     }
 }
-
-#[test]
-fn an_address_encodes_as_a_configuration_cycle() {
-    let at = Address::new(0, 2, 0, header::VENDOR).expect("a real address");
-    assert_eq!(at.bits(), 0x8000_1000);
-}

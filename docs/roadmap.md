@@ -270,7 +270,6 @@ Later phases:
   physical addresses. Real hardware needs rules by device class.
 - Without enhanced IBRS nothing mitigates branch-target injection from ring 3, and there is no BHI
   or SSBD handling (`libs/x86-cpuid`).
-- `qualify-vmware` cannot tell a copied transcript from a fresh one; the guest gets no challenge.
 - The host tool's QEMU boots are verified on Linux; on the Windows host it has only been compiled
   and unit-tested.
 - A clock rated from CPUID leaf 0x15 has no independent check: the APIC timer is measured against

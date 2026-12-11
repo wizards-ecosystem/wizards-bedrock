@@ -84,6 +84,8 @@ boot and check the VMware machines), and `debug`. The hosted workflow in `.githu
 a subset of the gate when started from the Actions tab. Set `quickstart_only` to check the Windows
 GNU fetch and release build with empty Cargo and rustup homes.
 
+`cargo xtask qualify-vmware` checks the transcript against the identity in the generated image.
+
 ## Layout
 
 ```
