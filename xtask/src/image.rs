@@ -16,11 +16,13 @@ use crate::paths::{self, Paths};
 
 // Only a self-test kernel prints it, as one literal that the optimiser cannot split.
 const SELFTEST_IMAGE_MARKER: &str = "selftest: image marker v1";
+const IPC_BENCH_IMAGE_MARKER: &str = "ipc-bench: image marker v1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kernel {
     Shipped,
     SelfTest,
+    IpcBench,
 }
 
 impl Kernel {
@@ -28,22 +30,28 @@ impl Kernel {
         match self {
             Self::Shipped => &[],
             Self::SelfTest => &[paths::SELFTEST_FEATURE],
+            Self::IpcBench => &["ipc-bench"],
         }
     }
 
     fn identify(bytes: &[u8]) -> Self {
-        let marker = SELFTEST_IMAGE_MARKER.as_bytes();
-        if bytes.windows(marker.len()).any(|window| window == marker) {
-            Self::SelfTest
-        } else {
-            Self::Shipped
+        for (marker, kernel) in [
+            (IPC_BENCH_IMAGE_MARKER, Self::IpcBench),
+            (SELFTEST_IMAGE_MARKER, Self::SelfTest),
+        ] {
+            let marker = marker.as_bytes();
+            if bytes.windows(marker.len()).any(|window| window == marker) {
+                return kernel;
+            }
         }
+        Self::Shipped
     }
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Shipped => "shipped",
             Self::SelfTest => "self-test",
+            Self::IpcBench => "ipc-bench",
         }
     }
 }

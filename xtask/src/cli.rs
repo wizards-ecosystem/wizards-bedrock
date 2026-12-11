@@ -31,6 +31,7 @@ CHECK TASKS:
                       test-boot --release, test-boot --debug, boot-check, degraded-check
 
 NOT IN CI:
+    ipc-bench         generate a channel throughput machine, or run it in QEMU with --
     model-check       run TLC over the models (needs java)
     verify            run Verus over the proven crates (needs verus)
     qualify-vmware    check the serial log of a VMware boot of the generated machine
@@ -47,7 +48,7 @@ OPTIONS:
     --message-format=<FMT>
                       check only: forwarded to cargo
     -h, --help        print this help
-    -- <ARGS>...      run only: pass ARGS through to QEMU
+    -- <ARGS>...      run and ipc-bench: pass ARGS through to QEMU
 
 ENVIRONMENT:
     QEMU              path to qemu-system-x86_64; overrides QEMU_DIR and PATH
@@ -66,6 +67,7 @@ pub enum Task {
         profile: Profile,
         qemu_args: Vec<OsString>,
     },
+    IpcBench(Option<Vec<OsString>>),
     Vmware {
         kernel: Kernel,
     },
@@ -166,7 +168,7 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     if options.message_format.is_some() && name != "check" {
         bail!("`--message-format` does not apply to `{name}`");
     }
-    if options.passthrough.is_some() && name != "run" {
+    if options.passthrough.is_some() && !matches!(name, "run" | "ipc-bench") {
         bail!("`--` passthrough does not apply to `{name}`");
     }
     Ok(())
@@ -186,6 +188,7 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
             profile,
             qemu_args: options.passthrough.unwrap_or_default(),
         },
+        "ipc-bench" => Task::IpcBench(options.passthrough),
         "vmware" => Task::Vmware { kernel },
         "qualify-vmware" => Task::QualifyVmware { kernel },
         "check" => Task::Check {

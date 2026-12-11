@@ -223,8 +223,11 @@ Phase 8:
   the token after unlocking, as it does for task stacks and device ranges.
 - A cross-world channel write pins its peer's world through the registry. Acquiring and releasing
   the pin both write the same atomic, so senders on different processors can contend on one cache
-  line even without a shared lock. Measure messages per second to one server world as the number
-  of sending processors grows on hardware.
+  line even without a shared lock. `cargo xtask ipc-bench` builds a separate machine that measures
+  messages from separate sender worlds into one receiving world. Its serial output records
+  throughput, the number of online processors and the mask sampled by senders. Use
+  `cargo xtask ipc-bench -- -smp 4` for the QEMU equivalent. Use hardware-backed runs for the
+  decision on replacing the shared pin.
 
 Phase 9:
 - One VT-d unit, one domain and one function (`wost/src/arch/x86_64/vtd.rs`, `kernel/src/iommu.rs`).

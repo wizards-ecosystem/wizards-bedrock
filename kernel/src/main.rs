@@ -19,6 +19,8 @@ mod handle;
 mod input;
 mod interrupts;
 mod iommu;
+#[cfg(feature = "ipc-bench")]
+mod ipc_bench;
 mod log;
 mod mem;
 mod memory;
@@ -265,6 +267,9 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
 
     // After interrupts are on, because a halting thread needs them to wake.
     thread::start_idle(context);
+
+    #[cfg(feature = "ipc-bench")]
+    ipc_bench::run(context);
 
     #[cfg(feature = "selftest")]
     selftest::run(context);

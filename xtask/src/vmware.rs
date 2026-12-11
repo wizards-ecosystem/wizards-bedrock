@@ -60,7 +60,7 @@ pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
     );
     let display_name = match kernel {
         Kernel::SelfTest => DISPLAY_NAME.to_string(),
-        Kernel::Shipped => format!("{DISPLAY_NAME} (shipped)"),
+        other => format!("{DISPLAY_NAME} ({})", other.label()),
     };
     let vmx = render(
         VMX_TEMPLATE,
@@ -157,6 +157,7 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
                 );
             }
         }
+        Kernel::IpcBench => bail!("IPC benchmarks are outside VMware release qualification"),
     }
     println!(
         "[xtask] VMware {} transcript {} verifies",
@@ -219,6 +220,9 @@ fn print_checklist(kernel: Kernel) {
             println!("        3. ring 3 launches and `kernel: reading the keyboard` settles");
             println!("        4. no `KERNEL PANIC` appears");
         }
+        Kernel::IpcBench => {
+            println!("[xtask] look for `ipc-bench: online=` samples in the fresh serial log");
+        }
     }
 }
 
@@ -245,10 +249,7 @@ fn transcript_path(directory: &Path) -> Result<PathBuf> {
 }
 
 fn vm_directory(paths: &Paths, kernel: Kernel) -> PathBuf {
-    match kernel {
-        Kernel::SelfTest => paths.vm_dir().join("self-test"),
-        Kernel::Shipped => paths.vm_dir().join("shipped"),
-    }
+    paths.vm_dir().join(kernel.label())
 }
 
 fn digest(path: &Path) -> Result<(u64, [u8; 32])> {

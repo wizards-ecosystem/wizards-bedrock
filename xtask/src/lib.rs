@@ -39,6 +39,17 @@ pub fn run(task: Task) -> Result<()> {
             image::build(&paths, profile, Kernel::Shipped, &run.image())?;
             qemu::run(&run, &qemu_args)
         }
+        Task::IpcBench(None) => vmware::generate(&paths, Kernel::IpcBench),
+        Task::IpcBench(Some(qemu_args)) => {
+            let run = RunDirectory::create(&paths)?;
+            image::build(
+                &paths,
+                cargo::Profile::Release,
+                Kernel::IpcBench,
+                &run.image(),
+            )?;
+            qemu::run(&run, &qemu_args)
+        }
         Task::Vmware { kernel } => vmware::generate(&paths, kernel),
         Task::QualifyVmware { kernel } => vmware::qualify(&paths, kernel),
         Task::Check { message_format } => tasks::check(&paths, message_format.as_deref()),

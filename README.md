@@ -45,6 +45,7 @@ cargo xtask image              write target/bedrock.img
 cargo xtask run                boot the shipped image in QEMU, serial on stdio
 cargo xtask test-boot          boot the self-test kernel and read its verdict
 cargo xtask vmware             generate vm/self-test/ (add --shipped for vm/shipped/)
+cargo xtask ipc-bench          generate vm/ipc-bench/ for cross-world channel throughput
 cargo xtask debug              open the debug kernel at kmain in GDB (`GDB`, or gdb on PATH)
 cargo xtask help               every task
 ```
@@ -68,7 +69,7 @@ on the exact commit.
 | Step | Task | What it requires |
 |---:|---|---|
 | 1 | `fmt --check` | formatted source |
-| 2 | `clippy` | no lint on the host graph or the shipped and self-test kernel graphs |
+| 2 | `clippy` | no lint on the host graph or the shipped, self-test and IPC benchmark kernel graphs |
 | 3 | `test` | host tests pass |
 | 4 | `supply-chain` | every locked crate has a reviewed license row in `supply-chain/inventory.txt` |
 | 5 | `verify-vendor` | every vendored binary matches its `CHECKSUMS` digest |
