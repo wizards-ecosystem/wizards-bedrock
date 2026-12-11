@@ -42,7 +42,8 @@ pub fn run(task: Task) -> Result<()> {
         Task::IpcBench {
             kernel,
             qemu_args: None,
-        } => vmware::generate(&paths, kernel),
+        }
+        | Task::Vmware { kernel } => vmware::generate(&paths, kernel),
         Task::IpcBench {
             kernel,
             qemu_args: Some(qemu_args),
@@ -51,7 +52,6 @@ pub fn run(task: Task) -> Result<()> {
             image::build(&paths, cargo::Profile::Release, kernel, &run.image())?;
             qemu::run(&run, &qemu_args)
         }
-        Task::Vmware { kernel } => vmware::generate(&paths, kernel),
         Task::QualifyVmware { kernel } => vmware::qualify(&paths, kernel),
         Task::Check { message_format } => tasks::check(&paths, message_format.as_deref()),
         Task::Clippy => tasks::clippy(&paths),
