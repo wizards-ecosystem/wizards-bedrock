@@ -210,19 +210,51 @@ pub const fn takeover_ready(status: u32) -> bool {
 const REMAPPING_ADDRESS_MASK: u64 = 0xFFFF_FFFF_FFFF_F000;
 
 // Only x2APIC delivery is admitted, and EIME blocks compatibility format whatever CFI says.
-pub const fn interrupt_table_address(address: u64) -> Option<u64> {
-    if address & !REMAPPING_ADDRESS_MASK != 0 {
+pub const fn interrupt_table_address(address: u64, entries: usize) -> Option<u64> {
+    if address & !REMAPPING_ADDRESS_MASK != 0
+        || entries < 2
+        || entries > 65_536
+        || !entries.is_power_of_two()
+    {
         return None;
     }
-    Some((address & REMAPPING_ADDRESS_MASK) | (1 << 11))
+    Some(address | (1 << 11) | (entries.trailing_zeros() - 1) as u64)
 }
 
-pub const fn interrupt_table_base(value: u64) -> u64 {
-    value & REMAPPING_ADDRESS_MASK
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct InterruptEntry {
+    pub lo: u64,
+    pub hi: u64,
 }
 
-pub const fn interrupt_table_has_two_entries(value: u64) -> bool {
-    value & 0xF == 0
+impl InterruptEntry {
+    pub const ABSENT: Self = Self { lo: 0, hi: 0 };
+
+    pub const fn fixed_edge(vector: u8, destination: u32, requester: u16) -> Self {
+        const PRESENT: u64 = 1;
+        const VERIFY_REQUESTER: u64 = 1 << 18;
+        Self {
+            lo: (destination as u64) << 32 | (vector as u64) << 16 | PRESENT,
+            hi: VERIFY_REQUESTER | requester as u64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RemappedMsi {
+    pub address: u32,
+    pub data: u32,
+}
+
+impl RemappedMsi {
+    pub const fn new(index: u16) -> Self {
+        const REMAPPABLE: u32 = 0xFEE0_0010;
+        let index = index as u32;
+        Self {
+            address: REMAPPABLE | (index & 0x7fff) << 5 | (index >> 15) << 2,
+            data: 0,
+        }
+    }
 }
 
 pub const fn invalidation_queue_address(address: u64) -> Option<u64> {

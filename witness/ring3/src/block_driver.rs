@@ -15,6 +15,7 @@ const QUEUE: u64 = 0x4000_0000;
 const SECTOR: u64 = 0;
 const SUBMITTED: u64 = 1;
 const COMPLETED: u64 = 2;
+const INTERRUPT_TIMEOUT_NS: u64 = 1_000_000_000;
 
 pub(super) fn exercise(program: &mut BootProgram) -> Result<bool, Failure> {
     let memory = match program.session.submit(Submission {
@@ -156,27 +157,45 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
         &split::descriptor(address.extra + STATUS as u64, 1, true, None),
     );
     outbound.write(REQUEST, &block::read_request(sector));
-    outbound.write_u16(AVAILABLE, split::NO_INTERRUPT);
+    outbound.write_u16(AVAILABLE, if replay { 0 } else { split::NO_INTERRUPT });
     outbound.write_u16(AVAILABLE + split::RING_ELEMENTS, 0);
     inbound.write(DATA, &[0xa5; block::SECTOR_BYTES as usize]);
     inbound.write(STATUS, &[u8::MAX]);
     fence(Ordering::Release);
     outbound.write_u16(AVAILABLE + split::RING_INDEX, 1);
-    session.submit(Submission::simple(Opcode::VirtioBlockNotify, 0, generation))?;
+    let before = session
+        .submit(Submission::simple(Opcode::VirtioBlockNotify, 0, generation))?
+        .value;
     if !replay {
         handoff::send(&mut session, &mut data, channel, SUBMITTED, &[])?;
         handoff::read::<0>(&mut session, &mut data, channel)?;
         return Err(Failure::Child);
     }
-    for _ in 0..500_000 {
-        if inbound.read_u16(split::RING_INDEX) == 1 {
-            verify(&inbound)?;
-            handoff::send(&mut session, &mut data, channel, COMPLETED, &[])?;
-            return Ok(());
+    let uptime = Submission::simple(Opcode::Uptime, 0, 0);
+    let deadline = session
+        .submit(uptime)?
+        .value
+        .saturating_add(INTERRUPT_TIMEOUT_NS);
+    let mut sequence = before;
+    loop {
+        let remaining = deadline.saturating_sub(session.submit(uptime)?.value);
+        if remaining == 0 {
+            return Err(Failure::Child);
         }
-        core::hint::spin_loop();
+        sequence = session
+            .submit(Submission {
+                second: sequence,
+                offset: remaining,
+                ..Submission::simple(Opcode::VirtioBlockInterrupt, 0, generation)
+            })?
+            .value;
+        if inbound.read_u16(split::RING_INDEX) == 1 {
+            break;
+        }
     }
-    Err(Failure::Child)
+    verify(&inbound)?;
+    handoff::send(&mut session, &mut data, channel, COMPLETED, &[])?;
+    Ok(())
 }
 
 fn map(session: &mut Session, memory: u64, access: u64) -> Result<(), Failure> {

@@ -235,16 +235,16 @@ Phase 9:
   concurrent VirtIO and NVMe DMA on one unit. Driver-world ownership remains open for the
   other devices.
 - Each VT-d unit uses a persistent invalidation queue for translation caches, interrupt entries
-  and DMA drains (D-791). Interrupt remapping is deny-all and every device is polled. Per-driver vectors
-  need a sized table and per-device entries.
+  and DMA drains (D-791). Each live domain has room for one exact-requester interrupt route (D-798).
+  Multiple vectors per domain and per-core delivery remain open.
 - Unmap and mapping rollback reclaim empty second-level tables after a DMA drain (D-797).
   A live domain reuses those slots in its own table arena.
 - Segment-zero PCI configuration uses verified MCFG windows after early takeover (D-795).
   VirtIO transport and MSI-X geometry are discovered through conventional capabilities.
-  Drivers still need MSI-X vector installation.
 - VirtIO block runs one read-only queue in a driver process. The root supervisor keeps the
   queue pages, kills the driver with a read outstanding and reconnects a new process to replay
-  it (D-794). NVMe retains its domain. VirtIO network still probes queue limits at boot.
+  it (D-794). The replacement waits for a remapped MSI-X interrupt through the native ring.
+  NVMe retains its domain. VirtIO network still probes queue limits at boot.
 - Claims are linear tokens never dropped, and uncertain outcomes park in write-only statics
   (`kernel/src/pci.rs`, `kernel/src/iommu.rs`, `kernel/src/nvme.rs`). Restartable drivers need a
   revoke that cannot be refused.

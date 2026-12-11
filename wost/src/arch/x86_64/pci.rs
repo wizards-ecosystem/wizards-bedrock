@@ -5,9 +5,9 @@ use pci_config::{
     Address, Bar, BarAuthority, BarAuthorityError, BarAuthorityFailure, BarEnableAccess,
     BarEnableError as ConfigBarEnableError, CommandAccess, CommandState, EnableError,
     EnableFailure, FunctionAuthority, FunctionClaimError, FunctionClaims, FunctionReleaseError,
-    HandoffAccess, HandoffFenceError, HandoffFencePolicy, HandoffFenceReport, HeaderType,
-    ProbeAccess, ProbeError, ProbeFailure, ProbeRetry, ProbedBars, RestoreFailure, StagedProbe,
-    Window, header,
+    HandoffAccess, HandoffFenceError, HandoffFencePolicy, HandoffFenceReport, HeaderType, Msix,
+    MsixControl, ProbeAccess, ProbeError, ProbeFailure, ProbeRetry, ProbedBars, RestoreFailure,
+    StagedProbe, Window, header,
 };
 use register_bits::u16_halves;
 
@@ -628,6 +628,18 @@ pub fn verify_bus_master_fence(
     })
 }
 
+pub fn set_msix(function: &FunctionClaim, capability: Msix, control: MsixControl) -> Option<()> {
+    let mut configuration = CONFIGURATION.lock_leaf();
+    let Configuration { access, functions } = &mut *configuration;
+    if !functions.holds(&function.authority) {
+        return None;
+    }
+    let address = function.address().at(capability.capability_offset())?;
+    let word = capability.control_word(access.read(address)?, control)?;
+    access.write(address, word)?;
+    (access.read(address)? == word).then_some(())
+}
+
 pub fn restore_command(
     function: &FunctionClaim,
     state: CommandState,
@@ -763,7 +775,7 @@ fn configuration_cycle(
         ProbeAccess::ReadBar(index) => {
             access.read(function.at(header::BAR0 + index as u16 * 4).ok_or(())?)
         }
-        ProbeAccess::WriteBar(index, value) => access.write_bar(
+        ProbeAccess::WriteBar(index, value) => access.write(
             function.at(header::BAR0 + index as u16 * 4).ok_or(())?,
             value,
         ),

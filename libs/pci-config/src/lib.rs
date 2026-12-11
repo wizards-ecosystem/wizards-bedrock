@@ -22,7 +22,9 @@ use command_state::{CommandPhase, CommandProbe};
 
 pub use bar::Bar;
 use bar::{MemoryWidth, memory_window_size};
-pub use capability::{Capabilities, Capability, CapabilityError, MemoryBarRange, Msix, MsixError};
+pub use capability::{
+    Capabilities, Capability, CapabilityError, MemoryBarRange, Msix, MsixControl, MsixError,
+};
 pub use claims::{FunctionAuthority, FunctionClaimError, FunctionClaims};
 pub use command_state::{
     CommandAccess, CommandState, EnableError, EnableFailure, FunctionReleaseError,

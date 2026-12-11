@@ -606,6 +606,7 @@ impl Queue {
             | PendingKind::ChannelRead { .. }
             | PendingKind::ChannelCall { .. }
             | PendingKind::Wait { .. }
+            | PendingKind::VirtioBlockInterrupt { .. }
             | PendingKind::ReadInput => {
                 return WorkClaim::Stale;
             }

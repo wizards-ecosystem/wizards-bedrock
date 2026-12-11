@@ -134,6 +134,7 @@ fn probe(
     if let Some(queues) = queues
         && dma_ready
         && kind == Device::Block
+        && transport.msix.is_some()
         && queues.features & block::REQUIRED_FEATURES == block::REQUIRED_FEATURES
         && queues.first_depth >= virtio::block::queue::DEPTH
     {

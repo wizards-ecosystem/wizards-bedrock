@@ -81,6 +81,11 @@ enum PendingKind {
         phase: WorkPhase,
     },
     ReadInput,
+    VirtioBlockInterrupt {
+        generation: u64,
+        after: u64,
+        deadline_ns: u64,
+    },
     // Ends when the world's teardown credits its frames; a cancel ends only the wait.
     Kill,
     // Armed on its endpoint until a write readies it; served at the next ring wait.
@@ -112,6 +117,7 @@ impl PendingKind {
                 | Self::ChannelCall { .. }
                 | Self::Wait { .. }
                 | Self::ReadInput
+                | Self::VirtioBlockInterrupt { .. }
         ) || self.is_queued_work()
     }
 
@@ -133,7 +139,9 @@ impl PendingKind {
 
     const fn deadline(self) -> Option<u64> {
         match self {
-            Self::Timer { deadline_ns } => Some(deadline_ns),
+            Self::Timer { deadline_ns } | Self::VirtioBlockInterrupt { deadline_ns, .. } => {
+                Some(deadline_ns)
+            }
             Self::ChannelCall { deadline_ns, .. } if deadline_ns != call::NEVER => {
                 Some(deadline_ns)
             }
@@ -284,6 +292,13 @@ impl QueueRef {
 
     pub(crate) fn hold(self) -> Option<Hold<Queue>> {
         registry::hold(self.world)?.queues.hold(self.queue)
+    }
+
+    pub(crate) fn signal_device_completion(self) {
+        if let Some(queue) = self.hold() {
+            queue.readied.fetch_add(1, Ordering::Release);
+            queue.wake_from_outside();
+        }
     }
 
     // The world teardown's answer to a `WorldKill`; an entry cancelled since is skipped by its id.
@@ -507,6 +522,7 @@ impl Queue {
             Opcode::VirtioBlockAttach => block::attach(process, submission),
             Opcode::VirtioBlockQueue => block::queue(process, submission),
             Opcode::VirtioBlockNotify => block::notify(process, submission),
+            Opcode::VirtioBlockInterrupt => return block::wait(self, process, submission),
             Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
         })
     }
@@ -706,10 +722,10 @@ impl Queue {
                 continue;
             }
             let deadline = entry.kind.deadline().unwrap_or(now_ns);
-            let (status, value) = if clock_live {
-                (status::OK, self.clock().to_world_ns(deadline))
-            } else {
-                (status::UNAVAILABLE, 0)
+            let (status, value) = match (clock_live, entry.kind) {
+                (false, _) => (status::UNAVAILABLE, 0),
+                (true, PendingKind::VirtioBlockInterrupt { .. }) => (status::TIMED_OUT, 0),
+                (true, _) => (status::OK, self.clock().to_world_ns(deadline)),
             };
             self.settle_pending(index, entry, status, value);
             due += 1;
@@ -809,12 +825,14 @@ impl Queue {
         let mut served = 0;
         loop {
             let input_ready = crate::input::ready(here);
-            let Some((index, entry)) = self.begin_settlement(|entry| {
-                matches!(
-                    entry.kind,
-                    PendingKind::ChannelRead { ready: true, .. }
-                        | PendingKind::ChannelCall { ready: true, .. }
-                ) || (input_ready && entry.kind == PendingKind::ReadInput)
+            let interrupts = crate::virtio_pci::driver::interrupt_sequence();
+            let Some((index, entry)) = self.begin_settlement(|entry| match entry.kind {
+                PendingKind::ChannelRead { ready, .. } | PendingKind::ChannelCall { ready, .. } => {
+                    ready
+                }
+                PendingKind::ReadInput => input_ready,
+                PendingKind::VirtioBlockInterrupt { after, .. } => interrupts != after,
+                _ => false,
             }) else {
                 break;
             };
@@ -827,6 +845,9 @@ impl Queue {
             };
             let outcome = match entry.kind {
                 PendingKind::ChannelCall { .. } => Some(call::serve(self, process, index, entry)),
+                PendingKind::VirtioBlockInterrupt { generation, .. } => {
+                    Some(block::complete_interrupt(process, entry.token, generation))
+                }
                 PendingKind::ReadInput => {
                     let outcome = terminal::consume(here, entry.token);
                     if outcome.is_none() {
@@ -907,6 +928,12 @@ impl Fields {
             Opcode::VirtioBlockAttach => Self {
                 handle: true,
                 second: true,
+                ..none
+            },
+            Opcode::VirtioBlockInterrupt => Self {
+                argument: true,
+                second: true,
+                offset: true,
                 ..none
             },
             Opcode::Duplicate | Opcode::BufferRegister => Self {

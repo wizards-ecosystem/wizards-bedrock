@@ -6,8 +6,8 @@ pub(crate) use ecam::activate_ecam;
 
 use pci_config::{
     Address, Bar, BarEnableError, Class, CommandState, EnableError, FunctionObservation,
-    HeaderType, PciTopology, ProbeError, ProbeRetry, ProbedBars, QualifiedNonRequester,
-    QuiescedIsaRequester, QuiescedRequester, TopologyError, Window, header,
+    HeaderType, Msix, MsixControl, PciTopology, ProbeError, ProbeRetry, ProbedBars,
+    QualifiedNonRequester, QuiescedIsaRequester, QuiescedRequester, TopologyError, Window, header,
 };
 use wost::arch::current::vtd::{DmaDomain, InterruptIsolation};
 use wost::arch::current::{paging, pci};
@@ -652,6 +652,10 @@ impl Device {
 
     pub(crate) fn window(&self, index: usize) -> Option<Window> {
         self.bars.window(index)
+    }
+
+    pub(crate) fn set_msix(&self, capability: Msix, control: MsixControl) -> Option<()> {
+        pci::set_msix(&self.function, capability, control)
     }
 
     pub(crate) fn admit_memory_bar(

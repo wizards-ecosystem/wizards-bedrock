@@ -56,7 +56,7 @@ impl Access {
         Some(legacy_read(self.ports.as_mut()?, address))
     }
 
-    pub(super) fn write_bar(&mut self, address: Address, value: u32) -> Option<u32> {
+    pub(super) fn write(&mut self, address: Address, value: u32) -> Option<u32> {
         if let Some((registers, offset)) = self.ecam_register(address) {
             registers.write_u32(offset, value).ok()?;
         } else {

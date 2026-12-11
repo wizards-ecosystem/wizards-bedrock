@@ -1188,8 +1188,9 @@ head to reach the submitted tail. Revocation drains reads and writes before rele
 domain ID. A queue fault, timeout or failed readback prevents further submissions and admission.
 A mapping whose publication or revocation is uncertain keeps its frames reserved.
 
-Interrupt remapping is mandatory and denies everything. The first `sti` and bus-master admission
-both need a non-duplicable isolation proof, so a hostile MSI cannot inject a vector. Every I/O APIC
+Interrupt remapping is mandatory and starts with an empty table. The first `sti` and bus-master
+admission both need a non-duplicable isolation proof. A live domain can route one fixed MSI-X
+vector, and its entry checks the complete PCI requester ID. Every I/O APIC
 line stays masked, and NVMe and the keyboard are polled. Without a usable unit, storage does not
 start and the log says `storage: no DMA isolation`.
 
@@ -1220,9 +1221,13 @@ The root attaches its two-page memory object to a child world using `VirtioBlock
 The world handle needs `KILL` and the local memory handle needs `READ WRITE MAP`. The kernel
 returns a connection generation. `VirtioBlockQueue` (33) takes that generation as `argument`,
 binds the caller's process and returns the two DMA addresses. `VirtioBlockNotify` (34) accepts
-the same generation from the bound process and rings queue zero. The process writes descriptors
-and reads completions through the shared pages. Exit or world teardown disables notification,
-fences bus mastering, resets the device and drains DMA before returning the pages to the client.
+the same generation from the bound process and rings queue zero, returning the interrupt sequence
+from before the notification. `VirtioBlockInterrupt` (35) takes the generation as `argument`, the
+last sequence as `second` and a world-time timeout in nanoseconds as `offset`. Its ring completion
+reports a newer sequence. The process checks the shared used ring to confirm the I/O result.
+Exit or world teardown closes the generation, masks MSI-X, fences bus mastering and resets the
+device. The unit drains cached interrupt requests and DMA before reusing the slot or returning the
+pages to the client.
 The shipped QEMU boot requires the supervisor to kill a driver with an outstanding read and
 verify its replay through a replacement process while NVMe retains its domain.
 

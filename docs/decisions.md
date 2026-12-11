@@ -1241,6 +1241,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-798** Each live VT-d domain can publish one fixed x2APIC interrupt route with exact
+  requester-ID validation. The kernel programs and masks MSI-X through the PCI lease. Retirement
+  masks the device and invalidates the route before reusing the slot. VirtIO block sends ring
+  wakeups to the bound process, and the used ring remains the authority for completion.
+
 - **D-797** Unmap and mapping rollback unlink empty second-level tables from the domain tree.
   Their slots are reusable only after the unit invalidates its paging-structure caches and drains
   DMA through queued invalidation. The root stays allocated until the requester is retired.

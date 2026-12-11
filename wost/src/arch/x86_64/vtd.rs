@@ -7,13 +7,14 @@ use pci_config::Address;
 use register_bits::{u32_halves, usize_from_u64};
 use vtd::{
     AddressWidth, Capability, ContextEntry, ExtendedCapability, FaultRecording, FaultStatus,
-    InvalidationDescriptor, InvalidationQueueSlot, RootEntry, Version,
+    InterruptEntry, InvalidationDescriptor, InvalidationQueueSlot, RemappedMsi, RootEntry, Version,
     compatibility_interrupts_enabled, enable_interrupt_remapping, enable_translation,
     fault_event_control, global_command, global_status, interrupt_remapping_enabled,
-    interrupt_table_address, interrupt_table_base, interrupt_table_has_two_entries,
-    interrupt_table_pointer_set, invalidation_queue_address, root_table_pointer_set, second_level,
-    set_interrupt_table_pointer, set_root_table_pointer, takeover_ready, translation_enabled,
+    interrupt_table_address, interrupt_table_pointer_set, invalidation_queue_address,
+    root_table_pointer_set, second_level, set_interrupt_table_pointer, set_root_table_pointer,
+    takeover_ready, translation_enabled,
 };
+use x86_apic::vector::InterruptVector;
 
 use crate::arch::x86_64::paging::ReleasableDevice;
 use crate::mm::{DmaMappingOwner, DmaSegment, IommuTable, PublishedIommuTable, TableWalks};
@@ -32,9 +33,6 @@ const ENTRIES: usize = (PAGE / 8) as usize;
 const ENTRY_BYTES: u64 = 16;
 
 const INVALIDATION_COMPLETE: u32 = 1;
-
-// Two 128-bit entries, both kept not-present.
-const INTERRUPT_TABLE_WORDS: usize = 4;
 
 // Allocated whole, so mapping never allocates; each 2 MiB region costs a leaf.
 const TABLE_LIMIT: usize = 24;
@@ -59,6 +57,7 @@ pub enum Error {
     InterruptRemappingTimeout,
     FaultInterruptMaskRefused,
     InterruptBoundaryLost,
+    InterruptAlreadyRouted,
     NoActiveDomain,
     DomainStillActive,
     MappingSetMismatch,
@@ -130,6 +129,9 @@ impl fmt::Display for Error {
             }
             Self::InterruptBoundaryLost => {
                 formatter.write_str("the unit lost its default-deny interrupt boundary")
+            }
+            Self::InterruptAlreadyRouted => {
+                formatter.write_str("the domain already owns an interrupt")
             }
             Self::NoActiveDomain => formatter.write_str("the unit has no active DMA domain"),
             Self::DomainStillActive => formatter.write_str("the prior DMA domain is still active"),
@@ -219,6 +221,7 @@ struct ActiveDomain {
     owner: DmaMappingOwner,
     tables: u32,
     mappings: usize,
+    interrupt: InterruptEntry,
 }
 
 #[derive(Debug)]
@@ -664,7 +667,8 @@ impl Vtd {
         {
             return false;
         }
-        let Some(expected) = interrupt_table_address(self.interrupts.address().get()) else {
+        let Some(expected) = interrupt_table_address(self.interrupts.address().get(), DOMAINS)
+        else {
             return false;
         };
         let Ok(observed) = read_u64(
@@ -673,18 +677,39 @@ impl Vtd {
         ) else {
             return false;
         };
-        if observed != expected
-            || interrupt_table_base(observed) != self.interrupts.address().get()
-            || !interrupt_table_has_two_entries(observed)
-        {
+        if observed != expected {
             return false;
         }
-        for index in 0..INTERRUPT_TABLE_WORDS {
-            if self.interrupts.read_u64(index) != Some(0) {
-                return false;
-            }
+        self.domains.iter().enumerate().all(|(slot, domain)| {
+            let entry = domain.map_or(InterruptEntry::ABSENT, |domain| domain.interrupt);
+            self.interrupts.read_u64(slot * 2) == Some(entry.lo)
+                && self.interrupts.read_u64(slot * 2 + 1) == Some(entry.hi)
+        })
+    }
+
+    fn route_interrupt(
+        &mut self,
+        slot: usize,
+        vector: InterruptVector,
+        destination: u32,
+    ) -> Result<RemappedMsi, Error> {
+        if !self.is_boundary_active() {
+            return Err(Error::InterruptBoundaryLost);
         }
-        true
+        let domain = self.active_mut(slot);
+        if domain.interrupt != InterruptEntry::ABSENT {
+            return Err(Error::InterruptAlreadyRouted);
+        }
+        let function = domain.function;
+        let requester =
+            (u16::from(function.bus()) << 8) | u16::from(Self::device_function(function));
+        let entry = InterruptEntry::fixed_edge(vector.get(), destination, requester);
+        publish_entry(&mut self.interrupts, slot, entry.lo, entry.hi)?;
+        self.active_mut(slot).interrupt = entry;
+        self.invalidate(Invalidation::InterruptEntries)?;
+        self.is_boundary_active()
+            .then_some(RemappedMsi::new(slot as u16))
+            .ok_or(Error::InterruptBoundaryLost)
     }
 
     // FRI is latched only when PPF rises, so the walk starts there and wraps until a clear record.
@@ -753,6 +778,11 @@ impl Vtd {
         if mapped != domain.mappings {
             return Err(Error::MappingSetMismatch);
         }
+        if domain.interrupt != InterruptEntry::ABSENT {
+            clear_entry(&mut self.interrupts, slot)?;
+            self.invalidate(Invalidation::InterruptEntries)?;
+            self.active_mut(slot).interrupt = InterruptEntry::ABSENT;
+        }
         let bus = function.bus();
         let context = self.context_slot(bus).ok_or(Error::NoActiveDomain)?;
         let shared = self
@@ -817,6 +847,7 @@ impl Vtd {
             owner,
             tables: 1,
             mappings: 0,
+            interrupt: InterruptEntry::ABSENT,
         });
         self.buses[context] = Some(bus);
         if let Err(reason) = publish_entry(
@@ -920,7 +951,7 @@ impl Vtd {
     }
 
     fn set_interrupt_table(&mut self) -> Result<(), Error> {
-        let pointer = interrupt_table_address(self.interrupts.address().get())
+        let pointer = interrupt_table_address(self.interrupts.address().get(), DOMAINS)
             .ok_or(Error::InterruptTableRefused)?;
         write_u64(
             &mut self.registers,
@@ -934,10 +965,7 @@ impl Vtd {
             &self.registers,
             vtd::register::INTERRUPT_REMAPPING_TABLE_ADDRESS,
         )?;
-        if observed == pointer
-            && interrupt_table_base(observed) == self.interrupts.address().get()
-            && interrupt_table_has_two_entries(observed)
-        {
+        if observed == pointer {
             Ok(())
         } else {
             Err(Error::InterruptTableRefused)
@@ -1168,6 +1196,14 @@ impl DmaSpace<'_> {
     pub fn interrupt_isolation(&self) -> Option<InterruptIsolation<'_>> {
         self.unit.interrupt_isolation(self.slot)
     }
+
+    pub fn route_interrupt(
+        &mut self,
+        vector: InterruptVector,
+        destination: u32,
+    ) -> Result<RemappedMsi, Error> {
+        self.unit.route_interrupt(self.slot, vector, destination)
+    }
 }
 
 impl Plan {
@@ -1247,7 +1283,7 @@ fn publish_entry(
     high: u64,
 ) -> Result<(), Error> {
     let index = index * 2;
-    // The low word publishes the entry after the domain ID is visible.
+    // The low word publishes the entry after the high word is visible.
     if table.write_u64(index + 1, high) && table.write_u64(index, low) {
         Ok(())
     } else {

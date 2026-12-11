@@ -208,13 +208,21 @@ impl core::error::Error for MsixError {}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Msix {
-    vectors: u16,
+    capability: Capability,
     table: MemoryBarRange,
     pending: MemoryBarRange,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MsixControl {
+    Disabled,
+    Masked,
+    Enabled,
+}
+
 impl Msix {
     pub const ID: u8 = 0x11;
+    pub const ENTRY_BYTES: u32 = 16;
 
     pub fn read(
         capability: Capability,
@@ -231,15 +239,15 @@ impl Msix {
         let pending = capability
             .read_word(8, configuration)
             .map_err(MsixError::Configuration)?;
-        let table =
-            msix_range(table, u32::from(vectors) * 16, &mut window).ok_or(MsixError::Table)?;
+        let table = msix_range(table, u32::from(vectors) * Self::ENTRY_BYTES, &mut window)
+            .ok_or(MsixError::Table)?;
         let pending = msix_range(pending, u32::from(vectors).div_ceil(64) * 8, window)
             .ok_or(MsixError::Pending)?;
         if table.overlaps(pending) {
             return Err(MsixError::Overlap);
         }
         Ok(Self {
-            vectors,
+            capability,
             table,
             pending,
         })
@@ -250,7 +258,32 @@ impl Msix {
     }
 
     pub const fn vectors(self) -> u16 {
-        self.vectors
+        ((self.capability.header() >> 16) as u16 & 0x07ff) + 1
+    }
+
+    pub const fn table(self) -> MemoryBarRange {
+        self.table
+    }
+
+    pub const fn capability_offset(self) -> u16 {
+        self.capability.offset
+    }
+
+    pub const fn control_word(self, current: u32, control: MsixControl) -> Option<u32> {
+        const ENABLE: u32 = 1 << 31;
+        const MASK_ALL: u32 = 1 << 30;
+        let stable = current & !(ENABLE | MASK_ALL);
+        if stable != self.capability.header() & !(ENABLE | MASK_ALL) {
+            return None;
+        }
+        Some(
+            stable
+                | match control {
+                    MsixControl::Disabled => MASK_ALL,
+                    MsixControl::Masked => ENABLE | MASK_ALL,
+                    MsixControl::Enabled => ENABLE,
+                },
+        )
     }
 }
 

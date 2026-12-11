@@ -136,6 +136,7 @@ pub enum Opcode {
     VirtioBlockAttach,
     VirtioBlockQueue,
     VirtioBlockNotify,
+    VirtioBlockInterrupt,
     Unknown(u32),
 }
 
@@ -176,6 +177,7 @@ impl Opcode {
             32 => Self::VirtioBlockAttach,
             33 => Self::VirtioBlockQueue,
             34 => Self::VirtioBlockNotify,
+            35 => Self::VirtioBlockInterrupt,
             other => Self::Unknown(other),
         }
     }
@@ -216,6 +218,7 @@ impl Opcode {
             Self::VirtioBlockAttach => 32,
             Self::VirtioBlockQueue => 33,
             Self::VirtioBlockNotify => 34,
+            Self::VirtioBlockInterrupt => 35,
             Self::Unknown(other) => other,
         }
     }

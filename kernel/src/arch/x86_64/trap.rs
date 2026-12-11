@@ -90,6 +90,12 @@ fn on_trap(frame: &TrapFrame) -> TrapExit {
             thread::reschedule(frame)
         }
 
+        TrapCause::Interrupt(raw) if raw == vector::VIRTIO_BLOCK.get() => {
+            dismiss(claim_eoi(frame, vector::VIRTIO_BLOCK));
+            crate::virtio_pci::driver::on_interrupt();
+            TrapExit::resume()
+        }
+
         // A spurious interrupt sets no in-service bit, so an EOI would retire a real one beneath.
         TrapCause::Interrupt(raw) if raw == vector::SPURIOUS.get() => TrapExit::resume(),
 

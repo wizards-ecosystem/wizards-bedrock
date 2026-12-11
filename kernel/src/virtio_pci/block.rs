@@ -5,6 +5,7 @@ use pci_config::EnableError;
 use virtio::block::queue::{AVAILABLE, DEPTH};
 use virtio::{Notification, block, common};
 use wost::arch::current::pci::MappedBar;
+use wost::arch::current::vtd;
 use wost::mm::DmaSegment;
 use wost::mmio::MmioError;
 
@@ -81,6 +82,8 @@ fn activate(
     }
     let mapping = &mut *registers.mapping;
     mapping.write_u16(base + common::QUEUE_SIZE, DEPTH)?;
+    mapping.write_u16(base + common::CONFIG_MSIX_VECTOR, common::NO_VECTOR)?;
+    mapping.write_u16(base + common::QUEUE_MSIX_VECTOR, 0)?;
     write_address(mapping, base + common::QUEUE_DESCRIPTORS, outbound)?;
     write_address(
         mapping,
@@ -91,6 +94,8 @@ fn activate(
     fence(Ordering::Release);
     mapping.write_u16(base + common::QUEUE_ENABLE, 1)?;
     if mapping.read_u16(base + common::QUEUE_SIZE)? != DEPTH
+        || mapping.read_u16(base + common::CONFIG_MSIX_VECTOR)? != common::NO_VECTOR
+        || mapping.read_u16(base + common::QUEUE_MSIX_VECTOR)? != 0
         || mapping.read_u16(base + common::QUEUE_ENABLE)? != 1
     {
         return Err(Error::Queue);
@@ -115,6 +120,8 @@ enum Error {
     Admission(EnableError),
     Isolation,
     Memory,
+    Interrupt,
+    Route(vtd::Error),
     Probe(ProbeError),
     Queue,
 }
@@ -137,6 +144,8 @@ impl fmt::Display for Error {
             Self::Admission(error) => write!(formatter, "bus-master admission: {error}"),
             Self::Isolation => formatter.write_str("the DMA domain refused a queue buffer"),
             Self::Memory => formatter.write_str("a queue buffer is unavailable"),
+            Self::Interrupt => formatter.write_str("the MSI-X route could not be established"),
+            Self::Route(error) => write!(formatter, "MSI-X remapping: {error}"),
             Self::Probe(error) => write!(formatter, "{error}"),
             Self::Queue => formatter.write_str("the device refused the split queue"),
         }
