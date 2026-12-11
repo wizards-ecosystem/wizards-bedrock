@@ -216,7 +216,12 @@ fn runs_until(ms: u64, done: impl Fn() -> bool) -> bool {
 pub(crate) fn run(context: &mut ThreadContext) {
     info!("selftest: image marker v1");
     let mut failed = 0;
-    for (name, check) in CHECKS {
+    for (index, (name, check)) in CHECKS.iter().enumerate() {
+        if !time::is_calibrated() {
+            error!("selftest: preemptive clock unavailable before {name} FAILED");
+            failed += CHECKS.len() - index;
+            break;
+        }
         if check(context) {
             info!("selftest: {name}");
         } else {

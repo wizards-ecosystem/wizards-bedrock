@@ -252,9 +252,10 @@ struct Sched {
     previous: Option<Resolved>,
     next: Option<Resolved>,
     wait: Option<Wait>,
-    listed: bool,
+    wait_previous: Option<ThreadRef>,
     wait_next: Option<ThreadRef>,
     sleeping_on: Option<usize>,
+    sleeper_previous: Option<Resolved>,
     sleeper_next: Option<Resolved>,
     reap_next: Option<ThreadRef>,
     member_previous: Option<Local<Thread>>,
@@ -274,9 +275,10 @@ impl Sched {
             previous: None,
             next: None,
             wait: None,
-            listed: false,
+            wait_previous: None,
             wait_next: None,
             sleeping_on: None,
+            sleeper_previous: None,
             sleeper_next: None,
             reap_next: None,
             member_previous: None,
@@ -366,10 +368,13 @@ struct RunQueue {
     first: Option<Resolved>,
     last: Option<Resolved>,
     ready: usize,
+    // Adjacent pairs whose deadlines go backwards in FIFO order.
+    inversions: usize,
     // The queued threads' entities, which stay fixed while they are queued.
     load: Load,
     // Threads blocked on this processor with a deadline, which its alarm ends, earliest first.
     sleepers: Option<Resolved>,
+    last_sleeper: Option<Resolved>,
     current: Option<Resolved>,
     // Never queued: any weight, however small, would win it the processor now and then.
     idle: Option<Resolved>,
@@ -380,8 +385,10 @@ impl RunQueue {
         first: None,
         last: None,
         ready: 0,
+        inversions: 0,
         load: Load::EMPTY,
         sleepers: None,
+        last_sleeper: None,
         current: None,
         idle: None,
     };
@@ -399,7 +406,10 @@ impl RunQueue {
         });
         self.load.add(&entity);
         match last {
-            Some(last) => sched(&last, |sched| sched.next = Some(thread.clone())),
+            Some(last) => sched(&last, |sched| {
+                self.inversions += usize::from(entity.deadline_before(&sched.entity));
+                sched.next = Some(thread.clone());
+            }),
             None => self.first = Some(thread.clone()),
         }
         self.ready += 1;
@@ -415,12 +425,25 @@ impl RunQueue {
             return;
         };
         self.load.remove(&entity);
-        match &next {
-            Some(next) => sched(next, |sched| sched.previous = previous.clone()),
-            None => self.last = previous.clone(),
-        }
+        let following = match &next {
+            Some(next) => Some(sched(next, |sched| {
+                sched.previous = previous.clone();
+                self.inversions -= usize::from(sched.entity.deadline_before(&entity));
+                sched.entity
+            })),
+            None => {
+                self.last = previous.clone();
+                None
+            }
+        };
         match previous {
-            Some(previous) => sched(&previous, |sched| sched.next = next),
+            Some(previous) => sched(&previous, |sched| {
+                self.inversions -= usize::from(entity.deadline_before(&sched.entity));
+                if let Some(following) = following {
+                    self.inversions += usize::from(following.deadline_before(&sched.entity));
+                }
+                sched.next = next;
+            }),
             None => self.first = next,
         }
         self.ready -= 1;
@@ -453,8 +476,15 @@ impl RunQueue {
         let mut best = None;
         let mut cursor = self.first.clone();
         while let Some(at) = cursor {
-            let (entity, next) = sched(&at, |sched| (sched.entity, sched.next.clone()));
-            if pick.offer(&entity) {
+            let (better, next) = sched(&at, |sched| {
+                let better = pick.offer(&sched.entity);
+                if better && self.inversions == 0 {
+                    (true, None)
+                } else {
+                    (better, sched.next.clone())
+                }
+            });
+            if better {
                 best = Some(at);
             }
             cursor = next;
@@ -516,43 +546,47 @@ impl RunQueue {
 
     // After every sleeper due no later than `deadline`, so equal deadlines wake in order.
     fn sleep(&mut self, cpu: usize, thread: &Resolved, deadline: u64) {
-        let mut previous: Option<Resolved> = None;
-        let mut cursor = self.sleepers.clone();
-        while let Some(at) = cursor {
-            if sleeper_deadline(&at).is_some_and(|due| due > deadline) {
+        let mut previous = self.last_sleeper.clone();
+        if self
+            .sleepers
+            .as_ref()
+            .and_then(sleeper_deadline)
+            .is_some_and(|due| deadline < due)
+        {
+            previous = None;
+        }
+        while let Some(at) = &previous {
+            if sleeper_deadline(at).is_some_and(|due| due <= deadline) {
                 break;
             }
-            cursor = sched(&at, |sched| sched.sleeper_next.clone());
-            previous = Some(at);
+            previous = sched(at, |sched| sched.sleeper_previous.clone());
         }
         let next = match &previous {
             Some(previous) => sched(previous, |sched| sched.sleeper_next.replace(thread.clone())),
             None => self.sleepers.replace(thread.clone()),
         };
+        match &next {
+            Some(next) => sched(next, |sched| sched.sleeper_previous = Some(thread.clone())),
+            None => self.last_sleeper = Some(thread.clone()),
+        }
         sched(thread, |sched| {
+            sched.sleeper_previous = previous;
             sched.sleeper_next = next;
             sched.sleeping_on = Some(cpu);
         });
     }
 
-    // A revoked clock wakes every sleeper: none may stay parked on an unreachable deadline. Those
-    // past the batch are still due, so the alarm `next_event` arms brings the next pass at once.
+    // A revoked clock wakes every sleeper. The alarm brings the next batch at once.
     fn wake_due(&mut self, now: u64) {
         let clock_live = time::is_calibrated();
         for _ in 0..BATCH {
-            let Some(first) = self.sleepers.take() else {
+            let Some(first) = self.sleepers.clone() else {
                 return;
             };
             if clock_live && sleeper_deadline(&first).is_some_and(|deadline| deadline > now) {
-                self.sleepers = Some(first);
                 return;
             }
-            let wait = sched(&first, |sched| {
-                self.sleepers = sched.sleeper_next.take();
-                sched.sleeping_on = None;
-                sched.wait
-            });
-            // It blocked on this processor, whose switch away finished before this lock returned.
+            let wait = self.detach_sleeper(&first);
             if let Some(wait) = wait
                 && claim(&first, wait.sequence) == Some(Wake::Waking)
             {
@@ -565,26 +599,29 @@ impl RunQueue {
         }
     }
 
-    fn unlink_sleeper(&mut self, cpu: usize, thread: &Resolved) {
-        if sched(thread, |sched| sched.sleeping_on) != Some(cpu) {
-            return;
+    fn detach_sleeper(&mut self, thread: &Resolved) -> Option<Wait> {
+        let (previous, next, wait) = sched(thread, |sched| {
+            sched.sleeping_on = None;
+            (
+                sched.sleeper_previous.take(),
+                sched.sleeper_next.take(),
+                sched.wait,
+            )
+        });
+        match &next {
+            Some(next) => sched(next, |sched| sched.sleeper_previous = previous.clone()),
+            None => self.last_sleeper = previous.clone(),
         }
-        let mut previous: Option<Resolved> = None;
-        let mut cursor = self.sleepers.clone();
-        while let Some(at) = cursor {
-            if at.at == thread.at {
-                let next = sched(thread, |sched| {
-                    sched.sleeping_on = None;
-                    sched.sleeper_next.take()
-                });
-                match previous {
-                    Some(previous) => sched(&previous, |sched| sched.sleeper_next = next),
-                    None => self.sleepers = next,
-                }
-                return;
-            }
-            cursor = sched(&at, |sched| sched.sleeper_next.clone());
-            previous = Some(at);
+        match previous {
+            Some(previous) => sched(&previous, |sched| sched.sleeper_next = next),
+            None => self.sleepers = next,
+        }
+        wait
+    }
+
+    fn unlink_sleeper(&mut self, cpu: usize, thread: &Resolved) {
+        if sched(thread, |sched| sched.sleeping_on) == Some(cpu) {
+            self.detach_sleeper(thread);
         }
     }
 
@@ -726,7 +763,7 @@ impl WaitLinks {
     fn push(&mut self, thread: ThreadRef) {
         sched_of(thread, |sched| {
             sched.wait_next = None;
-            sched.listed = true;
+            sched.wait_previous = self.last;
         });
         match self.last {
             Some(last) => sched_of(last, |sched| sched.wait_next = Some(thread)),
@@ -737,41 +774,24 @@ impl WaitLinks {
 
     fn pop(&mut self) -> Option<ThreadRef> {
         let first = self.first?;
-        let next = sched_of(first, |sched| {
-            sched.listed = false;
-            sched.wait_next.take()
-        });
-        self.first = next;
-        if next.is_none() {
-            self.last = None;
-        }
+        self.unlink(first);
         Some(first)
     }
 
     fn unlink(&mut self, thread: ThreadRef) {
-        if !sched_of(thread, |sched| sched.listed) {
+        let Some((previous, next)) = sched_of(thread, |sched| {
+            (sched.wait_previous.is_some() || self.first == Some(thread))
+                .then(|| (sched.wait_previous.take(), sched.wait_next.take()))
+        }) else {
             return;
+        };
+        match previous {
+            Some(previous) => sched_of(previous, |sched| sched.wait_next = next),
+            None => self.first = next,
         }
-        let mut previous = None;
-        let mut cursor = self.first;
-        while let Some(at) = cursor {
-            let next = sched_of(at, |sched| sched.wait_next);
-            if at == thread {
-                match previous {
-                    Some(previous) => sched_of(previous, |sched| sched.wait_next = next),
-                    None => self.first = next,
-                }
-                if self.last == Some(thread) {
-                    self.last = previous;
-                }
-                sched_of(thread, |sched| {
-                    sched.wait_next = None;
-                    sched.listed = false;
-                });
-                return;
-            }
-            previous = cursor;
-            cursor = next;
+        match next {
+            Some(next) => sched_of(next, |sched| sched.wait_previous = previous),
+            None => self.last = previous,
         }
     }
 }

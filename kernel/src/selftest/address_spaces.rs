@@ -77,6 +77,9 @@ pub(super) fn in_reclaimed_space(
     make: impl FnOnce(&mut ThreadContext) -> Option<AddressSpace>,
     check: impl FnOnce(&mut AddressSpace, &mut ThreadContext) -> bool,
 ) -> bool {
+    if !runs_until(2000, crate::reaper::is_idle) {
+        return false;
+    }
     let allocator_before = AllocatorSnapshot::capture();
     let Some(mut space) = make(context) else {
         return false;

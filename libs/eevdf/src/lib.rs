@@ -61,6 +61,10 @@ impl Entity {
             as u64
     }
 
+    pub const fn deadline_before(&self, other: &Self) -> bool {
+        before(self.deadline, other.deadline)
+    }
+
     pub const fn remaining_slice(&self) -> u64 {
         if self.slice_is_spent() {
             return 0;

@@ -32,8 +32,8 @@ const WINDOW_TICKS: u16 = (CRYSTAL_HZ / 50) as u16;
 // Ten ms: a stall across the 54.9 ms span folds into a rate no bound can see, so it discards.
 const MAX_STEP: u16 = (CRYSTAL_HZ / 100) as u16;
 
-// Two of these must agree before the hardware is believed.
-const MEASUREMENT_ATTEMPTS: u32 = 5;
+// A stalled window costs a retry but cannot contribute to agreement.
+const MAX_WINDOWS: u32 = 5;
 
 // Each read is a bus transaction: a dead chip costs seconds, never the harness's timeout.
 const MAX_POLLS: u32 = 100_000;
@@ -222,8 +222,8 @@ pub(crate) fn init() -> Result<Calibration, TimeError> {
     let rated = frequency
         .tsc_hz()
         .filter(|_| invariant)
-        .and_then(calibrate_apic_from_tsc);
-    let Some(mut calibration) = rated.or_else(|| calibrate_against_pit(&mut pit)) else {
+        .and_then(|hz| agreeing_pair(|| measure_apic_from_tsc(hz)));
+    let Some(mut calibration) = rated.or_else(|| agreeing_pair(|| measure(&mut pit))) else {
         pit.park();
         return Err(TimeError::Implausible);
     };
@@ -276,39 +276,25 @@ pub(crate) fn init() -> Result<Calibration, TimeError> {
 }
 
 // A stall of exactly the wrong length can slip every guard in one window, never in two agreeing.
-fn calibrate_against_pit(pit: &mut Pit) -> Option<Calibration> {
+fn agreeing_pair(mut sample: impl FnMut() -> Option<Calibration>) -> Option<Calibration> {
     let mut candidate: Option<Calibration> = None;
-    let mut measured_windows = 0_u32;
-    for _ in 0..MEASUREMENT_ATTEMPTS {
-        let Some(current) = measure(pit) else {
+    let mut measured = 0;
+    let mut discarded = 0;
+    while measured < MAX_WINDOWS && discarded < MAX_WINDOWS {
+        let Some(current) = sample() else {
             candidate = None;
+            discarded += 1;
             continue;
         };
-        measured_windows += 1;
-        match candidate {
-            Some(previous) if previous.agrees_with(current) => return Some(current),
-            _ => candidate = Some(current),
-        }
-    }
-    if measured_windows > 0 {
-        LAST_REFUSAL.store(Refusal::Disagreed as usize, Ordering::Relaxed);
-    }
-    None
-}
-
-fn calibrate_apic_from_tsc(tsc_hz: u64) -> Option<Calibration> {
-    let mut candidate: Option<Calibration> = None;
-    for _ in 0..MEASUREMENT_ATTEMPTS {
-        let Some(current) = measure_apic_from_tsc(tsc_hz) else {
-            candidate = None;
-            continue;
-        };
+        measured += 1;
         if candidate.is_some_and(|previous| previous.agrees_with(current)) {
             return Some(current);
         }
         candidate = Some(current);
     }
-    LAST_REFUSAL.store(Refusal::Disagreed as usize, Ordering::Relaxed);
+    if measured > 0 {
+        LAST_REFUSAL.store(Refusal::Disagreed as usize, Ordering::Relaxed);
+    }
     None
 }
 

@@ -530,13 +530,17 @@ wait sequence it registered with, so a stale link never ends a later wait; a thr
 the block waits until `on_cpu` is clear and is placed on its last processor's queue. A wait may also
 end at a deadline, through its processor's list of sleepers. A decision places at most 16 due
 sleepers and arms its alarm at once for the rest, and a world's teardown claims its waiting threads
-16 at a time with interrupts on between batches. Those two passes are capped; the rest are not. The
-pick still walks every queued thread on its processor, a sleeper's insert walks past every sleeper
-due no later and its unlink walks the list, all under the run-queue lock with interrupts off, and a
-wake of a wait list empties it under that list's lock, except a ring's wake from outside its
-process, which takes only the oldest linked waiter. A waiter that leaves its wait without a wake
-walks the list to unlink itself. The pick and the sleeper list stay linear in one processor's
-threads until ordered structures replace them. An exiting thread marks its word dead and joins the
+16 at a time with interrupts on between batches.
+
+The ready FIFO counts adjacent pairs in reverse deadline order. When the count is zero, the first
+eligible thread wins among the queued threads. Otherwise the pick considers the whole queue.
+A preempted thread competes last in either case. Sleepers link both ways, so removal and insertion
+at either end take constant time. An interior insert searches from the tail and equal deadlines
+wake in arrival order. A waiter also unlinks directly from its wait list. A broadcast still visits
+the whole list under its lock, except for a ring wake from outside its process, which takes only
+the oldest linked waiter.
+
+An exiting thread marks its word dead and joins the
 reaper's list, linked through its record; the reaper frees the record and unmaps the stack only once
 the word is dead and `on_cpu` clear, after its process's teardown, and returns the frames when the
 stack's shootdown completes.
@@ -579,8 +583,9 @@ is armed only for the next slice end, sleeper deadline or world clock refresh, s
 with nothing due takes no timer interrupts. Time is nanoseconds through one multiply and shift
 (`libs/timebase`). Where the TSC is invariant and CPUID leaf 0x15 reports a complete rate,
 `time::init` takes that as the TSC rate and measures only the APIC timer against it. Otherwise it
-measures both against the 8254 PIT over 20 ms windows and accepts a rate when two windows agree to
-one part in 64; leaf 0x16 is never used as a rate. When the PIT was the source it also checks live
+measures both against the 8254 PIT over 20 ms windows. Two consecutive windows must agree to
+one part in 64. Calibration gives up after five measurements or five discarded windows on each
+source. Leaf 0x16 is never used as a rate. When the PIT was the source it also checks live
 APIC windows as a watchdog. Two consecutive conclusive disagreements revoke public time: `Uptime`
 stays at the last trusted value and scheduling continues on a private epoch.
 

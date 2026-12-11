@@ -156,19 +156,27 @@ fn page_time_is_served_time(clock: &WorldClock) -> bool {
     };
     let deadline = time::uptime_ms() + SPAN_MS;
     let mut previous = first;
-    let mut agrees = true;
-    while time::uptime_ms() < deadline {
+    for _ in 0..1_000_000 {
+        if !time::is_calibrated() {
+            return false;
+        }
+        if time::uptime_ms() >= deadline {
+            return previous > first;
+        }
         let uptime = clock.now_ns();
         let Some(page) = clock.page_now_ns() else {
             return false;
         };
-        agrees &= page >= previous
-            && page.is_multiple_of(precision)
-            && uptime.is_multiple_of(precision)
-            && page.abs_diff(uptime) <= precision;
+        if page < previous
+            || !page.is_multiple_of(precision)
+            || !uptime.is_multiple_of(precision)
+            || page.abs_diff(uptime) > precision
+        {
+            return false;
+        }
         previous = page;
     }
-    agrees && previous > first
+    false
 }
 
 pub(super) fn the_clock_never_runs_backwards() -> bool {

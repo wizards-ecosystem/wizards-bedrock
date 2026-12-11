@@ -339,6 +339,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   list, each under the run-queue lock with interrupts off, and a wake of a wait list empties it
   under that list's lock. The pick and the sleeper list stay linear in one processor's threads
   until ordered structures replace them (amends D-598).
+- **D-810** The ready FIFO counts adjacent deadline inversions at insertion and removal. With
+  none, the first eligible queued thread has the earliest eligible deadline (amends D-599).
+  This keeps FIFO ties, the steal order and direct holds without a second index. An unordered
+  queue still needs the full pick. Sleepers and waiters keep both neighbours in their records,
+  so a timeout or cancellation can unlink without searching either list.
 
 ## Memory
 
