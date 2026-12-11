@@ -239,6 +239,30 @@ impl Reservation {
         self.reserved.get(colour) - self.used.get(colour)
     }
 
+    #[must_use = "a refused detach changes no charge"]
+    pub fn detach_charged(&mut self, colour: usize) -> (r: bool)
+        ensures
+            !r ==> *final(self) == *old(self),
+            r ==> final(self).spec_used(colour as int) + 1 == old(self).spec_used(colour as int),
+            final(self).spec_mask() == old(self).spec_mask(),
+            forall|other: int| #[trigger] final(self).spec_unused(other) == old(self).spec_unused(other),
+    {
+        proof {
+            use_type_invariant(&*self);
+        }
+        if colour >= MAX_COLOURS || self.used.get(colour) == 0 {
+            return false;
+        }
+        let ghost before = *self;
+        self.used.decrease(colour, 1);
+        self.reserved.decrease(colour, 1);
+        proof {
+            assert(before.used.spec_get(colour as int) <= before.reserved.spec_get(colour as int));
+            assert forall|other: int| #[trigger] self.spec_unused(other) == before.spec_unused(other) by {}
+        }
+        true
+    }
+
     // Moves reservation to a child whose mask lies within this one; a refusal changes neither.
     #[must_use = "a refused transfer moved nothing"]
     pub fn transfer(&mut self, child: &mut Self, amounts: &ColourCounts) -> (r: bool)

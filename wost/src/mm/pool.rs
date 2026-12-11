@@ -405,7 +405,7 @@ impl ArenaFrame {
         self.kind
     }
 
-    fn span(&self) -> DirectSpan<'_> {
+    pub(super) fn span(&self) -> DirectSpan<'_> {
         // SAFETY: this handle keeps the frame charged to its arena, its leaf is writable while it
         // is an `ArenaFrame`, and its bytes back no Rust value.
         let span = unsafe { DirectSpan::from_proven_run(self.address(), FRAME_BYTES as u64) };
@@ -469,6 +469,22 @@ impl ArenaFrame {
         let frame = ManuallyDrop::new(self);
         frame.mappings.retire().settle();
         surrender(frame.frame, frame.arena);
+    }
+
+    pub(super) fn quarantine(self) {
+        let frame = ManuallyDrop::new(self);
+        frame.mappings.retire().settle();
+        let colour = super::colours().of(frame.frame);
+        let mut guard = FRAMES.lock_leaf();
+        let Some(node) = guard.nodes.live(frame.arena) else {
+            panic!("a frame token outlived its arena");
+        };
+        table::quarantine(frame.frame, frame.arena.record());
+        assert!(
+            node.reservation.detach_charged(colour),
+            "an uncharged frame was quarantined"
+        );
+        node.tokens -= 1;
     }
 
     // A writable user mapping holds a count, so a frame with none left has only flushes to await.

@@ -1241,6 +1241,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-793** The VirtIO block probe reuses the root world's queue pages across a fenced reset.
+  If retirement fails, the pages become device-owned after their CPU mappings retire. The
+  allocator keeps each frame taken while the world's used and reserved counts fall together.
+  This lets a world dissolve even when DMA may still reach one of its former pages.
+
 - **D-792** A fenced requester can retire its domain with the complete set of live DMA segments.
   Segment ownership returns only after context invalidation and DMA drain complete. If device
   reset cannot be confirmed, the PCI lease stays quarantined even after a successful DMA drain.

@@ -5,7 +5,8 @@ use pci_config::EnableError;
 use timebase::PollLimit;
 use virtio::{Notification, Transport, block, common, split};
 use wost::arch::current::pci::MappedBar;
-use wost::mm::{self, DmaSegment};
+use wost::mm::DmaSegment;
+use wost::mm::pool::{self, ArenaId, FrameKind};
 use wost::mmio::MmioError;
 
 use super::{Common, ProbeError, clock_ns, retire_bar};
@@ -36,8 +37,13 @@ pub(super) fn read(
     transport: Transport,
     common: &mut MappedBar,
     base: usize,
+    arena: ArenaId,
 ) -> ReadOutcome {
     let at = device.at();
+    let Some(mut queue) = BlockQueue::new(context, arena) else {
+        warn!("virtio: {at} could not allocate a block request");
+        return ReadOutcome::Refused;
+    };
     let index = transport.notify.region.bar();
     let mut extra = if index == transport.common.bar() {
         None
@@ -52,20 +58,21 @@ pub(super) fn read(
         mapping: common,
         base,
     };
-    let mut run = |sectors: &[u64]| {
+    let mut run = |queue: &mut BlockQueue, sectors: &[u64]| {
         transfer(
             device,
             &mut registers,
             transport.notify,
             extra.as_mut(),
+            queue,
             sectors,
         )
     };
-    let outcome = match run(&[0, 0]) {
+    let outcome = match run(&mut queue, &[0, 0]) {
         ReadOutcome::Read {
             all_zero,
             active_domains,
-        } => match run(&[0]) {
+        } if queue.reset() => match run(&mut queue, &[0]) {
             ReadOutcome::Read {
                 all_zero: restarted_zero,
                 active_domains: restarted_domains,
@@ -75,6 +82,7 @@ pub(super) fn read(
             },
             failure => failure,
         },
+        ReadOutcome::Read { .. } => ReadOutcome::Refused,
         failure => failure,
     };
     if let Some(mapping) = extra
@@ -90,13 +98,10 @@ fn transfer(
     registers: &mut Common<'_>,
     notify: Notification,
     extra: Option<&mut MappedBar>,
+    queue: &mut BlockQueue,
     sectors: &[u64],
 ) -> ReadOutcome {
     let at = device.at();
-    let Some(mut queue) = BlockQueue::new() else {
-        warn!("virtio: {at} could not allocate a block request");
-        return ReadOutcome::Refused;
-    };
     match iommu::establish(device) {
         iommu::EstablishOutcome::Established => {}
         iommu::EstablishOutcome::Unavailable => return ReadOutcome::Refused,
@@ -151,23 +156,42 @@ struct BlockQueue {
 }
 
 impl BlockQueue {
-    fn new() -> Option<Self> {
-        let mut outbound = DmaSegment::zeroed(mm::allocate_contiguous(1, 1)?)?;
-        let inbound = DmaSegment::zeroed(mm::allocate_contiguous(1, 1)?)?;
-        let out = outbound.address()?.get();
-        let input = inbound.address()?.get();
-        let header = split::descriptor(out + REQUEST as u64, block::REQUEST_BYTES, false, Some(1));
-        let data = split::descriptor(input + DATA as u64, block::SECTOR_BYTES, true, Some(2));
-        let status = split::descriptor(input + STATUS as u64, 1, true, None);
-        let ready = outbound.write_at(0, &header)
-            && outbound.write_at(split::DESCRIPTOR_BYTES, &data)
-            && outbound.write_at(2 * split::DESCRIPTOR_BYTES, &status)
-            && outbound.write_u16_at(AVAILABLE, split::NO_INTERRUPT);
-        ready.then_some(Self {
-            outbound,
-            inbound,
+    fn new(context: &mut ThreadContext, arena: ArenaId) -> Option<Self> {
+        let mut pages = pool::earmark(context, arena, 2).ok()?;
+        let mut queue = Self {
+            outbound: DmaSegment::zeroed_arena(pages.take(FrameKind::ArenaData)?)?,
+            inbound: DmaSegment::zeroed_arena(pages.take(FrameKind::ArenaData)?)?,
             completed: 0,
-        })
+        };
+        queue.prepare().then_some(queue)
+    }
+
+    fn reset(&mut self) -> bool {
+        self.completed = 0;
+        self.outbound.zero() && self.inbound.zero() && self.prepare()
+    }
+
+    fn prepare(&mut self) -> bool {
+        let (Some(out), Some(input)) = (self.outbound.address(), self.inbound.address()) else {
+            return false;
+        };
+        let header = split::descriptor(
+            out.get() + REQUEST as u64,
+            block::REQUEST_BYTES,
+            false,
+            Some(1),
+        );
+        let data = split::descriptor(
+            input.get() + DATA as u64,
+            block::SECTOR_BYTES,
+            true,
+            Some(2),
+        );
+        let status = split::descriptor(input.get() + STATUS as u64, 1, true, None);
+        self.outbound.write_at(0, &header)
+            && self.outbound.write_at(split::DESCRIPTOR_BYTES, &data)
+            && self.outbound.write_at(2 * split::DESCRIPTOR_BYTES, &status)
+            && self.outbound.write_u16_at(AVAILABLE, split::NO_INTERRUPT)
     }
 
     fn admit(&mut self, device: &mut pci::Device, mapping: &MappedBar) -> Result<(), Error> {

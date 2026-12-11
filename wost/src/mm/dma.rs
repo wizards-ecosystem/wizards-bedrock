@@ -5,12 +5,19 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::PhysicalAddress;
 use super::direct::DirectSpan;
 use super::frame::{Segment, allocate_contiguous};
+use super::pool::{ArenaFrame, FrameKind};
 
 // A mapped or uncertain segment never returns its frames: the device may still write them.
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Debug)]
 pub struct DmaSegment {
-    segment: Option<Segment>,
+    segment: Option<Backing>,
     mapping_owner: Option<DmaMappingOwner>,
+}
+
+#[derive(Debug)]
+enum Backing {
+    Run(Segment),
+    Arena(ArenaFrame),
 }
 
 #[repr(transparent)]
@@ -35,9 +42,20 @@ impl DmaSegment {
             return None;
         }
         Some(Self {
-            segment: Some(segment),
+            segment: Some(Backing::Run(segment)),
             mapping_owner: None,
         })
+    }
+
+    pub fn zeroed_arena(frame: ArenaFrame) -> Option<Self> {
+        if frame.kind() != FrameKind::ArenaData {
+            return None;
+        }
+        let mut segment = Self {
+            segment: Some(Backing::Arena(frame)),
+            mapping_owner: None,
+        };
+        segment.zero().then_some(segment)
     }
 
     pub(crate) fn begin_mapping(&mut self, owner: DmaMappingOwner) -> bool {
@@ -62,7 +80,8 @@ impl DmaSegment {
 
     pub const fn address(&self) -> Option<PhysicalAddress> {
         match &self.segment {
-            Some(segment) => Some(segment.address()),
+            Some(Backing::Run(segment)) => Some(segment.address()),
+            Some(Backing::Arena(frame)) => Some(frame.address()),
             None => None,
         }
     }
@@ -73,7 +92,8 @@ impl DmaSegment {
     )]
     pub const fn len(&self) -> Option<u64> {
         match &self.segment {
-            Some(segment) => Some(segment.len()),
+            Some(Backing::Run(segment)) => Some(segment.len()),
+            Some(Backing::Arena(_)) => Some(frame_space::FRAME_SIZE),
             None => None,
         }
     }
@@ -86,15 +106,16 @@ impl DmaSegment {
         self.mapping_owner.is_some()
     }
 
+    fn span(&self) -> Option<DirectSpan<'_>> {
+        match self.segment.as_ref()? {
+            Backing::Run(segment) => DirectSpan::from_segment(segment),
+            Backing::Arena(frame) => Some(frame.span()),
+        }
+    }
+
     #[must_use = "a refused DMA-segment fill changed no bytes"]
     pub fn fill(&mut self, byte: u8) -> bool {
-        let Some(segment) = self.segment.as_mut() else {
-            return false;
-        };
-        let Some(span) = DirectSpan::from_segment(segment) else {
-            return false;
-        };
-        span.fill(byte)
+        self.span().is_some_and(|span| span.fill(byte))
     }
 
     #[must_use = "a refused DMA-segment clear changed no bytes"]
@@ -104,41 +125,29 @@ impl DmaSegment {
 
     #[must_use = "a refused DMA-segment write changed no bytes"]
     pub fn write_at(&mut self, offset: usize, bytes: &[u8]) -> bool {
-        let Some(segment) = self.segment.as_mut() else {
-            return false;
-        };
-        let Some(span) = DirectSpan::from_segment(segment) else {
-            return false;
-        };
-        span.write_at(offset, bytes)
+        self.span().is_some_and(|span| span.write_at(offset, bytes))
     }
 
     #[must_use = "a refused DMA word write changed no bytes"]
     pub fn write_u16_at(&mut self, offset: usize, value: u16) -> bool {
-        let Some(segment) = self.segment.as_mut() else {
-            return false;
-        };
-        DirectSpan::from_segment(segment).is_some_and(|span| span.write_u16(offset, value))
+        self.span()
+            .is_some_and(|span| span.write_u16(offset, value))
     }
 
     pub fn read_u16_at(&self, offset: usize) -> Option<u16> {
-        DirectSpan::from_segment(self.segment.as_ref()?)?.read_u16(offset)
+        self.span()?.read_u16(offset)
     }
 
     #[must_use = "a refused DMA-segment read copied no bytes"]
     pub fn read_at(&self, offset: usize, into: &mut [u8]) -> bool {
-        let Some(segment) = self.segment.as_ref() else {
-            return false;
-        };
-        let Some(span) = DirectSpan::from_segment(segment) else {
-            return false;
-        };
-        span.read_at(offset, into)
+        self.span().is_some_and(|span| span.read_at(offset, into))
     }
 
     pub fn retain(&mut self) {
-        if let Some(segment) = self.segment.take() {
-            core::mem::forget(segment);
+        match self.segment.take() {
+            Some(Backing::Run(segment)) => core::mem::forget(segment),
+            Some(Backing::Arena(frame)) => frame.quarantine(),
+            None => {}
         }
     }
 }

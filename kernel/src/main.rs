@@ -256,15 +256,16 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     dev::attach_back_buffer();
     let masked = routing::mask_external_controllers(context, interrupts);
 
-    storage::survey_the_bus(context, dma_non_requester, dma_quiesced);
-    storage::survey_the_filesystems();
-    interrupts::start(masked.as_ref());
+    let dma_ready = storage::survey_the_bus(context, dma_non_requester, dma_quiesced);
     match random::seed() {
         Ok(source) => info!("random: generator seeded with 256 bits credited from {source}"),
         Err(reason) => warn!("random: {reason}; ring 3 stays closed"),
     }
-    processors::bring_up(context, processors, processor_table);
     world::start_root(context);
+    storage::survey_virtio(context, dma_ready);
+    storage::survey_the_filesystems();
+    interrupts::start(masked.as_ref());
+    processors::bring_up(context, processors, processor_table);
     thread::adopt_boot(context);
     input::init();
     routing::report_keyboard(masked);

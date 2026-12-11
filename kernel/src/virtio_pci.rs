@@ -4,6 +4,7 @@ use boot_record::{Fact, Record};
 use timebase::PollLimit;
 use virtio::{Device, Notification, Transport, common};
 use wost::arch::current::pci as config;
+use wost::mm::pool::ArenaId;
 use wost::mmio::MmioError;
 
 use crate::pci::{self, ClaimError, Function, MemoryBarAdmission, ProbeRecoveryOutcome};
@@ -12,17 +13,17 @@ use crate::{info, mem, time, warn};
 
 mod block;
 
-pub(crate) fn discover(context: &mut ThreadContext, dma_ready: bool) {
+pub(crate) fn discover(context: &mut ThreadContext, arena: Option<ArenaId>) {
     let _ = pci::enumerate(|function| {
         let (vendor, product) = function.identity();
         let Some(kind) = Device::from_pci(vendor, product) else {
             return;
         };
-        inspect(context, function, kind, dma_ready);
+        inspect(context, function, kind, arena);
     });
 }
 
-fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, dma_ready: bool) {
+fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, arena: Option<ArenaId>) {
     let at = function.at;
     let mut device = match pci::lease(at) {
         Ok(device) => device,
@@ -42,7 +43,7 @@ fn inspect(context: &mut ThreadContext, function: &Function, kind: Device, dma_r
     let (transport, discovered) = match transport {
         Some(Ok(transport)) => (
             Some(transport),
-            probe(context, &mut device, kind, transport, dma_ready),
+            probe(context, &mut device, kind, transport, arena),
         ),
         Some(Err(reason)) => {
             warn!("virtio: {at} {kind} transport refused: {reason}");
@@ -91,7 +92,7 @@ fn probe(
     device: &mut pci::Device,
     kind: Device,
     transport: Transport,
-    dma_ready: bool,
+    arena: Option<ArenaId>,
 ) -> Discovery {
     let at = device.at();
     let bar = usize::from(transport.common.bar());
@@ -131,8 +132,11 @@ fn probe(
     };
     let discovered = if let Some(queues) = queues {
         let mut read = None;
-        if dma_ready && kind == Device::Block && queues.features & common::ACCESS_PLATFORM != 0 {
-            match block::read(context, device, transport, &mut mapping, base) {
+        if let Some(arena) = arena
+            && kind == Device::Block
+            && queues.features & common::ACCESS_PLATFORM != 0
+        {
+            match block::read(context, device, transport, &mut mapping, base, arena) {
                 block::ReadOutcome::Read {
                     all_zero,
                     active_domains,
