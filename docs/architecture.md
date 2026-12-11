@@ -1306,17 +1306,23 @@ The VFS (`kernel/src/vfs.rs`) abstracts directories and dispatches by enum over 
 FAT32, tmpfs (a small fixed arena populated once at boot, `kernel/src/tmpfs.rs`) and devfs, which
 names `storage` and `console` (`kernel/src/devfs.rs`). A device is its own `Node` variant, which
 `vfs::read` cannot take. `libs/path-walk` resolves `..` lexically and cannot ascend; absolute
-paths, escapes and over-long names are refused, and there is no root. Reads have no cursor: each
-`Read` names its offset.
+paths, escapes and over-long names are refused, and there is no root. Each `Read` names its own
+offset.
 
 `RingEnter` admits file operations and console writes to an eight-slot FIFO in the submitting
 world (`kernel/src/queue/work.rs`). Its first queued request pays one arena frame, returned when
-the last request is claimed or cancelled. A full queue or a missing frame answers `NO_ROOM`.
+the last request completes or is cancelled. A full queue or a missing frame answers `NO_ROOM`.
 `OpenAt` reserves its handle slot and copies its path at admission. One worker visits ready
 worlds in slot order, claiming at most one request per world per pass. The bitmap only directs
 the search. The worker checks the queue generation and pending operation before claiming a request
-and runs it outside the locks. A running request keeps its pending slot until completion.
-Phase 10's object store replaces the in-kernel FAT reader and file worker.
+and runs it outside the locks.
+
+A FAT file read holds its place at the head while it seeks. Each turn caches one table sector
+for each of the two chain walkers. After at most twelve table reads it either reaches the
+offset or saves the cluster, visit count and cycle check for the next pass. Between turns the
+request is cancellable. Only the final turn copies bytes. A 512-byte ring read can cross one
+cluster boundary, costing up to three more table reads and two data reads. The first turn
+also mounts the volume. Phase 10's object store replaces the FAT reader and file worker.
 
 ## 10. Console and input
 

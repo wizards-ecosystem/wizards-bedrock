@@ -139,7 +139,7 @@ fn a_huge_acyclic_directory_stops_at_the_entry_cap() {
     assert_eq!(cap, 128, "512 entries per cluster caps 65,536 at 128");
     assert!(bpb.clusters() > cap);
     let mut volume = Volume {
-        source: CountedLine,
+        source: CountedLine(0),
         base: 0,
         bpb,
     };
@@ -188,7 +188,7 @@ impl Sectors for CountedCycle {
     }
 }
 
-struct CountedLine;
+struct CountedLine(u32);
 
 impl Sectors for CountedLine {
     type Error = ();
@@ -198,6 +198,7 @@ impl Sectors for CountedLine {
         sector: u64,
         into: &mut [u8; SECTOR_BYTES],
     ) -> Result<(), Self::Error> {
+        self.0 += 1;
         if (1..=64).contains(&sector) {
             let base = ((sector - 1) * 128) as u32;
             for (index, slot) in into.chunks_exact_mut(4).enumerate() {
@@ -208,6 +209,40 @@ impl Sectors for CountedLine {
         }
         Ok(())
     }
+}
+
+#[test]
+fn a_long_seek_yields_without_exposing_partial_output() {
+    let mut volume = Volume {
+        source: CountedLine(0),
+        base: 0,
+        bpb: Bpb {
+            sectors_per_fat: 64,
+            total_sectors: 8192,
+            ..tiny(1)
+        },
+    };
+    let offset = 4095 * 512 + 500;
+    let mut file = FileRead::new(FIRST_DATA_CLUSTER, offset + 24, offset);
+    let mut buffer = [0; 32];
+    let mut turns = 0;
+    loop {
+        let before = volume.source.0;
+        let done = volume
+            .read_step(&mut file, &mut buffer)
+            .expect("valid chain");
+        turns += 1;
+        assert!(volume.source.0 - before <= 17);
+        if let Some(count) = done {
+            assert_eq!(count, 24);
+            break;
+        }
+        assert_eq!(buffer, [0; 32]);
+        assert!(turns < 32);
+    }
+    assert!(turns > 1);
+    assert_eq!(buffer[..24], [0xE5; 24]);
+    assert_eq!(buffer[24..], [0; 8]);
 }
 
 fn tiny(clusters: u32) -> Bpb {
@@ -246,6 +281,10 @@ fn a_cyclic_chain_is_refused_in_both_the_directory_and_file_paths() {
     };
     let entry = Entry::for_contents(FIRST_DATA_CLUSTER, u32::MAX);
     let mut byte = [0u8; 1];
+    assert_eq!(
+        volume.read_file(&entry, 2 * 512, &mut byte),
+        Err(FatError::Unbounded)
+    );
     assert_eq!(
         volume.read_file(&entry, u32::MAX - 1, &mut byte),
         Err(FatError::Unbounded),

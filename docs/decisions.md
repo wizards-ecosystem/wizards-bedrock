@@ -1210,6 +1210,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   worlds. The worker takes one request per ready world per pass. It checks the pending operation
   under the world's work lock so cancellation can release an unclaimed request exactly once.
   No operation holds that lock over device work.
+- **D-811** A worker turn bounds a FAT file seek by table reads. A large offset could otherwise
+  tie up every world's file service. The running request keeps its FIFO slot and frame until
+  completion or cancellation, so yielding needs no allocation and cannot lose a race to a new
+  submission (amends D-809). The worker keeps the two chain positions across turns and discards
+  both sector buffers each turn. The read buffer stays untouched until the seek finishes.
 
 ## Devices
 

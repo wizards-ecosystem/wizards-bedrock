@@ -50,15 +50,12 @@ impl Mounted {
         Err(FatError::NotFound)
     }
 
-    pub(crate) fn read_file(
+    pub(crate) fn read_step(
         &mut self,
-        cluster: u32,
-        size: u32,
-        offset: u32,
+        file: &mut fat32::FileRead,
         into: &mut [u8],
-    ) -> Result<usize, FatError> {
-        self.volume
-            .read_file(&Entry::for_contents(cluster, size), offset, into)
+    ) -> Result<Option<usize>, FatError> {
+        self.volume.read_step(file, into)
     }
 
     pub(crate) fn directory_chunk(

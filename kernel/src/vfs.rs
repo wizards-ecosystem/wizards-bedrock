@@ -243,14 +243,54 @@ fn resolve_in_fat(from: u32, components: &[&[u8]]) -> Result<Node, Error> {
     })
 }
 
+#[derive(Debug)]
+pub(crate) enum Read {
+    Fat {
+        volume: Option<crate::fs::Mounted>,
+        cursor: fat32::FileRead,
+    },
+    Tmp {
+        at: usize,
+        len: usize,
+        offset: usize,
+    },
+}
+
+impl Read {
+    pub(crate) fn new(file: File, offset: u32) -> Self {
+        match file {
+            File::Fat { cluster, size } => Self::Fat {
+                volume: None,
+                cursor: fat32::FileRead::new(cluster, size, offset),
+            },
+            File::Tmp { at, len } => Self::Tmp {
+                at,
+                len,
+                offset: offset as usize,
+            },
+        }
+    }
+
+    pub(crate) fn step(&mut self, into: &mut [u8]) -> Result<Option<usize>, Error> {
+        match self {
+            Self::Fat { volume, cursor } => {
+                let mounted = match volume {
+                    Some(mounted) => mounted,
+                    None => volume.insert(crate::fs::mount().ok_or(Error::NoVolume)??),
+                };
+                Ok(mounted.read_step(cursor, into)?)
+            }
+            Self::Tmp { at, len, offset } => Ok(Some(crate::tmpfs::read(*at, *len, *offset, into))),
+        }
+    }
+}
+
 pub(crate) fn read(file: File, offset: u32, into: &mut [u8]) -> Result<usize, Error> {
-    match file {
-        File::Fat { cluster, size } => crate::fs::mount()
-            .ok_or(Error::NoVolume)?
-            .map_err(Error::from)?
-            .read_file(cluster, size, offset, into)
-            .map_err(Error::from),
-        File::Tmp { at, len } => Ok(crate::tmpfs::read(at, len, offset as usize, into)),
+    let mut read = Read::new(file, offset);
+    loop {
+        if let Some(done) = read.step(into)? {
+            return Ok(done);
+        }
     }
 }
 

@@ -506,6 +506,43 @@ const fn first_cluster(slot: &[u8; ENTRY_BYTES]) -> Option<u32> {
     Some((high << 16) | low)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct FileRead {
+    cluster: u32,
+    size: u32,
+    offset: u32,
+    visited: u32,
+    hare: Option<u32>,
+    volume: Option<(u64, Bpb)>,
+}
+
+impl FileRead {
+    pub const fn new(cluster: u32, size: u32, offset: u32) -> Self {
+        Self {
+            cluster,
+            size,
+            offset,
+            visited: 0,
+            hare: Some(cluster),
+            volume: None,
+        }
+    }
+}
+
+struct TableSector {
+    at: Option<u64>,
+    bytes: [u8; SECTOR_BYTES],
+    reads: usize,
+}
+
+impl TableSector {
+    const EMPTY: Self = Self {
+        at: None,
+        bytes: [0; SECTOR_BYTES],
+        reads: 0,
+    };
+}
+
 #[derive(Debug)]
 pub struct Volume<S: Sectors> {
     source: S,
@@ -548,13 +585,17 @@ impl<S: Sectors> Volume<S> {
         self.bpb.clusters()
     }
 
-    fn next_cluster(&mut self, cluster: u32) -> Result<Next, FatError> {
+    fn next_cluster(&mut self, cluster: u32, table: &mut TableSector) -> Result<Next, FatError> {
         if !self.bpb.holds(cluster) {
             return Err(FatError::BadCluster(cluster));
         }
         let (sector, offset) = self.bpb.table_position(cluster);
-        let mut buffer = [0u8; SECTOR_BYTES];
-        self.sector(sector, &mut buffer)?;
+        if table.at != Some(sector) {
+            self.sector(sector, &mut table.bytes)?;
+            table.at = Some(sector);
+            table.reads += 1;
+        }
+        let buffer = &table.bytes;
         let raw = u32::from_le_bytes([
             buffer[offset],
             buffer[offset + 1],
@@ -570,10 +611,14 @@ impl<S: Sectors> Volume<S> {
         Ok(next)
     }
 
-    fn advance_cycle_hare(&mut self, mut cluster: Option<u32>) -> Result<Option<u32>, FatError> {
+    fn advance_cycle_hare(
+        &mut self,
+        mut cluster: Option<u32>,
+        table: &mut TableSector,
+    ) -> Result<Option<u32>, FatError> {
         for _ in 0..2 {
             cluster = match cluster {
-                Some(current) => match self.next_cluster(current) {
+                Some(current) => match self.next_cluster(current, table) {
                     Ok(Next::Cluster(next)) => Some(next),
                     Ok(Next::End | Next::Bad | Next::Free) | Err(FatError::BadCluster(_)) => None,
                     Err(reason) => return Err(reason),
@@ -594,7 +639,8 @@ impl<S: Sectors> Volume<S> {
         }
 
         if cursor.sector >= self.bpb.sectors_per_cluster() {
-            match self.next_cluster(cursor.cluster)? {
+            let mut table = TableSector::EMPTY;
+            match self.next_cluster(cursor.cluster, &mut table)? {
                 Next::Cluster(next) => {
                     let Some(visited) = cursor.visited.checked_add(1) else {
                         return Err(FatError::Unbounded);
@@ -602,7 +648,7 @@ impl<S: Sectors> Volume<S> {
                     if visited >= self.bpb.directory_cluster_limit() {
                         return Err(FatError::Unbounded);
                     }
-                    let hare = self.advance_cycle_hare(cursor.hare)?;
+                    let hare = self.advance_cycle_hare(cursor.hare, &mut table)?;
                     if hare == Some(next) {
                         return Err(FatError::Unbounded);
                     }
@@ -658,7 +704,30 @@ impl<S: Sectors> Volume<S> {
         }
     }
 
-    // Never past the size: the cluster tail holds another file's data.
+    fn advance_file(
+        &mut self,
+        file: &mut FileRead,
+        slow: &mut TableSector,
+        fast: &mut TableSector,
+    ) -> Result<(), FatError> {
+        if file.visited + 1 >= self.chain_limit() {
+            return Err(FatError::Unbounded);
+        }
+        let next = match self.next_cluster(file.cluster, slow)? {
+            Next::Cluster(next) => next,
+            Next::End => return Err(FatError::Truncated),
+            Next::Bad | Next::Free => return Err(FatError::BadCluster(file.cluster)),
+        };
+        let hare = self.advance_cycle_hare(file.hare, fast)?;
+        if hare == Some(next) {
+            return Err(FatError::Unbounded);
+        }
+        file.hare = hare;
+        file.cluster = next;
+        file.visited += 1;
+        Ok(())
+    }
+
     pub fn read_file(
         &mut self,
         entry: &Entry,
@@ -668,81 +737,70 @@ impl<S: Sectors> Volume<S> {
         if entry.is_directory() {
             return Err(FatError::WrongKind);
         }
-        if offset >= entry.size || into.is_empty() {
-            return Ok(0);
+        let mut file = FileRead::new(entry.cluster, entry.size, offset);
+        loop {
+            if let Some(read) = self.read_step(&mut file, into)? {
+                return Ok(read);
+            }
         }
+    }
 
-        let wanted = into.len().min((entry.size - offset) as usize);
+    // None leaves the output untouched. Resume the same read on the same volume.
+    pub fn read_step(
+        &mut self,
+        file: &mut FileRead,
+        into: &mut [u8],
+    ) -> Result<Option<usize>, FatError> {
+        const SEEK_READS: usize = 12;
+        if file.offset >= file.size || into.is_empty() {
+            return Ok(Some(0));
+        }
+        if file
+            .volume
+            .is_some_and(|geometry| geometry != (self.base, self.bpb))
+        {
+            return Err(FatError::Malformed);
+        }
         let cluster_bytes = self.bpb.cluster_bytes();
-
-        let mut current = entry.cluster;
-        let mut cycle_hare = Some(current);
-        let skip_clusters = offset / cluster_bytes;
-        if skip_clusters >= self.chain_limit() {
+        let skip = file.offset / cluster_bytes;
+        if skip >= self.chain_limit() {
             return Err(FatError::Unbounded);
         }
-        let mut visited = 0u32;
-        for _ in 0..skip_clusters {
-            visited += 1;
-            if visited >= self.chain_limit() {
-                return Err(FatError::Unbounded);
+        let mut position = *file;
+        let mut slow = TableSector::EMPTY;
+        let mut fast = TableSector::EMPTY;
+        while position.visited < skip {
+            // One advance reads at most one link for the file and two for the cycle check.
+            if slow.reads + fast.reads + 3 > SEEK_READS {
+                position.volume = Some((self.base, self.bpb));
+                *file = position;
+                return Ok(None);
             }
-            match self.next_cluster(current)? {
-                Next::Cluster(next) => {
-                    cycle_hare = self.advance_cycle_hare(cycle_hare)?;
-                    if cycle_hare == Some(next) {
-                        return Err(FatError::Unbounded);
-                    }
-                    current = next;
-                }
-                Next::End => return Err(FatError::Truncated),
-                Next::Bad | Next::Free => return Err(FatError::BadCluster(current)),
-            }
+            self.advance_file(&mut position, &mut slow, &mut fast)?;
         }
 
+        // The rest of the cluster can hold data outside the file.
+        let wanted = into.len().min((file.size - file.offset) as usize);
+        let mut within = (file.offset % cluster_bytes) as usize;
         let mut done = 0;
-        let mut within = (offset % cluster_bytes) as usize;
-
+        let mut buffer = [0u8; SECTOR_BYTES];
         loop {
-            let first = self.bpb.sector_of(current)?;
-            let mut sector_index = within / SECTOR_BYTES;
-            let mut byte = within % SECTOR_BYTES;
-
-            while sector_index < self.bpb.sectors_per_cluster() as usize {
-                let mut buffer = [0u8; SECTOR_BYTES];
-                self.sector(first + sector_index as u64, &mut buffer)?;
-                let take = (SECTOR_BYTES - byte).min(wanted - done);
-                into[done..done + take].copy_from_slice(&buffer[byte..byte + take]);
-                done += take;
-                if done == wanted {
-                    break;
-                }
-                byte = 0;
-                sector_index += 1;
-            }
-            within = 0;
-
+            let first = self.bpb.sector_of(position.cluster)?;
+            let sector = first + (within / SECTOR_BYTES) as u64;
+            self.sector(sector, &mut buffer)?;
+            let byte = within % SECTOR_BYTES;
+            let take = (SECTOR_BYTES - byte).min(wanted - done);
+            into[done..done + take].copy_from_slice(&buffer[byte..byte + take]);
+            done += take;
             if done == wanted {
-                break;
+                return Ok(Some(done));
             }
-            visited += 1;
-            if visited >= self.chain_limit() {
-                return Err(FatError::Unbounded);
-            }
-            match self.next_cluster(current)? {
-                Next::Cluster(next) => {
-                    cycle_hare = self.advance_cycle_hare(cycle_hare)?;
-                    if cycle_hare == Some(next) {
-                        return Err(FatError::Unbounded);
-                    }
-                    current = next;
-                }
-                Next::End => return Err(FatError::Truncated),
-                Next::Bad | Next::Free => return Err(FatError::BadCluster(current)),
+            within += take;
+            if within == cluster_bytes as usize {
+                self.advance_file(&mut position, &mut slow, &mut fast)?;
+                within = 0;
             }
         }
-
-        Ok(done)
     }
 }
 

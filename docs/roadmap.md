@@ -243,8 +243,9 @@ Phase 9:
   VirtIO transport and MSI-X geometry are discovered through conventional capabilities.
 - VirtIO block runs per-core queues in one driver process (D-799). The read-only restart
   witness fills all 32 request slots on each active queue after reconnect (D-803). The QEMU
-  scratch witness streams writes and measures three recoveries with kills a second apart. It keeps a client-owned
-  journal and checks acknowledged data after reconnect (D-802). NVMe retains its domain.
+  scratch witness streams writes and measures three recoveries with kills a second apart.
+  It keeps a client-owned journal and checks acknowledged data after reconnect (D-802).
+  NVMe retains its domain.
 - VirtIO network runs a receive/transmit pair in a fenced process (D-807).
   `cargo xtask net-check` exchanges batches of 32 Ethernet frames with an isolated QEMU
   peer across two driver generations. Per-core network pairs and the comparison with the
@@ -264,8 +265,9 @@ Phase 10:
 - The NVMe path is read-only: no Identify Controller, PRP lists, Write, Flush, shutdown
   notification, status decoding or 4096-byte blocks (`libs/nvme`, `kernel/src/nvme/io.rs`).
 - The kernel parses FAT32 one sector per command at a fixed sector 2048 with no partition table, and
-  walks a file's chain from its first cluster on every read (`libs/fat32`, `kernel/src/fs.rs`), so a
-  program that picks a large `Read` offset holds the one worker for three device reads a cluster.
+  walks a file's chain from its first cluster on every read (`libs/fat32`, `kernel/src/fs.rs`).
+  File seeks yield after at most twelve table reads per turn (D-811). A path lookup can still
+  hold the worker across a whole directory scan.
   The object store needs a partition table, a bounded block-range capability and extents over
   buffers mapped once.
 - The VFS, tmpfs, devfs and file worker run in the kernel (`kernel/src/vfs.rs`,
