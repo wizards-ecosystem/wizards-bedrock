@@ -42,7 +42,9 @@ jobs:
           if ($manifest -notmatch '(?m)^channel = "([^"]+)"') { throw 'Missing pinned toolchain' }
           $toolchain = "$($Matches[1])-x86_64-pc-windows-gnu"
           rustup set default-host x86_64-pc-windows-gnu
-          rustup toolchain install $toolchain --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none
+          $hostFlags = @()
+          if ($env:RUNNER_ARCH -eq 'ARM64') { $hostFlags += '--force-non-host' }
+          rustup toolchain install $toolchain --profile minimal --component rustfmt --component clippy --target x86_64-unknown-none @hostFlags
           "CARGO_HOME=$env:CARGO_HOME" >> $env:GITHUB_ENV
           "RUSTUP_HOME=$env:RUSTUP_HOME" >> $env:GITHUB_ENV
       - name: Verify the Windows GNU quickstart
