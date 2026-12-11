@@ -239,11 +239,10 @@ Phase 9:
 - The second-level table arena never returns a table: an unmap clears the leaf and keeps every
   table it carved (`wost/src/arch/x86_64/vtd.rs`).
 - Conventional PCI capabilities, VirtIO transport ranges and MSI-X geometry are discovered
-  through CF8/CFC (D-785). Drivers still need ECAM, MSI-X vector installation and bus-master
-  admission for devices beyond NVMe.
+  through CF8/CFC (D-785). Drivers still need ECAM and MSI-X vector installation.
 - VirtIO block and network negotiate the modern interface and read their required queue
   limits through the mapped BAR. The block probe reads one sector through an isolated split
-  queue before NVMe takes the domain (D-788). Persistent queues and driver-world execution are open.
+  queue while NVMe retains its domain (D-789). Persistent queues and driver-world execution are open.
 - Claims are linear tokens never dropped, and uncertain outcomes park in write-only statics
   (`kernel/src/pci.rs`, `kernel/src/iommu.rs`, `kernel/src/nvme.rs`). Restartable drivers need a
   revoke that cannot be refused.
@@ -277,9 +276,6 @@ Later phases:
 - A clock rated from CPUID leaf 0x15 has no independent check: the APIC timer is measured against
   the same counter and no watchdog runs (`kernel/src/time.rs`). No supported machine takes that
   path yet. Where the PIT counts, one PIT window must cross-check the rate before it is trusted.
-- The topology snapshot honours the multifunction bit, so a device that answers at functions 1 to
-  7 while function 0 claims one function is absent from the DMAR proof (`kernel/src/pci.rs`). The
-  entry fence still clears its bus mastering and the empty VT-d root denies it.
 - The toolchain and the `limine` 0.5.0 pin change only when a concrete need forces it.
 
 ## 8. Open decisions

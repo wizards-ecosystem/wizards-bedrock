@@ -186,9 +186,6 @@ pub(crate) fn snapshot_topology(
                 } else {
                     topology.observe(entry.at, entry.class, entry.header, bus_numbers)?;
                 }
-                if function == 0 && !entry.header.is_multifunction() {
-                    break;
-                }
             }
         }
     }
