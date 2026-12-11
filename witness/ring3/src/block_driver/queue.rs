@@ -2,10 +2,7 @@ use core::sync::atomic::{Ordering, fence};
 
 use native_abi::PAGE_BYTES;
 use native_abi::ring::{Opcode, Submission};
-use virtio::block::queue::{
-    AVAILABLE, COMPLETION_BYTES, DEPTH, DESCRIPTORS_PER_REQUEST, PAIRS, REQUEST, REQUESTS, STATUS,
-    payload,
-};
+use virtio::block::queue::{AVAILABLE, PAIRS, REQUESTS, Slot, available_entry, verify_batch};
 use virtio::{block, split};
 use witness_rt::Data;
 
@@ -71,15 +68,11 @@ impl Queue {
         }
         let shard = self.shard as usize;
         let [mut outbound, mut inbound] = pages(shard, 0);
-        let [outbound_address, inbound_address] = self.addresses[0];
         let first = self.submitted;
         let mut reads = 0;
         for (member, operation) in operations.iter().copied().enumerate() {
-            let slot = usize::from(self.submitted) % REQUESTS;
-            let head = slot * DESCRIPTORS_PER_REQUEST;
-            let header = REQUEST + slot * block::REQUEST_BYTES as usize;
-            let status = STATUS + slot;
-            let (pair, data_offset) = payload(slot);
+            let slot = Slot::at(self.submitted);
+            let (pair, data_offset) = slot.payload();
             let (request, data) = match operation {
                 Operation::Read(sector) => {
                     pages(shard, pair)[1].write(data_offset, &[0xa5; SECTOR_BYTES]);
@@ -98,36 +91,13 @@ impl Queue {
                 }
                 Operation::Flush => (block::Request::Flush, None),
             };
-            outbound.write(header, &request.encode());
-            inbound.write(status, &[u8::MAX]);
+            outbound.write(slot.header(), &request.encode());
+            inbound.write(slot.status(), &[u8::MAX]);
             outbound.write(
-                head * split::DESCRIPTOR_BYTES,
-                &split::descriptor(
-                    outbound_address + header as u64,
-                    block::REQUEST_BYTES,
-                    false,
-                    Some((head + 1) as u16),
-                ),
+                slot.descriptors_at(),
+                slot.descriptors(self.addresses[0], data).as_flattened(),
             );
-            let mut status_index = head + 1;
-            if let Some((address, device_writes)) = data {
-                status_index += 1;
-                outbound.write(
-                    (head + 1) * split::DESCRIPTOR_BYTES,
-                    &split::descriptor(
-                        address,
-                        block::SECTOR_BYTES,
-                        device_writes,
-                        Some(status_index as u16),
-                    ),
-                );
-            }
-            outbound.write(
-                status_index * split::DESCRIPTOR_BYTES,
-                &split::descriptor(inbound_address + status as u64, 1, true, None),
-            );
-            let entry = AVAILABLE + split::RING_ELEMENTS + ring_slot(self.submitted) * 2;
-            outbound.write_u16(entry, head as u16);
+            outbound.write_u16(available_entry(self.submitted), slot.head());
             self.submitted = self.submitted.wrapping_add(1);
         }
         outbound.write_u16(AVAILABLE, if interrupt { 0 } else { split::NO_INTERRUPT });
@@ -193,7 +163,7 @@ impl Queue {
         member: usize,
         expected: &[u8; SECTOR_BYTES],
     ) -> Result<(), Failure> {
-        let slot = (usize::from(posted.first) + member) % REQUESTS;
+        let slot = Slot::at(posted.first.wrapping_add(member as u16));
         verify_data(self.shard as usize, slot, expected)
     }
 }
@@ -204,51 +174,23 @@ pub(super) fn verify_read_batch(shard: usize) -> Result<(), Failure> {
         return Err(Failure::Child);
     }
     verify_completions(&inbound, 0, REQUESTS as u16, u32::MAX)?;
-    for slot in 0..REQUESTS {
-        verify_data(shard, slot, &[0; SECTOR_BYTES])?;
+    for index in 0..REQUESTS as u16 {
+        verify_data(shard, Slot::at(index), &[0; SECTOR_BYTES])?;
     }
     Ok(())
 }
 
 fn verify_completions(inbound: &Data, first: u16, count: u16, reads: u32) -> Result<(), Failure> {
-    fence(Ordering::Acquire);
-    let mut seen = 0;
-    for step in 0..count {
-        let index = ring_slot(first.wrapping_add(step));
-        let offset = split::RING_ELEMENTS + index * split::USED_ELEMENT_BYTES;
-        let mut element = [0; split::USED_ELEMENT_BYTES];
-        inbound.read(offset, &mut element);
-        let [a, b, c, d, e, f, g, h] = element;
-        let head = u32::from_le_bytes([a, b, c, d]) as usize;
-        let slot = head / DESCRIPTORS_PER_REQUEST;
-        let member = (slot + REQUESTS - usize::from(first) % REQUESTS) % REQUESTS;
-        if !head.is_multiple_of(DESCRIPTORS_PER_REQUEST)
-            || slot >= REQUESTS
-            || member >= usize::from(count)
-        {
-            return Err(Failure::Child);
-        }
-        let bit = 1 << member;
-        let bytes = if reads & bit != 0 {
-            COMPLETION_BYTES
-        } else {
-            1
-        };
-        let mut status = [u8::MAX];
-        inbound.read(STATUS + slot, &mut status);
-        if seen & bit != 0
-            || u32::from_le_bytes([e, f, g, h]) != bytes
-            || status != [block::STATUS_OK]
-        {
-            return Err(Failure::Child);
-        }
-        seen |= bit;
-    }
-    Ok(())
+    verify_batch(first, count, reads, |offset, bytes| {
+        inbound.read(offset, bytes);
+        true
+    })
+    .then_some(())
+    .ok_or(Failure::Child)
 }
 
-fn verify_data(shard: usize, slot: usize, expected: &[u8; SECTOR_BYTES]) -> Result<(), Failure> {
-    let (pair, offset) = payload(slot);
+fn verify_data(shard: usize, slot: Slot, expected: &[u8; SECTOR_BYTES]) -> Result<(), Failure> {
+    let (pair, offset) = slot.payload();
     let mut data = [0; SECTOR_BYTES];
     pages(shard, pair)[1].read(offset, &mut data);
     (data == *expected).then_some(()).ok_or(Failure::Child)
@@ -260,8 +202,4 @@ fn pages(shard: usize, pair: usize) -> [Data; 2] {
         Data::mapped(outbound),
         Data::mapped(outbound + PAGE_BYTES as u64),
     ]
-}
-
-fn ring_slot(index: u16) -> usize {
-    usize::from(index % DEPTH)
 }
