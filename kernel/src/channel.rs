@@ -603,7 +603,11 @@ fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
     from == there.node()
         || match object {
             ObjectRef::Memory(memory) => crate::memory::shareable(from, memory),
-            ObjectRef::ForeignMemory(_) | ObjectRef::Space(_) | ObjectRef::Process(_) => false,
+            ObjectRef::ForeignMemory(_)
+            | ObjectRef::Space(_)
+            | ObjectRef::Process(_)
+            | ObjectRef::Console
+            | ObjectRef::Input => false,
             ObjectRef::World(node) | ObjectRef::CodeQuota(node) => there.governs(node),
             ObjectRef::Endpoint(_)
             | ObjectRef::File(_)

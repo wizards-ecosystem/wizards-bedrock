@@ -3,7 +3,8 @@ use native_abi::witness::behaviour::{ECHO, FAULT};
 use native_abi::{directory, wait, witness, world};
 use witness_rt::Entry;
 
-use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES};
+use crate::boot_program::{BootGrants, BootProgram, Child, Failure, STACK_PAGES};
+use crate::terminal;
 
 const CHILD_FRAMES_PER_COLOUR: u32 = 128;
 const SMALL_FRAMES_PER_COLOUR: u32 = 8;
@@ -25,11 +26,26 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             (wait::FAULTED, INVALID_OPCODE_VECTOR),
         )
     })?;
-    let Some(handle) = program.image.directory else {
-        return Ok(witness::SUPERVISOR_NO_DIRECTORY);
+    let verdict = if let Some(handle) = program.grants.directory {
+        list_directory(&mut program, handle)?;
+        witness::SUPERVISOR_AGREED
+    } else {
+        witness::SUPERVISOR_NO_DIRECTORY
     };
-    list_directory(&mut program, handle)?;
-    Ok(witness::SUPERVISOR_AGREED)
+    if let (Some(console), Some(input)) = (program.grants.console, program.grants.input) {
+        let child = program.spawn(Child {
+            world: 0,
+            argument: witness::behaviour::TERMINAL,
+            stack_pages: STACK_PAGES,
+            grants: Some(BootGrants {
+                console: Some(console),
+                input: Some(input),
+                ..BootGrants::default()
+            }),
+        })?;
+        program.handle(Opcode::Close, child)?;
+    }
+    Ok(verdict)
 }
 
 fn list_directory(program: &mut BootProgram, handle: u64) -> Result<(), Failure> {
@@ -58,7 +74,33 @@ fn list_directory(program: &mut BootProgram, handle: u64) -> Result<(), Failure>
             if *length == 0 || *kind & !directory::IS_DIRECTORY != 0 {
                 return Err(Failure::Bootstrap);
             }
-            entries = tail.get(usize::from(*length)..).ok_or(Failure::Bootstrap)?;
+            let (name, rest) = tail
+                .split_at_checked(usize::from(*length))
+                .ok_or(Failure::Bootstrap)?;
+            if let Some(console) = program.grants.console {
+                let mut line = [0; u8::MAX as usize + 2];
+                for (put, byte) in line.iter_mut().zip(name) {
+                    *put = if byte.is_ascii_graphic() || *byte == b' ' {
+                        *byte
+                    } else {
+                        b'?'
+                    };
+                }
+                let mut end = name.len();
+                if *kind == directory::IS_DIRECTORY {
+                    line[end] = b'/';
+                    end += 1;
+                }
+                line[end] = b'\n';
+                terminal::write(
+                    &mut program.session,
+                    &mut program.data,
+                    console,
+                    directory::BYTES,
+                    &line[..=end],
+                )?;
+            }
+            entries = rest;
         }
         if !entries.is_empty() {
             return Err(Failure::Bootstrap);
@@ -106,7 +148,7 @@ fn refuse_overfill(
         world: constrained,
         argument: ECHO,
         stack_pages,
-        pass_image: false,
+        grants: None,
     }) {
         Err(Failure::Refused(Opcode::ProcessSpawn, status::NO_MEMORY)) => {}
         Err(failure) => return Err(failure),
@@ -133,7 +175,7 @@ fn observe(
         world,
         argument,
         stack_pages: STACK_PAGES,
-        pass_image: false,
+        grants: None,
     })?;
     if program.wait(child)? != expected {
         return Err(Failure::Child);

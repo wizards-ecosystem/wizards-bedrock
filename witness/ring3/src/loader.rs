@@ -20,11 +20,12 @@ fn start(entry: &Entry) -> u64 {
 
 fn launch(entry: &Entry) -> Result<(), Failure> {
     let mut program = BootProgram::open(entry)?;
+    let grants = program.grants;
     let supervisor = program.spawn(Child {
         world: 0,
         argument: witness::behaviour::SUPERVISOR,
         stack_pages: STACK_PAGES,
-        pass_image: true,
+        grants: Some(grants),
     })?;
     let (kind, code) = program.wait(supervisor)?;
     if kind != wait::EXITED

@@ -1169,6 +1169,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Devices
 
+- **D-779** Boot passes the framebuffer console and keyboard as handles within the root world.
+  `WriteConsole` copies bounded UTF-8 at admission and renders on the worker. A single keyboard
+  capability delegates the existing queue to the terminal, so the kernel and user readers cannot
+  compete for a keystroke. The terminal receives `READ` without `TRANSFER`. Teardown restores the
+  boot echo path, and the poller wakes an outstanding ring read when text is ready.
 - **D-39** A port claim reserves the whole width its accesses drive, claims are permanent and taken
   all at once through `PortSpace::reserve_all` (D-138), and `wost` exposes one typed claim per fixed
   device with the port numbers only there (D-351).

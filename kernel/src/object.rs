@@ -20,6 +20,8 @@ pub(crate) enum ObjectType {
     Space,
     Process,
     CodeQuota,
+    Console,
+    Input,
 }
 
 impl ObjectType {
@@ -37,6 +39,8 @@ impl ObjectType {
             Self::Space => Rights::MAP,
             Self::Process => Rights::NONE,
             Self::CodeQuota => Rights::MODIFY,
+            Self::Console => Rights::WRITE,
+            Self::Input => Rights::READ,
         }
     }
 
@@ -51,6 +55,8 @@ impl ObjectType {
             6 => Self::Space,
             7 => Self::Process,
             8 => Self::CodeQuota,
+            9 => Self::Console,
+            10 => Self::Input,
             _ => return None,
         })
     }
@@ -86,6 +92,8 @@ pub(crate) enum ObjectRef {
     Process(Local<Observation>),
     // Weak: the code quota of a world, which execute seals are charged to.
     CodeQuota(NodeRef),
+    Console,
+    Input,
     // An object whose world died in transit, or that may not enter its holder's world: every use
     // answers `DEAD`.
     Dead(ObjectType),
@@ -103,6 +111,8 @@ impl ObjectRef {
             Self::Space(_) => ObjectType::Space,
             Self::Process(_) => ObjectType::Process,
             Self::CodeQuota(_) => ObjectType::CodeQuota,
+            Self::Console => ObjectType::Console,
+            Self::Input => ObjectType::Input,
             Self::Dead(kind) => *kind,
         }
     }
@@ -119,6 +129,8 @@ impl ObjectRef {
             | Self::Space(_)
             | Self::Process(_)
             | Self::CodeQuota(_)
+            | Self::Console
+            | Self::Input
             | Self::Dead(_) => None,
         }
     }
@@ -135,6 +147,8 @@ impl ObjectRef {
             | Self::Space(_)
             | Self::Process(_)
             | Self::CodeQuota(_)
+            | Self::Console
+            | Self::Input
             | Self::Dead(_) => None,
         }
     }
@@ -166,6 +180,8 @@ impl ObjectRef {
             Self::Space(staged) => (12, [staged.to_bits(), 0, 0]),
             Self::Process(observation) => (13, [observation.to_bits(), 0, 0]),
             Self::CodeQuota(node) => (14, [u64::from(node.node), u64::from(node.generation), 0]),
+            Self::Console => (15, [0; 3]),
+            Self::Input => (16, [0; 3]),
         };
         let mut bytes = [0; ENCODED];
         bytes[0] = tag;
@@ -223,6 +239,8 @@ impl ObjectRef {
                 node: first as u32,
                 generation: second as u32,
             }),
+            15 => Self::Console,
+            16 => Self::Input,
             _ => return None,
         };
         Some((object, rights))
@@ -241,8 +259,9 @@ impl ObjectRef {
             | Self::ForeignMemory(_)
             | Self::World(_)
             | Self::CodeQuota(_)
+            | Self::Console
             | Self::Dead(_) => true,
-            Self::Reply(_) => false,
+            Self::Reply(_) | Self::Input => false,
         }
     }
 
@@ -254,11 +273,13 @@ impl ObjectRef {
             Self::Reply(caller) => queue::abandon(world, caller),
             Self::Space(staged) => space::staged::release(world, staged),
             Self::Process(observation) => process::release(world, observation),
+            Self::Input => crate::input::release(),
             Self::File(_)
             | Self::Directory(_)
             | Self::ForeignMemory(_)
             | Self::World(_)
             | Self::CodeQuota(_)
+            | Self::Console
             | Self::Dead(_) => {}
         }
     }

@@ -1,11 +1,13 @@
 // Nothing here draws or logs: a producer may be a trap handler, and a glyph can cost a scroll.
 
 use boot_record::{Fact, Record};
+use core::sync::atomic::{AtomicBool, Ordering};
 use ps2_keys::{Arriving, Decoder, KeyEvent, KeyState, SetProbe, Shift, us};
 use wost::arch::current::interrupt;
 use wost::sync::{Leaf, SpinLock};
 
 use crate::arch::current::i8042::Controller;
+use crate::queue::QueueRef;
 use crate::thread::ThreadContext;
 use crate::wait::WaitQueue;
 use crate::{info, warn};
@@ -130,7 +132,17 @@ pub(crate) fn poll() -> usize {
             break;
         }
     }
-    if delivered > 0 { READERS.wake_all() } else { 0 }
+    if delivered == 0 {
+        return 0;
+    }
+    let (leased, reader) = {
+        let events = EVENTS.lock_leaf();
+        (events.leased, events.reader.filter(|_| events.has_text()))
+    };
+    if let Some(reader) = reader {
+        reader.input_ready();
+    }
+    if leased { 0 } else { READERS.wake_all() }
 }
 
 // Interrupts stay off so a second producer cannot enqueue a later batch ahead of this one.
@@ -169,7 +181,8 @@ fn drain_batch(keystrokes: &mut [Option<Keystroke>; BATCH]) -> usize {
 }
 
 fn deliver(keystroke: Keystroke) -> bool {
-    EVENTS.lock_leaf().push(keystroke)
+    let mut events = EVENTS.lock_leaf();
+    (!events.leased || keystroke.character.is_some()) && events.push(keystroke)
 }
 
 // A fixed ring: a producer may be a trap handler, where the heap is forbidden.
@@ -180,6 +193,8 @@ struct Events {
     ring: [Option<Keystroke>; QUEUED],
     head: usize,
     tail: usize,
+    leased: bool,
+    reader: Option<QueueRef>,
 }
 
 impl Events {
@@ -188,6 +203,8 @@ impl Events {
             ring: [None; QUEUED],
             head: 0,
             tail: 0,
+            leased: false,
+            reader: None,
         }
     }
 
@@ -204,6 +221,13 @@ impl Events {
         self.ring[self.tail].is_some()
     }
 
+    fn has_text(&self) -> bool {
+        self.ring
+            .iter()
+            .flatten()
+            .any(|key| key.character.is_some())
+    }
+
     fn pop(&mut self) -> Option<Keystroke> {
         let keystroke = self.ring[self.tail].take()?;
         self.tail = (self.tail + 1) % QUEUED;
@@ -214,26 +238,92 @@ impl Events {
 static EVENTS: SpinLock<Leaf, Events> = SpinLock::new(Events::new());
 
 static READERS: WaitQueue = WaitQueue::new();
+static POLLING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn available() -> bool {
+    POLLING.load(Ordering::Acquire) && KEYBOARD.lock_leaf().is_some()
+}
+
+pub(crate) fn lease() -> bool {
+    let mut events = EVENTS.lock_leaf();
+    if events.leased {
+        return false;
+    }
+    events.leased = true;
+    true
+}
+
+pub(crate) fn release() {
+    let reader = {
+        let mut events = EVENTS.lock_leaf();
+        events.leased = false;
+        events.reader.take()
+    };
+    if let Some(reader) = reader {
+        reader.input_ready();
+    }
+    READERS.wake_all();
+}
+
+pub(crate) fn listen(here: QueueRef) -> bool {
+    let mut events = EVENTS.lock_leaf();
+    if !events.leased || events.reader.is_some_and(|reader| reader != here) {
+        return false;
+    }
+    events.reader = Some(here);
+    true
+}
+
+pub(crate) fn ready(here: QueueRef) -> bool {
+    let events = EVENTS.lock_leaf();
+    events.reader != Some(here) || events.has_text()
+}
+
+pub(crate) fn read_text(here: QueueRef) -> Result<Option<char>, ()> {
+    let mut events = EVENTS.lock_leaf();
+    if events.reader != Some(here) {
+        return Err(());
+    }
+    while let Some(key) = events.pop() {
+        if let Some(character) = key.character {
+            drop(events);
+            info!("input: ring 3 consumed a key");
+            info!("{}", Record::Fact(Fact::KeyConsumed));
+            return Ok(Some(character));
+        }
+    }
+    Ok(None)
+}
 
 // The emptiness check sits under the waiters lock a producer's wake takes, so no wake is lost.
 pub(crate) fn read_key(context: &mut ThreadContext) -> Keystroke {
     loop {
         // Its own statement, so the queue guard drops before the wait reads the queue.
-        let keystroke = EVENTS.lock(context).pop();
+        let keystroke = {
+            let mut events = EVENTS.lock(context);
+            if events.leased { None } else { events.pop() }
+        };
         if let Some(keystroke) = keystroke {
             return keystroke;
         }
-        READERS.wait_unless(context, || EVENTS.lock_leaf().has_any());
+        READERS.wait_unless(context, || {
+            let events = EVENTS.lock_leaf();
+            !events.leased && events.has_any()
+        });
     }
 }
 
 pub(crate) fn start_poller(context: &mut ThreadContext) {
     match crate::thread::spawn(context, "keyboard-poll", poll_forever, 0) {
         Ok(_) if crate::time::is_calibrated() && interrupt::are_enabled() => {
+            POLLING.store(true, Ordering::Release);
             info!("keyboard: polled every {POLL_INTERVAL_MS} ms");
             info!("{}", Record::Fact(Fact::KeyboardPolled));
         }
-        Ok(_) => info!("keyboard: clockless poller yields between bounded drains"),
+        Ok(_) => {
+            POLLING.store(true, Ordering::Release);
+            info!("keyboard: clockless poller yields between bounded drains");
+        }
         Err(reason) => warn!("keyboard: no poller: {reason}; input is lost"),
     }
 }

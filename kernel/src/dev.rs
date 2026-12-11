@@ -1,5 +1,7 @@
 // The locks keep interrupts on, as scrolling is slow; trap handlers use only the `try_` ones.
 
+use core::fmt::Write;
+
 use wost::boot::Framebuffer;
 use wost::sync::ThreadLock;
 
@@ -43,6 +45,17 @@ pub(crate) fn with_console(operation: impl FnOnce(&mut Console)) {
     if let Some(console) = guard.as_mut() {
         operation(console);
     }
+}
+
+pub(crate) fn console_available() -> bool {
+    CONSOLE.lock().is_some()
+}
+
+pub(crate) fn write_console(text: &str) -> bool {
+    CONSOLE
+        .lock()
+        .as_mut()
+        .is_some_and(|console| console.write_str(text).is_ok())
 }
 
 pub(crate) fn try_with_uart(operation: impl FnOnce(&mut Uart)) {

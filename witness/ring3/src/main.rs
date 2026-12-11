@@ -5,6 +5,7 @@
 
 mod boot_program;
 mod supervisor;
+mod terminal;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -86,6 +87,12 @@ enum Failure {
 }
 
 fn behave(entry: &Entry) -> u64 {
+    if entry.argument() == witness::behaviour::TERMINAL {
+        return match terminal::run(entry) {
+            Ok(()) => AGREED,
+            Err(failure) => failure.exit_status(),
+        };
+    }
     if entry.argument() == witness::behaviour::SUPERVISOR {
         return match supervisor::run(entry) {
             Ok(code) => code,

@@ -80,6 +80,8 @@ pub mod directory {
     pub const IS_DIRECTORY: u8 = 1;
 }
 
+pub const CONSOLE_BYTES: usize = 256;
+
 // The world descriptor `WorldCreate` reads from a buffer, 8-byte aligned.
 pub mod world {
     pub const VERSION: u32 = 2;
@@ -287,6 +289,7 @@ pub mod witness {
         pub const SERVED: u64 = 17;
         pub const CALL_ECHO: u64 = 18;
         pub const SUPERVISOR: u64 = 19;
+        pub const TERMINAL: u64 = 20;
     }
 
     // `SERVED` exits with its draw and this bit, so no failure status can pass for one.

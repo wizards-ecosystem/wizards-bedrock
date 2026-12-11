@@ -38,37 +38,34 @@ pub(super) struct Child {
     pub(super) world: u64,
     pub(super) argument: u64,
     pub(super) stack_pages: u32,
-    pub(super) pass_image: bool,
+    pub(super) grants: Option<BootGrants>,
 }
 
 pub(super) struct BootProgram {
     pub(super) session: Session,
     pub(super) data: Data,
-    pub(super) image: BootImage,
+    image: BootImage,
+    pub(super) grants: BootGrants,
 }
 
 impl BootProgram {
     pub(super) fn open(entry: &Entry) -> Result<Self, Failure> {
-        if entry.version() != entry::VERSION || entry.bootstrap_handle() == 0 {
-            return Err(Failure::Entry);
-        }
-        let mut data = Data::take(entry).ok_or(Failure::Entry)?;
-        let mut session = Session::open(entry)?;
-        let image = BootImage::read(&mut session, &mut data, entry.bootstrap_handle())?;
-        session.simple(Opcode::Close, entry.bootstrap_handle())?;
+        let (session, data, grants) = BootGrants::open(entry)?;
+        let (image, size) = grants.image.ok_or(Failure::Bootstrap)?;
+        let quota = grants.quota.ok_or(Failure::Bootstrap)?;
         Ok(Self {
             session,
             data,
-            image,
+            image: BootImage { image, quota, size },
+            grants,
         })
     }
 
     pub(super) fn spawn(&mut self, child: Child) -> Result<u64, Failure> {
         let (space, entry) = prepare(&mut self.session, self.image, child.stack_pages)?;
         let endpoints = self.session.simple(Opcode::ChannelCreate, 0)?;
-        if child.pass_image {
-            self.image
-                .send(&mut self.session, &mut self.data, endpoints.value)?;
+        if let Some(grants) = child.grants {
+            grants.send(&mut self.session, &mut self.data, endpoints.value)?;
         }
         let mut request = [0; spawn::BYTES];
         request[..4].copy_from_slice(&spawn::VERSION.to_le_bytes());
@@ -213,45 +210,82 @@ fn stage(
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct BootImage {
+struct BootImage {
     image: u64,
     quota: u64,
     size: usize,
-    pub(super) directory: Option<u64>,
 }
 
-impl BootImage {
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct BootGrants {
+    pub(super) image: Option<(u64, usize)>,
+    pub(super) quota: Option<u64>,
+    pub(super) directory: Option<u64>,
+    pub(super) console: Option<u64>,
+    pub(super) input: Option<u64>,
+}
+
+impl BootGrants {
+    pub(super) fn open(entry: &Entry) -> Result<(Session, Data, Self), Failure> {
+        if entry.version() != entry::VERSION || entry.bootstrap_handle() == 0 {
+            return Err(Failure::Entry);
+        }
+        let mut data = Data::take(entry).ok_or(Failure::Entry)?;
+        let mut session = Session::open(entry)?;
+        let grants = Self::read(&mut session, &mut data, entry.bootstrap_handle())?;
+        session.simple(Opcode::Close, entry.bootstrap_handle())?;
+        Ok((session, data, grants))
+    }
+
     fn send(self, session: &mut Session, data: &mut Data, endpoint: u64) -> Result<(), Failure> {
+        let transfer = if self.image.is_some() {
+            Rights::TRANSFER
+        } else {
+            Rights::NONE
+        };
+        let offered = [
+            (
+                role::IMAGE,
+                self.image.map(|(handle, _)| handle),
+                Rights::TRANSFER.union(Rights::READ).union(Rights::MAP),
+            ),
+            (
+                role::CODE_QUOTA,
+                self.quota,
+                Rights::TRANSFER.union(Rights::MODIFY),
+            ),
+            (role::ROOT_DIRECTORY, self.directory, Rights::ENUMERATE),
+            (role::CONSOLE, self.console, Rights::WRITE.union(transfer)),
+            (role::INPUT, self.input, Rights::READ.union(transfer)),
+        ];
+        let mut roles = [0; 5];
+        let mut count = 0;
+        let mut message_bytes = [0; message::BYTES_AT];
+        for (role, handle, rights) in offered {
+            let Some(handle) = handle else { continue };
+            roles[count] = role;
+            let at = message::ENTRIES_AT + count * message::ENTRY_BYTES;
+            message_bytes[at..][..8].copy_from_slice(&handle.to_le_bytes());
+            message_bytes[at + 8..][..4].copy_from_slice(&rights.bits().to_le_bytes());
+            count += 1;
+        }
+        let sizes = self.image.map(|(_, size)| [size as u64]);
+        let arguments: &[&[u8]] = if sizes.is_some() {
+            &[b"witness.elf"]
+        } else {
+            &[]
+        };
         let mut payload = [0; 128];
-        let count = 2 + usize::from(self.directory.is_some());
-        let roles = [role::IMAGE, role::CODE_QUOTA, role::ROOT_DIRECTORY];
         let length = bootstrap::encode(
             &roles[..count],
-            &[b"witness.elf"],
-            &[self.size as u64],
+            arguments,
+            sizes.as_ref().map_or(&[], |sizes| sizes.as_slice()),
             &mut payload,
         )
         .ok_or(Failure::Bootstrap)?;
-        let mut message_bytes = [0; message::BYTES_AT];
         message_bytes[..4].copy_from_slice(&message::VERSION.to_le_bytes());
         message_bytes[message::BYTES..][..4].copy_from_slice(&(length as u32).to_le_bytes());
         message_bytes[message::HANDLES..][..4].copy_from_slice(&(count as u32).to_le_bytes());
-        for (index, (handle, rights)) in [
-            (
-                self.image,
-                Rights::TRANSFER.union(Rights::READ).union(Rights::MAP),
-            ),
-            (self.quota, Rights::TRANSFER.union(Rights::MODIFY)),
-            (self.directory.unwrap_or(0), Rights::ENUMERATE),
-        ]
-        .into_iter()
-        .take(count)
-        .enumerate()
-        {
-            let at = message::ENTRIES_AT + index * message::ENTRY_BYTES;
-            message_bytes[at..][..8].copy_from_slice(&handle.to_le_bytes());
-            message_bytes[at + 8..][..4].copy_from_slice(&rights.bits().to_le_bytes());
-        }
         data.write(0, &message_bytes);
         data.write(message::BYTES_AT, &payload[..length]);
         session.simple(Opcode::ChannelWrite, endpoint)?;
@@ -298,6 +332,8 @@ impl BootImage {
         let mut image = None;
         let mut quota = None;
         let mut directory = None;
+        let mut console = None;
+        let mut input = None;
         for at in (first..sizes_at).step_by(bootstrap::ROLE_BYTES) {
             let index = usize::from(half(at + 2)?);
             if index >= handles {
@@ -332,18 +368,28 @@ impl BootImage {
                         return None;
                     }
                 }
+                role::CONSOLE => {
+                    if console.replace(handle()).is_some() {
+                        return None;
+                    }
+                }
+                role::INPUT => {
+                    if input.replace(handle()).is_some() {
+                        return None;
+                    }
+                }
                 _ => {}
             }
         }
         if sizes.next().is_some() || !sizes.remainder().is_empty() || names.next().is_some() {
             return None;
         }
-        let (image, size) = image?;
         Some(Self {
             image,
-            quota: quota?,
-            size,
+            quota,
             directory,
+            console,
+            input,
         })
     }
 }

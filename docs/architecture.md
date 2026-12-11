@@ -822,6 +822,8 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 22 | `Wait` | needs `WAIT` on a process handle; completes when the process has ended with the detail as value and the kind (1 exited, 2 faulted, 3 killed) as `extra`; `LIMIT` past 4 pending waits |
 | 23 | `ThreadCreate` | starts a thread of the calling process at `argument` with its stack top in `offset` and `second` in `rdi`, and no entry block. The entry must lie in an executable record of a sealed executable object and the top, 16-byte aligned, just above a writable object record, in the caller's space (`DENIED` otherwise); `LIMIT` past the world's threads limit, `BUSY` while another thread's operation has the space, `DEAD` once the process is ending |
 | 29 | `ReadDirectory` | needs `ENUMERATE` on a directory handle. Reads one page into a 512-byte region of buffer 0 and returns the number of bytes produced. With flag bit 0, resumes from the cookie at the start of that region |
+| 30 | `WriteConsole` | needs `WRITE` on a framebuffer console handle. Copies up to 256 bytes of UTF-8 from buffer 0 at `at` and completes with the byte count once rendered |
+| 31 | `ReadInput` | needs a keyboard handle with `READ` and without `TRANSFER`. Completes with one Unicode scalar from a translated keypress. Waits on an empty text queue and accepts cancellation |
 
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
 (4), `CANCELLED` (5), `NOT_FOUND` (6, a cancel that named nothing in flight), `NO_ROOM` (7),
@@ -1061,7 +1063,8 @@ world: it copies the loader module into an object sealed for execution, mapped w
 `address::LOADER` and entered at its first byte, gives it a stack, and posts one bootstrap message
 (`native_abi::bootstrap`) into an endpoint with no peer. Each image role carries a sealed
 read-only handle, an exact byte count and a filename. The message also carries the root world
-without `KILL`, the root's code quota and the FAT root directory if mounted.
+without `KILL`, the root's code quota, the FAT root directory if mounted, and the available
+console and keyboard handles.
 
 The observation (`kernel/src/process/observation.rs`) is an object in the spawner's world, the root
 for a kernel spawn, paid from the spawner's arena. The spawner holds it strongly and the process
@@ -1083,6 +1086,10 @@ It requires `ProcessSpawn` to return `NO_MEMORY` and `WorldInspect` to report un
 that world and its sibling. It then observes a successful echo in the sibling and an invalid-opcode
 fault in a separate world. Every child world is killed and its handle closed before the supervisor
 reports agreement.
+
+The supervisor prints directory names through the console handle. It then starts a ring 3 terminal
+with the console and keyboard handles. The terminal waits for one text character at a time and
+writes it back to the framebuffer.
 
 `witness.elf` is the ring 3 witness, the Rust program `witness/ring3` over the runtime
 `witness/rt`, which alone outside `wost` may write `unsafe`. Its entry block argument picks a
@@ -1229,9 +1236,10 @@ banner, echoed keys and the panic screen; diagnostics stay on serial.
 The PS/2 keyboard (`kernel/src/arch/x86_64/i8042.rs`, `kernel/src/input.rs`) is brought up after
 interrupts are on. `libs/ps2-keys` decodes scancode sets 1 and 2 and reads the set in use from the
 arriving bytes, because the configuration byte and the identity reply are both unreliable. Since
-every I/O APIC line stays masked, a poller thread drains the controller every 10 ms and wakes the
-boot thread. Every fixed device is reached through one permanent typed port claim in `wost`, and a
-claim reserves every port its accesses drive.
+every I/O APIC line stays masked, a poller thread drains the controller every 10 ms. An exclusive
+keyboard handle in the root world routes translated keypresses to the ring reader. Closing the
+handle returns input to the boot thread's echo loop. Every fixed device is reached through one
+permanent typed port claim in `wost`, and a claim reserves every port its accesses drive.
 
 ## 11. The build, the image and the gate
 

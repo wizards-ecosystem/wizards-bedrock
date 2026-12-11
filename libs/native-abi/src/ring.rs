@@ -130,6 +130,8 @@ pub enum Opcode {
     ChannelCall,
     Reply,
     ReadDirectory,
+    WriteConsole,
+    ReadInput,
     Unknown(u32),
 }
 
@@ -165,6 +167,8 @@ impl Opcode {
             27 => Self::ChannelCall,
             28 => Self::Reply,
             29 => Self::ReadDirectory,
+            30 => Self::WriteConsole,
+            31 => Self::ReadInput,
             other => Self::Unknown(other),
         }
     }
@@ -200,6 +204,8 @@ impl Opcode {
             Self::ChannelCall => 27,
             Self::Reply => 28,
             Self::ReadDirectory => 29,
+            Self::WriteConsole => 30,
+            Self::ReadInput => 31,
             Self::Unknown(other) => other,
         }
     }

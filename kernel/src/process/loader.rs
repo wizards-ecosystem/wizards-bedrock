@@ -27,6 +27,8 @@ const WORLD_RIGHTS: Rights = Rights::DUPLICATE
 
 const QUOTA_RIGHTS: Rights = Rights::TRANSFER.union(Rights::MODIFY);
 const DIRECTORY_RIGHTS: Rights = Rights::TRANSFER.union(Rights::ENUMERATE);
+const CONSOLE_RIGHTS: Rights = Rights::TRANSFER.union(Rights::WRITE);
+const INPUT_RIGHTS: Rights = Rights::TRANSFER.union(Rights::READ);
 
 // A boot module handed to the loader: an image role named by its argument.
 #[derive(Clone, Copy, Debug)]
@@ -47,10 +49,14 @@ pub(crate) fn spawn_loader(
     let root = world::root().ok_or(Refusal::Dead)?;
     let world = registry::hold(root).ok_or(Refusal::Dead)?;
     let directory = crate::vfs::root();
+    let console = crate::dev::console_available();
+    let input = console && crate::input::available();
     let mut roles = [0u16; MESSAGE_HANDLES as usize];
     let mut arguments: [&[u8]; MESSAGE_HANDLES as usize] = [&[]; MESSAGE_HANDLES as usize];
     let mut sizes = [0u64; MESSAGE_HANDLES as usize];
-    let count = images.len() + 2 + usize::from(directory.is_some());
+    let console_slot = images.len() + 2 + usize::from(directory.is_some());
+    let input_slot = console_slot + usize::from(console);
+    let count = input_slot + usize::from(input);
     if count > roles.len() {
         return Err(Refusal::Limit);
     }
@@ -63,6 +69,12 @@ pub(crate) fn spawn_loader(
     roles[images.len() + 1] = role::CODE_QUOTA;
     if directory.is_some() {
         roles[images.len() + 2] = role::ROOT_DIRECTORY;
+    }
+    if console {
+        roles[console_slot] = role::CONSOLE;
+    }
+    if input {
+        roles[input_slot] = role::INPUT;
     }
     let mut message = [0u8; MESSAGE_BYTES as usize];
     let length = bootstrap::encode(
@@ -92,6 +104,16 @@ pub(crate) fn spawn_loader(
         moved[images.len() + 1] = Some((ObjectRef::CodeQuota(root), QUOTA_RIGHTS));
         if let Some(directory) = directory {
             moved[images.len() + 2] = Some((ObjectRef::Directory(directory), DIRECTORY_RIGHTS));
+        }
+        if console {
+            moved[console_slot] = Some((ObjectRef::Console, CONSOLE_RIGHTS));
+        }
+        if input {
+            if !crate::input::lease() {
+                release_moved(&world, &mut moved);
+                return Err(Refusal::Limit);
+            }
+            moved[input_slot] = Some((ObjectRef::Input, INPUT_RIGHTS));
         }
         if !channel::post_alone(&world, lone, &message[..length], &mut moved) {
             release_moved(&world, &mut moved);

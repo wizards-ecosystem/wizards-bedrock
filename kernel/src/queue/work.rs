@@ -2,7 +2,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use native_abi::limits::{PATH_BYTES, READ_BYTES};
 use native_abi::ring::{Completion, Submission, flags, status};
-use native_abi::{Rights, directory};
+use native_abi::{CONSOLE_BYTES, Rights, directory};
 use wost::sync::{Leaf, SpinLock};
 
 use super::ring::buffer_bounds;
@@ -41,10 +41,17 @@ struct DirectoryRequest {
 }
 
 #[derive(Debug)]
+struct ConsoleRequest {
+    bytes: [u8; CONSOLE_BYTES],
+    length: usize,
+}
+
+#[derive(Debug)]
 enum WorkPayload {
     OpenAt(OpenRequest),
     Read,
     ReadDirectory(DirectoryRequest),
+    WriteConsole(ConsoleRequest),
 }
 
 impl WorkPayload {
@@ -53,6 +60,7 @@ impl WorkPayload {
             Self::OpenAt(_) => WorkTag::OpenAt,
             Self::Read => WorkTag::Read,
             Self::ReadDirectory(_) => WorkTag::ReadDirectory,
+            Self::WriteConsole(_) => WorkTag::WriteConsole,
         }
     }
 }
@@ -62,6 +70,7 @@ enum WorkTag {
     OpenAt,
     Read,
     ReadDirectory,
+    WriteConsole,
 }
 
 impl WorkTag {
@@ -71,6 +80,7 @@ impl WorkTag {
             (Self::OpenAt, PendingKind::OpenAt { .. })
                 | (Self::Read, PendingKind::Read { .. })
                 | (Self::ReadDirectory, PendingKind::ReadDirectory { .. })
+                | (Self::WriteConsole, PendingKind::WriteConsole { .. })
         )
     }
 }
@@ -505,6 +515,49 @@ impl Queue {
         None
     }
 
+    pub(super) fn write_console(
+        &self,
+        process: Process<'_, '_>,
+        submission: Submission,
+    ) -> Option<Completion> {
+        let token = submission.token;
+        match process.table.resolve(process.context, submission.handle) {
+            Ok((crate::object::ObjectRef::Console, rights)) if rights.contains(Rights::WRITE) => {}
+            Ok((crate::object::ObjectRef::Console, _)) => {
+                return Some(refuse(token, status::DENIED));
+            }
+            Ok(_) => return Some(refuse(token, status::BAD_HANDLE)),
+            Err(error) => return Some(refuse(token, unresolved(error))),
+        }
+        let mut bytes = [0; CONSOLE_BYTES];
+        let Some(length) = self.read_data(&submission, &mut bytes) else {
+            return Some(refuse(token, status::BAD_BUFFER));
+        };
+        if core::str::from_utf8(&bytes[..length]).is_err() {
+            return Some(refuse(token, status::BAD_BUFFER));
+        }
+        let inserted = self.pending.lock_leaf().insert(
+            token,
+            PendingKind::WriteConsole {
+                phase: WorkPhase::Queued,
+            },
+        );
+        let Some((pending, expected)) = inserted else {
+            return Some(refuse(token, status::NO_ROOM));
+        };
+        let work = Work {
+            queue: process.here,
+            pending,
+            expected,
+            payload: WorkPayload::WriteConsole(ConsoleRequest { bytes, length }),
+        };
+        if let Some(work) = FILE_WORK.submit(work) {
+            work.remove_queued(self);
+            return Some(refuse(token, status::NO_ROOM));
+        }
+        None
+    }
+
     fn defer_open_at(&self, token: u32) -> Option<(usize, Pending)> {
         self.pending.lock_leaf().insert(
             token,
@@ -546,12 +599,14 @@ impl Queue {
         let phase = match &mut entry.kind {
             PendingKind::OpenAt { phase }
             | PendingKind::Read { phase, .. }
-            | PendingKind::ReadDirectory { phase } => phase,
+            | PendingKind::ReadDirectory { phase }
+            | PendingKind::WriteConsole { phase } => phase,
             PendingKind::Timer { .. }
             | PendingKind::Kill
             | PendingKind::ChannelRead { .. }
             | PendingKind::ChannelCall { .. }
-            | PendingKind::Wait { .. } => {
+            | PendingKind::Wait { .. }
+            | PendingKind::ReadInput => {
                 return WorkClaim::Stale;
             }
         };
@@ -645,6 +700,14 @@ fn service(context: &mut ThreadContext, mut running: RunningWork) {
             }
         }
         WorkPayload::ReadDirectory(request) => serve_directory(&queue, request),
+        WorkPayload::WriteConsole(request) => {
+            match core::str::from_utf8(&request.bytes[..request.length]) {
+                Ok(text) if crate::dev::write_console(text) => (status::OK, request.length as u64),
+                Ok(_) => (status::UNAVAILABLE, 0),
+                Err(_) => (status::BAD_BUFFER, 0),
+            }
+        }
+
         WorkPayload::OpenAt(OpenRequest {
             directory,
             held,

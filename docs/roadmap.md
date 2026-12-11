@@ -212,6 +212,9 @@ Phase 7:
   the arena refusal, checks the sibling's frame counts and observes both echo and fault endings.
 - The supervisor enumerates the mounted FAT root through `ReadDirectory`. One FAT sector advances
   per request, and each continuation belongs to the directory and world that received it.
+- The supervisor writes the listing to the framebuffer and delegates keyboard and console handles
+  to a ring 3 terminal. The terminal waits for text using `ReadInput` and echoes it with
+  `WriteConsole`.
 
 Phase 8:
 - An `Unmapped` from a generic `unmap` settles its shootdown when dropped, so one dropped under a

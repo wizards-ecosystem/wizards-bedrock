@@ -34,6 +34,7 @@ mod process;
 mod ring;
 #[cfg(feature = "selftest")]
 mod selftest;
+mod terminal;
 mod work;
 mod world;
 
@@ -75,6 +76,10 @@ enum PendingKind {
     ReadDirectory {
         phase: WorkPhase,
     },
+    WriteConsole {
+        phase: WorkPhase,
+    },
+    ReadInput,
     // Ends when the world's teardown credits its frames; a cancel ends only the wait.
     Kill,
     // Armed on its endpoint until a write readies it; served at the next ring wait.
@@ -105,6 +110,7 @@ impl PendingKind {
                 | Self::ChannelRead { .. }
                 | Self::ChannelCall { .. }
                 | Self::Wait { .. }
+                | Self::ReadInput
         ) || self.is_queued_work()
     }
 
@@ -117,6 +123,8 @@ impl PendingKind {
                 phase: WorkPhase::Queued,
                 ..
             } | Self::ReadDirectory {
+                phase: WorkPhase::Queued
+            } | Self::WriteConsole {
                 phase: WorkPhase::Queued
             }
         )
@@ -131,6 +139,8 @@ impl PendingKind {
             Self::OpenAt { .. }
             | Self::Read { .. }
             | Self::ReadDirectory { .. }
+            | Self::WriteConsole { .. }
+            | Self::ReadInput
             | Self::Kill
             | Self::ChannelRead { .. }
             | Self::ChannelCall { .. }
@@ -472,6 +482,8 @@ impl Queue {
             Opcode::OpenAt => return self.open_at(process, submission),
             Opcode::Read => return self.read(process, submission),
             Opcode::ReadDirectory => return self.read_directory(process, submission),
+            Opcode::WriteConsole => return self.write_console(process, submission),
+            Opcode::ReadInput => return self.read_input(process, submission),
             Opcode::Random => self.random(process, submission),
             Opcode::MemoryCreate => memory::create(process, submission),
             Opcode::MemoryCopy => memory::copy(process, submission),
@@ -791,13 +803,17 @@ impl Queue {
             return 0;
         };
         let mut served = 0;
-        while let Some((index, entry)) = self.begin_settlement(|entry| {
-            matches!(
-                entry.kind,
-                PendingKind::ChannelRead { ready: true, .. }
-                    | PendingKind::ChannelCall { ready: true, .. }
-            )
-        }) {
+        loop {
+            let input_ready = crate::input::ready(here);
+            let Some((index, entry)) = self.begin_settlement(|entry| {
+                matches!(
+                    entry.kind,
+                    PendingKind::ChannelRead { ready: true, .. }
+                        | PendingKind::ChannelCall { ready: true, .. }
+                ) || (input_ready && entry.kind == PendingKind::ReadInput)
+            }) else {
+                break;
+            };
             let process = Process {
                 context: &mut *context,
                 world: &world,
@@ -807,6 +823,13 @@ impl Queue {
             };
             let outcome = match entry.kind {
                 PendingKind::ChannelCall { .. } => Some(call::serve(self, process, index, entry)),
+                PendingKind::ReadInput => {
+                    let outcome = terminal::consume(here, entry.token);
+                    if outcome.is_none() {
+                        self.unclaim(index, entry);
+                    }
+                    outcome
+                }
                 _ => channel::serve_ready(self, process, index, entry),
             };
             if let Some(completion) = outcome {
@@ -878,11 +901,15 @@ impl Fields {
                 argument: true,
                 ..none
             },
-            Opcode::Close | Opcode::WorldKill | Opcode::WorldInspect | Opcode::Wait => Self {
+            Opcode::Close
+            | Opcode::WorldKill
+            | Opcode::WorldInspect
+            | Opcode::Wait
+            | Opcode::ReadInput => Self {
                 handle: true,
                 ..none
             },
-            Opcode::OpenAt => Self {
+            Opcode::OpenAt | Opcode::WriteConsole => Self {
                 handle: true,
                 length: true,
                 buffer: true,
