@@ -501,6 +501,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Scheduling, locks and time
 
+- **D-880** The self-test compares closed CPU service with service projected through
+  the current payer's open interval. Each processor publishes a sequence-tagged
+  observation for two generation-tagged sibling subtrees. Unstable samples and samples
+  after clock revocation are discarded. Selection and alarm policy stay in the existing
+  scheduler.
+
 - **D-857** Amend D-815. Moving work takes the inactive payer's positive lead over the
   source floor and the lead of each inactive branch on its path. The destination adds those
   leads after clamping its own keys. Copying the lead charged it twice. Leaving it behind

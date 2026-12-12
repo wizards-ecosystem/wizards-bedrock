@@ -32,6 +32,8 @@ use accounts::{Account, Accounts, Groups};
 
 #[cfg(feature = "selftest")]
 mod selftest;
+#[cfg(feature = "selftest")]
+mod service_trace;
 
 #[cfg(feature = "selftest")]
 use selftest::{LIVE, RETIREMENTS};
@@ -599,6 +601,8 @@ impl RunQueue {
         for _ in 0..BATCH {
             let next = self.pick(mode)?;
             if !self.expire_queued_loan(&next) {
+                #[cfg(feature = "selftest")]
+                service_trace::selected(self, &next);
                 return Some(next);
             }
         }
@@ -711,6 +715,8 @@ impl RunQueue {
 
     fn next_event(&self, now: u64) -> Option<u64> {
         let running = self.current.as_ref()?;
+        #[cfg(feature = "selftest")]
+        service_trace::publish(self);
         if self.revisit {
             return Some(now);
         }
@@ -1791,6 +1797,8 @@ pub(crate) fn replying(caller: ThreadRef, generation: u64) {
         queue.charge_current(&current, time::scheduler_now_ns());
         sched(&current, Sched::end_loan);
         queue.account_current(&current);
+        #[cfg(feature = "selftest")]
+        service_trace::publish(&queue);
     }
     drop(queue);
     saved.restore();

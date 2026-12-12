@@ -241,8 +241,9 @@ Phase 8:
   competes there and uses the remaining processors through its descendants. With equal
   machine-wide weights, the two could receive equal service. Independent processor
   selection gives the wider sibling roughly three times the service. The measurements
-  are observational. Run `cargo xtask test-boot --release` for two processors or add
-  `--four-cpus` for four.
+  are observational. A second sample projects CPU service while a sole runnable worker
+  keeps its interval open (D-880). Run `cargo xtask test-boot --release` for two processors
+  or add `--four-cpus` for four.
 - Generic `unmap` returns an `Unmapped` token that holds the detached frames. The caller releases
   the token after unlocking, as it does for task stacks and device ranges.
 - Paired roots retain PCID pairs on processors with PCID and INVPCID. Shootdowns cover both tags

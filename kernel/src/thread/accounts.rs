@@ -195,6 +195,12 @@ impl Accounts {
         self.tree.consumed(node)
     }
 
+    #[cfg(feature = "selftest")]
+    pub(super) fn active_for_trace(&self, account: Account) -> bool {
+        let group = self.groups.at(Slot::of(account));
+        group.active && group.generation == account.generation
+    }
+
     pub(super) fn select(&self) -> Option<Account> {
         self.tree.next()
     }
