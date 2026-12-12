@@ -124,13 +124,16 @@ impl Controller {
         let negotiation = Command::number_of_queues(self.take_id(), wanted, wanted)
             .ok_or(BringUpError::QueueSize)?;
         let granted = self.submit_admin(negotiation)?.allocated_queue_pairs();
-        if lanes && granted >= u32::from(wanted) {
-            self.lane_capacity = Capacity::new(max_depth);
-        }
+        self.lane_capacity = if lanes && granted >= u32::from(wanted) {
+            Capacity::new(max_depth)
+        } else {
+            None
+        };
 
-        let pair = QueuePair::new(IO_QUEUE, capacity).ok_or(BringUpError::NoMemory)?;
-        // Owned before the first fallible domain transition, so retirement sees a partial map.
-        self.io = Some(pair);
+        if self.identity.is_none() {
+            // Owned before the first fallible domain transition, so retirement sees a partial map.
+            self.io = Some(QueuePair::new(IO_QUEUE, capacity).ok_or(BringUpError::NoMemory)?);
+        }
         // Reachable before the controller can be told about either queue.
         {
             let mut installed = crate::iommu::installed();
@@ -138,6 +141,9 @@ impl Controller {
                 .space(self.function)
                 .ok_or(BringUpError::Isolation)?;
             let pair = self.io.as_mut().ok_or(BringUpError::Isolation)?;
+            if pair.capacity != capacity {
+                return Err(BringUpError::QueueSize);
+            }
             if !pair.map_into(&mut isolation) {
                 return Err(BringUpError::Isolation);
             }
@@ -470,7 +476,7 @@ impl Controller {
                 queue.retain();
             }
             for queue in self.available_lanes.iter_mut().flatten() {
-                queue.retain();
+                queue.retain_mapped();
             }
             self.data.segment_mut().retain();
             if let Some(data) = self.write_data.as_mut() {

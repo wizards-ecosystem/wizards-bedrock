@@ -1317,6 +1317,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   repeat the original admission, compare both Identify digests and read block zero.
   A failed attempt consumes the retry. Neither writable media nor protocol faults
   take this path.
+- **D-882** Reserve optional NVMe queue pairs when boot selects the controller. If
+  the reservation fails, the primary storage path stays available. Grants use the
+  controller's reserved queues and the client's own DMA pages. After verified
+  shutdown and drain, readmission clears and reuses the controller's queue memory.
 - **D-849** Validate every DMA mapping owner before revoking any page of a loan.
   Clear the entire batch and drain once. A failed drain retains the entire batch.
 - **D-853** Mix each tmpfs open ordinal with an independent per-instance mask.

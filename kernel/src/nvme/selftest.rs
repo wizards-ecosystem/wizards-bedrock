@@ -6,7 +6,7 @@ use x86_paging::PAGE_SIZE;
 
 use nvme::{READ_BATCH, TransferError};
 
-use super::{BringUpError, STORAGE, open_lane};
+use super::{BringUpError, LANES, STORAGE, open_lane};
 
 pub(crate) fn read_block_probe_for_test(lba: u64) -> Option<(usize, [u8; 8], [u8; 8])> {
     let mut held = STORAGE.lock();
@@ -55,7 +55,7 @@ pub(crate) fn timeout_quiesces_for_test() -> bool {
     if STORAGE
         .lock()
         .raw()
-        .is_some_and(|controller| controller.lane_capacity.is_some())
+        .is_some_and(|controller| !controller.available_lanes.is_empty())
     {
         return lanes_reconnect_and_quiesce().unwrap_or(false);
     }
@@ -71,6 +71,7 @@ fn time_out_primary() -> bool {
 }
 
 fn lanes_reconnect_and_quiesce() -> Option<bool> {
+    let queues = parked_queue_addresses()?;
     let width = READ_BATCH as u64;
     let grant = 1..(1 + 2 * width);
     let mut pages = lane_pages()?;
@@ -145,7 +146,11 @@ fn lanes_reconnect_and_quiesce() -> Option<bool> {
     crate::info!(
         "nvme: {geometry}-byte batch grant, wrap, reconnect, and timeout fencing: {revoked}"
     );
-    if !revoked || super::readmit_for_grant(&grant).is_err() {
+    if !revoked
+        || parked_queue_addresses() != Some(queues)
+        || super::readmit_for_grant(&grant).is_err()
+        || parked_queue_addresses() != Some(queues)
+    {
         return Some(false);
     }
     let mut fresh = open_lane(0, &mut replacement, grant.clone()).ok()?;
@@ -176,6 +181,23 @@ fn lanes_reconnect_and_quiesce() -> Option<bool> {
         "nvme: {geometry}-byte controller recovered and refused changed identity: {refused}"
     );
     Some(refused)
+}
+
+fn parked_queue_addresses() -> Option<[(u64, u64); LANES + 2]> {
+    let mut held = STORAGE.lock();
+    let controller = held.raw()?;
+    let mut addresses = [(0, 0); LANES + 2];
+    addresses[0] = controller.admin.addresses().ok()?;
+    addresses[1] = controller.io.as_ref()?.addresses().ok()?;
+    for (index, address) in addresses[2..].iter_mut().enumerate() {
+        *address = controller
+            .available_lanes
+            .get(index)?
+            .as_ref()?
+            .addresses()
+            .ok()?;
+    }
+    Some(addresses)
 }
 
 fn lane_pages() -> Option<Vec<DmaSegment>> {

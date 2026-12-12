@@ -1420,6 +1420,8 @@ polling keeps the IOMMU lock free. A timeout or protocol anomaly clears `CC.EN`.
 stop or revocation withholds the affected frames for the boot. Reads fail while stopped.
 
 Up to four more polled pairs each carry one batch of 32 native reads at a time.
+Boot reserves their queue memory after selecting the controller. The primary
+storage path stays available if optional reservation fails.
 The root grants a child a range and 32 client pages. The kernel checks the range,
 processor, generation and bound process, builds the commands and rings the doorbell.
 The device may only write the client pages. Completions can arrive out of order.
@@ -1434,10 +1436,10 @@ old mapping before it clears any and waits for one VT-d drain for the whole loan
 
 After a read-only timeout, a fresh root grant can request readmission once every lane
 has returned. The kernel retains the selected PCI command lease, verifies bus mastering
-off and repeats disabled-controller admission with fresh queues. The controller capabilities
-and SHA-256 digests of the consumed Identify fields must match. The primary path must
-read block zero before new grants can proceed. Failed recovery leaves the controller
-stopped. Outstanding commands, store writes and old grants never replay.
+off and repeats disabled-controller admission with the same cleared queue memory.
+The controller capabilities and SHA-256 digests of the consumed Identify fields must match.
+The primary path must read block zero before new grants can proceed. Failed recovery
+leaves the controller stopped. Outstanding commands, store writes and old grants never replay.
 
 A disposable 16 MiB NVMe namespace is writable only under the QEMU `WZNS` handoff.
 The requester, controller serial and partition table must match. The store addresses

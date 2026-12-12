@@ -610,6 +610,7 @@ struct RetainedController {
 }
 
 pub(crate) fn keep(mut controller: Controller, device: crate::pci::Device) {
+    controller.provision_lanes();
     controller.device = Some(device);
     let mut storage = STORAGE.lock();
     assert!(

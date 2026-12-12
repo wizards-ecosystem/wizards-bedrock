@@ -1,8 +1,10 @@
+use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 
 use nvme::{
-    BlockTransfer, Command, DmaState, Doorbell, PollLimit, READ_BATCH, ReadBatch, TransferError,
+    BlockTransfer, Capacity, Command, DmaState, Doorbell, PollLimit, READ_BATCH, ReadBatch,
+    TransferError,
 };
 use wost::arch::current::vtd::DmaAccess;
 use wost::mm::{DmaSegment, PhysicalAddress};
@@ -15,6 +17,29 @@ use super::{
 
 pub(crate) const LANES: usize = 4;
 pub(super) static QUIESCING: AtomicBool = AtomicBool::new(false);
+
+impl Controller {
+    pub(super) fn provision_lanes(&mut self) {
+        let Some(capacity) = self.lane_capacity else {
+            return;
+        };
+        if let Some(pairs) = reserve_pairs(capacity) {
+            self.available_lanes = pairs;
+        } else {
+            crate::warn!("nvme: no memory for optional driver queues");
+        }
+    }
+}
+
+fn reserve_pairs(capacity: Capacity) -> Option<Vec<Option<QueuePair>>> {
+    let mut pairs = Vec::new();
+    pairs.try_reserve_exact(LANES).ok()?;
+    for index in 0..LANES {
+        let id = IO_QUEUE + 1 + index as u16;
+        pairs.push(Some(QueuePair::new(id, capacity)?));
+    }
+    Some(pairs)
+}
 
 #[derive(Debug)]
 #[must_use = "a lane must return its queues and revoke its client DMA mappings"]
@@ -69,24 +94,23 @@ pub(crate) fn open_lane(
         .ok_or(BringUpError::NotMapped)?;
     let completion_doorbell = nvme::doorbell(controller.capabilities, id, Doorbell::Completion)
         .ok_or(BringUpError::NotMapped)?;
-    if controller.available_lanes.is_empty() {
-        controller
-            .available_lanes
-            .try_reserve_exact(LANES)
-            .map_err(|_| BringUpError::NoMemory)?;
-        controller.available_lanes.resize_with(LANES, || None);
+    let pair = controller
+        .available_lanes
+        .get_mut(index)
+        .ok_or(BringUpError::NoMemory)?
+        .as_mut()
+        .ok_or(BringUpError::NotReady)?;
+    if pair.capacity != capacity {
+        return Err(BringUpError::QueueSize);
     }
-    if controller.available_lanes[index].is_none() {
-        let pair = QueuePair::new(id, capacity).ok_or(BringUpError::NoMemory)?;
+    if !pair.has_mappings() {
         let (submission, completion) = pair.addresses()?;
         let mapped = {
             let mut installed = crate::iommu::installed();
             let mut isolation = installed
                 .space(controller.function)
                 .ok_or(BringUpError::Isolation)?;
-            controller.available_lanes[index]
-                .insert(pair)
-                .map_into(&mut isolation)
+            pair.map_into(&mut isolation)
         };
         if !mapped {
             return controller.fail_controller(BringUpError::Isolation);
@@ -326,9 +350,7 @@ impl Lane {
             return Err(BringUpError::Isolation);
         }
         let index = usize::from(self.queue.id - IO_QUEUE - 1);
-        if active {
-            controller.available_lanes[index] = Some(self.queue);
-        }
+        controller.available_lanes[index] = Some(self.queue);
         controller.leased_lanes &= !(1 << index);
         Ok(())
     }

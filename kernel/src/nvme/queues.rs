@@ -46,6 +46,20 @@ impl QueuePair {
         })
     }
 
+    pub(super) fn reset(&mut self) -> Result<(), BringUpError> {
+        if self.has_mappings() || self.submission.has_mapping() || self.completion.has_mapping() {
+            return Err(BringUpError::Isolation);
+        }
+        if !self.submission.zero() || !self.completion.zero() {
+            return Err(BringUpError::NoMemory);
+        }
+        self.tail = 0;
+        self.submission_head = 0;
+        self.completion_head = 0;
+        self.phase = true;
+        Ok(())
+    }
+
     pub(super) fn addresses(&self) -> Result<(u64, u64), BringUpError> {
         self.submission
             .address()

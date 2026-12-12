@@ -58,11 +58,13 @@ impl Controller {
             return Err(BringUpError::IdentityChanged);
         }
         disable(registers, self.capabilities)?;
-        let (admin, capacity) = preparation::allocate_admin(self.capabilities)?;
-        self.admin = admin;
-        self.io = None;
+        let capacity = self.admin.capacity;
+        self.admin.reset()?;
+        self.io.as_mut().ok_or(BringUpError::NotReady)?.reset()?;
+        for lane in &mut self.available_lanes {
+            lane.as_mut().ok_or(BringUpError::NotReady)?.reset()?;
+        }
         self.lane_capacity = None;
-        self.available_lanes.clear();
         self.next_id = 1;
         preparation::program_admin_registers(registers, &self.admin, capacity)?;
         self.dma = DmaState::idle();
