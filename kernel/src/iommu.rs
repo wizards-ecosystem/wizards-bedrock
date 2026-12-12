@@ -528,19 +528,13 @@ pub(crate) fn establish(device: &pci::Device) -> EstablishOutcome {
     let Some(owner) = fabric.units.get_mut(slot) else {
         return EstablishOutcome::Unavailable;
     };
-    let register_base = owner.register_base;
     if let Err(reason) = device.verify_bus_master_fence() {
         warn!("iommu: requester {at} could not prove its bus-master fence: {reason}");
         return EstablishOutcome::Quarantined;
     }
     match owner.isolation.retarget(at) {
         Retargeting::Retargeted => {
-            let facts = owner.isolation.facts();
-            let domains = owner.isolation.functions().count();
-            info!(
-                "iommu: translation on for {at} at {register_base:#x}: {domains} active domain(s), {}-level walks, cap {:#x}, ecap {:#x}",
-                facts.levels, facts.capability, facts.extended
-            );
+            drop(fabric);
             info!("{}", Record::Fact(Fact::IommuTranslating));
             EstablishOutcome::Established
         }

@@ -555,14 +555,6 @@ impl Vtd {
         Ok(())
     }
 
-    fn unmap(&mut self, slot: usize, segment: &mut DmaSegment) -> Result<(), SegmentChangeError> {
-        if !segment.is_mapped_by(self.active_mut(slot).owner) || segment.is_retained() {
-            return Err(SegmentChangeError::Refused(Error::InvalidRange));
-        }
-        self.revoke_mapped(slot, core::slice::from_mut(segment))
-            .map_err(SegmentChangeError::Retained)
-    }
-
     fn revoke_mapped(&mut self, slot: usize, mapped: &mut [DmaSegment]) -> Result<(), Error> {
         if mapped.is_empty() {
             return Ok(());
@@ -1290,7 +1282,24 @@ impl DmaSpace<'_> {
 
     #[must_use = "a still-mapped segment is still reachable by the device"]
     pub fn unmap_segment(&mut self, segment: &mut DmaSegment) -> Result<(), SegmentChangeError> {
-        self.unit.unmap(self.slot, segment)
+        self.unmap_segments(core::slice::from_mut(segment))
+    }
+
+    #[must_use = "a still-mapped segment is still reachable by the device"]
+    pub fn unmap_segments(
+        &mut self,
+        segments: &mut [DmaSegment],
+    ) -> Result<(), SegmentChangeError> {
+        let owner = self.unit.active_mut(self.slot).owner;
+        if segments
+            .iter()
+            .any(|segment| !segment.is_mapped_by(owner) || segment.is_retained())
+        {
+            return Err(SegmentChangeError::Refused(Error::InvalidRange));
+        }
+        self.unit
+            .revoke_mapped(self.slot, segments)
+            .map_err(SegmentChangeError::Retained)
     }
 
     pub fn domain(&self) -> Option<DmaDomain<'_>> {

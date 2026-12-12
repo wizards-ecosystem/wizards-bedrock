@@ -267,18 +267,6 @@ impl Service {
             }
         };
         let domains = iommu::domain_count();
-        let queues = count * device.profile.queues();
-        info!(
-            "virtio: {} {} driver generation {generation} admitted with {domains} DMA domain(s), {queues} queue(s)",
-            device.lease.at(),
-            self.kind
-        );
-        if domains >= 2 {
-            info!("{}", Record::Fact(Fact::ConcurrentDmaDomains));
-        }
-        if self.kind == virtio::Device::Block && count > 1 && count == percpu::online_count() {
-            info!("{}", Record::Fact(Fact::VirtioBlockShards));
-        }
         driver.generation = generation;
         driver.active = Some(Active {
             owner,
@@ -287,6 +275,13 @@ impl Service {
             doorbells,
             loan,
         });
+        drop(driver);
+        if domains >= 2 {
+            info!("{}", Record::Fact(Fact::ConcurrentDmaDomains));
+        }
+        if self.kind == virtio::Device::Block && count > 1 && count == percpu::online_count() {
+            info!("{}", Record::Fact(Fact::VirtioBlockShards));
+        }
         Ok((generation, count))
     }
 

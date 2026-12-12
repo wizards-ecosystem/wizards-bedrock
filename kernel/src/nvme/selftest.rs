@@ -202,10 +202,14 @@ fn cycle_dma_windows(function: Address) -> Option<()> {
     }
     space.unmap_segment(&mut pairs[1][1]).ok()?;
     space.map_queue_pairs(pairs).ok()?;
-    for page in pairs.as_flattened_mut() {
-        space.unmap_segment(page).ok()?;
+    // A mixed batch must be refused before any of its valid mappings disappear.
+    if space.unmap_segments(&mut scratch[..5]).is_ok()
+        || !scratch[..4].iter().all(DmaSegment::has_mapping)
+    {
+        return None;
     }
-    Some(())
+    space.unmap_segments(&mut scratch[..4]).ok()?;
+    unmapped(&scratch).then_some(())
 }
 
 pub(crate) fn unmapped_write_is_fenced_for_test() -> Option<FenceWitness> {

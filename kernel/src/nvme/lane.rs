@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicBool, Ordering, fence};
 use nvme::{
     BlockTransfer, Command, DmaState, Doorbell, PollLimit, READ_BATCH, ReadBatch, TransferError,
 };
-use wost::arch::current::vtd::{DmaAccess, DmaSpace};
+use wost::arch::current::vtd::DmaAccess;
 use wost::mm::{DmaSegment, PhysicalAddress};
 use x86_paging::PAGE_SIZE;
 
@@ -320,7 +320,7 @@ impl Lane {
         let mut isolation = installed
             .space(self.function)
             .ok_or(BringUpError::Isolation)?;
-        let unmapped = unmap_pages(&mut isolation, pages);
+        let unmapped = isolation.unmap_segments(pages).is_ok();
         let active = !controller.dma.is_quiesced();
         if !active && !self.queue.unmap_from(&mut isolation) || !unmapped {
             return Err(BringUpError::Isolation);
@@ -341,14 +341,6 @@ fn active_controller(
     controller
         .filter(|controller| controller.function == function && !controller.dma.is_settled())
         .ok_or(BringUpError::NotReady)
-}
-
-fn unmap_pages(isolation: &mut DmaSpace<'_>, pages: &mut [DmaSegment]) -> bool {
-    let mut all_unmapped = true;
-    for page in pages {
-        all_unmapped &= isolation.unmap_segment(page).is_ok();
-    }
-    all_unmapped
 }
 
 fn physical_address(page: &DmaSegment) -> Option<u64> {
