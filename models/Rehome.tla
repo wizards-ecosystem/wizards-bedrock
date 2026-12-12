@@ -59,7 +59,6 @@ VARIABLES
     inbox,      \* Each record's queued entries.
     status,     \* none, present or gone (removed from its pool).
     held,       \* The record's standing reference: its table handle or its transit slot.
-    everFwd,    \* Records that were ever forwarded.
     unnamed,    \* Forwarded records a dying world's teardown has unnamed.
     dpc,        \* A record's destroy: idle, or walking `close_toward`.
     dcur,       \* The record `close_toward` is at.
@@ -91,7 +90,7 @@ VARIABLES
     read,       \* Entries read out.
     destroyed   \* Entries destroyed with their record.
 
-recV == << home, link, frozen, inbox, status, held, everFwd, unnamed >>
+recV == << home, link, frozen, inbox, status, held, unnamed >>
 destroyV == << dpc, dcur >>
 endV == << dead, cur, moves >>
 moverV == << mpc, src, dst, copied, snap, cursor, settleTo, waited, follows >>
@@ -110,7 +109,6 @@ Init ==
     /\ inbox = [r \in Rec |-> {}]
     /\ status = [r \in Rec |-> IF r[2] = 0 THEN "present" ELSE "none"]
     /\ held = [r \in Rec |-> r[2] = 0]
-    /\ everFwd = {}
     /\ unnamed = {}
     /\ dpc = [r \in Rec |-> "idle"]
     /\ dcur = [r \in Rec |-> NoRec]
@@ -193,7 +191,7 @@ Begin(e, w) ==
     /\ moves' = [moves EXCEPT ![e] = @ + 1]
     /\ waited' = [waited EXCEPT ![e] = {}]
     /\ follows' = [follows EXCEPT ![e] = 0]
-    /\ UNCHANGED << worldState, home, link, inbox, status, held, everFwd, unnamed, destroyV, dead,
+    /\ UNCHANGED << worldState, home, link, inbox, status, held, unnamed, destroyV, dead,
                     cur, cursor, settleTo, writerV, entryV >>
 
 \* The old world is no longer live: `arrive` makes a dead entry, and the record waits for teardown.
@@ -220,9 +218,9 @@ Forward(e) ==
     /\ link' = [link EXCEPT ![m] = copied[e], ![s] = IF forwards THEN Fwd(m) ELSE @]
     /\ frozen' = [frozen EXCEPT ![s] = FALSE]
     /\ inbox' = [inbox EXCEPT ![m] = snap[e], ![s] = {}]
+    /\ snap' = [snap EXCEPT ![e] = {}]
     /\ status' = [status EXCEPT ![m] = "present"]
     /\ held' = [held EXCEPT ![m] = TRUE]
-    /\ everFwd' = IF forwards THEN everFwd \cup {s} ELSE everFwd
     /\ UNCHANGED unnamed
     /\ cur' = [cur EXCEPT ![e] = m]
     /\ \/ /\ IsOpen(copied[e]) /\ closedMeanwhile
@@ -237,10 +235,10 @@ Forward(e) ==
           /\ mpc' = [mpc EXCEPT ![e] = "release"]
           /\ cursor' = [cursor EXCEPT ![e] = NoRec]
           /\ UNCHANGED settleTo
-    /\ UNCHANGED << worldState, destroyV, dead, moves, src, dst, copied, snap, waited, follows,
+    /\ UNCHANGED << worldState, destroyV, dead, moves, src, dst, copied, waited, follows,
                     writerV, entryV >>
 
-WalkFixed == UNCHANGED << worldState, home, frozen, inbox, status, held, everFwd, unnamed, destroyV,
+WalkFixed == UNCHANGED << worldState, home, frozen, inbox, status, held, unnamed, destroyV,
                           endV, src, dst, copied, snap, writerV, entryV >>
 
 \* `repoint`: each step reaches one record under its lock and lets it go.
@@ -296,8 +294,9 @@ Settle(e) ==
     /\ mpc' = [mpc EXCEPT ![e] = CASE settles /\ IsOpen(settleTo[e]) -> "readback"
                                     [] cursor[e] # NoRec -> "unname"
                                     [] OTHER -> "release"]
-    /\ UNCHANGED << worldState, home, frozen, inbox, status, held, everFwd, unnamed, destroyV, endV,
-                    src, dst, copied, snap, cursor, settleTo, waited, follows, writerV, entryV >>
+    /\ settleTo' = [settleTo EXCEPT ![e] = NoLink]
+    /\ UNCHANGED << worldState, home, frozen, inbox, status, held, unnamed, destroyV, endV,
+                    src, dst, copied, snap, cursor, waited, follows, writerV, entryV >>
 
 \* `settle`'s read-back under the peer's lock: a peer that no longer names the home and is not
 \* forwarded was closed after the relink, so the home moves on to peer closed from that name.
@@ -310,7 +309,7 @@ ReadBack(e) ==
                THEN [link EXCEPT ![me] = Closed]
                ELSE link
     /\ mpc' = [mpc EXCEPT ![e] = "unname"]
-    /\ UNCHANGED << worldState, home, frozen, inbox, status, held, everFwd, unnamed, destroyV, endV,
+    /\ UNCHANGED << worldState, home, frozen, inbox, status, held, unnamed, destroyV, endV,
                     src, dst, copied, snap, cursor, settleTo, waited, follows, writerV, entryV >>
 
 \* `unname` after a walk: the record the new home names, or its one forward, that still names the
@@ -329,7 +328,7 @@ Unname(e) ==
                          -> [link EXCEPT ![g] = Open(new)]
                   [] OTHER -> link
     /\ mpc' = [mpc EXCEPT ![e] = "release"]
-    /\ UNCHANGED << worldState, home, frozen, inbox, status, held, everFwd, unnamed, destroyV, endV,
+    /\ UNCHANGED << worldState, home, frozen, inbox, status, held, unnamed, destroyV, endV,
                     src, dst, copied, snap, cursor, settleTo, waited, follows, writerV, entryV >>
 
 \* The transit reference goes back to the old world; the new home is then in a table.
@@ -337,8 +336,14 @@ Release(e) ==
     /\ mpc[e] = "release"
     /\ held' = [held EXCEPT ![src[e]] = FALSE]
     /\ mpc' = [mpc EXCEPT ![e] = "idle"]
-    /\ UNCHANGED << worldState, home, link, frozen, inbox, status, everFwd, unnamed, destroyV, endV,
-                    src, dst, copied, snap, cursor, settleTo, waited, follows, writerV, entryV >>
+    /\ src' = [src EXCEPT ![e] = NoRec]
+    /\ dst' = [dst EXCEPT ![e] = 0]
+    /\ copied' = [copied EXCEPT ![e] = NoLink]
+    /\ cursor' = [cursor EXCEPT ![e] = NoRec]
+    /\ waited' = [waited EXCEPT ![e] = {}]
+    /\ follows' = [follows EXCEPT ![e] = 0]
+    /\ UNCHANGED << worldState, home, link, frozen, inbox, status, unnamed, destroyV, endV,
+                    snap, settleTo, writerV, entryV >>
 
 \* `write` takes a count on its record and reads its own link; a refusal there changes nothing.
 WBegin(e, x) ==
@@ -359,8 +364,20 @@ WBegin(e, x) ==
     /\ wwaited' = [wwaited EXCEPT ![e] = FALSE]
     /\ UNCHANGED << worldState, recV, destroyV, endV, moverV, wrongClose, wrongBusy, entryV >>
 
-WFixed == UNCHANGED << worldState, home, link, frozen, status, held, everFwd, unnamed, destroyV,
+WFixed == UNCHANGED << worldState, home, link, frozen, status, held, unnamed, destroyV,
                        endV, moverV, read, destroyed >>
+
+WFinish(e) ==
+    /\ wpc' = [wpc EXCEPT ![e] = "idle"]
+    /\ wfrom' = [wfrom EXCEPT ![e] = NoRec]
+    /\ wentry' = [wentry EXCEPT ![e] = NoRec]
+    /\ wtarget' = [wtarget EXCEPT ![e] = NoRec]
+    /\ whop' = [whop EXCEPT ![e] = "first"]
+    /\ wlink' = [wlink EXCEPT ![e] = NoLink]
+    /\ wwaited' = [wwaited EXCEPT ![e] = FALSE]
+    /\ whops' = [whops EXCEPT ![e] = 0]
+    /\ wwaits' = [wwaits EXCEPT ![e] = {}]
+    /\ wmoves' = [wmoves EXCEPT ![e] = 0]
 
 \* `whop` and `wwaited` serve only the one-forward mutation, so the chase leaves them alone.
 Hop(e, h) == whop' = [whop EXCEPT ![e] = IF ChaseWrite THEN @ ELSE h]
@@ -436,9 +453,8 @@ WCommit(e) ==
     /\ worldState[home[wtarget[e]]] = "Live"
     /\ inbox' = [inbox EXCEPT ![wtarget[e]] = @ \cup {wentry[e]}]
     /\ committed' = committed \cup {wentry[e]}
-    /\ wpc' = [wpc EXCEPT ![e] = "idle"]
-    /\ UNCHANGED << wfrom, wentry, wtarget, whop, wlink, wwaited, whops, wwaits, wmoves, wrongClose,
-                    wrongBusy >>
+    /\ WFinish(e)
+    /\ UNCHANGED << wrongClose, wrongBusy >>
     /\ WFixed
 
 \* After a waited-out freeze the forward it left is followed whatever the hop.
@@ -459,10 +475,9 @@ WBusy(e) ==
     /\ wpc[e] = "write"
     /\ Follows(e) \/ Resends(e)
     /\ ~CanHop(e)
-    /\ wpc' = [wpc EXCEPT ![e] = "idle"]
+    /\ WFinish(e)
     /\ wrongBusy' = (wrongBusy \/ moves[Other(e)] = wmoves[e])
-    /\ UNCHANGED << wfrom, wentry, wtarget, whop, wlink, wwaited, whops, wwaits, wmoves, wrongClose,
-                    inbox, committed >>
+    /\ UNCHANGED << wrongClose, inbox, committed >>
     /\ WFixed
 
 \* The writer's own endpoint left its table in a message: the write answers a bad handle.
@@ -470,9 +485,8 @@ WGone(e) ==
     /\ wpc[e] = "write"
     /\ Gone(e) \/ Elsewhere(e)
     /\ OwnLeaving(e)
-    /\ wpc' = [wpc EXCEPT ![e] = "idle"]
-    /\ UNCHANGED << wfrom, wentry, wtarget, whop, wlink, wwaited, whops, wwaits, wmoves, wrongClose,
-                    wrongBusy, inbox, committed >>
+    /\ WFinish(e)
+    /\ UNCHANGED << wrongClose, wrongBusy, inbox, committed >>
     /\ WFixed
 
 WRefuse(e) ==
@@ -486,10 +500,9 @@ WRefuse(e) ==
           /\ ~Follows(e)
           /\ ~Resends(e)
           /\ ~(Elsewhere(e) /\ OwnLeaving(e))
-    /\ wpc' = [wpc EXCEPT ![e] = "idle"]
+    /\ WFinish(e)
     /\ wrongClose' = (wrongClose \/ PeerLive(e))
-    /\ UNCHANGED << wfrom, wentry, wtarget, whop, wlink, wwaited, whops, wwaits, wmoves, wrongBusy,
-                    inbox, committed >>
+    /\ UNCHANGED << wrongBusy, inbox, committed >>
     /\ WFixed
 
 WStep(e) ==
@@ -501,7 +514,7 @@ Read(e, x) ==
     /\ x \in inbox[cur[e]]
     /\ inbox' = [inbox EXCEPT ![cur[e]] = @ \ {x}]
     /\ read' = read \cup {x}
-    /\ UNCHANGED << worldState, home, link, frozen, status, held, everFwd, unnamed, destroyV, endV,
+    /\ UNCHANGED << worldState, home, link, frozen, status, held, unnamed, destroyV, endV,
                     moverV, writerV, committed, destroyed >>
 
 \* Closing the handle drops the last standing reference.
@@ -510,7 +523,7 @@ Close(e) ==
     /\ worldState[home[cur[e]]] = "Live"
     /\ dead' = [dead EXCEPT ![e] = TRUE]
     /\ held' = [held EXCEPT ![cur[e]] = FALSE]
-    /\ UNCHANGED << worldState, home, link, frozen, inbox, status, everFwd, unnamed, destroyV, cur,
+    /\ UNCHANGED << worldState, home, link, frozen, inbox, status, unnamed, destroyV, cur,
                     moves, moverV, writerV, entryV >>
 
 Kill(w) ==
@@ -531,7 +544,8 @@ Dissolve(w) ==
     /\ worldState' = [worldState EXCEPT ![w] = "Dead"]
     /\ dead' = [e \in Ends |-> dead[e] \/ home[cur[e]] = w]
     /\ held' = [r \in Rec |-> held[r] /\ home[r] # w]
-    /\ UNCHANGED << home, link, frozen, inbox, status, everFwd, unnamed, destroyV, cur, moves,
+    /\ unnamed' = {r \in unnamed: home[r] # w}
+    /\ UNCHANGED << home, link, frozen, inbox, status, destroyV, cur, moves,
                     moverV, writerV, entryV >>
 
 \* `destroy`: drain the inbox, take the link, and close toward the peer it named.
@@ -547,7 +561,7 @@ Destroy(r) ==
             /\ UNCHANGED status
        ELSE /\ status' = [status EXCEPT ![r] = "gone"]
             /\ UNCHANGED destroyV
-    /\ UNCHANGED << worldState, home, frozen, held, everFwd, unnamed, endV, moverV, writerV,
+    /\ UNCHANGED << worldState, home, frozen, held, unnamed, endV, moverV, writerV,
                     committed, read >>
 
 \* `close_toward`, one record per step, following forwards.
@@ -562,8 +576,8 @@ Toward(r) ==
                        ELSE link
             /\ dpc' = [dpc EXCEPT ![r] = "idle"]
             /\ status' = [status EXCEPT ![r] = "gone"]
-            /\ UNCHANGED dcur
-    /\ UNCHANGED << worldState, home, frozen, inbox, held, everFwd, unnamed, endV, moverV, writerV,
+            /\ dcur' = [dcur EXCEPT ![r] = NoRec]
+    /\ UNCHANGED << worldState, home, frozen, inbox, held, unnamed, endV, moverV, writerV,
                     entryV >>
 
 \* A link, or a walk or close that follows one, names the record. A write's target does not: the
@@ -582,7 +596,7 @@ Retire(r) ==
     /\ status' = [status EXCEPT ![r] = "gone"]
     /\ destroyed' = destroyed \cup inbox[r]
     /\ inbox' = [inbox EXCEPT ![r] = {}]
-    /\ UNCHANGED << worldState, home, link, frozen, held, everFwd, unnamed, destroyV, endV, moverV,
+    /\ UNCHANGED << worldState, home, link, frozen, held, unnamed, destroyV, endV, moverV,
                     writerV, committed, read >>
 
 \* `unname_forwarded`, while the dying world can still be pinned: for each forwarded record, once
@@ -603,7 +617,7 @@ Teardown(r) ==
                          -> [link EXCEPT ![g] = Open(t)]
                   [] OTHER -> link
     /\ unnamed' = unnamed \cup {r}
-    /\ UNCHANGED << worldState, home, frozen, inbox, status, held, everFwd, destroyV, endV, moverV,
+    /\ UNCHANGED << worldState, home, frozen, inbox, status, held, destroyV, endV, moverV,
                     writerV, entryV >>
 
 \* `dissolve` destroys a dead world's forwarded records, whose names its teardown moved.
@@ -614,7 +628,7 @@ Drop(r) ==
     /\ status' = [status EXCEPT ![r] = "gone"]
     /\ destroyed' = destroyed \cup inbox[r]
     /\ inbox' = [inbox EXCEPT ![r] = {}]
-    /\ UNCHANGED << worldState, home, link, frozen, held, everFwd, unnamed, destroyV, endV, moverV,
+    /\ UNCHANGED << worldState, home, link, frozen, held, unnamed, destroyV, endV, moverV,
                     writerV, committed, read >>
 
 Next ==
