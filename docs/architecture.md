@@ -1338,8 +1338,10 @@ FLUSH feature and the root client's explicit write flag. The client holds an int
 the DMA loan and acknowledges each batch after FLUSH completes. It starts a replacement in a separate world with only its bootstrap endpoint.
 The replacement gets the queue and replay request after the old world retires. The client
 keeps writing between three kills spaced a second apart.
-Each batch is flushed before its receipt, which is flushed before acknowledgment. A replacement
-checks the receipt and payload before deciding to replay. The gate cuts after posting data,
+Each batch uses one queue, rotating between queues. Its payloads are flushed before its
+receipt, which is flushed before acknowledgment. The replacement receives the client's
+last acknowledged batch with its generation and memory grants. It checks the receipt and
+payload before deciding to replay. The gate cuts after posting data,
 after writing the receipt and after flushing it. During the interrupted boot a control sector holds the replacement
 before replay. The host kills that VM, checks the disk, clears the control sector and
 requires a fresh machine to resume at the last surviving receipt.

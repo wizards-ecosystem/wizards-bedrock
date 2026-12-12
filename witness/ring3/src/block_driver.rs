@@ -90,6 +90,7 @@ pub(super) enum Outcome {
 const STATE_OFFSET: usize = size_of::<u16>() + BATCH * INTENT_BYTES;
 const STATE_BYTES: usize = 32;
 const RESUME_BYTES: usize = 4 + STATE_BYTES;
+const WRITE_GRANT_BYTES: usize = size_of::<u64>() + size_of::<u16>();
 
 // The driver checkpoints opaque bytes. Only the client knows the transition for each receipt.
 fn advance(state: [u8; STATE_BYTES], batch: u16) -> [u8; STATE_BYTES] {
@@ -493,19 +494,11 @@ fn connect(
     let rights = Rights::READ.union(Rights::MAP);
     let queue = (memory, rights.union(Rights::WRITE));
     if let Some(journal) = journal {
-        handoff::offer(
-            program,
-            channel,
-            generation,
-            [queue, (journal.handle, rights)],
-        )?;
-        handoff::send(
-            &mut program.session,
-            &mut program.data,
-            channel,
-            u64::from(journal.acknowledged),
-            &[],
-        )?;
+        let mut grant = [0; WRITE_GRANT_BYTES];
+        let (generation, acknowledged) = grant.split_at_mut(size_of::<u64>());
+        generation.copy_from_slice(&attached.value.to_le_bytes());
+        acknowledged.copy_from_slice(&journal.acknowledged.to_le_bytes());
+        handoff::offer_packet(program, channel, &grant, [queue, (journal.handle, rights)])?;
     } else {
         handoff::offer(program, channel, generation, [queue])?;
     }
@@ -555,10 +548,12 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     }
     let count = queue_count(mode & !WRITE_MODE)?;
     let (generation, memory, acknowledged) = if mode & WRITE_MODE != 0 {
-        let (generation, [memory, journal]) = handoff::read(&mut session, &mut data, channel)?;
+        let (grant, [memory, journal]) =
+            handoff::read_packet::<WRITE_GRANT_BYTES, 2>(&mut session, &mut data, channel)?;
+        let (generation, acknowledged) = grant.split_at(size_of::<u64>());
+        let generation = u64::from_le_bytes(generation.try_into().map_err(|_| Failure::Child)?);
+        let acknowledged = u16::from_le_bytes(acknowledged.try_into().map_err(|_| Failure::Child)?);
         session.map(0, journal, JOURNAL, JOURNAL_PAGES, 0)?;
-        let (acknowledged, []) = handoff::read(&mut session, &mut data, channel)?;
-        let acknowledged = u16::try_from(acknowledged).map_err(|_| Failure::Child)?;
         (generation, memory, Some(acknowledged))
     } else {
         let (generation, [memory]) = handoff::read(&mut session, &mut data, channel)?;

@@ -181,6 +181,15 @@ pub(super) fn offer<const N: usize>(
     generation: u64,
     resources: [(u64, Rights); N],
 ) -> Result<(), Failure> {
+    offer_packet(program, channel, &generation.to_le_bytes(), resources)
+}
+
+pub(super) fn offer_packet<const N: usize>(
+    program: &mut BootProgram,
+    channel: u64,
+    bytes: &[u8],
+    resources: [(u64, Rights); N],
+) -> Result<(), Failure> {
     let mut sent = [(0, Rights::READ); N];
     let mut count = 0;
     let result = (|| {
@@ -197,11 +206,11 @@ pub(super) fn offer<const N: usize>(
             sent[count] = (copy, rights);
             count += 1;
         }
-        send(
+        send_packet(
             &mut program.session,
             &mut program.data,
             channel,
-            generation,
+            bytes,
             &sent,
         )
     })();

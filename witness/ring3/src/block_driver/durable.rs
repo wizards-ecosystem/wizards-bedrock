@@ -9,7 +9,7 @@ use native_abi::witness::block_write::{
 use witness_rt::Data;
 
 use super::queue::{Operation, Posted, Queue, SECTOR_BYTES};
-use super::{COMMITTED, Cut, FINISH, FOUND_RECEIPT, INTENT_BYTES, SHARDS, journal_page, shard};
+use super::{COMMITTED, Cut, FINISH, FOUND_RECEIPT, INTENT_BYTES, journal_page, shard};
 use crate::boot_program::{Failure, Session};
 use crate::handoff;
 
@@ -34,7 +34,7 @@ pub(super) fn run(
                 return Err(Failure::Child);
             }
             Recovery::Committed => {
-                flush(queues)?;
+                flush(shard(queues, 0)?)?;
                 true
             }
             Recovery::Replay => {
@@ -94,18 +94,26 @@ fn resume(
         let posted = queue.submit(&requests, true)?;
         queue.complete(posted)?;
         verify_payloads(queue, posted, 0, batch)?;
-        flush(queues)?;
+        flush(queue)?;
     }
     Ok(batch)
 }
 
 fn persist(queues: &mut [Option<Queue>], intent: &Intent, cut: Cut) -> Result<(), Failure> {
-    write_payloads(queues, intent, cut == Cut::Data)?;
+    let queue = shard(queues, usize::from(intent.batch))?;
+    let mut payloads = [(0, [0; SECTOR_BYTES]); BATCH];
+    for (member, payload) in payloads.iter_mut().enumerate() {
+        *payload = intent.member(member)?;
+    }
+    let operations = payloads
+        .each_ref()
+        .map(|(lba, bytes)| Operation::Write(*lba, bytes));
+    let posted = queue.submit(&operations, cut != Cut::Data)?;
     if cut == Cut::Data {
         return Ok(());
     }
-    flush(queues)?;
-    let queue = shard(queues, 0)?;
+    queue.complete(posted)?;
+    flush(queue)?;
     let posted = queue.submit(
         &[Operation::Write(
             receipt_sector(intent.batch),
@@ -115,39 +123,15 @@ fn persist(queues: &mut [Option<Queue>], intent: &Intent, cut: Cut) -> Result<()
     )?;
     queue.complete(posted)?;
     if cut != Cut::Receipt {
-        flush(queues)?;
+        flush(queue)?;
     }
     if cut == Cut::Committed {
-        snapshot::save(shard(queues, 0)?, intent.batch)?;
+        snapshot::save(queue, intent.batch)?;
     }
     Ok(())
 }
 
-fn write_payloads(
-    queues: &mut [Option<Queue>],
-    intent: &Intent,
-    leave_outstanding: bool,
-) -> Result<(), Failure> {
-    for first in (0..BATCH).step_by(queues.len()) {
-        let count = queues.len().min(BATCH - first);
-        let wait = !leave_outstanding || first + count < BATCH;
-        let mut posted = [None; SHARDS];
-        for (index, slot) in posted[..count].iter_mut().enumerate() {
-            let (lba, payload) = intent.member(first + index)?;
-            let queue = shard(queues, index)?;
-            *slot = Some(queue.submit(&[Operation::Write(lba, &payload)], wait)?);
-        }
-        if wait {
-            for (index, posted) in posted.into_iter().take(count).enumerate() {
-                shard(queues, index)?.complete(posted.ok_or(Failure::Child)?)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn flush(queues: &mut [Option<Queue>]) -> Result<(), Failure> {
-    let queue = shard(queues, 0)?;
+fn flush(queue: &mut Queue) -> Result<(), Failure> {
     let posted = queue.submit(&[Operation::Flush], true)?;
     queue.complete(posted)
 }

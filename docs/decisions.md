@@ -1256,6 +1256,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Storage
 
+- **D-868** The durable VirtIO writer submits each receipt's payloads together on one
+  queue and rotates queues between batches. The writer waits for the whole batch
+  before the data flush. Splitting one durability unit across queues added doorbells
+  and completion wakes to a single writer with no independent work to overlap.
+
 - **D-865** Mount an immutable root beside the selected controller under the storage
   lock. Carrying it inside every candidate overflowed the guarded boot stack in debug
   discovery. One raw-access check now excludes both fresh queue grants and controller
