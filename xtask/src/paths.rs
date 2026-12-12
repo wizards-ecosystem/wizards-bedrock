@@ -1,4 +1,3 @@
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -115,26 +114,32 @@ pub(crate) fn create_read_write(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
-
 #[derive(Debug)]
 pub(crate) struct RunDirectory {
     path: PathBuf,
 }
 
 impl RunDirectory {
+    #[expect(
+        clippy::std_instead_of_core,
+        reason = "core::io::ErrorKind is unstable"
+    )]
     pub(crate) fn create(paths: &Paths) -> Result<Self> {
-        let sequence = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-        let path = paths
-            .target_dir
-            .join(QEMU_RUNS)
-            .join(format!("{}-{sequence}", std::process::id()));
-        if path.exists() {
-            std::fs::remove_dir_all(&path)
-                .with_context(|| format!("removing stale {}", path.display()))?;
+        let parent = paths.target_dir.join(QEMU_RUNS);
+        std::fs::create_dir_all(&parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        // PIDs can coincide across namespaces sharing a target directory.
+        let mut sequence = 0_u64;
+        loop {
+            let path = parent.join(format!("{}-{sequence}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => sequence += 1,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("creating {}", path.display()));
+                }
+            }
         }
-        std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))?;
-        Ok(Self { path })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -149,5 +154,23 @@ impl RunDirectory {
 impl Drop for RunDirectory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Paths, RunDirectory};
+    use anyhow::Result;
+
+    #[test]
+    fn reserving_a_second_run_preserves_the_first_disk() -> Result<()> {
+        let paths = Paths::discover()?;
+        let first = RunDirectory::create(&paths)?;
+        std::fs::write(first.image(), b"checkpoint")?;
+        let other = RunDirectory::create(&paths)?;
+        assert_ne!(first.path(), other.path());
+        drop(other);
+        assert_eq!(std::fs::read(first.image())?, b"checkpoint");
+        Ok(())
     }
 }
