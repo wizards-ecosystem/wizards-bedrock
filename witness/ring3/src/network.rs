@@ -16,7 +16,6 @@ const MAPPED: u64 = 0x4000_0000;
 const STACK_BASE: u64 = 0x4010_0000;
 const IO_TIMEOUT_NS: u64 = 5_000_000_000;
 const CONTROL_TIMEOUT_NS: u64 = 30_000_000_000;
-const POLL_NS: u64 = 1_000_000;
 const FAILED: u64 = u64::MAX;
 
 static WORKERS: [Worker; LANES] = [const {
@@ -167,10 +166,13 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             ..Submission::simple(Opcode::ThreadCreate, 0, crate::thread_entry())
         })?;
     }
-    await_workers(&mut session, || READY.load(Ordering::Acquire) == lanes)?;
+    crate::event::until(CONTROL_TIMEOUT_NS, || {
+        READY.load(Ordering::Acquire) == lanes
+    })?;
     let start = uptime();
     START.store(true, Ordering::Release);
-    await_workers(&mut session, || {
+    crate::event::signal();
+    crate::event::until(CONTROL_TIMEOUT_NS, || {
         WORKERS[..lanes]
             .iter()
             .all(|lane| lane.finished.load(Ordering::Acquire) != 0)
@@ -219,10 +221,9 @@ pub(super) fn thread(shard: usize) -> u64 {
     };
     let warmed = batches(&mut pair, &mut pages, &mut signal, first..first + warmup);
     READY.fetch_add(1, Ordering::Release);
+    crate::event::signal();
     let result = warmed.and_then(|_| {
-        while !START.load(Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
+        crate::event::until(CONTROL_TIMEOUT_NS, || START.load(Ordering::Acquire))?;
         let first_sample = first + warmup;
         let finished = batches(
             &mut pair,
@@ -240,6 +241,7 @@ pub(super) fn thread(shard: usize) -> u64 {
         result.as_ref().copied().unwrap_or(FAILED),
         Ordering::Release,
     );
+    crate::event::signal();
     match result {
         Ok(_) => witness::AGREED,
         Err(failure) => failure.exit_status(),
@@ -279,17 +281,6 @@ fn exchange_failure(reason: ExchangeError<Failure>) -> Failure {
         ExchangeError::Ring => Failure::Child,
         ExchangeError::Signal(reason) => reason,
     }
-}
-
-fn await_workers(session: &mut Session, ready: impl Fn() -> bool) -> Result<(), Failure> {
-    let deadline = uptime().saturating_add(CONTROL_TIMEOUT_NS);
-    while !ready() {
-        if uptime() >= deadline {
-            return Err(Failure::Child);
-        }
-        session.submit(Submission::simple(Opcode::Timer, 0, POLL_NS))?;
-    }
-    Ok(())
 }
 
 struct Signal {

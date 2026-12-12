@@ -3,7 +3,9 @@ mod observation;
 mod spawn;
 mod teardown;
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use native_abi::ring::status;
 
 use boot_record::{Exit, Record};
 use world_tree::{NodeRef, ProcessState, ProcessStep, Status};
@@ -78,6 +80,8 @@ pub(crate) struct Process {
     objects: Objects,
     life: SpinLock<Leaf, Life>,
     ending: AtomicBool,
+    event: AtomicU64,
+    waiters: crate::wait::WaitQueue,
     // The address space and everything mapped in it, until the teardown clears it.
     space: SpinLock<Leaf, Seat>,
 }
@@ -98,6 +102,8 @@ impl Process {
             observer,
             objects,
             ending: AtomicBool::new(false),
+            event: AtomicU64::new(1),
+            waiters: crate::wait::WaitQueue::new(),
             life: SpinLock::new(Life {
                 state: ProcessState::Running,
                 step: ProcessStep::Exit,
@@ -263,6 +269,53 @@ impl ProcessRef {
         let world = registry::hold(self.world)?;
         let process = world.processes.hold(self.process)?;
         Some((world, process))
+    }
+
+    pub(crate) fn event_signal(self) -> Result<u64, u32> {
+        let (_world, process) = self.hold().ok_or(status::DEAD)?;
+        let previous = process
+            .event
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value < i64::MAX as u64).then_some(value + 1)
+            })
+            .map_err(|_| status::LIMIT)?;
+        process.waiters.wake_all();
+        Ok(previous + 1)
+    }
+
+    pub(crate) fn event_wait(
+        self,
+        context: &mut ThreadContext,
+        after: u64,
+        world_deadline: u64,
+    ) -> Result<u64, u32> {
+        let (_world, process) = self.hold().ok_or(status::DEAD)?;
+        let clock = registry::clock(self.world).ok_or(status::DEAD)?;
+        let deadline = clock.to_host_ns(world_deadline);
+        loop {
+            if process.is_ending()
+                || registry::state(self.world) != Some(world_tree::WorldState::Live)
+            {
+                return Err(status::DEAD);
+            }
+            let seen = process.event.load(Ordering::Acquire);
+            if seen != after {
+                return Ok(seen);
+            }
+            if seen == i64::MAX as u64 {
+                return Err(status::LIMIT);
+            }
+            if !crate::time::is_calibrated() {
+                return Err(status::UNAVAILABLE);
+            }
+            if crate::time::now_ns() >= deadline {
+                return Err(status::TIMED_OUT);
+            }
+            // Recheck before linking under the wait-list lock, closing the observation-to-park race.
+            process.waiters.wait_until(context, Some(deadline), || {
+                process.event.load(Ordering::Acquire) != after
+            });
+        }
     }
 
     // A thread of this process from a start its space admits, bound to the space and charged to

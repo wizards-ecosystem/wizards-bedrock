@@ -7,6 +7,7 @@ mod block_driver;
 mod boot_directory;
 mod boot_program;
 mod e1000e;
+mod event;
 mod handoff;
 mod nested_ipc;
 mod network;
@@ -260,6 +261,16 @@ fn duplicate(entry: &Entry) -> Result<(), Failure> {
 
 // Idle, the wait returns at once; with a timer in flight it sleeps until that timer completes.
 fn ring_wait(entry: &Entry) -> Result<(), Failure> {
+    // The notification precedes registration. An expired deadline cannot hide the change.
+    let first = event::wait(0, 0);
+    let next = event::signal();
+    if first != 1
+        || next != first + 1
+        || event::wait(first, 0) != next
+        || event::wait(next, 0) != (-i64::from(status::TIMED_OUT)) as u64
+    {
+        return Err(Failure::WrongValue);
+    }
     if witness_rt::call(Call::RingWait, 0) != 0 {
         return Err(Failure::IdleWait);
     }

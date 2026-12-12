@@ -18,7 +18,6 @@ const MAPPED: u64 = 0x4000_0000;
 const STACK_BASE: u64 = 0x4010_0000;
 const IO_TIMEOUT_NS: u64 = 5_000_000_000;
 const CONTROL_TIMEOUT_NS: u64 = 30_000_000_000;
-const POLL_NS: u64 = 1_000_000;
 
 static TX_PAGES: [AtomicU64; BUFFER_PAGES] = [const { AtomicU64::new(0) }; BUFFER_PAGES];
 static RX_PAGES: [AtomicU64; BUFFER_PAGES] = [const { AtomicU64::new(0) }; BUFFER_PAGES];
@@ -125,17 +124,8 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         flags: flags::E1000E_SHARD,
         ..Submission::simple(Opcode::ThreadCreate, 0, crate::thread_entry())
     })?;
-    let deadline = uptime().saturating_add(CONTROL_TIMEOUT_NS);
-    let sample = loop {
-        let sample = FINISHED.load(Ordering::Acquire);
-        if sample != 0 {
-            break sample;
-        }
-        if uptime() >= deadline {
-            return Err(Failure::Child);
-        }
-        session.submit(Submission::simple(Opcode::Timer, 0, POLL_NS))?;
-    };
+    crate::event::until(CONTROL_TIMEOUT_NS, || FINISHED.load(Ordering::Acquire) != 0)?;
+    let sample = FINISHED.load(Ordering::Acquire);
     if decode_sample(sample).is_none() {
         return Err(Failure::Child);
     }
@@ -153,6 +143,7 @@ pub(super) fn thread(cpu: usize) -> u64 {
         result.as_ref().copied().unwrap_or(u64::MAX),
         Ordering::Release,
     );
+    crate::event::signal();
     result.map_or_else(Failure::exit_status, |_| 0)
 }
 

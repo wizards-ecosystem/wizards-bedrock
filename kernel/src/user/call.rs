@@ -113,12 +113,12 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
             } else {
                 &NETWORK
             };
-            let answer = device_caller().and_then(|process| {
+            let answer = caller_process().and_then(|process| {
                 service
                     .notify(process, registers.rdi(), registers.rsi() as usize)
                     .map(|sequence| sequence & crate::virtio_pci::driver::SEQUENCE_MASK)
             });
-            registers.set_return(device_answer(answer));
+            registers.set_return(status_or_value(answer));
         }
         Call::BlockWait | Call::NetworkWait => {
             use crate::virtio_pci::driver::{BLOCK, NETWORK};
@@ -127,7 +127,7 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
             } else {
                 &NETWORK
             };
-            let answer = device_caller().and_then(|process| {
+            let answer = caller_process().and_then(|process| {
                 service.wait(
                     context,
                     process,
@@ -137,10 +137,10 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
                     registers.r10(),
                 )
             });
-            registers.set_return(device_answer(answer));
+            registers.set_return(status_or_value(answer));
         }
         Call::NvmeReadBatch => {
-            let answer = device_caller().and_then(|process| {
+            let answer = caller_process().and_then(|process| {
                 crate::nvme_driver::read(
                     process,
                     registers.rdi(),
@@ -148,16 +148,26 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
                     registers.rdx(),
                 )
             });
-            registers.set_return(device_answer(answer));
+            registers.set_return(status_or_value(answer));
         }
         Call::E1000eNotify => {
-            let answer = device_caller().and_then(|process| {
+            let answer = caller_process().and_then(|process| {
                 crate::e1000e::notify(process, registers.rdi(), registers.rsi(), registers.rdx())
             });
-            registers.set_return(device_answer(answer));
+            registers.set_return(status_or_value(answer));
+        }
+        Call::EventWait => {
+            let answer = caller_process()
+                .and_then(|process| process.event_wait(context, registers.rdi(), registers.rsi()));
+            registers.set_return(status_or_value(answer));
+        }
+        Call::EventSignal => {
+            registers.set_return(status_or_value(
+                caller_process().and_then(ProcessRef::event_signal),
+            ));
         }
         Call::E1000eExchange => {
-            let answer = device_caller().and_then(|process| {
+            let answer = caller_process().and_then(|process| {
                 crate::e1000e::exchange(
                     context,
                     process,
@@ -167,10 +177,10 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
                     registers.r10(),
                 )
             });
-            registers.set_return(device_answer(answer));
+            registers.set_return(status_or_value(answer));
         }
         Call::E1000eWait => {
-            let answer = device_caller().and_then(|process| {
+            let answer = caller_process().and_then(|process| {
                 crate::e1000e::wait(
                     context,
                     process,
@@ -179,7 +189,7 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
                     registers.rdx(),
                 )
             });
-            registers.set_return(device_answer(answer));
+            registers.set_return(status_or_value(answer));
         }
         Call::ThreadBase => {
             // Refused, not faulted: `wrmsr` of a non-canonical base is a `#GP` in kernel context.
@@ -200,11 +210,11 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
     }
 }
 
-fn device_caller() -> Result<ProcessRef, u32> {
+fn caller_process() -> Result<ProcessRef, u32> {
     thread::current_process().ok_or(native_abi::ring::status::DENIED)
 }
 
-fn device_answer(answer: Result<u64, u32>) -> u64 {
+fn status_or_value(answer: Result<u64, u32>) -> u64 {
     answer.unwrap_or_else(|status| (-i64::from(status)) as u64)
 }
 

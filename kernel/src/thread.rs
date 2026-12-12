@@ -1936,9 +1936,7 @@ pub(crate) fn wait_on(
     wait_handing(context, list, until, ready, None);
 }
 
-// As `wait_on`, and when the wait blocks, the processor goes straight to the thread `to` sleeps
-// on, if its wait can still be claimed, instead of to the scheduler's choice; a wait that does not
-// block wakes `to` the ordinary way.
+// A claimed receiver competes under the caller's account, subject to normal selection.
 pub(crate) fn wait_handing(
     context: &mut ThreadContext,
     list: &WaitList,

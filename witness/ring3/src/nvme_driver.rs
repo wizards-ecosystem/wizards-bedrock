@@ -13,6 +13,7 @@ use witness_rt::{Data, Entry};
 const PAGES: u64 = 0x4000_0000;
 const STACKS: u64 = 0x4010_0000;
 const FAILED: u64 = u64::MAX;
+const CONTROL_TIMEOUT_NS: u64 = 60_000_000_000;
 
 static GENERATIONS: [AtomicU64; LANES] = [const { AtomicU64::new(0) }; LANES];
 static FINISHED: [AtomicU64; LANES] = [const { AtomicU64::new(0) }; LANES];
@@ -143,10 +144,13 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             ..Submission::simple(Opcode::ThreadCreate, 0, crate::thread_entry())
         })?;
     }
-    await_workers(&mut session, || READY.load(Ordering::Acquire) == LANES)?;
+    crate::event::until(CONTROL_TIMEOUT_NS, || {
+        READY.load(Ordering::Acquire) == LANES
+    })?;
     let begin = uptime();
     START.store(true, Ordering::Release);
-    await_workers(&mut session, || {
+    crate::event::signal();
+    crate::event::until(CONTROL_TIMEOUT_NS, || {
         FINISHED.iter().all(|end| end.load(Ordering::Acquire) != 0)
     })?;
     let last = FINISHED
@@ -172,19 +176,6 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
 
 fn uptime() -> u64 {
     witness_rt::call(Call::Uptime, 0)
-}
-
-fn await_workers(session: &mut Session, ready: impl Fn() -> bool) -> Result<(), Failure> {
-    let deadline = uptime().saturating_add(60_000_000_000);
-    let mut delay = 1_000_000;
-    while !ready() {
-        if uptime() >= deadline {
-            return Err(Failure::Child);
-        }
-        session.submit(Submission::simple(Opcode::Timer, 0, delay))?;
-        delay = (2 * delay).min(32_000_000);
-    }
-    Ok(())
 }
 
 pub(super) fn thread(index: usize) -> u64 {
@@ -216,16 +207,16 @@ pub(super) fn thread(index: usize) -> u64 {
     };
     let ready = bounded && read(WARMUP_ROUNDS);
     READY.fetch_add(1, Ordering::Release);
-    while !START.load(Ordering::Acquire) {
-        core::hint::spin_loop();
-    }
+    crate::event::signal();
+    let started = crate::event::until(CONTROL_TIMEOUT_NS, || START.load(Ordering::Acquire));
     let rounds = if MEASURE.load(Ordering::Acquire) {
         ROUNDS
     } else {
         2
     };
-    let ok = ready && read(rounds);
+    let ok = ready && started.is_ok() && read(rounds);
     FINISHED[index].store(if ok { uptime() } else { FAILED }, Ordering::Release);
+    crate::event::signal();
     if ok {
         witness::AGREED
     } else {

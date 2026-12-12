@@ -915,9 +915,19 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 16 | `E1000eNotify` | publishes receive and transmit tails in `rsi` and `rdx` for generation `rdi`. All ones skips a tail |
 | 17 | `E1000eWait` | waits on generation `rdi` after sequence `rsi` until deadline `rdx` |
 | 18 | `E1000eExchange` | publishes both tails in `rsi` and `rdx` for generation `rdi`, waits for both last descriptors and returns the interrupt sequence. The relative timeout in `r10` must be positive and at most five seconds |
+| 19 | `EventWait` | returns the process event count if different from `rdi`, otherwise waits until the absolute world deadline in `rsi`. Zero in `rdi` always observes without waiting |
+| 20 | `EventSignal` | advances the count, wakes all process event waiters and returns the new count. Exhaustion returns `LIMIT` without wrapping |
 
-The block calls return the negated ring status on refusal. They authorize the caller against the
-queue lease and its generation. A waiter rechecks that lease when it wakes.
+Device calls authorize the caller against the queue lease and its generation. A waiter
+rechecks that lease when it wakes. Device and event calls return the negated ring status
+on refusal.
+
+Each process owns one event count starting at one. A coordinator observes the count
+before testing its own shared predicate. If the predicate is false it can sleep until
+the count changes. Publishers store their results before advancing the count. A
+notification can cover several results, so waiters test the predicate again. The
+wait-list lock covers the final count check and registration. No pointer from ring 3
+is used as a wait key, and another process cannot name the event.
 
 An unknown number answers `-ENOSYS` (`-38`) and is counted for the service worker to report. Calls
 run in the calling thread's context with interrupts on.
@@ -1543,6 +1553,9 @@ taking pins. `models/Call.tla` checks the `libs/channel-state` call cell over tw
 cell, racing reply, close of the reply right, cancel, timeout and the death of either side: each
 call has exactly one outcome, a reply right succeeds at most once and only on the call it names, a
 received call is never peer closed, and each moved handle is in exactly one place.
+`models/ProcessEvent.tla` separates publication from wakeup and covers overlapping
+notifications to two waiters. Removing the final count check strands a sleeper.
+
 `models/ServiceLoan.tla` checks a sampled three-hop delivered loan against cancellation, cell
 generation reuse and payer death. Its unchecked-ancestor mutation admits a charge after the
 middle call ends. It abstracts each validation as one sample and does not model the elapsed

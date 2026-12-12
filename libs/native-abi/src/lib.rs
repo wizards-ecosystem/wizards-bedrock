@@ -577,6 +577,8 @@ pub enum Call {
     E1000eNotify,
     E1000eWait,
     E1000eExchange,
+    EventWait,
+    EventSignal,
     Unknown(u64),
 }
 
@@ -600,6 +602,8 @@ impl Call {
             16 => Self::E1000eNotify,
             17 => Self::E1000eWait,
             18 => Self::E1000eExchange,
+            19 => Self::EventWait,
+            20 => Self::EventSignal,
             other => Self::Unknown(other),
         }
     }
@@ -623,6 +627,8 @@ impl Call {
             Self::E1000eNotify => 16,
             Self::E1000eWait => 17,
             Self::E1000eExchange => 18,
+            Self::EventWait => 19,
+            Self::EventSignal => 20,
             Self::Unknown(other) => other,
         }
     }

@@ -92,6 +92,12 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("Call.tla", "Call.cfg", None),
     ("Call.tla", "Call.unchecked-reply.cfg", Some("ReplyOnce")),
+    ("ProcessEvent.tla", "ProcessEvent.cfg", None),
+    (
+        "ProcessEvent.tla",
+        "ProcessEvent.no-recheck.cfg",
+        Some("NoLostSignal"),
+    ),
     ("ServiceLoan.tla", "ServiceLoan.cfg", None),
     (
         "ServiceLoan.tla",

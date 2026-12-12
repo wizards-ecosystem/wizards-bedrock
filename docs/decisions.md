@@ -782,6 +782,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Processes
 
+- **D-852** One process-local event count coordinates workers across queues. Signal
+  advances the count before waking, and wait rechecks it under the list lock.
+  Workers keep their predicates in user memory. No address crosses the boundary
+  and no timer polling is required. Calls are independent of the submission ring
+  so a worker need not race its coordinator for a ring slot.
+
 - **D-817** A world stays Dying until its descendant set empties. An early detach could
   recycle an index still named on a child's scheduling path. The reaper defers closure and
   continues other work. This adds a downward dependency to closure, bounded by tree depth.
