@@ -1401,6 +1401,9 @@ self-test name failures for the message only.
 
 ## 12. Models
 
+`models/DurableReceipt.tla` checks persistence ordering, partial writes, driver replacement
+and power loss. Mutations omit the data barrier or accept a receipt for another operation.
+
 `models/Ring.tla` checks ring admission: no dropped completion, reservations equal to unreported
 operations, and never more completions than operations. `models/RingMemory.tla` checks index
 publication with terminal ownership. `models/FileTurns.tla` checks a world FIFO with two slots,

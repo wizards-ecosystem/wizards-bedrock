@@ -9,6 +9,17 @@ const CLEAN: &str = "Model checking completed. No error has been found.";
 
 // Each configuration with the invariant TLC must report violated, or none for a correct model.
 const RUNS: &[(&str, &str, Option<&str>)] = &[
+    ("DurableReceipt.tla", "DurableReceipt.cfg", None),
+    (
+        "DurableReceipt.tla",
+        "DurableReceipt.no-data-flush.cfg",
+        Some("ReceiptHasOutcome"),
+    ),
+    (
+        "DurableReceipt.tla",
+        "DurableReceipt.unchecked-identity.cfg",
+        Some("ReadyHasOutcome"),
+    ),
     ("Ring.tla", "Ring.cfg", None),
     ("RingMemory.tla", "RingMemory.cfg", None),
     (
