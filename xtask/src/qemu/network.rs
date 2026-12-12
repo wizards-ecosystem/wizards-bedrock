@@ -8,7 +8,7 @@ use boot_record::Record;
 use native_abi::witness::{LOADER_AGREED, network};
 
 use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Remapping, serial};
-use crate::paths::RunDirectory;
+use crate::paths::{Paths, RunDirectory};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -112,12 +112,12 @@ fn read_frame<'buffer>(peer: &mut TcpStream, buffer: &'buffer mut [u8]) -> Resul
     }
 }
 
-pub(crate) fn bench(run: &RunDirectory) -> Result<()> {
+pub(crate) fn bench(run: &RunDirectory, paths: &Paths) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         let mut ratios = [0.0; 3];
         for ratio in &mut ratios {
-            *ratio = sample_with_tap(run)?;
+            *ratio = sample_with_tap(run, paths)?;
         }
         ratios.sort_by(f64::total_cmp);
         let median = ratios[1];
@@ -133,13 +133,13 @@ pub(crate) fn bench(run: &RunDirectory) -> Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = run;
+        let _ = (run, paths);
         bail!("the VirtIO network benchmark requires Linux multiqueue TAP");
     }
 }
 
 #[cfg(target_os = "linux")]
-fn sample_with_tap(run: &RunDirectory) -> Result<f64> {
+fn sample_with_tap(run: &RunDirectory, paths: &Paths) -> Result<f64> {
     use core::sync::atomic::{AtomicBool, Ordering};
     use std::net::UdpSocket;
     use std::process::Command;
@@ -161,11 +161,12 @@ fn sample_with_tap(run: &RunDirectory) -> Result<f64> {
         ports.push(peer.local_addr()?.port().to_string());
         peers.push(peer);
     }
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/qemu/network-tap.py");
+    let script = paths.root().join("tools/qemu/network-tap.py");
     let mut command = Command::new("python3");
     command
         .current_dir(run.path())
-        .args([script, "connect", &ports.join(":")])
+        .arg(script)
+        .args(["connect", &ports.join(":")])
         .arg(tap.get_program())
         .args(tap.get_args())
         .args(["-global", "virtio-net-pci.mq=on"])

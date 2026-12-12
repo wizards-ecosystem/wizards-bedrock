@@ -74,7 +74,9 @@ pub fn run(task: Task) -> Result<()> {
         Task::E1000eCheck { timings: true } => {
             exercise(&paths, Kernel::E1000eTimings, qemu::e1000e::timings)
         }
-        Task::NetBench => exercise(&paths, Kernel::NetBench, qemu::network::bench),
+        Task::NetBench => exercise(&paths, Kernel::NetBench, |run| {
+            qemu::network::bench(run, &paths)
+        }),
         Task::NvmeBench => exercise(&paths, Kernel::NvmeBench, qemu::nvme::bench),
         Task::NetCheck => exercise(&paths, Kernel::NetworkWitness, qemu::network::exercise),
         Task::QualifyVmware { kernel } => vmware::qualify(&paths, kernel),
@@ -95,7 +97,11 @@ pub fn run(task: Task) -> Result<()> {
     }
 }
 
-fn exercise(paths: &Paths, kernel: Kernel, check: fn(&RunDirectory) -> Result<()>) -> Result<()> {
+fn exercise(
+    paths: &Paths,
+    kernel: Kernel,
+    check: impl FnOnce(&RunDirectory) -> Result<()>,
+) -> Result<()> {
     let run = RunDirectory::create(paths)?;
     image::build(paths, cargo::Profile::Release, kernel, &run.image(), None)?;
     check(&run)

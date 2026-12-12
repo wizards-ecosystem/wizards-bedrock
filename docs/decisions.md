@@ -1686,6 +1686,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Build, gate and release
 
+- **D-881** Resolve the Bedrock workspace from the directory where `xtask` runs.
+  A cached runner can be shared by several checkouts. Build inputs, vendored files,
+  TAP peers and generated VMware machines belong to the checkout that invoked it.
+
 - **D-875** Reserve a new directory for each TLC invocation of `model-check`, with separate
   transcripts and state directories for each configuration. Preserve progress and failures
   across retries. Run the liveness pass after exploring the complete graph to avoid repeated

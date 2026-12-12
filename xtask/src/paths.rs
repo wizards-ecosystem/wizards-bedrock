@@ -37,10 +37,13 @@ pub(crate) struct Paths {
 impl Paths {
     // `build.target-dir` in a cargo config is not honoured; set CARGO_TARGET_DIR instead.
     pub(crate) fn discover() -> Result<Self> {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let root = manifest_dir
-            .parent()
-            .with_context(|| format!("no workspace above {}", manifest_dir.display()))?
+        let current = std::env::current_dir().context("reading the current directory")?;
+        let root = current
+            .ancestors()
+            .find(|path| {
+                path.join("xtask/Cargo.toml").is_file() && path.join("boot/limine.conf").is_file()
+            })
+            .with_context(|| format!("no Bedrock workspace above {}", current.display()))?
             .to_path_buf();
         let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
             Some(directory) => root.join(directory),
