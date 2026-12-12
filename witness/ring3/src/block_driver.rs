@@ -10,9 +10,11 @@ use native_abi::{PAGE_BYTES, Rights, wait, witness};
 use virtio::block::queue::{PAGES, PAIRS, REQUESTS};
 use witness_rt::{Data, Entry};
 
-use crate::boot_program::{BootProgram, Child, Failure, PreparedChild, STACK_PAGES, Session};
+use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::supervisor::{CHILD_FRAMES_PER_COLOUR, with_world, with_world_threads};
+use crate::supervisor::{
+    CHILD_FRAMES_PER_COLOUR, create_world, retire_world, with_world, with_world_threads,
+};
 
 pub(super) mod bench;
 mod durable;
@@ -28,6 +30,7 @@ const JOURNAL_PAGES: u32 = 2;
 // A durable driver holds a journal image across nested manifest, hash and queue operations.
 const DURABLE_STACK_PAGES: u32 = 8;
 const WRITE_MODE: u64 = 1 << 32;
+const CHECK_FOREIGN_MAPPING: u64 = 1 << 33;
 const SUBMITTED: u64 = 1;
 const COMPLETED: u64 = 2;
 const CUT_SHIFT: u32 = 62;
@@ -217,7 +220,7 @@ pub(super) fn exercise_bench(program: &mut BootProgram) -> Result<u64, Failure> 
         CHILD_FRAMES_PER_COLOUR,
         block_bench::LANES as u32,
         |program, world| {
-            let child = spawn(program, world, memory, BLOCK_BENCH, None, &mut None)?;
+            let child = spawn(program, world, memory, BLOCK_BENCH)?;
             let (kind, code) = program.wait(child.process)?;
             program.handle(Opcode::Close, child.channel)?;
             if kind == wait::EXITED && block_bench::decode(code).is_some() {
@@ -233,7 +236,7 @@ pub(super) fn exercise_bench(program: &mut BootProgram) -> Result<u64, Failure> 
 
 fn exercise_reads(program: &mut BootProgram, memory: u64) -> Result<(), Failure> {
     let first = with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
-        let first = spawn(program, world, memory, BLOCK_PENDING, None, &mut None)?;
+        let first = spawn(program, world, memory, BLOCK_PENDING)?;
         handoff::receive::<0>(
             &mut program.session,
             &mut program.data,
@@ -247,7 +250,7 @@ fn exercise_reads(program: &mut BootProgram, memory: u64) -> Result<(), Failure>
     }
     program.handle(Opcode::Close, first.channel)?;
     with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
-        let replacement = spawn(program, world, memory, BLOCK_REPLAY, None, &mut None)?;
+        let replacement = spawn(program, world, memory, BLOCK_REPLAY)?;
         if !replacement.replaces(first) {
             return Err(Failure::Child);
         }
@@ -268,27 +271,63 @@ fn exercise_reads(program: &mut BootProgram, memory: u64) -> Result<(), Failure>
     })
 }
 
+struct Writer {
+    world: u64,
+    process: u64,
+    channel: u64,
+}
+
+impl Writer {
+    fn start(program: &mut BootProgram, argument: u64) -> Result<Self, Failure> {
+        let world = create_world(program, CHILD_FRAMES_PER_COLOUR, 1)?;
+        let result = program.spawn_connected(Child {
+            world,
+            argument,
+            stack_pages: DURABLE_STACK_PAGES,
+            grants: None,
+        });
+        match result {
+            Ok((process, channel)) => Ok(Self {
+                world,
+                process,
+                channel,
+            }),
+            Err(error) => {
+                let _ = retire_world(program, world);
+                Err(error)
+            }
+        }
+    }
+
+    fn retire(self, program: &mut BootProgram) -> Result<(), Failure> {
+        let retired = retire_world(program, self.world);
+        let closed = program.handle(Opcode::Close, self.channel);
+        retired?;
+        closed?;
+        Ok(())
+    }
+}
+
 fn exercise_writes(
     program: &mut BootProgram,
     memory: u64,
     journal: &mut Journal,
 ) -> Result<Recovery, Failure> {
-    let mut standby = None;
-    let outcome = stream(program, memory, journal, &mut standby);
-    if let Some(prepared) = standby {
-        let released = program.discard_prepared(prepared);
-        if outcome.is_ok() {
-            released?;
-        }
+    let mut standby = Some(Writer::start(program, BLOCK_PENDING)?);
+    let result = stream(program, memory, journal, &mut standby);
+    if let Some(unused) = standby {
+        let process = unused.process;
+        unused.retire(program)?;
+        program.wait(process)?;
     }
-    outcome
+    result
 }
 
 fn stream(
     program: &mut BootProgram,
     memory: u64,
     journal: &mut Journal,
-    standby: &mut Option<PreparedChild>,
+    standby: &mut Option<Writer>,
 ) -> Result<Recovery, Failure> {
     let mut previous = None;
     let mut resumed = 0;
@@ -297,13 +336,16 @@ fn stream(
     let cuts: [Cut; RECOVERIES] = [Cut::Data, Cut::Receipt, Cut::Committed];
     for cycle in 0..=RECOVERIES {
         let finished = cycle == RECOVERIES;
-        let active = with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
-            let mode = if previous.is_some() {
-                BLOCK_REPLAY
-            } else {
-                BLOCK_PENDING
-            };
-            let active = spawn(program, world, memory, mode, Some(journal), standby)?;
+        let writer = standby.take().ok_or(Failure::Child)?;
+        let outcome = (|| {
+            let active = connect(
+                program,
+                writer.world,
+                memory,
+                writer.process,
+                writer.channel,
+                Some(journal),
+            )?;
             if let Some(old) = previous {
                 if !active.replaces(old) {
                     return Err(Failure::Child);
@@ -332,7 +374,8 @@ fn stream(
                     return Err(Failure::Child);
                 }
             } else {
-                *standby = Some(program.prepare_child(DURABLE_STACK_PAGES)?);
+                // The standby holds only a bootstrap endpoint until the old driver retires.
+                *standby = Some(Writer::start(program, BLOCK_REPLAY)?);
                 let started = if let Some(killed) = killed_at {
                     killed
                 } else {
@@ -355,11 +398,13 @@ fn stream(
                 killed_at = Some(now(&mut program.session)?);
             }
             Ok(active)
-        })?;
+        })();
+        let retired = writer.retire(program);
+        let active = outcome?;
+        retired?;
         if !finished && program.wait(active.process)?.0 != wait::KILLED {
             return Err(Failure::Child);
         }
-        program.handle(Opcode::Close, active.channel)?;
         previous = Some(active);
     }
     Ok(Recovery {
@@ -404,8 +449,23 @@ fn spawn(
     world: u64,
     memory: u64,
     argument: u64,
+) -> Result<Connection, Failure> {
+    let (process, channel) = program.spawn_connected(Child {
+        world,
+        argument,
+        stack_pages: STACK_PAGES,
+        grants: None,
+    })?;
+    connect(program, world, memory, process, channel, None)
+}
+
+fn connect(
+    program: &mut BootProgram,
+    world: u64,
+    memory: u64,
+    process: u64,
+    channel: u64,
     journal: Option<&Journal>,
-    standby: &mut Option<PreparedChild>,
 ) -> Result<Connection, Failure> {
     let attached = program.session.submit(Submission {
         handle: world,
@@ -419,21 +479,9 @@ fn spawn(
     })?;
     let generation = attached.value;
     let queues = queue_count(attached.extra)?;
-    let child = Child {
-        world,
-        argument,
-        stack_pages: if journal.is_some() {
-            DURABLE_STACK_PAGES
-        } else {
-            STACK_PAGES
-        },
-        grants: None,
-    };
-    let (process, channel) = if let Some(prepared) = standby.take() {
-        program.spawn_prepared(child, prepared)?
-    } else {
-        program.spawn_connected(child)?
-    };
+    if generation == 1 {
+        verify_foreign_mapping_denied(program, memory)?;
+    }
     let mode = if journal.is_some() { WRITE_MODE } else { 0 };
     handoff::send(
         &mut program.session,
@@ -469,11 +517,42 @@ fn spawn(
     })
 }
 
+fn verify_foreign_mapping_denied(program: &mut BootProgram, memory: u64) -> Result<(), Failure> {
+    with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
+        let (process, channel) = program.spawn_connected(Child {
+            world,
+            argument: BLOCK_PENDING,
+            stack_pages: STACK_PAGES,
+            grants: None,
+        })?;
+        let rights = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
+        handoff::send(
+            &mut program.session,
+            &mut program.data,
+            channel,
+            CHECK_FOREIGN_MAPPING,
+            &[],
+        )?;
+        handoff::offer(program, channel, 0, [(memory, rights)])?;
+        if program.wait(process)? != (wait::EXITED, witness::AGREED) {
+            return Err(Failure::Child);
+        }
+        program.handle(Opcode::Close, channel).map(|_| ())
+    })
+}
+
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut session = Session::open(entry)?;
     let mut data = Data::take(entry).ok_or(Failure::Entry)?;
     let channel = entry.bootstrap_handle();
     let (mode, []) = handoff::read(&mut session, &mut data, channel)?;
+    if mode == CHECK_FOREIGN_MAPPING {
+        let (_, [memory]) = handoff::read(&mut session, &mut data, channel)?;
+        return match session.map(0, memory, QUEUE, QUEUE_PAGES, flags::MAP_WRITE) {
+            Err(Failure::Refused(Opcode::Map, status::DENIED)) => Ok(witness::AGREED),
+            _ => Err(Failure::Child),
+        };
+    }
     let count = queue_count(mode & !WRITE_MODE)?;
     let (generation, memory, acknowledged) = if mode & WRITE_MODE != 0 {
         let (generation, [memory, journal]) = handoff::read(&mut session, &mut data, channel)?;

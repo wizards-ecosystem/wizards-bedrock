@@ -10,6 +10,7 @@ use memory_object::{
 };
 use native_abi::Rights;
 use native_abi::limits::MAPPERS;
+use native_abi::ring::status;
 use world_tree::{Admission, NodeRef, Progress};
 use wost::arch::current::paging::{Flush, FrameRef};
 use wost::mm::pool::{ArenaFrame, Earmark, FrameKind, SealedFrame};
@@ -89,6 +90,7 @@ pub(crate) struct Claim {
 pub(crate) enum ClaimRefusal {
     // The object or its world is ending.
     Closed,
+    Denied,
     Full,
 }
 
@@ -118,6 +120,7 @@ impl Blank for MapperBlock {
 struct Mappers {
     block: Pages<MapperBlock>,
     count: u32,
+    dma: Option<DmaPages>,
     // Set once the object or its world is ending: no slot is claimed after.
     closed: bool,
     // The next object on its world's chain for the reaper.
@@ -136,6 +139,23 @@ impl Mappers {
         };
         mapper
     }
+
+    fn idle(&mut self) -> bool {
+        (0..self.count).all(|index| {
+            matches!(
+                self.mapper(index).slot.state(),
+                MapperState::Free | MapperState::Retired
+            )
+        })
+    }
+}
+
+#[derive(Debug)]
+enum DmaPages {
+    Available(Vec<DmaSegment>),
+    Preparing(NodeRef),
+    Loaned(NodeRef),
+    Retained,
 }
 
 #[derive(Debug)]
@@ -202,7 +222,6 @@ pub(crate) struct MemoryObject {
     kind: Kind,
     pages: u32,
     frames: SpinLock<rank::Object, Pages<Block>>,
-    dma: SpinLock<Leaf, Option<Vec<DmaSegment>>>,
     charged: SpinLock<Leaf, Option<NodeRef>>,
     mappers: SpinLock<Leaf, Mappers>,
 }
@@ -233,11 +252,11 @@ impl MemoryObject {
             kind,
             pages,
             frames: SpinLock::new(blocks),
-            dma: SpinLock::new(None),
             charged: SpinLock::new(None),
             mappers: SpinLock::new(Mappers {
                 block: Pages::build(earmark, u32::from(mappers > 0)),
                 count: mappers,
+                dma: None,
                 closed: false,
                 doomed: None,
             }),
@@ -262,7 +281,7 @@ impl MemoryObject {
             *slot = Some(Frame::Dma(bytes));
             segments.push(segment);
         }
-        *object.dma.get_mut() = Some(segments);
+        object.mappers.get_mut().dma = Some(DmaPages::Available(segments));
         Some(object)
     }
 
@@ -474,54 +493,110 @@ impl MemoryObject {
 pub(crate) struct DmaLoan {
     world: Hold<World>,
     local: Local<MemoryObject>,
-    segments: Option<Vec<DmaSegment>>,
+    segments: Vec<DmaSegment>,
 }
 
 impl DmaLoan {
-    pub(crate) fn take(owner: NodeRef, local: Local<MemoryObject>) -> Option<Self> {
-        let world = registry::hold(owner)?;
-        world.memories.acquire(local).ok()?;
+    pub(crate) fn take(
+        owner: NodeRef,
+        target: NodeRef,
+        local: Local<MemoryObject>,
+    ) -> Result<Self, u32> {
+        let world = registry::hold(owner).ok_or(status::DEAD)?;
+        world
+            .memories
+            .acquire(local)
+            .map_err(|_| status::BAD_HANDLE)?;
         let segments = world
             .memories
             .hold(local)
-            .and_then(|object| object.dma.lock_leaf().take());
-        let loan = Self {
+            .ok_or(status::BAD_HANDLE)
+            .and_then(|object| object.lend_dma(target));
+        let segments = match segments {
+            Ok(segments) => segments,
+            Err(code) => {
+                release(&world, local);
+                return Err(code);
+            }
+        };
+        Ok(Self {
             world,
             local,
             segments,
-        };
-        loan.segments.is_some().then_some(loan)
+        })
     }
 
     pub(crate) fn segments(&mut self) -> &mut Vec<DmaSegment> {
-        let Some(segments) = self.segments.as_mut() else {
-            panic!("a live DMA loan lost its pages");
+        &mut self.segments
+    }
+
+    pub(crate) fn admit(&self) {
+        let Some(object) = self.world.memories.hold(self.local) else {
+            panic!("a DMA loan lost its memory object");
         };
-        segments
+        let mut mappers = object.mappers.lock_leaf();
+        let Some(DmaPages::Preparing(target)) = mappers.dma else {
+            panic!("an unprepared DMA loan was admitted");
+        };
+        mappers.dma = Some(DmaPages::Loaned(target));
     }
 }
 
 impl Drop for DmaLoan {
     fn drop(&mut self) {
-        if let Some(segments) = self.segments.take()
-            && segments
+        if let Some(object) = self.world.memories.hold(self.local) {
+            let returned = if self
+                .segments
                 .iter()
                 .all(|page| !page.has_mapping() && !page.is_retained())
-            && let Some(object) = self.world.memories.hold(self.local)
-        {
-            let previous = object.dma.lock_leaf().replace(segments);
-            assert!(previous.is_none(), "DMA pages returned twice");
+            {
+                DmaPages::Available(core::mem::take(&mut self.segments))
+            } else {
+                DmaPages::Retained
+            };
+            let previous = object.mappers.lock_leaf().dma.replace(returned);
+            assert!(
+                matches!(previous, Some(DmaPages::Preparing(_) | DmaPages::Loaned(_))),
+                "DMA pages returned twice"
+            );
         }
         release(&self.world, self.local);
     }
 }
 
 impl MemoryObject {
+    fn lend_dma(&self, target: NodeRef) -> Result<Vec<DmaSegment>, u32> {
+        let mut mappers = self.mappers.lock_leaf();
+        if mappers.closed {
+            return Err(status::DEAD);
+        }
+        match mappers.dma {
+            Some(DmaPages::Available(_)) => {}
+            Some(DmaPages::Preparing(_) | DmaPages::Loaned(_)) => return Err(status::BUSY),
+            Some(DmaPages::Retained) => return Err(status::IO),
+            None => return Err(status::BAD_HANDLE),
+        }
+        // The previous target's mapper slots clear only after its translations are gone.
+        if !mappers.idle() {
+            return Err(status::BUSY);
+        }
+        let Some(DmaPages::Available(segments)) = mappers.dma.replace(DmaPages::Preparing(target))
+        else {
+            panic!("the DMA pages changed under their mapper lock");
+        };
+        Ok(segments)
+    }
+
     // Free to Reserved for a mapping `process` makes.
     pub(crate) fn claim(&self, process: ProcessRef) -> Result<Claim, ClaimRefusal> {
         let mut mappers = self.mappers.lock_leaf();
         if mappers.closed {
             return Err(ClaimRefusal::Closed);
+        }
+        if mappers.dma.is_some()
+            && !matches!(mappers.dma, Some(DmaPages::Loaned(target)) if target == process.world())
+        {
+            return Err(ClaimRefusal::Denied);
         }
         for index in 0..mappers.count {
             let mapper = mappers.mapper(index);
@@ -571,13 +646,7 @@ impl MemoryObject {
     fn close(&self) -> bool {
         let mut mappers = self.mappers.lock_leaf();
         mappers.closed = true;
-        let count = mappers.count;
-        (0..count).all(|index| {
-            matches!(
-                mappers.mapper(index).slot.state(),
-                MapperState::Free | MapperState::Retired
-            )
-        })
+        mappers.idle()
     }
 
     pub(crate) fn revoking(&self, claim: Claim) -> bool {

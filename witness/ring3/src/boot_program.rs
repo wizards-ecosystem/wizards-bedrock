@@ -41,11 +41,6 @@ pub(super) struct Child {
     pub(super) grants: Option<BootGrants>,
 }
 
-pub(super) struct PreparedChild {
-    space: u64,
-    entry: u64,
-}
-
 pub(super) struct BootProgram {
     pub(super) session: Session,
     pub(super) data: Data,
@@ -73,45 +68,22 @@ impl BootProgram {
     }
 
     pub(super) fn spawn_connected(&mut self, child: Child) -> Result<(u64, u64), Failure> {
-        let prepared = self.prepare_child(child.stack_pages)?;
-        self.spawn_prepared(child, prepared)
-    }
-
-    pub(super) fn prepare_child(&mut self, stack_pages: u32) -> Result<PreparedChild, Failure> {
-        let (space, entry) = prepare(&mut self.session, self.image, stack_pages)?;
-        Ok(PreparedChild { space, entry })
-    }
-
-    pub(super) fn discard_prepared(&mut self, prepared: PreparedChild) -> Result<(), Failure> {
-        self.handle(Opcode::Close, prepared.space).map(|_| ())
-    }
-
-    pub(super) fn spawn_prepared(
-        &mut self,
-        child: Child,
-        prepared: PreparedChild,
-    ) -> Result<(u64, u64), Failure> {
+        let (space, entry) = prepare(&mut self.session, self.image, child.stack_pages)?;
         let endpoints = match self.session.simple(Opcode::ChannelCreate, 0) {
             Ok(endpoints) => endpoints,
             Err(failure) => {
-                let _ = self.discard_prepared(prepared);
+                let _ = self.handle(Opcode::Close, space);
                 return Err(failure);
             }
         };
-        let result = self.start(
-            child,
-            prepared.space,
-            prepared.entry,
-            endpoints.value,
-            endpoints.extra,
-        );
+        let result = self.start(child, space, entry, endpoints.value, endpoints.extra);
         match result {
             Ok(process) => Ok((process, endpoints.value)),
             Err(failure) => {
                 for handle in [endpoints.value, endpoints.extra] {
                     let _ = self.handle(Opcode::Close, handle);
                 }
-                let _ = self.discard_prepared(prepared);
+                let _ = self.handle(Opcode::Close, space);
                 Err(failure)
             }
         }

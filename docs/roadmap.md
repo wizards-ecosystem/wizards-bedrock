@@ -249,6 +249,9 @@ Phase 9:
   the sealed PCI topology (D-796). Each unit holds eight domains. The boot gates exercise
   concurrent VirtIO and NVMe DMA on one unit. Driver-world ownership remains open for the
   other devices.
+- A foreign mapper for a queue must belong to the admitted driver world generation.
+  A sibling with the handle cannot map it. Uncertain revocation retains the loan.
+  The mapper and drain protocol has a bounded TLC model (D-858, D-861).
 - Each VT-d unit uses a persistent invalidation queue for translation caches, interrupt entries
   and DMA drains (D-791). Each live domain has room for sixteen exact-requester interrupt routes
   with physical processor destinations (D-799).

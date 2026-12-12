@@ -97,14 +97,11 @@ impl Queue {
                 return None;
             }
         }
-        if !memory.write_index(
-            0,
-            AVAILABLE,
-            if interrupt { 0 } else { split::NO_INTERRUPT },
-        ) {
+        let end = batch.first.wrapping_add(batch.count);
+        let event = if interrupt { end.wrapping_sub(1) } else { end };
+        if !memory.write_index(0, AVAILABLE, 0) || !memory.write_index(0, USED_EVENT, event) {
             return None;
         }
-        let end = batch.first.wrapping_add(batch.count);
         fence(Ordering::Release);
         if !memory.write_index(0, AVAILABLE + split::RING_INDEX, end) {
             return None;
@@ -137,8 +134,8 @@ impl Queue {
 }
 
 const SECTORS_PER_PAGE: usize = 4096 / SECTOR_BYTES as usize;
-const REQUEST: usize = (AVAILABLE + split::RING_ELEMENTS + (DEPTH as usize + 1) * size_of::<u16>())
-    .next_multiple_of(REQUEST_BYTES as usize);
+const USED_EVENT: usize = AVAILABLE + split::RING_ELEMENTS + DEPTH as usize * size_of::<u16>();
+const REQUEST: usize = (USED_EVENT + size_of::<u16>()).next_multiple_of(REQUEST_BYTES as usize);
 const STATUS: usize = split::RING_ELEMENTS + DEPTH as usize * USED_ELEMENT_BYTES + size_of::<u16>();
 const DESCRIPTORS_PER_REQUEST: usize = 3;
 

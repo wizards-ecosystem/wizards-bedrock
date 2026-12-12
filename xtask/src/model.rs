@@ -9,6 +9,26 @@ const CLEAN: &str = "Model checking completed. No error has been found.";
 
 // Each configuration with the invariant TLC must report violated, or none for a correct model.
 const RUNS: &[(&str, &str, Option<&str>)] = &[
+    ("Rehome.tla", "Rehome.small.cfg", None),
+    (
+        "Rehome.tla",
+        "Rehome.frozen-commit.cfg",
+        Some("Conservation"),
+    ),
+    ("Rehome.tla", "Rehome.write-once.cfg", Some("NoFalseClose")),
+    ("DmaLoan.tla", "DmaLoan.cfg", None),
+    (
+        "DmaLoan.tla",
+        "DmaLoan.unchecked-target.cfg",
+        Some("Exclusive"),
+    ),
+    ("DmaLoan.tla", "DmaLoan.live-mapper.cfg", Some("Exclusive")),
+    (
+        "DmaLoan.tla",
+        "DmaLoan.early-release.cfg",
+        Some("Exclusive"),
+    ),
+    ("DmaLoan.tla", "DmaLoan.undrained.cfg", Some("Quarantine")),
     ("DurableReceipt.tla", "DurableReceipt.cfg", None),
     (
         "DurableReceipt.tla",

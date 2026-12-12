@@ -39,7 +39,13 @@ pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
                 if let Some(Record::Exit(exit)) = serial::read_record(&line)? {
                     match exit.status {
                         network::DRIVER_AGREED => drivers += 1,
-                        network::SUPERVISOR_AGREED => supervisor = true,
+                        network::SUPERVISOR_AGREED => {
+                            ensure!(
+                                !supervisor && drivers == network::ROUNDS,
+                                "unexpected VirtIO supervisor verdict"
+                            );
+                            supervisor = true;
+                        }
                         LOADER_AGREED => {
                             frames?;
                             ensure!(
@@ -185,8 +191,11 @@ fn sample_with_tap(run: &RunDirectory) -> Result<f64> {
                 .map_err(|_| anyhow::anyhow!("the Ethernet peer panicked"))?;
             frames = frames.and(result);
         }
+        let (baseline, fenced) = sample.with_context(|| match &frames {
+            Ok(()) => "the network comparison failed".to_owned(),
+            Err(error) => format!("the network comparison failed, Ethernet peer: {error:#}"),
+        })?;
         frames?;
-        let (baseline, fenced) = sample?;
         let ratio = baseline as f64 / fenced as f64;
         let frames = network::LANES * network::BATCH * network::SAMPLES;
         println!(
@@ -298,9 +307,12 @@ fn sample_verdict(machine: &mut Machine, deadline: Instant) -> Result<(u64, u64)
                     if let Some(elapsed) = network::decode_sample(exit.status) {
                         ensure!(fenced.is_none(), "duplicate fenced network sample");
                         fenced = Some(elapsed);
+                        continue;
                     }
-                    replacement |= exit.status == network::DRIVER_AGREED;
-                    if exit.status == LOADER_AGREED {
+                    if exit.status == network::DRIVER_AGREED {
+                        ensure!(!replacement, "duplicate VirtIO reconnect verdict");
+                        replacement = true;
+                    } else if exit.status == LOADER_AGREED {
                         let baseline = baseline.context("missing kernel network sample")?;
                         let fenced = fenced.context("missing fenced network sample")?;
                         ensure!(
@@ -308,6 +320,8 @@ fn sample_verdict(machine: &mut Machine, deadline: Instant) -> Result<(u64, u64)
                             "missing fenced reconnect"
                         );
                         return Ok((baseline, fenced));
+                    } else {
+                        bail!("unexpected VirtIO benchmark exit {:#x}", exit.status);
                     }
                 }
             }

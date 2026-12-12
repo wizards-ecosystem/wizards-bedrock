@@ -508,8 +508,7 @@ thread behind a run-queue lock. Each CPU prepares group storage before admission
 `libs/service-tree` orders sibling subtrees by service in nanoseconds, with local work as
 one peer. A waking branch retains debt and starts at least at its parent's service floor.
 Each world has its own ready list, weighted average and 3 ms EEVDF slices. The dispatch
-decision is outside the slice. Stealing transfers thread lag, leaving subtree debt local
-to that CPU. Sleepers share one deadline list per processor.
+decision is outside the slice. Sleepers share one deadline list per processor.
 
 `WorldInspect` can sum the completed service intervals across CPUs, one run queue at a
 time. This is a cumulative sample, with no simultaneous snapshot across processors.
@@ -1257,12 +1256,21 @@ linking it. For noncoherent walks, each clear flushes the page's cache lines onc
 keep their contexts. Admission spends the function's `DmaDomain` proof and enables the upstream
 bridges. A bridge lease lasts while a live domain on any unit depends on it.
 
+A DMA loan and its foreign mapper slots change under one lock. A fresh loan first
+excludes foreign mappings. Only after device setup can its named world generation claim
+a mapper, even if another world holds a valid memory handle. Retirement blocks new claims.
+A reserved or revoking slot also prevents the next loan until the previous CPU translations
+are gone. A failed DMA drain retains the backing. The root pays for payload frames and
+mapper slots. The contiguous segment vector still uses the kernel heap.
+
 Each remapping unit keeps queued invalidation enabled from takeover. Context, IOTLB and interrupt
 entry invalidations share a 4 KiB descriptor ring with a completion word in separate memory.
 The IOMMU lock serializes submissions. Each submission waits for the completion write and for the
 head to reach the submitted tail. Revocation drains reads and writes before releasing a frame or
 domain ID. A queue fault, timeout or failed readback prevents further submissions and admission.
-A mapping whose publication or revocation is uncertain keeps its frames reserved.
+Parking a routed domain batches the interrupt-entry, context and draining IOTLB invalidations
+behind a single completion wait. A mapping whose publication or revocation is uncertain
+keeps its frames reserved.
 
 Interrupt remapping is mandatory and starts with an empty table. The first `sti` and bus-master
 admission both need a non-duplicable isolation proof. A live domain can route up to sixteen
@@ -1295,6 +1303,8 @@ the separate used-ring and status page. All queue pairs share one IOTLB invalida
 bus mastering starts. Four more page pairs carry sectors for block writes and
 reads respectively. Each queue has 128 descriptors and room for 32 outstanding requests. The
 driver publishes the whole batch with one available-index update and one doorbell.
+With `EVENT_IDX` it sets the used-event index before publishing the available index,
+so the device can decide when to interrupt without reading the used page.
 
 The root attaches a memory object with ten pages per requested queue to a child world using
 `VirtioBlockAttach` (32). The device's negotiated queue count, available MSI-X entries and online
@@ -1320,8 +1330,9 @@ pages to the client.
 The QEMU boot gate creates a writable scratch disk and passes a checksummed `WZBS` table naming
 its segment-zero PCI requester. A writable block attachment needs that QEMU handoff, an offered
 FLUSH feature and the root client's explicit write flag. The client holds an intent journal outside
-the DMA loan and acknowledges each batch after FLUSH completes. It prepares a replacement address
-space while the current driver runs and keeps writing between three kills spaced a second apart.
+the DMA loan and acknowledges each batch after FLUSH completes. It starts a replacement in a separate world with only its bootstrap endpoint.
+The replacement gets the queue and replay request after the old world retires. The client
+keeps writing between three kills spaced a second apart.
 Each batch is flushed before its receipt, which is flushed before acknowledgment. A replacement
 checks the receipt and payload before deciding to replay. The gate cuts after posting data,
 after writing the receipt and after flushing it. During the interrupted boot a control sector holds the replacement
@@ -1521,11 +1532,12 @@ degraded boots
 without x2APIC and without an IOMMU. `README.md` lists the steps and the tasks outside the gate.
 
 The gate judges a boot only by boot records (`libs/boot-record`), the panic record and the exit
-code. A boot record is one serial line, `[info ] record v4 <kind> <key>=<value>...`, that the
+code. A boot record is one serial line, `[info ] record v7 <kind> <key>=<value>...`, that the
 kernel writes beside the sentence a person reads. The kinds are `verdict` (`passed`, `failed`,
 `expected`), `fact` (`name`, from a closed list), `protections` (`wp`, `smep`, `smap`, `umip`,
 `nx`, each `0` or `1`), `memory` (`colours`, the cache colour count), `processors` (`online`, the
-processors brought online), `exit` (`status`) and
+processors brought online), `ran` (processors that ran non-idle work), `qualification`
+(generated image identity), `exit` (`status`) and
 `fault` (`vector`, `error`, `address`, `rip`). The self-test boot
 requires more than one colour: its `-cpu` line sets `x-vendor-cpuid-only=off`, so QEMU's
 AMD-branded TCG processor answers `CPUID` leaf 4. Every field is required and in order, and
@@ -1536,6 +1548,11 @@ and `qualify-vmware` reads a VMware transcript the same way. The `FAILED` senten
 self-test name failures for the message only.
 
 ## 12. Models
+
+`models/DmaLoan.tla` checks two successive targets, a sibling and two mapper slots.
+It admits a claim that finishes during retirement. Reuse needs a drain and cleared slots.
+Four mutations admit a stranger, skip the mapper check, release before flushing, or
+reuse an undrained loan. This model abstracts hardware completion as an event.
 
 `models/DurableReceipt.tla` checks persistence ordering, partial writes, driver replacement
 and power loss. Mutations omit the data barrier or accept a receipt for another operation.
@@ -1578,10 +1595,13 @@ place, no two re-homes wait on each other, each walk is bounded, no write answer
 both ends live, each write moves on through a bounded number of records and answers busy only
 after the peer began a re-home, and every re-home and write ends.
 Each `*.cfg` named after a mutation must violate its named invariant.
-`cargo xtask model-check` runs them with the digest-pinned `tools/tla/tla2tools.jar`, except
-`Rehome.tla`: its full configurations explore tens of millions of states, so it is run by hand from
-`models/` with `java -XX:+UseParallelGC -cp ../tools/tla/tla2tools.jar tlc2.TLC -config
-Rehome.cfg Rehome.tla`, once per `Rehome.*.cfg`.
+`cargo xtask model-check` runs them with the digest-pinned `tools/tla/tla2tools.jar`, including
+a two-world re-home with one move per end, and the frozen-commit and write-once mutations.
+The larger re-home configurations remain separate. From `models/` run
+`java -XX:+UseParallelGC -cp ../tools/tla/tla2tools.jar tlc2.TLC -config Rehome.cfg Rehome.tla`.
+Repeat for `Rehome.bounce.cfg`, `Rehome.no-recheck.cfg`, `Rehome.tip-teardown.cfg` and
+`Rehome.write-uncapped.cfg`. The last three must violate `Bound`, `Link` and `WriteBound`
+respectively.
 
 ## 13. What the kernel trusts
 

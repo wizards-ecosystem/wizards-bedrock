@@ -56,13 +56,14 @@ pub(crate) fn attach(
         .nth(index)
         .ok_or(status::UNAVAILABLE)?;
     let generation = slot.generation.checked_add(1).ok_or(status::LIMIT)?;
-    let mut loan = DmaLoan::take(owner, memory).ok_or(status::BAD_HANDLE)?;
+    let mut loan = DmaLoan::take(owner, target, memory)?;
     nvme::readmit_for_grant(&blocks).map_err(|_| status::UNAVAILABLE)?;
     let hardware = nvme::open_lane(index, loan.segments(), blocks.clone()).map_err(|reason| {
         warn!("nvme: queue {index} refused: {reason}");
         status::UNAVAILABLE
     })?;
     let bytes = hardware.block_bytes();
+    loan.admit();
     slot.active = Some(Lease {
         owner,
         target,

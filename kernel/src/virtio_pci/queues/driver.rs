@@ -249,7 +249,7 @@ impl Service {
         if write != matches!(device.profile, Profile::Block { writable: true }) {
             return Err(status::DENIED);
         }
-        let mut loan = DmaLoan::take(owner, memory).ok_or(status::BAD_HANDLE)?;
+        let mut loan = DmaLoan::take(owner, world, memory)?;
         let ready = device
             .start(loan.segments())
             .and_then(|shards| device.lend_doorbells(&self.doorbells, world, generation, &shards));
@@ -267,6 +267,7 @@ impl Service {
             }
         };
         let domains = iommu::domain_count();
+        loan.admit();
         driver.generation = generation;
         driver.active = Some(Active {
             owner,
@@ -313,6 +314,9 @@ impl Service {
             return Err(status::IO);
         };
         if active.connection.process.is_none() {
+            if process.is_ending() {
+                return Err(status::DEAD);
+            }
             active.connection.process = Some(process);
             if self.kind == virtio::Device::Block {
                 for &cpu in &active.connection.processors[..active.count] {
@@ -635,7 +639,7 @@ impl Device {
             mapping,
             base: self.base,
         }
-        .negotiate(required, 0)?;
+        .negotiate(required, common::EVENT_IDX)?;
         if !self.profile.supports(offered) {
             return Err(Error::Probe(super::ProbeError::Features(required)));
         }

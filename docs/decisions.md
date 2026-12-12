@@ -1381,6 +1381,19 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Devices
 
+- **D-858** A queue object's mapper lock also protects the loan target. Preparation closes
+  foreign admission until the device is ready. Retirement closes it before the next loan,
+  which requires every previous claim to have cleared its flush. The owner's mapping and
+  ordinary shared objects keep their existing rules. This removes the gap between checking
+  for a live mapper and changing the loan generation.
+- **D-859** Negotiate event indices on VirtIO block when offered. Publish the event threshold
+  before the available index. This avoids legacy notification suppression that read the
+  device-write-only used page in QEMU. The used index remains authoritative.
+- **D-860** The write client starts its replacement in a fresh world while the old driver
+  runs. It withholds the loan, connection generation and replay instructions until teardown.
+  This removes process construction from the pause without moving either timestamp or
+  giving two drivers the same queue.
+
 - **D-779** Boot passes the framebuffer console and keyboard as handles within the root world.
   `WriteConsole` copies bounded UTF-8 at admission and renders on the worker. A single keyboard
   capability delegates the existing queue to the terminal, so the kernel and user readers cannot
@@ -1424,6 +1437,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   until a decisive one arrives (D-239).
 
 ## DMA isolation and PCI
+
+- **D-861** On domain retirement submit interrupt-entry invalidation, context invalidation
+  and a draining IOTLB invalidation in order with one final wait. No intermediate result is
+  consumable. Retain route ownership and frames until completion and boundary readback.
+  A timeout cannot turn an uncertain retirement into a reusable grant.
 
 - **D-828** VirtIO network negotiates automatic receive steering when a device and the client
   can supply more than one queue pair. Each pair receives one source-validated MSI-X route

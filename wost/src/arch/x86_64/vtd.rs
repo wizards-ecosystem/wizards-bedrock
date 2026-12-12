@@ -314,13 +314,11 @@ struct Plan {
     width: AddressWidth,
 }
 
-enum Invalidation {
-    ContextAndIotlb,
-    Iotlb,
-    DrainDma,
-    ContextAndDrainDma,
-    InterruptEntries,
-}
+const CONTEXT: InvalidationDescriptor = InvalidationDescriptor::global_context();
+const IOTLB: InvalidationDescriptor = InvalidationDescriptor::global_iotlb();
+const DRAIN_DMA: InvalidationDescriptor = InvalidationDescriptor::global_iotlb_with_drain();
+const INVALIDATE_INTERRUPTS: InvalidationDescriptor =
+    InvalidationDescriptor::global_interrupt_entry_cache();
 
 impl Vtd {
     pub fn establish_deny_all(
@@ -389,12 +387,12 @@ impl Vtd {
         self.mask_fault_interrupt()?;
         self.set_root_table()?;
         self.enable_queued_invalidation()?;
-        self.invalidate(Invalidation::ContextAndIotlb)?;
+        self.invalidate([CONTEXT, IOTLB])?;
         self.set_interrupt_table()?;
-        self.invalidate(Invalidation::InterruptEntries)?;
+        self.invalidate([INVALIDATE_INTERRUPTS])?;
         self.enable_interrupt_remapping()?;
         self.enable_translation()?;
-        self.invalidate(Invalidation::DrainDma)?;
+        self.invalidate([DRAIN_DMA])?;
         self.is_boundary_active()
             .then_some(())
             .ok_or(Error::InterruptBoundaryLost)
@@ -475,7 +473,7 @@ impl Vtd {
                 return Err(error);
             }
         }
-        if let Err(reason) = self.invalidate(Invalidation::Iotlb) {
+        if let Err(reason) = self.invalidate([IOTLB]) {
             let _ = self.revoke_mapped(slot, segments);
             return Err(SegmentChangeError::Retained(reason));
         }
@@ -593,7 +591,7 @@ impl Vtd {
     fn finish_revocation(&mut self, slot: usize, cleared: Result<(), Error>) -> Result<(), Error> {
         let mut retired = 0;
         let unlinked = self.unlink_empty_tables(slot, 0, self.width.levels() - 1, &mut retired);
-        let drained = self.invalidate(Invalidation::DrainDma);
+        let drained = self.invalidate([DRAIN_DMA]);
         cleared.and(unlinked).and(drained)?;
         self.active_mut(slot).tables &= !retired;
         Ok(())
@@ -772,7 +770,7 @@ impl Vtd {
         for (route, entry) in routes.entries(function).enumerate() {
             publish_entry(&mut self.interrupts, first + route, entry.lo, entry.hi)?;
         }
-        self.invalidate(Invalidation::InterruptEntries)?;
+        self.invalidate([INVALIDATE_INTERRUPTS])?;
         self.is_boundary_active()
             .then_some((first as u16..(first + routes.count) as u16).map(RemappedMsi::new))
             .ok_or(Error::InterruptBoundaryLost)
@@ -845,8 +843,6 @@ impl Vtd {
             for route in first..first + routes.count {
                 clear_entry(&mut self.interrupts, route)?;
             }
-            self.invalidate(Invalidation::InterruptEntries)?;
-            self.active_mut(slot).interrupts = None;
         }
         let bus = function.bus();
         let context = self.context_slot(bus).ok_or(Error::NoActiveDomain)?;
@@ -857,7 +853,13 @@ impl Vtd {
         if !shared {
             clear_entry(&mut self.root, usize::from(bus))?;
         }
-        self.invalidate(Invalidation::ContextAndDrainDma)?;
+        // The final wait covers both the interrupt drain and the translation revocation.
+        if domain.interrupts.is_some() {
+            self.invalidate([INVALIDATE_INTERRUPTS, CONTEXT, DRAIN_DMA])?;
+            self.active_mut(slot).interrupts = None;
+        } else {
+            self.invalidate([CONTEXT, DRAIN_DMA])?;
+        }
         if !self.is_boundary_active() {
             return Err(Error::InterruptBoundaryLost);
         }
@@ -925,7 +927,7 @@ impl Vtd {
         {
             return Retargeting::Retained(reason);
         }
-        if let Err(reason) = self.invalidate(Invalidation::ContextAndIotlb) {
+        if let Err(reason) = self.invalidate([CONTEXT, IOTLB]) {
             return Retargeting::Retained(reason);
         }
         if self.domain(slot).is_none() || self.interrupt_isolation(slot).is_none() {
@@ -1101,7 +1103,18 @@ impl Vtd {
             .inspect_err(|_| self.invalidation_tail.set(None))
     }
 
-    fn invalidate(&mut self, invalidation: Invalidation) -> Result<(), Error> {
+    fn invalidate<const N: usize>(
+        &mut self,
+        descriptors: [InvalidationDescriptor; N],
+    ) -> Result<(), Error> {
+        // Leave one slot for the wait and one vacant so the tail cannot equal the head.
+        const {
+            assert!(
+                N > 0 && N < u8::MAX as usize,
+                "invalid queued invalidation batch"
+            );
+        }
+
         let mut tail = self
             .invalidation_tail
             .take()
@@ -1112,25 +1125,10 @@ impl Vtd {
             INVALIDATION_COMPLETE,
         )
         .ok_or(Error::Misaligned)?;
-        let (first, second) = match invalidation {
-            Invalidation::ContextAndIotlb => (
-                InvalidationDescriptor::global_context(),
-                Some(InvalidationDescriptor::global_iotlb()),
-            ),
-            Invalidation::Iotlb => (InvalidationDescriptor::global_iotlb(), None),
-            Invalidation::DrainDma => (InvalidationDescriptor::global_iotlb_with_drain(), None),
-            Invalidation::ContextAndDrainDma => (
-                InvalidationDescriptor::global_context(),
-                Some(InvalidationDescriptor::global_iotlb_with_drain()),
-            ),
-            Invalidation::InterruptEntries => {
-                (InvalidationDescriptor::global_interrupt_entry_cache(), None)
-            }
-        };
         if !self.invalidation_status.write_u64(0, 0) {
             return Err(Error::OutOfTables);
         }
-        for descriptor in [Some(first), second, Some(wait)].into_iter().flatten() {
+        for descriptor in descriptors.into_iter().chain(core::iter::once(wait)) {
             let word = tail.word_index();
             if !self.invalidation_queue.write_u64(word, descriptor.lo)
                 || !self.invalidation_queue.write_u64(word + 1, descriptor.hi)

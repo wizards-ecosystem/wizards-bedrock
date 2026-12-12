@@ -111,7 +111,7 @@ pub(crate) fn attach(
     }
     let generation = driver.generation.checked_add(1).ok_or(status::LIMIT)?;
     let device = driver.device.as_mut().ok_or(status::UNAVAILABLE)?;
-    let mut loan = DmaLoan::take(owner, local).ok_or(status::BAD_HANDLE)?;
+    let mut loan = DmaLoan::take(owner, target, local)?;
     if loan.segments().len() != PAGES {
         return Err(status::DENIED);
     }
@@ -126,6 +126,7 @@ pub(crate) fn attach(
         return Err(status::IO);
     }
     info!("e1000e: {} generation {generation} admitted", device.at());
+    loan.admit();
     driver.generation = generation;
     driver.active = Some(Connection {
         owner,

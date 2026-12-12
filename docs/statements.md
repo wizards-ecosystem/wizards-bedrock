@@ -217,3 +217,7 @@ against them. A statement changes only together with the code it governs.
   one still-pending command. The submission head can only advance through submitted entries,
   including across wrap. It must have passed the named command. Rejection changes no batch
   state. Retirement requires all 32 commands.
+- **DMA ownership.** Only the named driver world can take new foreign mappings of a
+  live loan. A replacement cannot acquire it while a prior claim, mapping or revocation
+  survives. A failed drain withholds the pages from reuse. An interrupt notification
+  does not establish completion of an I/O operation.

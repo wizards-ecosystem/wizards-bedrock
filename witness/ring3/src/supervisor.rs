@@ -101,6 +101,19 @@ pub(super) fn with_world_threads<T>(
     threads: u32,
     run: impl FnOnce(&mut BootProgram, u64) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
+    let child = create_world(program, frames_per_colour, threads)?;
+    let result = run(program, child);
+    let retired = retire_world(program, child);
+    let value = result?;
+    retired?;
+    Ok(value)
+}
+
+pub(super) fn create_world(
+    program: &mut BootProgram,
+    frames_per_colour: u32,
+    threads: u32,
+) -> Result<u64, Failure> {
     let mut request = [0; world::BYTES];
     for (at, value) in [
         (world::offset::VERSION, world::VERSION),
@@ -110,14 +123,15 @@ pub(super) fn with_world_threads<T>(
     ] {
         request[at..][..4].copy_from_slice(&value.to_le_bytes());
     }
-    let child = program.request(Opcode::WorldCreate, &request)?.value;
-    let result = run(program, child);
+    Ok(program.request(Opcode::WorldCreate, &request)?.value)
+}
+
+pub(super) fn retire_world(program: &mut BootProgram, child: u64) -> Result<(), Failure> {
     let killed = program.handle(Opcode::WorldKill, child);
     let closed = program.handle(Opcode::Close, child);
-    let value = result?;
     killed?;
     closed?;
-    Ok(value)
+    Ok(())
 }
 
 fn refuse_overfill(

@@ -422,6 +422,7 @@ fn map_foreign(
                 .with_space(context, |context, space| {
                     let claim = object.claim(mapper).map_err(|refusal| match refusal {
                         ClaimRefusal::Closed => status::DEAD,
+                        ClaimRefusal::Denied => status::DENIED,
                         ClaimRefusal::Full => status::LIMIT,
                     })?;
                     let mapping = Mapping {
