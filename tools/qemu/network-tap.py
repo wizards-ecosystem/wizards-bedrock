@@ -30,14 +30,14 @@ def open_lane(lane, peer_fd):
     if os.path.exists(ipv6):
         with open(ipv6, "w", encoding="ascii") as control:
             control.write("1")
-    ethernet = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETHERTYPE))
-    ethernet.setsockopt(SOL_PACKET, PACKET_IGNORE_OUTGOING, 1)
-    ethernet.bind((name, ETHERTYPE))
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
         request = struct.pack("16sH22x", name.encode(), 0)
         current = fcntl.ioctl(control, SIOCGIFFLAGS, request)
         flags = struct.unpack_from("H", current, 16)[0] | IFF_UP
         fcntl.ioctl(control, SIOCSIFFLAGS, struct.pack("16sH22x", name.encode(), flags))
+    ethernet = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+    ethernet.setsockopt(SOL_PACKET, PACKET_IGNORE_OUTGOING, 1)
+    ethernet.bind((name, ETHERTYPE))
     peer = socket.socket(fileno=peer_fd)
     peer.set_inheritable(False)
     ethernet.settimeout(1)
