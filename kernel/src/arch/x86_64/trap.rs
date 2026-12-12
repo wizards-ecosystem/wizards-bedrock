@@ -40,7 +40,15 @@ fn on_user_entry(context: &mut ThreadContext, registers: &mut UserRegisters<'_>,
             observe_syscall_entry(registers);
             crate::user::call(context, registers);
         }
+        UserEntry::Fault(TrapCause::Fault(trap_cause::Fault::PageFault(fault)), address)
+            if fault.user_write_protection()
+                && thread::current_process()
+                    .and_then(crate::process::ProcessRef::hold)
+                    .is_some_and(|(_, process)| process.write_private(context, address)) => {}
         UserEntry::Fault(_, address) => {
+            if crate::world::current_is_dying() {
+                thread::retire(context);
+            }
             #[cfg(feature = "selftest")]
             LAST_USER_FAULT.record(registers);
             crate::user::record_ending(boot_record::Record::Fault(Fault {

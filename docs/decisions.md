@@ -1240,6 +1240,15 @@ number and is added here, as one entry or as an amending id on the entry it chan
   writable and undebited, and debits every sealed executable copy to the quota its original was
   charged to before anything is built, all or none. The copy credits that quota when it goes. The
   staged space stays its own after the spawn and is cleared when its last reference goes.
+- **D-885** A descendant launch can stage one private page from a sealed read-only initializer
+  in the launching world. The child prepays its private frame. It shares the initializer read-only
+  if the source colour is in its reservation and the initializer has no ordinary alias in that
+  space. With an alias or a colour mismatch, the private page is copied at launch. The shared page
+  retains both the source world and the initializer, including while the ancestor's reaper drains
+  object references. The first write changes the leaf to the child's read-only copy, drains the old
+  translations, enables writing and drains again. The space operation serializes first writes and
+  unmap. A shared page releases its source after the old translations have drained. This extends
+  D-770 for the loader's initializer. Whole-world snapshot and clone enter in Phase 11.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's

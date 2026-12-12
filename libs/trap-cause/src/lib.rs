@@ -131,6 +131,10 @@ impl Fault {
 pub struct PageFault(u64);
 
 impl PageFault {
+    pub const fn user_write_protection(self) -> bool {
+        self.0 == 0b111
+    }
+
     const fn is_supervisor_data_access(self) -> bool {
         self.0 & !0b11 == 0
     }

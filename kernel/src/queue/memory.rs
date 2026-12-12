@@ -268,7 +268,7 @@ struct Placement {
 pub(super) fn map(mut process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
     let (access, wanted) = match submission.flags {
-        0 => (UserAccess::Read, Rights::NONE),
+        0 | flags::MAP_PRIVATE_WRITE => (UserAccess::Read, Rights::NONE),
         flags::MAP_WRITE => (UserAccess::Write, Rights::WRITE),
         flags::MAP_EXECUTE => (UserAccess::Execute, Rights::EXECUTE),
         _ => return refuse(token, status::DENIED),
@@ -299,9 +299,13 @@ pub(super) fn map(mut process: Process<'_, '_>, submission: Submission) -> Compl
     {
         return refuse(token, status::DENIED);
     }
-    let mapped = match (object, named) {
-        (ObjectRef::Memory(local), named) => map_own(&mut process, named, local, placement),
-        (ObjectRef::ForeignMemory(foreign), NamedSpace::Own) => {
+    let mapped = match (submission.flags, object, named) {
+        (flags::MAP_PRIVATE_WRITE, ObjectRef::Memory(local), NamedSpace::Staged(_)) => {
+            stage_private(&mut process, named, local, placement)
+        }
+        (flags::MAP_PRIVATE_WRITE, _, _) => Err(status::DENIED),
+        (_, ObjectRef::Memory(local), named) => map_own(&mut process, named, local, placement),
+        (_, ObjectRef::ForeignMemory(foreign), NamedSpace::Own) => {
             map_foreign(&mut process, foreign, placement)
         }
         _ => Err(status::DENIED),
@@ -310,6 +314,34 @@ pub(super) fn map(mut process: Process<'_, '_>, submission: Submission) -> Compl
         Ok(()) => answer(token, placement.at),
         Err(status) => refuse(token, status),
     }
+}
+
+fn stage_private(
+    process: &mut Process<'_, '_>,
+    named: NamedSpace,
+    local: Local<MemoryObject>,
+    placement: Placement,
+) -> Result<(), u32> {
+    if placement.offset != 0 || placement.pages != 1 {
+        return Err(status::BAD_BUFFER);
+    }
+    let world = process.world;
+    let object = Held::take(world, local).ok_or(status::BAD_HANDLE)?;
+    if object.initializer(process.context, |_| ()).is_none() {
+        return Err(status::DENIED);
+    }
+    let reference = ObjectRef::Memory(local);
+    if !reference.acquire(world) {
+        return Err(status::BAD_HANDLE);
+    }
+    let mapped = with_named(process, named, |_, space| {
+        space.stage_private(placement.at, local)
+    })
+    .and_then(|mapped| mapped.map_err(refused));
+    if mapped.is_err() {
+        reference.release(world);
+    }
+    mapped
 }
 
 // The object's first page and the tables the range needs, and its writer for a writable map; a

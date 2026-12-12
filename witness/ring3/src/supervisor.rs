@@ -45,6 +45,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             (wait::FAULTED, INVALID_OPCODE_VECTOR),
         )
     })?;
+    crate::private_page::exercise(&mut program)?;
     let endpoints = with_world(&mut program, CHILD_FRAMES_PER_COLOUR, handoff::take)?;
     with_world(
         &mut program,
@@ -173,7 +174,7 @@ pub(super) fn service(program: &mut BootProgram, handle: u64) -> Result<(u64, u6
     Ok((inspected.value, inspected.extra))
 }
 
-fn usage(program: &mut BootProgram, world: u64) -> Result<(u64, u64), Failure> {
+pub(super) fn usage(program: &mut BootProgram, world: u64) -> Result<(u64, u64), Failure> {
     let inspected = program.handle(Opcode::WorldInspect, world)?;
     Ok((inspected.value, inspected.extra))
 }

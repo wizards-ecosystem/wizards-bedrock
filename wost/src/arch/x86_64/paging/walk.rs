@@ -76,13 +76,24 @@ pub(super) fn clear_mapping_slot(
     level: Level,
     roots: AddressSpaceRoots,
 ) -> Flush {
+    replace_mapping_slot(slot, address, level, roots, Entry::ABSENT)
+}
+
+#[must_use = "a stale translation may survive until the flush completes"]
+pub(super) fn replace_mapping_slot(
+    slot: EntrySlot,
+    address: u64,
+    level: Level,
+    roots: AddressSpaceRoots,
+    replacement: Entry,
+) -> Flush {
     let Some(address) = CanonicalAddress::new(address) else {
         panic!("a validated mapping produced a noncanonical invalidation address");
     };
     let disabled = interrupt::disable();
     let current_slot = slot_in(cpu::page_table_base(), address.get(), level).ok();
     let shared = !is_user_address(address.get()) || roots.full_root() == super::active_root();
-    slot.write(Entry::ABSENT);
+    slot.write(replacement);
     if shared && cpu::page_table_context_ids_enabled() {
         cpu::reload_page_table();
     } else if roots.is_paired() && cpu::page_table_context_ids_enabled() {

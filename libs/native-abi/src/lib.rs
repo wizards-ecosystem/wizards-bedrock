@@ -635,6 +635,7 @@ pub mod witness {
         pub const SUPERVISOR_E1000E: u64 = 43;
         pub const E1000E: u64 = 44;
         pub const STORED_IMAGE: u64 = 50;
+        pub const PRIVATE_PAGE: u64 = 51;
     }
 
     pub mod image_store {

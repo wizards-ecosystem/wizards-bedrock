@@ -288,6 +288,14 @@ impl Earmark {
         self.arena
     }
 
+    pub fn split(&mut self, frames: usize) -> Option<Self> {
+        self.left = self.left.checked_sub(frames)?;
+        Some(Self {
+            arena: self.arena,
+            left: frames,
+        })
+    }
+
     pub fn take(&mut self, kind: FrameKind) -> Option<ArenaFrame> {
         if self.left == 0 {
             return None;

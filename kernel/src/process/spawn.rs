@@ -81,6 +81,9 @@ pub(crate) fn spawn(
         earmark,
     };
     if target == spawner.node {
+        if staged.has_template() {
+            return Err(Refusal::Denied);
+        }
         let placement = staged.placement_cursor();
         let frames = frames_for(&world, isolated, 0, false).ok_or(Refusal::NoMemory)?;
         let earmark =
@@ -106,7 +109,9 @@ pub(crate) fn spawn(
             refusal
         });
     }
-    let plan = staged.plan_copy(&spawner.world).ok_or(Refusal::NoMemory)?;
+    let mut plan = staged
+        .plan_copy(context, (&spawner.world, &world))
+        .ok_or(Refusal::NoMemory)?;
     let frames = frames_for(&world, isolated, plan.frames, true).ok_or(Refusal::NoMemory)?;
     let mut earmark =
         frames::earmark(context, world.arena(), frames).map_err(|_| Refusal::NoMemory)?;
@@ -132,7 +137,7 @@ pub(crate) fn spawn(
         (&spawner.world, &world),
         &mut earmark,
         address,
-        &plan,
+        &mut plan,
     );
     let mut copy = Some(copied.map_err(|_| Refusal::NoMemory)?);
     build(

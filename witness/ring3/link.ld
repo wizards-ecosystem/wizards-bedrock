@@ -31,6 +31,8 @@ SECTIONS
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
     .data : {
+        KEEP(*(.data.*COPY_ON_WRITE_INITIALIZER*))
+        . = ALIGN(4096);
         *(.data .data.*)
     } :data
 

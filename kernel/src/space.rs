@@ -6,16 +6,18 @@ use world_tree::NodeRef;
 use wost::arch::current::paging::{AddressSpace, Flush, MapError, UserAccess};
 use wost::mm::SharedFrame;
 use wost::mm::pool::Earmark;
-use wost::mm::slab::Blank;
-use x86_paging::PAGE_SIZE;
+use wost::mm::slab::{Blank, Hold};
+use x86_paging::{PAGE_SIZE, user_mapping_fits};
 
 use crate::arena::{Local, Pages};
 use crate::memory::{self, Claim, Foreign, MemoryObject};
 use crate::thread::ThreadContext;
 use crate::world::{MemoryPool, World};
 
+mod private;
 pub(crate) mod staged;
 
+use private::{PrivatePage, Source};
 pub(crate) use staged::{Absent, Staged};
 
 const _: () = assert!(
@@ -30,6 +32,8 @@ pub(crate) enum Target {
         memory: Local<MemoryObject>,
         first: u32,
     },
+    Template(Local<MemoryObject>),
+    Private,
     // Weak: another world's object through the slot its owner prepaid, and a writer while it maps
     // `Write`. The owner takes the record down before the object's frames go.
     Foreign {
@@ -85,6 +89,7 @@ pub(crate) struct Space {
     counter: u64,
     records: Pages<Mappings>,
     shared: [Option<SharedFrame>; 3],
+    private: Option<PrivatePage>,
 }
 
 impl Space {
@@ -100,6 +105,7 @@ impl Space {
             counter: 0,
             records: Pages::build(earmark, 1),
             shared: [const { None }; 3],
+            private: None,
         }
     }
 
@@ -112,6 +118,59 @@ impl Space {
 
     pub(crate) fn address(&mut self) -> &mut AddressSpace {
         &mut self.address
+    }
+
+    pub(crate) fn stage_private(
+        &mut self,
+        at: u64,
+        memory: Local<MemoryObject>,
+    ) -> Result<(), MapRefusal> {
+        if !user_mapping_fits(at, PAGE_SIZE) || self.template().is_some() {
+            return Err(MapRefusal::Taken);
+        }
+        let extent = Extent::new(at / PAGE_SIZE, 1).ok_or(MapRefusal::Taken)?;
+        self.records()
+            .insert(
+                extent,
+                Mapping {
+                    access: UserAccess::Write,
+                    target: Target::Template(memory),
+                },
+            )
+            .map_err(|reason| match reason {
+                RecordRefusal::Full => MapRefusal::Full,
+                _ => MapRefusal::Taken,
+            })
+    }
+
+    fn template(&mut self) -> Option<(usize, Local<MemoryObject>)> {
+        let records = self.records();
+        (0..records.count()).find_map(|at| match records.get(at)?.value.target {
+            Target::Template(memory) => Some((at, memory)),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn has_template(&mut self) -> bool {
+        self.template().is_some()
+    }
+
+    pub(crate) fn write_private(&mut self, context: &mut ThreadContext, at: u64) -> bool {
+        let Some(record) = Extent::new(at / PAGE_SIZE, 1)
+            .and_then(|page| self.records().covering(page))
+            .filter(|record| record.value.target == Target::Private)
+        else {
+            return false;
+        };
+        self.private
+            .as_mut()
+            .unwrap_or_else(|| panic!("a private mapping lost its page"))
+            .write(
+                context,
+                &mut self.address,
+                record.extent.first() * PAGE_SIZE,
+            );
+        true
     }
 
     // A seeded address for `pages` pages recorded as `mapping`, above `guard` pages left unmapped.
@@ -210,7 +269,11 @@ impl Space {
     ) -> Result<(), MapRefusal> {
         let first = match mapping.target {
             Target::Object { first, .. } | Target::Foreign { first, .. } => first,
-            Target::Shared(_) | Target::Guard | Target::Reserved => {
+            Target::Template(_)
+            | Target::Private
+            | Target::Shared(_)
+            | Target::Guard
+            | Target::Reserved => {
                 panic!("a space mapped a record of no object")
             }
         };
@@ -342,7 +405,7 @@ impl Space {
             .value;
         if !matches!(
             mapping.target,
-            Target::Object { .. } | Target::Foreign { .. }
+            Target::Object { .. } | Target::Foreign { .. } | Target::Private | Target::Template(_)
         ) {
             return Err(UnmapRefusal::NotAnObject);
         }
@@ -352,6 +415,9 @@ impl Space {
         self.address
             .prune(at, pages * PAGE_SIZE, flush)
             .wait(context);
+        if mapping.target == Target::Private {
+            self.private = None;
+        }
         release(world, mapping);
         Ok(())
     }
@@ -367,6 +433,7 @@ impl Space {
         }
         flush.wait(context);
         self.shared = [const { None }; 3];
+        self.private = None;
         while let Some(record) = self.records().get(0) {
             let removed = self.records().remove(record.extent);
             assert!(removed.is_ok(), "a cleared record vanished");
@@ -396,6 +463,11 @@ impl Space {
                 };
                 self.clear_object(context, &object, extent, first)
             }
+            Target::Private => self
+                .private
+                .as_ref()
+                .unwrap_or_else(|| panic!("a private mapping lost its page"))
+                .clear(context, &mut self.address, at),
             Target::Shared(page) => {
                 let Some(frame) = &self.shared[page as usize] else {
                     return Flush::none();
@@ -406,7 +478,7 @@ impl Space {
                     Err(reason) => panic!("a shared page refused to clear: {reason}"),
                 }
             }
-            Target::Guard | Target::Reserved => Flush::none(),
+            Target::Template(_) | Target::Guard | Target::Reserved => Flush::none(),
         }
     }
 
@@ -534,7 +606,7 @@ impl Space {
             records.get(position).is_some_and(|record| {
                 !matches!(
                     record.value.target,
-                    Target::Foreign { .. } | Target::Shared(_)
+                    Target::Foreign { .. } | Target::Shared(_) | Target::Private
                 )
             })
         });
@@ -572,30 +644,62 @@ impl Space {
 
     // The frames a copy into another world takes, the state each object is copied in, and each
     // sealed executable object's pages with the world whose quota it was charged to.
-    pub(crate) fn plan_copy(&mut self, world: &World) -> Option<CopyPlan> {
+    pub(crate) fn plan_copy(
+        &mut self,
+        context: &mut ThreadContext,
+        (from, to): (&Hold<World>, &World),
+    ) -> Option<CopyPlan> {
+        let template = self.template();
+        let records = self.records();
+        let private = template.and_then(|(at, memory)| {
+            let aliased = (0..records.count()).any(|position| {
+                records.get(position).is_some_and(|record| {
+                    matches!(record.value.target,
+                    Target::Object { memory: other, .. } if other == memory)
+                })
+            });
+            if aliased {
+                return None;
+            }
+            let source = Source::acquire(from, memory)?;
+            source
+                .shares_colour(context, to.arena())
+                .then_some((at, source))
+        });
         let mut plan = CopyPlan {
             frames: 0,
             states: [None; memory_object::RECORDS],
             charges: [None; memory_object::RECORDS],
+            private,
         };
         let mut seen = [None; memory_object::RECORDS];
-        for position in 0..self.records().count() {
-            let record = self.records().get(position)?;
-            let Target::Object { memory, .. } = record.value.target else {
-                continue;
+        for position in 0..records.count() {
+            let record = records.get(position)?;
+            let (memory, template) = match record.value.target {
+                Target::Object { memory, .. } => (memory, false),
+                Target::Template(memory) => (memory, true),
+                _ => continue,
             };
             let tables = u32::try_from(x86_paging::tables_for(record.extent.pages())).ok()?;
             plan.frames = plan.frames.checked_add(tables)?;
-            if seen.contains(&Some(memory)) {
+            if plan.private.as_ref().is_some_and(|(at, _)| *at == position) {
+                plan.frames = plan.frames.checked_add(1)?;
                 continue;
             }
-            seen[position] = Some(memory);
-            let object = world.memories.hold(memory)?;
+            if seen.contains(&Some((memory, template))) {
+                continue;
+            }
+            seen[position] = Some((memory, template));
+            let object = from.memories.hold(memory)?;
             plan.frames = plan
                 .frames
                 .checked_add(MemoryPool::frames_for(1)?)?
                 .checked_add(MemoryObject::frames_for(object.pages(), 0)?)?;
-            let state = object.state();
+            let state = if template {
+                ObjectState::Writable
+            } else {
+                object.state()
+            };
             if state == ObjectState::SealedExec {
                 plan.charges[position] = Some((object.charged()?, object.pages()));
             }
@@ -614,7 +718,7 @@ impl Space {
         (from, to): (&World, &World),
         earmark: &mut Earmark,
         address: AddressSpace,
-        plan: &CopyPlan,
+        plan: &mut CopyPlan,
     ) -> Result<Self, MapError> {
         let mut copy = Self::new(address, to.placement_seed(), earmark);
         let mut copies = [None; memory_object::RECORDS];
@@ -623,11 +727,29 @@ impl Space {
                 break;
             };
             let target = match record.value.target {
-                Target::Object { memory, first } => {
+                Target::Template(_)
+                    if plan.private.as_ref().is_some_and(|(at, _)| *at == position) =>
+                {
+                    let (_, source) = plan
+                        .private
+                        .take()
+                        .unwrap_or_else(|| panic!("the planned private page disappeared"));
+                    let spare = earmark
+                        .split(1)
+                        .unwrap_or_else(|| panic!("a private page outran its earmark"));
+                    copy.private = Some(PrivatePage::Shared { source, spare });
+                    Target::Private
+                }
+                Target::Object { memory, .. } | Target::Template(memory) => {
+                    let (first, template) = match record.value.target {
+                        Target::Object { first, .. } => (first, false),
+                        _ => (0, true),
+                    };
+                    let original = (memory, template);
                     let found = copies
                         .iter()
                         .flatten()
-                        .find(|(original, _)| *original == memory)
+                        .find(|(key, _)| *key == original)
                         .map(|&(_, copied)| copied);
                     let copied = match found {
                         Some(copied) => {
@@ -642,7 +764,7 @@ impl Space {
                             let charged = plan.charges[position].map(|(world, _)| world);
                             let copied =
                                 copy_object(context, (from, to), earmark, memory, (state, charged));
-                            copies[position] = Some((memory, copied));
+                            copies[position] = Some((original, copied));
                             copied
                         }
                     };
@@ -661,7 +783,7 @@ impl Space {
                     }
                 }
                 Target::Reserved | Target::Guard => record.value.target,
-                Target::Foreign { .. } | Target::Shared(_) => {
+                Target::Foreign { .. } | Target::Shared(_) | Target::Private => {
                     panic!("a staged space held a record no copy carries")
                 }
             };
@@ -676,10 +798,17 @@ impl Space {
             let Some(record) = copy.records().get(position) else {
                 break;
             };
-            if let Target::Object { .. } = record.value.target
-                && let Err(reason) =
-                    copy.fill(context, to, earmark, record.extent.first() * PAGE_SIZE)
-            {
+            let at = record.extent.first() * PAGE_SIZE;
+            let filled = match record.value.target {
+                Target::Object { .. } => copy.fill(context, to, earmark, at),
+                Target::Private => copy
+                    .private
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("a private mapping lost its page"))
+                    .fill(context, &mut copy.address, earmark, at),
+                _ => continue,
+            };
+            if let Err(reason) = filled {
                 copy.clear(context, to);
                 if let Err(failure) = copy.address().reclaim(None) {
                     panic!("a refused copy refused its table cleanup: {failure}");
@@ -696,16 +825,17 @@ impl Space {
             Target::Object { memory, first } => {
                 Some((record.extent, record.value.access, memory, first))
             }
-            Target::Foreign { .. } | Target::Shared(_) | Target::Guard | Target::Reserved => None,
+            _ => None,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct CopyPlan {
     pub(crate) frames: u32,
     pub(crate) states: [Option<ObjectState>; memory_object::RECORDS],
     pub(crate) charges: [Option<(NodeRef, u32)>; memory_object::RECORDS],
+    private: Option<(usize, Source)>,
 }
 
 // A fresh object in `to` with the contents of `memory` in `from`, in the state its plan debited for.
@@ -759,6 +889,7 @@ fn release(world: &World, mapping: Mapping) {
             }
             memory::release(world, memory);
         }
+        Target::Template(memory) => memory::release(world, memory),
         Target::Foreign { object, claim, .. } => {
             let Some(object) = object.reach() else {
                 panic!("a foreign mapping outlived the object it maps");
@@ -768,6 +899,6 @@ fn release(world: &World, mapping: Mapping) {
             }
             object.vacate(claim);
         }
-        Target::Shared(_) | Target::Guard | Target::Reserved => {}
+        Target::Private | Target::Shared(_) | Target::Guard | Target::Reserved => {}
     }
 }

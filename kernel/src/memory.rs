@@ -320,6 +320,22 @@ impl MemoryObject {
         u64::from(self.pages) * PAGE_SIZE
     }
 
+    pub(crate) fn initializer<R>(
+        &self,
+        context: &mut ThreadContext,
+        use_frame: impl FnOnce(&SealedFrame) -> R,
+    ) -> Option<R> {
+        if self.kind != Kind::Sealable || self.pages != 1 || self.state() != ObjectState::SealedRead
+        {
+            return None;
+        }
+        let mut frames = self.frames.lock(context);
+        match slot_mut(&mut frames, 0) {
+            Some(Frame::Sealed(frame)) => Some(use_frame(frame)),
+            _ => None,
+        }
+    }
+
     fn transition(
         &self,
         next: impl Fn(StateWord) -> Result<StateWord, StateRefusal>,

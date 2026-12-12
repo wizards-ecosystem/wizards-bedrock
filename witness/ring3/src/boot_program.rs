@@ -45,6 +45,7 @@ pub(super) struct BootProgram {
     pub(super) session: Session,
     pub(super) data: Data,
     image: BootImage,
+    private_source: Option<(u64, u64)>,
     pub(super) grants: BootGrants,
 }
 
@@ -57,6 +58,7 @@ impl BootProgram {
             session,
             data,
             image: BootImage { image, quota, size },
+            private_source: None,
             grants,
         })
     }
@@ -68,7 +70,21 @@ impl BootProgram {
     }
 
     pub(super) fn spawn_connected(&mut self, child: Child) -> Result<(u64, u64), Failure> {
-        let (space, entry) = prepare(&mut self.session, self.image, child.stack_pages)?;
+        self.spawn_with_initializer(child, child.world != 0)
+    }
+
+    pub(super) fn spawn_with_initializer(
+        &mut self,
+        child: Child,
+        private: bool,
+    ) -> Result<(u64, u64), Failure> {
+        let private_source = private.then_some(&mut self.private_source);
+        let (space, entry) = prepare(
+            &mut self.session,
+            self.image,
+            child.stack_pages,
+            private_source,
+        )?;
         let endpoints = match self.session.simple(Opcode::ChannelCreate, 0) {
             Ok(endpoints) => endpoints,
             Err(failure) => {
@@ -135,6 +151,7 @@ fn prepare(
     session: &mut Session,
     boot: BootImage,
     stack_pages: u32,
+    mut private_source: Option<&mut Option<(u64, u64)>>,
 ) -> Result<(u64, u64), Failure> {
     let stack_bytes = u64::from(stack_pages) * PAGE;
     let stack_base = STACK_TOP.checked_sub(stack_bytes).ok_or(Failure::Image)?;
@@ -156,7 +173,14 @@ fn prepare(
         for segment in elf.segments() {
             match segment.kind() {
                 SegmentKind::Load => {
-                    stage(session, space, boot, segment, guard)?;
+                    stage(
+                        session,
+                        space,
+                        boot,
+                        segment,
+                        guard,
+                        private_source.as_deref_mut(),
+                    )?;
                     contains_entry |= segment.is_executable()
                         && elf.entry() >= segment.address()
                         && elf.entry() - segment.address() < segment.memory_size();
@@ -190,6 +214,7 @@ fn stage(
     boot: BootImage,
     segment: Segment,
     guard: u64,
+    private_source: Option<&mut Option<(u64, u64)>>,
 ) -> Result<(), Failure> {
     let address = segment.address();
     let size = segment.memory_size();
@@ -206,17 +231,51 @@ fn stage(
     {
         return Err(Failure::Image);
     }
-    let mut object = session.memory(pages)?;
-    let result = (|| {
-        if segment.file_size() != 0 {
-            session.submit(Submission {
-                handle: object,
-                second: boot.image,
-                argument: segment.offset(),
-                length: u32::try_from(segment.file_size()).map_err(|_| Failure::Image)?,
-                ..Submission::simple(Opcode::MemoryCopy, 0, 0)
-            })?;
+    let mut first = address;
+    let mut count = pages;
+    let mut offset = segment.offset();
+    let mut file_size = segment.file_size();
+    if let Some(source) = private_source
+        && segment.is_writable()
+        && file_size != 0
+        && source.is_none_or(|(mapped, _)| mapped == address)
+    {
+        let template = match *source {
+            Some((_, handle)) => handle,
+            None => {
+                let object = session.memory(1)?;
+                let seal = write_image(session, boot.image, object, offset, file_size.min(PAGE))
+                    .and_then(|()| {
+                        session.submit(Submission {
+                            handle: object,
+                            flags: flags::SEAL_READ,
+                            ..Submission::simple(Opcode::MemorySeal, 0, 0)
+                        })
+                    });
+                match seal {
+                    Ok(sealed) => {
+                        *source = Some((address, sealed.value));
+                        sealed.value
+                    }
+                    Err(failure) => {
+                        let _ = session.simple(Opcode::Close, object);
+                        return Err(failure);
+                    }
+                }
+            }
+        };
+        session.map(space, template, address, 1, flags::MAP_PRIVATE_WRITE)?;
+        first += PAGE;
+        count -= 1;
+        offset += PAGE;
+        file_size = file_size.saturating_sub(PAGE);
+        if count == 0 {
+            return Ok(());
         }
+    }
+    let mut object = session.memory(count)?;
+    let result = (|| {
+        write_image(session, boot.image, object, offset, file_size)?;
         let access = if segment.is_writable() {
             flags::MAP_WRITE
         } else {
@@ -234,18 +293,37 @@ fn stage(
                 })?
                 .value;
             if executable {
-                session.reserve(space, address, pages)?;
+                session.reserve(space, first, count)?;
                 flags::MAP_EXECUTE
             } else {
                 0
             }
         };
-        session.map(space, object, address, pages, access)?;
+        session.map(space, object, first, count, access)?;
         Ok(())
     })();
     let closed = session.simple(Opcode::Close, object);
     result?;
     closed?;
+    Ok(())
+}
+
+fn write_image(
+    session: &mut Session,
+    image: u64,
+    object: u64,
+    offset: u64,
+    length: u64,
+) -> Result<(), Failure> {
+    if length != 0 {
+        session.submit(Submission {
+            handle: object,
+            second: image,
+            argument: offset,
+            length: u32::try_from(length).map_err(|_| Failure::Image)?,
+            ..Submission::simple(Opcode::MemoryCopy, 0, 0)
+        })?;
+    }
     Ok(())
 }
 

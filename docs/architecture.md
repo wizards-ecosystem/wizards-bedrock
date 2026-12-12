@@ -858,7 +858,7 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 13 | `MemorySeal` | with flag bit 0, seals the sealable object `handle` read-only, or with bit 1 for execution against the code quota `second` (`MODIFY`, `NO_QUOTA` past it); needs `WRITE` and no writer (`BUSY`), and a writable mapping is a writer. Completes with the new handle `DUPLICATE TRANSFER READ MAP`; the old value is gone |
 | 14 | `SpaceCreate` | makes an empty staged space in the caller's world; completes with a handle `TRANSFER MAP` that `Reserve`, `Map`, `Unmap` and `ProcessSpawn` name. `NO_MEMORY` when the arena cannot cover its tables |
 | 15 | `Reserve` | records `argument` pages in space `handle` (0 for the caller's, `MAP`). A zero `offset` chooses a seeded range aligned to 2 to the power of `flags` pages (at most 9). A nonzero `offset` supplies a page-aligned address and requires zero `flags`. Returns the address or `NO_ADDRESS` |
-| 16 | `Map` | maps `length` pages of object `second` from byte `offset` (page aligned) at address `argument` in space `handle` (0 for the caller's, else a staged space with `MAP`); flag bit 0 `WRITE` takes a writer, bit 1 `EXECUTE` needs a sealed executable object, its `EXECUTE` right and lands inside a `Reserved` record, which it carves. Needs `MAP` and `READ`; rights are checked before state and address. Completes with the address, or `NO_ADDRESS` when the range is taken or not user memory, `LIMIT` past 64 records. An object of another world maps through one of its mapper slots: `LIMIT` when none is free, `DEAD` when the object or its world is ending |
+| 16 | `Map` | maps `length` pages of object `second` from byte `offset` (page aligned) at address `argument` in space `handle` (0 for the caller's, else a staged space with `MAP`); flag bit 0 `WRITE` takes a writer, bit 1 `EXECUTE` needs a sealed executable object, its `EXECUTE` right and lands inside a `Reserved` record, which it carves. Flag bit 2 `PRIVATE_WRITE` stages one page from a local sealed read-only initializer at offset 0 for a descendant spawn. Needs `MAP` and `READ`; rights are checked before state and address. Completes with the address, or `NO_ADDRESS` when the range is taken or not user memory, `LIMIT` past 64 records. An object of another world maps through one of its mapper slots: `LIMIT` when none is free, `DEAD` when the object or its world is ending |
 | 17 | `Unmap` | removes the whole mapping record at `argument` of `length` pages (`NOT_FOUND` otherwise) and completes after the flush that cleared its translations; only then does a writable record's writer go |
 | 18 | `WorldCreate` | makes a child of the caller's world from the 40-byte world descriptor in buffer 0 at `at` (8-byte aligned): version 2, frames per colour, colour mask (0 for the parent's), descendants, threads and handles per table, flags (bit 0 grants the raw time right) and precision in nanoseconds (`u64` at 32, 0 for the parent's). Completes with a world handle `DUPLICATE TRANSFER INSPECT SPAWN KILL`; `NO_MEMORY` when the parent cannot donate the frames, `LIMIT` past a budget, the depth, the parent's mask, or a precision finer than the parent's or not the root's times a power of two, `DENIED` for an unknown flag or a raw grant from a world without the right, `DEAD` when an ancestor is dying |
 | 19 | `WorldKill` | needs `KILL`; completes once the world is gone and its frames are its heir's, after its descendants detach; `DEAD` for a world already dying, `DENIED` for the root, `NO_ROOM` past 8 waiting kills of one world. A cancel ends the wait, not the kill |
@@ -1117,13 +1117,24 @@ entry, the stack top, the argument, the operand and a bootstrap endpoint. The sp
 handles leave the caller's table as one move while the spawn runs and come back on any refusal.
 The entry must lie in an executable record of a sealed executable object, and the 64 bytes under
 the 16-byte aligned stack top in one writable object record, where the entry block goes. Into the
-caller's own world the staged space itself becomes the process's; into a descendant every object
-it maps is copied once into that world, in the state the spawn's plan saw (an original sealed
+caller's own world the staged space itself becomes the process's. A descendant spawn copies each
+ordinary mapped object into that world in the state the spawn's plan saw (an original sealed
 after the plan gives a writable copy), with each executable copy charged first to the quota its
-original was charged to, and every record rebuilt at its address. The kernel
-then maps the ring, buffer 0 and time page, builds the table, ring, process and an observation in
-the caller's world, and creates the thread. Before building any of these or copying the space,
-the kernel reserves the thread debit, frames and an unmapped stack slot. Early refusal returns
+original was charged to, and rebuilds every record at its address.
+
+The image loader keeps one sealed initializer for the first file-backed writable page and uses
+it in successive descendant launches. A private template requires a descendant. The child's
+private mapping starts with a read-only leaf over that source. A colour mismatch or an ordinary
+alias in the staged space makes the private
+copy at launch. The source stays referenced until the child replaces or unmaps the leaf and both
+roots' stale translations drain. A user write-protection fault on the shared page copies it into
+the prepaid child frame under the process's exclusive space operation. It first replaces the leaf
+read-only and waits for shootdown, then grants write access and waits again before returning to the
+faulting instruction. Concurrent faults recheck when the space is available.
+
+The kernel then maps the ring, buffer 0 and time page, builds the table, ring, process and an
+observation in the caller's world, and creates the thread. Before building any of these or copying
+the space, the kernel reserves the thread debit, frames and an unmapped stack slot. Early refusal returns
 the whole reservation. Only once the thread exists does the endpoint move
 into the new table's first entry with exactly the rights the caller held, re-homed when the world
 differs, and the space go to the

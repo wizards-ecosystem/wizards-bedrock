@@ -12,6 +12,7 @@ mod handoff;
 mod nested_ipc;
 mod network;
 mod nvme_driver;
+mod private_page;
 mod stored_image;
 mod supervisor;
 mod terminal;
@@ -97,6 +98,12 @@ enum Failure {
 }
 
 fn behave(entry: &Entry) -> u64 {
+    if entry.argument() == witness::behaviour::PRIVATE_PAGE {
+        return match private_page::run(entry) {
+            Ok(()) => AGREED,
+            Err(failure) => failure.exit_status(),
+        };
+    }
     if entry.argument() == witness::behaviour::STORED_IMAGE {
         return match stored_image::run(entry) {
             Ok(()) => AGREED,

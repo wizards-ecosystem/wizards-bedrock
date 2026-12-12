@@ -194,9 +194,10 @@ Phase 7:
   named only by their links, and a shared ring, buffer 0 or time page keeps its holder count in an
   object frame of the world.
 - Memory objects own their arena frames and seal read-only, or for execution against a code
-  quota (`kernel/src/memory.rs`). Spawn loads each segment as one, and a program maps and unmaps
-  them with `Map` and `Unmap` against the mapping records of its space
-  (`kernel/src/queue/memory.rs`, `kernel/src/space.rs`); no call changes a mapping's permission.
+  quota (`kernel/src/memory.rs`). Programs use `Map` and `Unmap` against their space's records
+  (`kernel/src/queue/memory.rs`, `kernel/src/space.rs`). The loader can stage one sealed image
+  initializer as private writable for a descendant launch. The child prepays a private frame and
+  copies the initializer on its first write or at launch if the source cannot be shared (D-885).
   A shareable object moves to another world as a weak name and maps there through a mapper slot
   its creator prepaid; the owner takes every such mapping down before its frames go, and a dying
   world takes its own down before any of its processes releases its handles.

@@ -1,7 +1,7 @@
 use x86_paging::{ENTRIES, Entry, Flags, Level, PAGE_SIZE, user_mapping_fits};
 
 use super::map::Grain;
-use super::walk::{entry_slot, slot_in};
+use super::walk::{entry_slot, replace_mapping_slot, slot_in};
 use super::{
     AddressSpace, Flush, MapError, NOT_THE_CALLERS, Reach, clear_mapping_slot, leaf_in,
     protected_stack_overlap,
@@ -127,6 +127,62 @@ impl AddressSpace {
         let flush = clear_mapping_slot(slot, at, Level::Pt, self.roots());
         frame.mappings().remove(flags.contains(Flags::WRITABLE));
         self.referenced_pages = remaining;
+        Ok(flush)
+    }
+
+    pub fn replace_read_only(
+        &mut self,
+        at: u64,
+        old: &SealedFrame,
+        new: &ArenaFrame,
+    ) -> Result<Flush, MapError> {
+        self.replace_data_leaf(at, FrameRef::Sealed(old), new, false)
+    }
+
+    pub fn promote_read_only(&mut self, at: u64, frame: &ArenaFrame) -> Result<Flush, MapError> {
+        self.replace_data_leaf(at, FrameRef::Writable(frame), frame, true)
+    }
+
+    fn replace_data_leaf(
+        &mut self,
+        at: u64,
+        old: FrameRef<'_>,
+        new: &ArenaFrame,
+        writable: bool,
+    ) -> Result<Flush, MapError> {
+        if !at.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Misaligned(at));
+        }
+        if new.kind() != FrameKind::ArenaData
+            || self.reach != Reach::UserHalfOnly
+            || !user_mapping_fits(at, PAGE_SIZE)
+        {
+            return Err(MapError::NotYours(at));
+        }
+        self.may_reach(at, PAGE_SIZE)?;
+        if protected_stack_overlap(self.roots(), at, PAGE_SIZE).is_some() {
+            return Err(MapError::Pinned(at));
+        }
+        let slot = leaf_in(self.root(), at)?;
+        let entry = slot.read();
+        let mut flags = Flags::USER.union(Flags::NO_EXECUTE);
+        if !entry.flags().contains(flags)
+            || entry.flags().contains(Flags::OWNED)
+            || entry.flags().contains(Flags::WRITABLE)
+            || entry.address() != old.address().get()
+        {
+            return Err(MapError::NotMapped(at));
+        }
+        if writable {
+            flags = flags.union(Flags::WRITABLE);
+        }
+        let replacement = Entry::page(Level::Pt, new.address().get(), flags.union(Flags::PRESENT))
+            .map_err(|_| MapError::NotYours(at))?;
+        if !new.mappings().add(writable) {
+            return Err(MapError::OutOfMemory);
+        }
+        let flush = replace_mapping_slot(slot, at, Level::Pt, self.roots(), replacement);
+        old.mappings().remove(false);
         Ok(flush)
     }
 

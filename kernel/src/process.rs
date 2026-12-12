@@ -85,6 +85,8 @@ pub(crate) struct Process {
     waiters: crate::wait::WaitQueue,
     // The address space and everything mapped in it, until the teardown clears it.
     space: SpinLock<Leaf, Seat>,
+    space_epoch: AtomicU64,
+    space_waiters: crate::wait::WaitQueue,
 }
 
 #[derive(Debug)]
@@ -120,6 +122,8 @@ impl Process {
                 out: false,
                 revoked: false,
             }),
+            space_epoch: AtomicU64::new(0),
+            space_waiters: crate::wait::WaitQueue::new(),
         }
     }
 
@@ -172,6 +176,23 @@ impl Process {
         Some(result)
     }
 
+    pub(crate) fn write_private(&self, context: &mut ThreadContext, at: u64) -> bool {
+        loop {
+            if self.is_ending() || crate::world::current_is_dying() {
+                return false;
+            }
+            let epoch = self.space_epoch.load(Ordering::Acquire);
+            if let Some(handled) =
+                self.with_space(context, |context, space| space.write_private(context, at))
+            {
+                return handled;
+            }
+            self.space_waiters.wait_unless(context, || {
+                self.space_epoch.load(Ordering::Acquire) != epoch || self.is_ending()
+            });
+        }
+    }
+
     fn take_space(&self) -> Option<Space> {
         let mut seat = self.space.lock_leaf();
         let space = seat.space.take()?;
@@ -188,6 +209,9 @@ impl Process {
                 if !seat.revoked {
                     seat.space = space;
                     seat.out = false;
+                    drop(seat);
+                    self.space_epoch.fetch_add(1, Ordering::Release);
+                    self.space_waiters.wake_all();
                     return;
                 }
                 seat.revoked = false;

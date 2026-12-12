@@ -101,6 +101,7 @@ pub mod flags {
     // `Map`: the mapping is writable, or executable; never both.
     pub const MAP_WRITE: u64 = 1 << 0;
     pub const MAP_EXECUTE: u64 = 1 << 1;
+    pub const MAP_PRIVATE_WRITE: u64 = 1 << 2;
     pub const DIRECTORY_RESUME: u64 = 1;
     // WorldInspect reports subtree CPU nanoseconds and file reads in 512-byte units.
     pub const WORLD_SERVICE: u64 = 1;
