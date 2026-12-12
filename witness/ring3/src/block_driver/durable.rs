@@ -8,7 +8,7 @@ use native_abi::witness::block_write::{
 };
 use witness_rt::Data;
 
-use super::queue::{Operation, Queue, SECTOR_BYTES};
+use super::queue::{Operation, Posted, Queue, SECTOR_BYTES};
 use super::{COMMITTED, Cut, FINISH, FOUND_RECEIPT, INTENT_BYTES, SHARDS, journal_page, shard};
 use crate::boot_program::{Failure, Session};
 use crate::handoff;
@@ -25,24 +25,23 @@ pub(super) fn run(
         acknowledged = resume(queues, &mut message)?;
         handoff::send_packet(session, data, channel, &message, &[])?;
     } else {
-        // The interrupted boot holds the first replacement until the host kills the VM.
-        if shard(queues, 0)?.read_sector(CONTROL_SECTOR)? == PAUSE_REPLACEMENT {
-            handoff::read::<0>(session, data, channel)?;
-            return Err(Failure::Child);
-        }
-        if !has_receipt(queues, acknowledged)? {
-            return Err(Failure::Child);
-        }
-        verify_payloads(queues, acknowledged)?;
         let batch = next(acknowledged)?;
         let intent = Intent::read(batch)?;
-        let found = has_receipt(queues, batch)?;
-        if found {
-            verify_payloads(queues, batch)?;
-            flush(queues)?;
-        } else {
-            persist(queues, &intent, Cut::None)?;
-        }
+        let found = match reconcile(shard(queues, 0)?, acknowledged, batch)? {
+            Recovery::Pause => {
+                // The interrupted boot holds replacement here until the host kills the VM.
+                handoff::read::<0>(session, data, channel)?;
+                return Err(Failure::Child);
+            }
+            Recovery::Committed => {
+                flush(queues)?;
+                true
+            }
+            Recovery::Replay => {
+                persist(queues, &intent, Cut::None)?;
+                false
+            }
+        };
         let answer = COMMITTED | if found { FOUND_RECEIPT } else { 0 };
         handoff::send(session, data, channel, answer | u64::from(batch), &[])?;
         acknowledged = batch;
@@ -91,7 +90,10 @@ fn resume(
         return Err(Failure::Child);
     }
     if batch != 0 {
-        verify_payloads(queues, batch)?;
+        let requests: [_; BATCH] = core::array::from_fn(|i| Operation::Read(sector(batch, i)));
+        let posted = queue.submit(&requests, true)?;
+        queue.complete(posted)?;
+        verify_payloads(queue, posted, 0, batch)?;
         flush(queues)?;
     }
     Ok(batch)
@@ -150,17 +152,46 @@ fn flush(queues: &mut [Option<Queue>]) -> Result<(), Failure> {
     queue.complete(posted)
 }
 
-fn has_receipt(queues: &mut [Option<Queue>], batch: u16) -> Result<bool, Failure> {
-    let bytes = shard(queues, 0)?.read_sector(receipt_sector(batch))?;
-    Ok(bytes == receipt(batch))
+enum Recovery {
+    Pause,
+    Committed,
+    Replay,
 }
 
-fn verify_payloads(queues: &mut [Option<Queue>], batch: u16) -> Result<(), Failure> {
+// The old generation is fenced. Read both possible outcomes together before writing anything.
+fn reconcile(queue: &mut Queue, previous: u16, pending: u16) -> Result<Recovery, Failure> {
+    const DATA: usize = 3;
+    let mut reads = [Operation::Read(CONTROL_SECTOR); DATA + BATCH * 2];
+    reads[1] = Operation::Read(receipt_sector(previous));
+    reads[2] = Operation::Read(receipt_sector(pending));
     for member in 0..BATCH {
-        let lba = sector(batch, member);
-        if shard(queues, member)?.read_sector(lba)? != payload(batch, member) {
-            return Err(Failure::Child);
+        reads[DATA + member] = Operation::Read(sector(previous, member));
+        reads[DATA + BATCH + member] = Operation::Read(sector(pending, member));
+    }
+    let posted = queue.submit(&reads, true)?;
+    queue.complete(posted)?;
+    let control = queue.read_member(posted, 0)?;
+    if control == PAUSE_REPLACEMENT {
+        return Ok(Recovery::Pause);
+    }
+    if control != [0; SECTOR_BYTES] {
+        return Err(Failure::Child);
+    }
+    queue.read_data(posted, 1, &receipt(previous))?;
+    verify_payloads(queue, posted, DATA, previous)?;
+    match decode_receipt(receipt_sector(pending), &queue.read_member(posted, 2)?) {
+        Some(batch) if batch == pending => {
+            verify_payloads(queue, posted, DATA + BATCH, pending)?;
+            Ok(Recovery::Committed)
         }
+        Some(batch) if batch > pending => Err(Failure::Child),
+        _ => Ok(Recovery::Replay),
+    }
+}
+
+fn verify_payloads(queue: &Queue, posted: Posted, first: usize, batch: u16) -> Result<(), Failure> {
+    for member in 0..BATCH {
+        queue.read_data(posted, first + member, &payload(batch, member))?;
     }
     Ok(())
 }

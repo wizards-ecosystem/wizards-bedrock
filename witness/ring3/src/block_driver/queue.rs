@@ -99,7 +99,19 @@ impl Queue {
     pub(super) fn read_sector(&mut self, lba: u64) -> Result<[u8; SECTOR_BYTES], Failure> {
         let posted = self.submit(&[Operation::Read(lba)], true)?;
         self.complete(posted)?;
-        let (pair, offset) = posted.batch.read_slot(0).ok_or(Failure::Child)?.payload();
+        self.read_member(posted, 0)
+    }
+
+    pub(super) fn read_member(
+        &self,
+        posted: Posted,
+        member: usize,
+    ) -> Result<[u8; SECTOR_BYTES], Failure> {
+        let (pair, offset) = posted
+            .batch
+            .read_slot(member)
+            .ok_or(Failure::Child)?
+            .payload();
         let mut bytes = [0; SECTOR_BYTES];
         Pages(self.shard as usize).read(pair * 2 + 1, offset, &mut bytes);
         Ok(bytes)
