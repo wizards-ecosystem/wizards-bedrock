@@ -5,8 +5,10 @@ members = [
     "kernel",
     "libs/acpi-tables",
     "libs/address",
+    "libs/bedrock-sha256",
     "libs/boot-record",
     "libs/channel-state",
+    "libs/checkpoint",
     "libs/eevdf",
     "libs/elf64",
     "libs/entropy",
@@ -54,8 +56,10 @@ members = [
 default-members = [
     "libs/acpi-tables",
     "libs/address",
+    "libs/bedrock-sha256",
     "libs/boot-record",
     "libs/channel-state",
+    "libs/checkpoint",
     "libs/eevdf",
     "libs/elf64",
     "libs/entropy",
@@ -106,8 +110,10 @@ repository = "https://github.com/wizards-ecosystem/wizards-bedrock"
 [workspace.dependencies]
 acpi-tables = { path = "libs/acpi-tables" }
 address = { path = "libs/address" }
+bedrock-sha256 = { path = "libs/bedrock-sha256" }
 boot-record = { path = "libs/boot-record" }
 channel-state = { path = "libs/channel-state" }
+checkpoint = { path = "libs/checkpoint" }
 eevdf = { path = "libs/eevdf" }
 elf64 = { path = "libs/elf64" }
 entropy = { path = "libs/entropy" }
