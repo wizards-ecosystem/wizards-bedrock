@@ -7,7 +7,7 @@ use native_abi::witness::block_write::{
     BATCH, MAX_SAMPLE_MS, RECOVERIES, Recovery, payload, sector,
 };
 use native_abi::{PAGE_BYTES, Rights, wait, witness};
-use virtio::block::queue::{PAGES, REQUESTS};
+use virtio::block::queue::{PAGES, PAIRS, REQUESTS};
 use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, PreparedChild, STACK_PAGES, Session};
@@ -497,8 +497,12 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     }
     let mut queues: [Option<Queue>; SHARDS] = core::array::from_fn(|_| None);
     let queues = &mut queues[..count];
-    for (index, slot) in queues.iter_mut().enumerate() {
-        *slot = Some(Queue::bind(&mut session, generation, index)?);
+    match count {
+        1 => Queue::bind_many::<PAIRS>(&mut session, generation, queues)?,
+        2 => Queue::bind_many::<{ 2 * PAIRS }>(&mut session, generation, queues)?,
+        3 => Queue::bind_many::<{ 3 * PAIRS }>(&mut session, generation, queues)?,
+        4 => Queue::bind_many::<{ 4 * PAIRS }>(&mut session, generation, queues)?,
+        _ => return Err(Failure::Child),
     }
     let replay = entry.argument() == BLOCK_REPLAY;
     if replay

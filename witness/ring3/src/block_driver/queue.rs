@@ -34,6 +34,30 @@ impl Queue {
         Ok(Self::new(addresses, generation, shard))
     }
 
+    pub(super) fn bind_many<const N: usize>(
+        session: &mut Session,
+        generation: u64,
+        queues: &mut [Option<Self>],
+    ) -> Result<(), Failure> {
+        if N != queues.len() * PAIRS {
+            return Err(Failure::Child);
+        }
+        let requests = core::array::from_fn(|index| Submission {
+            length: (index / PAIRS) as u32,
+            offset: (index % PAIRS) as u64,
+            ..Submission::simple(Opcode::VirtioBlockQueue, 0, generation)
+        });
+        let answers = session.submit_batch::<N>(requests)?;
+        for (shard, slot) in queues.iter_mut().enumerate() {
+            let addresses = core::array::from_fn(|pair| {
+                let answer = answers[shard * PAIRS + pair];
+                [answer.value, answer.extra]
+            });
+            *slot = Some(Self::new(addresses, generation, shard));
+        }
+        Ok(())
+    }
+
     pub(super) fn addresses(
         session: &mut Session,
         generation: u64,
