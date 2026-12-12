@@ -145,6 +145,7 @@ impl Inbox {
 // Written out because a derived clone has no specification to carry the type invariant.
 #[verus_verify]
 impl Clone for Inbox {
+    #[verus_spec(out => ensures out == *self,)]
     fn clone(&self) -> Self {
         proof! {
             use_type_invariant(self);

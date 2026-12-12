@@ -56,6 +56,7 @@ pub(crate) struct FreeList<const N: usize> {
 
 #[verus_verify]
 impl<const N: usize> Clone for Slots<N> {
+    #[verus_spec(out => ensures out == *self,)]
     fn clone(&self) -> Self {
         proof! {
             use_type_invariant(self);

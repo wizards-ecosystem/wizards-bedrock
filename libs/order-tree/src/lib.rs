@@ -9,10 +9,10 @@ mod tests;
 use vstd::prelude::*;
 #[cfg(not(verus_only))]
 use vstd::prelude::{Ghost, Set, nat};
-use vstd::prelude::{verus, verus_verify};
+use vstd::prelude::{verus, verus_spec, verus_verify};
 
 #[verus_verify]
-#[derive(Clone, Copy, Debug)]
+#[derive(Copy, Debug)]
 pub struct Node<Id, K, S> {
     pub left: Option<Id>,
     pub right: Option<Id>,
@@ -22,14 +22,30 @@ pub struct Node<Id, K, S> {
     pub summary: S,
 }
 
+#[verus_verify]
+impl<Id: Copy, K: Copy, S: Copy> Clone for Node<Id, K, S> {
+    #[verus_spec(out => ensures out == *self,)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 // The keys a subtree's keys lie strictly between, if any.
 type Bounds<K> = (Option<K>, Option<K>);
 
 #[verus_verify]
-#[derive(Clone, Copy, Debug)]
+#[derive(Copy, Debug)]
 pub struct Tree<Id> {
     root: Option<Id>,
     first: Option<Id>,
+}
+
+#[verus_verify]
+impl<Id: Copy> Clone for Tree<Id> {
+    #[verus_spec(out => ensures out == *self,)]
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 verus! {

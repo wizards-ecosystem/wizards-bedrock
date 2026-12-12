@@ -79,10 +79,18 @@ impl Extent {
 }
 
 #[verus_verify]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Copy, PartialEq, Eq, Debug)]
 pub struct Record<T> {
     pub extent: Extent,
     pub value: T,
+}
+
+#[verus_verify]
+impl<T: Copy> Clone for Record<T> {
+    #[verus_spec(out => ensures out == *self,)]
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 #[verus_verify]
@@ -106,6 +114,7 @@ impl<T: Copy> Records<T> {
 // Written out because a derived clone has no specification to carry the type invariant.
 #[verus_verify]
 impl<T: Copy> Clone for Records<T> {
+    #[verus_spec(out => ensures out == *self,)]
     fn clone(&self) -> Self {
         proof! {
             use_type_invariant(self);
