@@ -432,6 +432,9 @@ fn claim(
         }
         stage.replied = (bytes.len() as u16, count as u16);
     }
+    if let Home::Thread(thread) = caller.home {
+        thread::replying(thread, caller.generation);
+    }
     assert!(
         call.cell
             .step(CallEvent::Complete, caller.generation)

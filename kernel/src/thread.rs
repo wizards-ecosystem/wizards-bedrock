@@ -254,6 +254,7 @@ struct Sched {
     entity: Entity,
     started: u64,
     lag: i64,
+    delegated_ns: u64,
     cpu: usize,
     previous: Option<Resolved>,
     next: Option<Resolved>,
@@ -281,6 +282,7 @@ impl Sched {
             entity: Entity::new(BASE_WEIGHT),
             started: 0,
             lag: 0,
+            delegated_ns: 0,
             cpu,
             previous: None,
             next: None,
@@ -303,6 +305,11 @@ impl Sched {
 }
 
 impl Sched {
+    // A receiver may run before the caller parks, or race its wake on another processor.
+    fn apply_debit(&mut self) {
+        self.entity.charge(core::mem::take(&mut self.delegated_ns));
+    }
+
     fn end_loan(&mut self) {
         self.lent = None;
         self.charge_to = None;
@@ -737,6 +744,14 @@ impl RunQueue {
         let average = self.average(account);
         sched(thread, |sched| {
             let average = average.unwrap_or(sched.entity.vruntime());
+            if sched.delegated_ns != 0 {
+                let before = sched.entity.vruntime();
+                sched.apply_debit();
+                let debit = sched.entity.vruntime().wrapping_sub(before);
+                sched.lag = sched
+                    .lag
+                    .saturating_sub(i64::try_from(debit).unwrap_or(i64::MAX));
+            }
             sched.entity.place(average, sched.lag, SLICE_NS);
         });
         self.accounts.ready_mut(account).push(thread);
@@ -965,22 +980,17 @@ pub(crate) fn report_processors() {
     crate::info!("{}", Record::Ran(Ran { processors }));
 }
 
-// A thread serving a synchronous call also debits its blocked caller's lag by the same virtual
-// time, so the caller pays for it when it is placed again.
+// Apply late debits only to thread lag. The server already paid the world's service once.
 fn charge(thread: &Thread, now: u64) -> (u64, bool) {
-    let (ran, units, donor) = sched(thread, |sched| {
-        let before = sched.entity.vruntime();
+    let (ran, donor) = sched(thread, |sched| {
         let ran = now.saturating_sub(sched.started);
+        sched.apply_debit();
         sched.entity.charge(ran);
         sched.started = now;
         if sched.entity.slice_is_spent() {
             sched.entity.renew_deadline(SLICE_NS);
         }
-        (
-            ran,
-            sched.entity.vruntime().wrapping_sub(before),
-            sched.charge_to,
-        )
+        (ran, sched.charge_to)
     });
     let Some(donation) = donor else {
         return (ran, false);
@@ -989,8 +999,9 @@ fn charge(thread: &Thread, now: u64) -> (u64, bool) {
         return (ran, true);
     };
     if delivered && let Some(donor) = donation.root.caller.hold() {
-        let units = i64::try_from(units).unwrap_or(i64::MAX);
-        sched(&donor, |sched| sched.lag = sched.lag.saturating_sub(units));
+        sched(&donor, |sched| {
+            sched.delegated_ns = sched.delegated_ns.saturating_add(ran).min(SLICE_NS);
+        });
     }
     (ran, false)
 }
@@ -1634,22 +1645,44 @@ pub(crate) fn yield_now(context: &mut ThreadContext) {
     give_way(context, Mode::Yield, |_, _| ());
 }
 
+// End a matching server interval while the reply is still claimed, before waking the caller.
+pub(crate) fn replying(caller: ThreadRef, generation: u64) {
+    let saved = interrupt::disable();
+    let mut queue = QUEUES[this_processor()].lock_ranked();
+    let served = Served { caller, generation };
+    if let Some(current) = queue.current.clone()
+        && sched(&current, |s| {
+            s.charge_to.is_some_and(|loan| loan.handed == served)
+        })
+    {
+        queue.charge_current(&current, time::scheduler_now_ns());
+        sched(&current, Sched::end_loan);
+        queue.account_current(&current);
+    }
+    drop(queue);
+    saved.restore();
+}
+
 // The reader which takes a call can differ from the reader woken by its sender.
 pub(crate) fn received_call(context: &mut ThreadContext, call: Option<(ThreadRef, u64)>) {
     let served = call.map(|(caller, generation)| Served { caller, generation });
     let Some(me) = current().and_then(ThreadRef::hold) else {
         return;
     };
-    if sched(&me, |s| s.charge_to.map(|loan| loan.handed)) == served {
+    let current = sched(&me, |s| s.charge_to);
+    if current.map(|loan| loan.handed) == served
+        && current.is_none_or(|loan| loan.delivered() == Some(true))
+    {
         return;
     }
     drop(me);
     let loan = served.and_then(|handed| {
         let source = handed.caller.hold()?;
-        let root = sched(&source, |s| s.charge_to)
+        let (root, account) = sched(&source, |s| s.charge_to)
             .filter(|loan| loan.delivered() == Some(true))
-            .map_or(handed, |loan| loan.root);
-        let account = root.caller.world();
+            .map_or((handed, handed.caller.world()), |loan| {
+                (loan.root, loan.account)
+            });
         let payer = registry::hold(account)?;
         Some((
             Donation {

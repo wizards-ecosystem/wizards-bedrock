@@ -112,6 +112,10 @@ pub(super) fn inspect(mut process: Process<'_, '_>, submission: Submission) -> C
     };
     if submission.flags == native_abi::ring::flags::WORLD_SERVICE {
         use crate::world::registry;
+        // Exact physical reads distinguish hits in the shared controller cache.
+        if Some(process.here.world) != crate::world::root() {
+            return refuse(token, status::DENIED);
+        }
         let Some(world) = registry::hold(node) else {
             return refuse(token, status::DEAD);
         };

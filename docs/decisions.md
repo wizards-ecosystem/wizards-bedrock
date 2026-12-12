@@ -663,6 +663,8 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Native ABI, handles and rings
 
+- **D-823** Restrict D-822 to the root supervisor. A physical-sector count reveals whether
+  a shared controller range was resident. An ordinary inspection right still reads frames.
 - **D-822** Expose cumulative subtree service through the existing inspection right.
   Store actual work separately from the scheduling floor, so waking up cannot mint a bill.
   Inspect samples one queue at a time. There is no shared counter on the dispatch path.
