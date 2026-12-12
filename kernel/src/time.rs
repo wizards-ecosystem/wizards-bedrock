@@ -1,7 +1,7 @@
 use core::fmt;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use timebase::Timebase;
+use timebase::{Clock, Timebase};
 use wost::arch::current::{apic, cpu, interrupt, percpu};
 use wost::sync::{Leaf, SpinLock};
 use x86_apic::timer::{self, Divide};
@@ -70,10 +70,8 @@ static NANOSECONDS_TO_APIC: AtomicU64 = AtomicU64::new(0);
 
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 
-// Zero while the clock is trusted, else `REVOKED` with the last trusted reading: one CAS sets it.
-static REVOCATION: AtomicU64 = AtomicU64::new(0);
-
-const REVOKED: u64 = 1 << 63;
+// The largest served reading, with `REVOKED` set once the clock is no longer trusted.
+static REVOCATION: Clock = Clock::new();
 
 // Scheduler progress past the revocation, advanced by the owner's expiries.
 static SCHEDULER_ADVANCE_NS: AtomicU64 = AtomicU64::new(0);
@@ -114,8 +112,7 @@ struct WatchdogArm {
 }
 
 fn revoked_at() -> Option<u64> {
-    let word = REVOCATION.load(Ordering::Acquire);
-    (word & REVOKED != 0).then_some(word & !REVOKED)
+    REVOCATION.revoked_at()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -429,16 +426,20 @@ pub(crate) fn now_ns() -> u64 {
 
 fn raw_now_ns() -> u64 {
     let elapsed = published();
-    nanoseconds_at(elapsed, cpu::timestamp())
+    let timestamp = cpu::timestamp();
+    let origin = ORIGIN.load(Ordering::Relaxed);
+    if elapsed.is_calibrated() && timestamp < origin {
+        if REVOCATION.revoke() {
+            percpu::send_reschedule(OWNER.load(Ordering::Relaxed));
+        }
+        return revoked_at().unwrap_or(0);
+    }
+    REVOCATION.observe(elapsed.elapsed(origin, timestamp))
 }
 
 // Acquire on the conversion orders the origin read after it, on any processor.
 fn published() -> Timebase {
     Timebase::from_bits(TSC_TO_NANOSECONDS.load(Ordering::Acquire))
-}
-
-fn nanoseconds_at(elapsed: Timebase, timestamp: u64) -> u64 {
-    elapsed.convert(timestamp.wrapping_sub(ORIGIN.load(Ordering::Relaxed)))
 }
 
 // Scheduler progress only: after revocation it advances per owner expiry while `now_ns` freezes.
@@ -459,6 +460,10 @@ pub(crate) fn join_timer() -> Result<(), apic::TimerError> {
 
 fn owns_clock() -> bool {
     percpu::processor() == OWNER.load(Ordering::Relaxed)
+}
+
+pub(crate) fn recovery_deadline(now: u64) -> Option<u64> {
+    (owns_clock() && revoked_at().is_some()).then(|| now.saturating_add(WATCHDOG_NS))
 }
 
 pub(crate) fn uptime_ms() -> u64 {
@@ -588,16 +593,7 @@ fn act_on_watchdog(verdict: WatchdogVerdict) {
 }
 
 fn revoke() -> bool {
-    let last_trusted = raw_now_ns() & !REVOKED;
-    if REVOCATION
-        .compare_exchange(
-            0,
-            REVOKED | last_trusted,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
+    if !REVOCATION.revoke() {
         return false;
     }
     disarm();

@@ -1,6 +1,8 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
 
 // Thirty-two bits, so the product fits a `u128` and a conversion packs into one `u64`.
@@ -9,6 +11,37 @@ const MAX_MULTIPLIER: u64 = u32::MAX as u64;
 const MAX_SHIFT: u32 = 63;
 
 const SHIFT_BITS: u32 = 32;
+
+const REVOKED: u64 = 1 << 63;
+
+#[derive(Debug)]
+pub struct Clock(AtomicU64);
+
+impl Clock {
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    pub fn observe(&self, reading: u64) -> u64 {
+        let reading = reading.min(REVOKED - 1);
+        self.0.fetch_max(reading, Ordering::AcqRel).max(reading) & !REVOKED
+    }
+
+    pub fn revoked_at(&self) -> Option<u64> {
+        let state = self.0.load(Ordering::Acquire);
+        (state & REVOKED != 0).then_some(state & !REVOKED)
+    }
+
+    pub fn revoke(&self) -> bool {
+        self.0.fetch_or(REVOKED, Ordering::AcqRel) & REVOKED == 0
+    }
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Timebase {
@@ -57,6 +90,10 @@ impl Timebase {
         } else {
             scaled as u64
         }
+    }
+
+    pub const fn elapsed(self, origin: u64, now: u64) -> u64 {
+        self.convert(now.saturating_sub(origin))
     }
 
     pub const fn to_bits(self) -> u64 {
