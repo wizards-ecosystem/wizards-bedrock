@@ -1,9 +1,9 @@
 use native_abi::ring::Opcode;
 use native_abi::{
     tmpfs::{
-        CLOSE, COMMAND_AT, CREATE, DATA_AT, LENGTH_AT, LOOKUP, OFFSET_AT, OK, PACKET, PAYLOAD,
-        READ, REFUSED, RESPONSE_LENGTH_AT, SHUTDOWN, TOKEN_AT, TRUNCATE, UNLINK, VERSION,
-        VERSION_SHIFT, WRITE,
+        CAPACITY, CLOSE, COMMAND_AT, CREATE, DATA_AT, FILES, HANDLES, LENGTH_AT, LOOKUP, OFFSET_AT,
+        OK, PACKET, PAYLOAD, READ, REFUSED, RESPONSE_LENGTH_AT, SHUTDOWN, TOKEN_AT, TRUNCATE,
+        UNLINK, VERSION, VERSION_SHIFT, WRITE,
     },
     wait, witness,
 };
@@ -13,9 +13,8 @@ use crate::boot_program::{BootProgram, Child, Failure, Session};
 use crate::handoff;
 use crate::supervisor::{CHILD_FRAMES_PER_COLOUR, with_world};
 
-const FILE_BYTES: usize = 8192;
-const LIMIT: usize = 8192;
-type Store = ::tmpfs::Tmpfs<1, 2, PAYLOAD, FILE_BYTES>;
+const LIMIT: usize = CAPACITY;
+type Store = ::tmpfs::Tmpfs<1, FILES, PAYLOAD, CAPACITY>;
 
 fn word(packet: &[u8; PACKET], at: usize) -> u64 {
     let mut bytes = [0; 8];
@@ -33,7 +32,7 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
     let channel = entry.bootstrap_handle();
     let mut store = Store::new();
     let world = store.create_world(LIMIT).map_err(|_| Failure::Child)?;
-    let mut handles: [Option<(u64, ::tmpfs::FileId)>; 2] = [None; 2];
+    let mut handles: [Option<(u64, ::tmpfs::FileId)>; HANDLES] = [None; HANDLES];
     let mut next = 1u64;
     loop {
         let (request, []) = handoff::read_packet::<PACKET, 0>(&mut session, &mut data, channel)?;
@@ -187,6 +186,26 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         })?;
         let reply = expect(program, channel, CREATE, 0, 0, b"file", (4, OK))?;
         let file = word(&reply, TOKEN_AT);
+        let alias = word(
+            &expect(program, channel, LOOKUP, 0, 0, b"file", (4, OK))?,
+            TOKEN_AT,
+        );
+        let second = word(
+            &expect(program, channel, CREATE, 0, 0, b"second", (6, OK))?,
+            TOKEN_AT,
+        );
+        let third = word(
+            &expect(program, channel, CREATE, 0, 0, b"third", (5, OK))?,
+            TOKEN_AT,
+        );
+        let fourth = word(
+            &expect(program, channel, CREATE, 0, 0, b"fourth", (6, OK))?,
+            TOKEN_AT,
+        );
+        expect(program, channel, CREATE, 0, 0, b"fifth", (5, REFUSED))?;
+        expect(program, channel, WRITE, second, 0, b"second", (6, OK))?;
+        expect(program, channel, WRITE, third, 0, b"third", (5, OK))?;
+        expect(program, channel, WRITE, fourth, 0, b"fourth", (6, OK))?;
         with_world(program, CHILD_FRAMES_PER_COLOUR, |program, other_world| {
             let (other, other_channel) = program.spawn_connected(Child {
                 world: other_world,
@@ -195,10 +214,12 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
                 grants: None,
             })?;
             expect(program, other_channel, LOOKUP, 0, 0, b"file", (4, REFUSED))?;
+            expect(program, other_channel, READ, alias, 0, &[], (1, REFUSED))?;
             let other_file = word(
                 &expect(program, other_channel, CREATE, 0, 0, b"file", (4, OK))?,
                 8,
             );
+            expect(program, other_channel, READ, alias, 0, &[], (1, REFUSED))?;
             expect(
                 program,
                 other_channel,
@@ -261,11 +282,49 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         if word(&reply, RESPONSE_LENGTH_AT) != 1 || reply[32] != 0 {
             return Err(Failure::Child);
         }
+        expect(
+            program,
+            channel,
+            TRUNCATE,
+            file,
+            (LIMIT - 17) as u64,
+            &[],
+            (0, OK),
+        )?;
+        expect(program, channel, WRITE, third, 5, b"!", (1, REFUSED))?;
+        let reply = expect(program, channel, READ, third, 0, &[], (6, OK))?;
+        if word(&reply, RESPONSE_LENGTH_AT) != 5 || &reply[DATA_AT..DATA_AT + 5] != b"third" {
+            return Err(Failure::Child);
+        }
+        expect(program, channel, TRUNCATE, file, 4102, &[], (0, OK))?;
+        expect(program, channel, WRITE, third, 5, b"!", (1, OK))?;
+        let reply = expect(program, channel, READ, second, 0, &[], (6, OK))?;
+        if word(&reply, RESPONSE_LENGTH_AT) != 6 || &reply[DATA_AT..DATA_AT + 6] != b"second" {
+            return Err(Failure::Child);
+        }
         expect(program, channel, UNLINK, file, 0, &[], (0, OK))?;
         expect(program, channel, READ, file, 0, &[], (1, REFUSED))?;
+        expect(program, channel, READ, alias, 0, &[], (1, REFUSED))?;
+        let reply = expect(program, channel, READ, third, 0, &[], (6, OK))?;
+        if word(&reply, RESPONSE_LENGTH_AT) != 6 || &reply[DATA_AT..DATA_AT + 6] != b"third!" {
+            return Err(Failure::Child);
+        }
+        let reply = expect(program, channel, READ, fourth, 0, &[], (6, OK))?;
+        if word(&reply, RESPONSE_LENGTH_AT) != 6 || &reply[DATA_AT..DATA_AT + 6] != b"fourth" {
+            return Err(Failure::Child);
+        }
         let replacement = expect(program, channel, CREATE, 0, 0, b"file", (4, OK))?;
-        let replacement = word(&replacement, 8);
+        let replacement = word(&replacement, TOKEN_AT);
+        if replacement == file || replacement == alias {
+            return Err(Failure::Child);
+        }
+        expect(program, channel, READ, file, 0, &[], (1, REFUSED))?;
+        expect(program, channel, READ, alias, 0, &[], (1, REFUSED))?;
         expect(program, channel, TRUNCATE, replacement, 4102, &[], (0, OK))?;
+        let reply = expect(program, channel, READ, second, 0, &[], (6, OK))?;
+        if word(&reply, RESPONSE_LENGTH_AT) != 6 || &reply[DATA_AT..DATA_AT + 6] != b"second" {
+            return Err(Failure::Child);
+        }
         let reply = expect(program, channel, READ, replacement, 4088, &[], (14, OK))?;
         if reply[32..46] != [0; 14] {
             return Err(Failure::Child);

@@ -24,20 +24,18 @@ pub struct FileId {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct File<const NAME: usize, const BYTES: usize> {
+struct File<const NAME: usize> {
     name: [u8; NAME],
     name_len: usize,
-    data: [u8; BYTES],
     len: usize,
     generation: u64,
     live: bool,
 }
 
-impl<const NAME: usize, const BYTES: usize> File<NAME, BYTES> {
+impl<const NAME: usize> File<NAME> {
     const EMPTY: Self = Self {
         name: [0; NAME],
         name_len: 0,
-        data: [0; BYTES],
         len: 0,
         generation: 0,
         live: false,
@@ -46,7 +44,8 @@ impl<const NAME: usize, const BYTES: usize> File<NAME, BYTES> {
 
 #[derive(Clone, Copy, Debug)]
 struct World<const FILES: usize, const NAME: usize, const BYTES: usize> {
-    files: [File<NAME, BYTES>; FILES],
+    files: [File<NAME>; FILES],
+    data: [u8; BYTES],
     generation: u64,
     live: bool,
     limit: usize,
@@ -56,6 +55,7 @@ struct World<const FILES: usize, const NAME: usize, const BYTES: usize> {
 impl<const FILES: usize, const NAME: usize, const BYTES: usize> World<FILES, NAME, BYTES> {
     const EMPTY: Self = Self {
         files: [File::EMPTY; FILES],
+        data: [0; BYTES],
         generation: 0,
         live: false,
         limit: 0,
@@ -78,7 +78,7 @@ impl<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: us
     }
 
     pub fn create_world(&mut self, byte_limit: usize) -> Result<WorldId, Error> {
-        if byte_limit > FILES.saturating_mul(BYTES) {
+        if byte_limit > BYTES {
             return Err(Error::NoSpace);
         }
         let (slot, world) = self
@@ -99,8 +99,8 @@ impl<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: us
 
     pub fn destroy_world(&mut self, id: WorldId) -> Result<(), Error> {
         let world = self.world_mut(id)?;
+        world.data.fill(0);
         for file in &mut world.files {
-            file.data.fill(0);
             file.name.fill(0);
             file.name_len = 0;
             file.len = 0;
@@ -172,10 +172,13 @@ impl<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: us
         offset: usize,
         out: &mut [u8],
     ) -> Result<usize, Error> {
-        let file = self.file(id, file)?;
-        let count = out.len().min(file.len.saturating_sub(offset));
+        let world = self.world(id)?;
+        let index = Self::file_index(world, id, file)?;
+        let entry = &world.files[index];
+        let count = out.len().min(entry.len.saturating_sub(offset));
         if count != 0 {
-            out[..count].copy_from_slice(&file.data[offset..offset + count]);
+            let from = Self::start(world, index) + offset;
+            out[..count].copy_from_slice(&world.data[from..from + count]);
         }
         Ok(count)
     }
@@ -193,48 +196,55 @@ impl<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: us
             return Ok(0);
         }
         let end = offset.checked_add(bytes.len()).ok_or(Error::NoSpace)?;
-        let old = world.files[index].len;
-        let len = old.max(end);
-        let used = world.used.checked_add(len - old).ok_or(Error::NoSpace)?;
-        if len > BYTES || used > world.limit {
-            return Err(Error::NoSpace);
-        }
-        let file = &mut world.files[index];
-        file.data[old..offset.max(old)].fill(0);
-        file.data[offset..end].copy_from_slice(bytes);
-        file.len = len;
-        world.used = used;
+        let len = world.files[index].len.max(end);
+        Self::resize(world, index, len)?;
+        let at = Self::start(world, index) + offset;
+        world.data[at..at + bytes.len()].copy_from_slice(bytes);
         Ok(bytes.len())
     }
 
     pub fn truncate(&mut self, id: WorldId, file: FileId, len: usize) -> Result<(), Error> {
         let world = self.world_mut(id)?;
         let index = Self::file_index(world, id, file)?;
-        let old = world.files[index].len;
-        if len > BYTES {
-            return Err(Error::NoSpace);
-        }
-        let used = (world.used - old).checked_add(len).ok_or(Error::NoSpace)?;
-        if used > world.limit {
-            return Err(Error::NoSpace);
-        }
-        let file = &mut world.files[index];
-        file.data[old.min(len)..old.max(len)].fill(0);
-        file.len = len;
-        world.used = used;
-        Ok(())
+        Self::resize(world, index, len)
     }
 
     pub fn unlink(&mut self, id: WorldId, file: FileId) -> Result<(), Error> {
         let world = self.world_mut(id)?;
         let index = Self::file_index(world, id, file)?;
-        let file = &mut world.files[index];
-        world.used -= file.len;
-        file.data.fill(0);
-        file.name.fill(0);
-        file.name_len = 0;
-        file.len = 0;
-        file.live = false;
+        Self::resize(world, index, 0)?;
+        let entry = &mut world.files[index];
+        entry.name.fill(0);
+        entry.name_len = 0;
+        entry.live = false;
+        Ok(())
+    }
+
+    fn start(world: &World<FILES, NAME, BYTES>, index: usize) -> usize {
+        world.files[..index].iter().map(|file| file.len).sum()
+    }
+
+    fn resize(
+        world: &mut World<FILES, NAME, BYTES>,
+        index: usize,
+        len: usize,
+    ) -> Result<(), Error> {
+        let old = world.files[index].len;
+        let used = (world.used - old).checked_add(len).ok_or(Error::NoSpace)?;
+        if used > world.limit || used > BYTES {
+            return Err(Error::NoSpace);
+        }
+        let start = Self::start(world, index);
+        let old_end = start + old;
+        let new_end = start + len;
+        world.data.copy_within(old_end..world.used, new_end);
+        if len > old {
+            world.data[old_end..new_end].fill(0);
+        } else {
+            world.data[used..world.used].fill(0);
+        }
+        world.files[index].len = len;
+        world.used = used;
         Ok(())
     }
 
@@ -265,11 +275,6 @@ impl<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: us
             .map(|_| file.slot)
             .ok_or(Error::Stale)
     }
-    fn file(&self, id: WorldId, file: FileId) -> Result<&File<NAME, BYTES>, Error> {
-        let world = self.world(id)?;
-        let index = Self::file_index(world, id, file)?;
-        Ok(&world.files[index])
-    }
 }
 
 impl<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: usize> Default
@@ -277,5 +282,49 @@ impl<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: us
 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Tmpfs};
+
+    #[test]
+    fn files_share_a_bounded_world_without_leaking_reused_bytes() {
+        let mut fs = Tmpfs::<2, 4, 16, 16>::new();
+        let first = fs.create_world(16).unwrap();
+        let other = fs.create_world(16).unwrap();
+        let a = fs.create(first, b"a").unwrap();
+        let b = fs.create(first, b"b").unwrap();
+        let c = fs.create(other, b"a").unwrap();
+        fs.write(first, a, 0, b"1234").unwrap();
+        fs.write(first, b, 0, b"other").unwrap();
+        fs.write(other, c, 0, b"secret").unwrap();
+        assert_eq!(fs.read(other, a, 0, &mut [0; 4]), Err(Error::Stale));
+        fs.truncate(first, a, 11).unwrap();
+        assert_eq!(fs.usage(first), Ok((16, 16)));
+        assert_eq!(fs.write(first, b, 5, b"!"), Err(Error::NoSpace));
+        let mut bytes = [0; 5];
+        assert_eq!(fs.read(first, b, 0, &mut bytes), Ok(5));
+        assert_eq!(&bytes, b"other");
+        fs.truncate(first, a, 1).unwrap();
+        fs.write(first, b, 5, b"!").unwrap();
+        fs.unlink(first, a).unwrap();
+        let replacement = fs.create(first, b"a").unwrap();
+        assert_ne!(a, replacement);
+        assert_eq!(fs.read(first, a, 0, &mut bytes), Err(Error::Stale));
+        fs.truncate(first, replacement, 5).unwrap();
+        assert_eq!(fs.read(first, replacement, 0, &mut bytes), Ok(5));
+        assert_eq!(bytes, [0; 5]);
+        let mut actual = [0; 6];
+        assert_eq!(fs.read(first, b, 0, &mut actual), Ok(6));
+        assert_eq!(&actual, b"other!");
+        fs.destroy_world(first).unwrap();
+        let reused = fs.create_world(16).unwrap();
+        assert_ne!(first, reused);
+        assert_eq!(fs.lookup(first, b"a"), Err(Error::Stale));
+        assert_eq!(fs.usage(reused), Ok((0, 16)));
+        assert_eq!(fs.read(other, c, 0, &mut actual), Ok(6));
+        assert_eq!(&actual, b"secret");
     }
 }

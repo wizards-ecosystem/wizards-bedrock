@@ -633,6 +633,9 @@ pub mod tmpfs {
     pub const VERSION_SHIFT: u32 = 32;
     pub const PACKET: usize = 64;
     pub const PAYLOAD: usize = 32;
+    pub const FILES: usize = 4;
+    pub const HANDLES: usize = 8;
+    pub const CAPACITY: usize = 8192;
     pub const COMMAND_AT: usize = 0;
     pub const TOKEN_AT: usize = 8;
     pub const OFFSET_AT: usize = 16;
