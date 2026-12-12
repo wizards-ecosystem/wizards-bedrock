@@ -282,8 +282,9 @@ Phase 9:
 - `cargo xtask nvme-bench` compares four polled hardware queues with four pinned producers
   in a driver process (D-832, D-843). It checks both native block sizes, rejects stale and
   out-of-range reads, and verifies the exact sector charge before and after world teardown.
-  A healthy controller can lend a retired pair again. Recovery from controller failure still
-  stops at quiescence or quarantine. Automatic reset and readmission remain open.
+  A healthy controller can lend a retired pair again. After a read timeout, a fresh root
+  grant can rebuild a confirmed quiescent controller once every old grant is gone (D-848).
+  An uncertain shutdown, stale mapping or identity mismatch prevents readmission.
 - Qualification requires all device comparisons within the ten percent band. The four-pair
   TAP run and VMware qualification need their respective hosts. The 82574L check has one
   active hardware pair and cannot demonstrate four concurrent pairs.

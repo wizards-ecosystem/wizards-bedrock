@@ -914,6 +914,7 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 13 | `NvmeReadBatch` | reads 32 native blocks under generation `rdi` on lane `rsi` from LBA `rdx` and returns the native block size |
 | 16 | `E1000eNotify` | publishes receive and transmit tails in `rsi` and `rdx` for generation `rdi`. All ones skips a tail |
 | 17 | `E1000eWait` | waits on generation `rdi` after sequence `rsi` until deadline `rdx` |
+| 18 | `E1000eExchange` | publishes both tails in `rsi` and `rdx` for generation `rdi`, waits for both last descriptors and returns the interrupt sequence. The relative timeout in `r10` must be positive and at most five seconds |
 
 The block calls return the negated ring status on refusal. They authorize the caller against the
 queue lease and its generation. A waiter rechecks that lease when it wakes.
@@ -1343,7 +1344,9 @@ and 32 write-only receive pages in one requester domain. The first successful
 `E1000eAttach` (45). The attach selects the processor for the remapped completion
 vector. The bound process can start a thread on that processor using its generation.
 Only the bound process on the selected processor can publish receive and transmit
-tails through `E1000eNotify` or wait for completion through `E1000eWait`. Teardown
+tails through `E1000eNotify` or wait for completion through `E1000eWait`. The combined
+`E1000eExchange` checks the bound process and generation again on every wake. The
+driver still verifies every descriptor and frame in ring 3. Teardown
 fences the requester, disables its engines and interrupts, then drains and retires
 its DMA mappings before the client can lend the pages again.
 
@@ -1364,7 +1367,7 @@ describes transfers beyond two pages. Adjacent FAT sectors can share the last na
 Admission maps the buffer before enabling bus mastering. The queue and transfer mappings stay installed while the controller runs, so command
 polling keeps the IOMMU lock free. A timeout or protocol anomaly clears `CC.EN`. Once
 `CSTS.RDY = 0` is observed, the driver revokes all DMA mappings and drains the IOMMU. An uncertain
-stop or revocation withholds the affected frames for the boot. Later reads complete with `IO`.
+stop or revocation withholds the affected frames for the boot. Reads fail while stopped.
 
 Up to four more polled pairs each carry one batch of 32 native reads at a time.
 The root grants a child a range and 32 client pages. The kernel checks the range,
@@ -1372,7 +1375,15 @@ processor, generation and bound process, builds the commands and rings the doorb
 The device may only write the client pages. Completions can arrive out of order.
 Each command identifier must appear exactly once before the queue can be lent again.
 Controller failure stops the other lanes too. A healthy pair keeps its queue memory
-across reconnect while the old payload mappings are drained.
+across reconnect while the old payload mappings are drained. The kernel validates every
+old mapping before it clears any and waits for one VT-d drain for the whole loan.
+
+After a read-only timeout, a fresh root grant can request readmission once every lane
+has returned. The kernel retains the selected PCI command lease, verifies bus mastering
+off and repeats disabled-controller admission with fresh queues. The controller capabilities
+and SHA-256 digests of the consumed Identify fields must match. The primary path must
+read block zero before new grants can proceed. Failed recovery leaves the controller
+stopped. Outstanding commands, store writes and old grants never replay.
 
 A disposable 16 MiB NVMe namespace is writable only under the QEMU `WZNS` handoff.
 The requester, controller serial and partition table must match. The store addresses
@@ -1401,9 +1412,9 @@ offset.
 The mutable tmpfs service (`libs/tmpfs`, `witness/ring3/src/tmpfs.rs`) is separate from that
 boot fixture. Each instance runs in a client world with one bootstrap channel, which is the
 namespace authority. The witness starts instances in two worlds and exercises their isolation.
-A server reserves 32 stack pages in its child world; its fixed arena holds two files of up to
-8192 bytes each, two open tokens and a total logical byte limit of 8192. The fixed arena is paid
-whether or not files are filled; no request can grow it. Names are nonempty components of at most
+A server reserves 32 stack pages in its child world. Four files and eight open tokens
+share one 8192-byte data arena. It packs the contents in slot order and moves only
+the suffix on resize, after checking the new total. No request can grow the arena. Names are nonempty components of at most
 32 bytes, excluding NUL, slash, `.` and `..`. Create, lookup, read, write, truncate, unlink and
 close all refuse invalid or exhausted requests. Writes and growth are atomic on quota failure,
 including integer overflow. Gaps and grown or reused bytes read as zero. Unlink invalidates all

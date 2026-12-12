@@ -1232,6 +1232,18 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Storage
 
+- **D-848** Keep the selected NVMe requester's PCI command lease after verifying its
+  installed word. A new root grant may recover a timed-out read-only controller only
+  after verified quiescence and revocation of every old lane. Fence the requester,
+  repeat the original admission, compare both Identify digests and read block zero.
+  A failed attempt consumes the retry. Neither writable media nor protocol faults
+  take this path.
+- **D-849** Validate every DMA mapping owner before revoking any page of a loan.
+  Clear the entire batch and drain once. A failed drain retains the entire batch.
+- **D-850** Mutable tmpfs shares one fixed byte arena across all file slots in a
+  world. Moving the suffix after a size change bounds worst-case work by the
+  world's byte quota and leaves no per-file allocation or free list.
+
 - **D-844** The cold boot check anchors execution to the flat loader in the boot image.
   Its SHA-256 selects the stored object and every byte must match before launch. A cloned
   image with one changed byte exercises chunk sharing but is never executed. A crash
@@ -1405,6 +1417,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   complete batch before reporting a refused query. A deferred operation runs alone so it never
   needs a reorder buffer or a second owner of the completion head.
 
+- **D-851** Give the 82574L a combined publish and wait call. Both tails must be in
+  range. A wait alone never writes a tail. The combined call examines only the final
+  descriptor status of each ring, with the same generation and CPU check after each
+  sleep. The driver consumes and verifies the frames.
 - **D-842** The 82574L comparison uses the same controller and exchange code for both paths.
   It serializes one active queue pair across four pinned workers per mode. Each worker
   exchanges eight warmup batches and 256 timed batches of 32 frames with one isolated peer.
