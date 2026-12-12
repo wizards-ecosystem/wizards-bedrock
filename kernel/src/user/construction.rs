@@ -139,6 +139,7 @@ fn spawn_with(
     let isolated = admission::isolation().map_err(SpawnError::Admission)?;
     let world = world::spawning(world_ref).ok_or(SpawnError::NoWorld)?;
     let spawner = Spawner::root(context)?;
+    let reservation = thread::reserve(context, world_ref).map_err(SpawnError::NoThread)?;
     let mut construction = ProcessConstruction {
         space: None,
         authority: None,
@@ -151,7 +152,7 @@ fn spawn_with(
                 world_ref,
                 &world,
                 &mut construction,
-                (earmark, layout, spawner),
+                (earmark, layout, spawner, reservation),
                 birth,
                 Named {
                     name,
@@ -205,7 +206,7 @@ fn build(
     world_ref: NodeRef,
     world: &World,
     construction: &mut ProcessConstruction,
-    (mut earmark, layout, spawner): (Earmark, Layout, Spawner),
+    (mut earmark, layout, spawner, reservation): (Earmark, Layout, Spawner, thread::Reservation),
     birth: &mut Option<Peer>,
     named: Named,
 ) -> Result<Spawned, SpawnError> {
@@ -308,6 +309,7 @@ fn build(
         cross,
         binding,
         (process, None, None),
+        Some(reservation),
         arrange,
     );
     let thread = match spawned {

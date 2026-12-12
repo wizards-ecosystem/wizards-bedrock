@@ -46,6 +46,26 @@ impl Window {
     }
 }
 
+#[derive(Debug)]
+#[must_use = "a dropped reservation returns the unmapped stack slot"]
+pub struct TaskSlot {
+    roots: AddressSpaceRoots,
+    index: Option<usize>,
+    slot: Slot,
+}
+
+impl Drop for TaskSlot {
+    fn drop(&mut self) {
+        if let Some(index) = self.index {
+            let mut held = TASK_WINDOW.lock_leaf();
+            let Some(window) = held.as_mut().filter(|window| window.roots == self.roots) else {
+                panic!("a task slot outlived its window");
+            };
+            window.give(index);
+        }
+    }
+}
+
 fn task_window_overlap(base: u64, len: u64) -> Option<u64> {
     let window = TASK_WINDOW.lock_leaf();
     let layout = window.as_ref()?.layout;
@@ -174,9 +194,27 @@ impl AddressSpace {
         Ok(())
     }
 
+    pub fn reserve_task(&self) -> Result<TaskSlot, MapError> {
+        let roots = self.roots();
+        let mut window = TASK_WINDOW.lock_leaf();
+        let Some(window) = window.as_mut().filter(|window| window.roots == roots) else {
+            return Err(MapError::NotYours(self.root().get()));
+        };
+        let index = window.take().ok_or(MapError::OutOfMemory)?;
+        let Some(slot) = window.layout.slot(index) else {
+            panic!("task stack slot {index} lies outside its window");
+        };
+        Ok(TaskSlot {
+            roots,
+            index: Some(index),
+            slot,
+        })
+    }
+
     // `interruptible` is the creator's flag, read before any lock cleared it.
     pub fn map_task(
         &mut self,
+        mut reserved: TaskSlot,
         record: ArenaFrame,
         stack: [ArenaFrame; STACK_FRAMES],
         entry: Entry,
@@ -190,18 +228,13 @@ impl AddressSpace {
                 frame.kind()
             );
         }
-        let roots = self.roots();
-        let (index, slot) = {
-            let mut window = TASK_WINDOW.lock_leaf();
-            let Some(window) = window.as_mut().filter(|window| window.roots == roots) else {
-                return Err(MapError::NotYours(self.root().get()));
-            };
-            let index = window.take().ok_or(MapError::OutOfMemory)?;
-            let Some(slot) = window.layout.slot(index) else {
-                panic!("task stack slot {index} lies outside its window");
-            };
-            (index, slot)
+        if self.roots() != reserved.roots {
+            return Err(MapError::NotYours(self.root().get()));
+        }
+        let Some(index) = reserved.index.take() else {
+            panic!("a task stack slot was mapped twice");
         };
+        let slot = reserved.slot;
         for (page, frame) in stack.iter().enumerate() {
             let address = slot.stack_base() + page as u64 * PAGE_SIZE;
             let physical = frame.address().get();

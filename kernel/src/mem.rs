@@ -7,7 +7,7 @@ use wost::arch::current::cpu;
 use wost::arch::current::paging::UserMapError;
 use wost::arch::current::paging::{
     self, AddressSpace, BarMapFailure, BarUnmapOutcome, BootRegion, DeviceUnmapFailure, MapError,
-    MappedStack, ReclaimFailure, ReleasableDevice, RetiredTask, RetiringDevice,
+    MappedStack, ReclaimFailure, ReleasableDevice, RetiredTask, RetiringDevice, TaskSlot,
 };
 use wost::arch::current::pci as platform_pci;
 use wost::arch::current::{percpu, task};
@@ -261,15 +261,21 @@ pub(crate) fn start_processor(
     .ok_or(MapError::OutOfMemory)?
 }
 
+pub(crate) fn reserve_task(context: &mut ThreadContext) -> Result<TaskSlot, MapError> {
+    with_active_space(context, |space| space.reserve_task())
+        .unwrap_or(Err(MapError::Inactive(cpu::page_table_base())))
+}
+
 pub(crate) fn map_task(
     context: &mut ThreadContext,
+    slot: TaskSlot,
     record: ArenaFrame,
     stack: [ArenaFrame; task::STACK_FRAMES],
     entry: task::Entry,
     interruptible: bool,
 ) -> Result<task::Task, MapError> {
     with_active_space(context, |space| {
-        space.map_task(record, stack, entry, 0, interruptible)
+        space.map_task(slot, record, stack, entry, 0, interruptible)
     })
     .unwrap_or(Err(MapError::Inactive(cpu::page_table_base())))
 }

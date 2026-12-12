@@ -84,11 +84,12 @@ pub(crate) fn spawn(
         let frames = frames_for(&world, isolated, 0, false).ok_or(Refusal::NoMemory)?;
         let earmark =
             frames::earmark(context, world.arena(), frames).map_err(|_| Refusal::NoMemory)?;
+        let thread = thread::reserve(context, target).map_err(thread_refusal)?;
         return build(
             context,
             (&world, target),
             seat,
-            (earmark, spawner),
+            (earmark, spawner, thread),
             begin,
             bootstrap,
         )
@@ -111,6 +112,10 @@ pub(crate) fn spawn(
     if !debit(&plan.charges) {
         return Err(Refusal::NoQuota);
     }
+    let thread = thread::reserve(context, target).map_err(|reason| {
+        credit(&plan.charges);
+        thread_refusal(reason)
+    })?;
     let address = if isolated {
         AddressSpace::for_user_isolated(&mut earmark)
     } else {
@@ -133,7 +138,7 @@ pub(crate) fn spawn(
         context,
         (&world, target),
         &mut copy,
-        (earmark, spawner),
+        (earmark, spawner, thread),
         begin,
         bootstrap,
     )
@@ -203,13 +208,21 @@ fn dismantle(
 
 type Refused = (Refusal, Option<wost::arch::current::task::Released>);
 
+const fn thread_refusal(reason: thread::SpawnError) -> Refusal {
+    match reason {
+        thread::SpawnError::Limit => Refusal::Limit,
+        thread::SpawnError::Arrangement => Refusal::Dead,
+        _ => Refusal::NoMemory,
+    }
+}
+
 // Builds from the earmark; the only refusals left are a world turning dying, no address for the
 // shared pages, and a thread that cannot start, and each leaves the space in its seat.
 fn build(
     context: &mut ThreadContext,
     (world, world_ref): (&World, NodeRef),
     seat: &mut Option<Space>,
-    (mut earmark, mut spawner): (Earmark, Spawner),
+    (mut earmark, mut spawner, reservation): (Earmark, Spawner, thread::Reservation),
     begin: Begin,
     (bootstrap, rights): (Peer, Rights),
 ) -> Result<ObservationRef, Refused> {
@@ -313,6 +326,7 @@ fn build(
         crate::user::cross,
         binding,
         (process, None, None),
+        Some(reservation),
         arrange,
     );
     match spawned {
@@ -324,12 +338,7 @@ fn build(
                 seat.is_some(),
                 "a thread that never started kept its process's space"
             );
-            let refusal = match failure.reason {
-                thread::SpawnError::Limit => Refusal::Limit,
-                thread::SpawnError::Arrangement => Refusal::Dead,
-                _ => Refusal::NoMemory,
-            };
-            Err((refusal, Some(failure.authority)))
+            Err((thread_refusal(failure.reason), Some(failure.authority)))
         }
     }
 }

@@ -345,6 +345,7 @@ impl ProcessRef {
             crate::user::begin,
             binding,
             (self, Some(start), cpu),
+            None,
             |_| process.join(),
         );
         let Err(failure) = spawned else {

@@ -9,7 +9,7 @@ use stack_layout::StackLayout;
 use wake_state::{Event, State as Wake, Word};
 use world_tree::{NodeRef, Path, WorldState};
 use wost::arch::current::interrupt::{self, TrapFrame};
-use wost::arch::current::paging::{Binding, MapError};
+use wost::arch::current::paging::{Binding, MapError, TaskSlot};
 use wost::arch::current::task::{self, Bound, Claimed, Released, STACK_FRAMES, Task, TaskError};
 use wost::arch::current::{cpu, percpu};
 use wost::mm::pool::{self as frames, ArenaFrame, Earmark, FrameKind, Refused};
@@ -1299,37 +1299,80 @@ fn take(earmark: &mut Earmark) -> ArenaFrame {
         .unwrap_or_else(|| panic!("a thread outran the frames it earmarked"))
 }
 
-// Every frame the thread needs is earmarked first, so nothing after can run out. The world's
-// thread budget is debited here and credited when the record is released.
-fn create(
+#[derive(Debug)]
+pub(crate) struct Reservation {
+    slot: TaskSlot,
+    earmark: Earmark,
+    debit: ThreadDebit,
+}
+
+#[derive(Debug)]
+struct ThreadDebit {
+    world: Hold<World>,
+    reserved: bool,
+}
+
+impl Drop for ThreadDebit {
+    fn drop(&mut self) {
+        if self.reserved {
+            self.world.credit_thread();
+        }
+    }
+}
+
+pub(crate) fn reserve(
     context: &mut ThreadContext,
     world_ref: NodeRef,
-    prepared: Prepared,
-) -> Result<ThreadRef, SpawnError> {
+) -> Result<Reservation, SpawnError> {
+    if !is_available() {
+        return Err(SpawnError::Unavailable);
+    }
     let world = registry::hold(world_ref).ok_or(SpawnError::Unavailable)?;
     let records = ThreadPool::frames_for(1).ok_or(SpawnError::Memory(Refused::NoMemory))?;
     let wanted = records + 1 + STACK_FRAMES as u32;
     if !world.debit_thread() {
         return Err(SpawnError::Limit);
     }
-    let built = frames::earmark(context, world.arena(), wanted)
-        .map_err(SpawnError::Memory)
-        .and_then(|mut earmark| {
-            let record = take(&mut earmark);
-            let stack = core::array::from_fn(|_| take(&mut earmark));
-            // Before the space lock, which clears the flag: the creator's own flag is wanted.
-            let interruptible = interrupt::are_enabled();
-            mem::map_task(context, record, stack, start, interruptible)
-                .map(|task| (task, earmark))
-                .map_err(SpawnError::Stack)
-        });
-    let (task, mut earmark) = match built {
-        Ok(built) => built,
-        Err(reason) => {
-            world.credit_thread();
-            return Err(reason);
-        }
+    let debit = ThreadDebit {
+        world,
+        reserved: true,
     };
+    let earmark =
+        frames::earmark(context, debit.world.arena(), wanted).map_err(SpawnError::Memory)?;
+    let slot = mem::reserve_task(context).map_err(SpawnError::Stack)?;
+    Ok(Reservation {
+        slot,
+        earmark,
+        debit,
+    })
+}
+
+fn create(
+    context: &mut ThreadContext,
+    world: NodeRef,
+    prepared: Prepared,
+) -> Result<ThreadRef, SpawnError> {
+    let reservation = reserve(context, world)?;
+    create_reserved(context, reservation, prepared)
+}
+
+fn create_reserved(
+    context: &mut ThreadContext,
+    reservation: Reservation,
+    prepared: Prepared,
+) -> Result<ThreadRef, SpawnError> {
+    let Reservation {
+        mut debit,
+        slot,
+        mut earmark,
+    } = reservation;
+    let record = take(&mut earmark);
+    let stack = core::array::from_fn(|_| take(&mut earmark));
+    // Before the space lock, which clears the flag: the creator's own flag is wanted.
+    let interruptible = interrupt::are_enabled();
+    let task = mem::map_task(context, slot, record, stack, start, interruptible)
+        .map_err(SpawnError::Stack)?;
+    let world = &debit.world;
     let thread = world.threads.insert(&mut earmark, || Thread {
         task,
         name: prepared.name,
@@ -1342,11 +1385,12 @@ fn create(
         call: CallSlot::new(),
         called: WaitQueue::new(),
     });
-    join(&world, thread);
+    join(world, thread);
     let thread = ThreadRef {
-        world: world_ref,
+        world: world.node(),
         thread,
     };
+    debit.reserved = false;
     resolved(thread).task.name(thread.tag());
     #[cfg(feature = "selftest")]
     LIVE.fetch_add(1, Ordering::AcqRel);
@@ -1555,9 +1599,6 @@ fn spawn_placed(
     cpu: Option<usize>,
 ) -> Result<ThreadRef, SpawnError> {
     let root = world::root().ok_or(SpawnError::Unavailable)?;
-    if !is_available() {
-        return Err(SpawnError::Unavailable);
-    }
     let thread = create(
         context,
         root,
@@ -1580,22 +1621,31 @@ pub(crate) fn spawn_in_space(
     entry: Entry,
     binding: Binding,
     (owner, start, cpu): (ProcessRef, Option<Start>, Option<usize>),
+    reservation: Option<Reservation>,
     arrange: impl FnOnce(&mut ThreadContext) -> bool,
 ) -> Result<ThreadRef, SpaceSpawnError> {
     let refused = |reason, binding| SpaceSpawnError {
         reason,
         authority: task::release_uninstalled(binding),
     };
-    if !is_available() {
-        return Err(refused(SpawnError::Unavailable, binding));
-    }
+    let reservation = match reservation {
+        Some(reserved) => reserved,
+        None => match reserve(context, owner.world()) {
+            Ok(reserved) => reserved,
+            Err(reason) => return Err(refused(reason, binding)),
+        },
+    };
+    assert!(
+        reservation.debit.world.node() == owner.world(),
+        "a thread reservation was used by a different world"
+    );
     let prepared = Prepared {
         name,
         entry: (entry, 0),
         owner: Some(owner),
         start,
     };
-    let thread = match create(context, owner.world(), prepared) {
+    let thread = match create_reserved(context, reservation, prepared) {
         Ok(thread) => thread,
         Err(reason) => return Err(refused(reason, binding)),
     };

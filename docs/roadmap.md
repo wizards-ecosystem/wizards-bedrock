@@ -218,9 +218,10 @@ Phase 7:
   of a channel to a successor after tearing down their source world. The successor drains both
   inboxes in order and sends a fresh message over the same channel.
 - Programs spawn processes from staged spaces into their own world or a descendant and wait for
-  them (`kernel/src/process/spawn.rs`, `kernel/src/queue/process.rs`). A spawn is not infallible
-  past its checks: thread records, kernel stacks and task slots are not earmarked with the world's
-  frames, so a thread that cannot start unwinds the spawn. The kernel copies the named Limine
+  them (`kernel/src/process/spawn.rs`, `kernel/src/queue/process.rs`). Before construction a
+  spawn reserves its thread quota, arena frames and one guarded task stack slot. A later refusal
+  still unwinds the launch and restores the caller's staged space and bootstrap endpoint.
+  The kernel copies the named Limine
   modules under D-775 and boots the ring 3 loader. The loader starts the supervisor, which observes
   the arena refusal, checks the sibling's frame counts and observes both echo and fault endings.
 - The supervisor enumerates the mounted FAT root through `ReadDirectory`. One FAT sector advances
@@ -234,6 +235,13 @@ Phase 8:
   Synchronous call chains and file work carry the client's CPU account (D-815, D-816).
   A move carries the debt of inactive branches (D-857). Group weights and the share of
   simultaneously active branches across processors remain open in section 8.
+- The two- and four-processor self-test machines report completed CPU service for two
+  continuously runnable sibling worlds. One can run on half the processors. The other
+  competes there and uses the remaining processors through its descendants. With equal
+  machine-wide weights, the two could receive equal service. Independent processor
+  selection gives the wider sibling roughly three times the service. The measurements
+  are observational. Run `cargo xtask test-boot --release` for two processors or add
+  `--four-cpus` for four.
 - Generic `unmap` returns an `Unmapped` token that holds the detached frames. The caller releases
   the token after unlocking, as it does for task stacks and device ranges.
 - Paired roots retain PCID pairs on processors with PCID and INVPCID. Shootdowns cover both tags

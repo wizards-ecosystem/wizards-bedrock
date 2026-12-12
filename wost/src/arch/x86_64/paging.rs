@@ -22,7 +22,7 @@ pub use flush::Flush;
 pub(crate) use flush::answer as answer_shootdown;
 pub use map::{BootRegion, Unmapped};
 pub(crate) use stack::TaskStack;
-pub use stack::{MappedStack, PinnedStack, RetiredTask};
+pub use stack::{MappedStack, PinnedStack, RetiredTask, TaskSlot};
 pub use user::{FrameRef, Pruned, UserAccess};
 pub use walk::stale_kernel_write;
 pub use walk::translate;

@@ -1206,6 +1206,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   it was (the ring, buffer 0 and time page records taken down again) and the endpoint in the
   caller's table. Rejected: re-homing the endpoint before the thread exists, which cannot be
   undone, and prepaying threads, which is the scheduler rewrite Phase 8 owns.
+- **D-870** Amend D-768. Reserve the thread debit, arena frames and an unmapped task stack slot
+  before building a process. Block concurrent reuse of the slot with its window bit and release
+  the bit directly on an early refusal. Only a mapped stack needs an unmap and flush. Keep the
+  world's spawn guard through rollback and publish the thread after installing its space and
+  bootstrap endpoint.
 - **D-769** `ProcessSpawn` takes the space and bootstrap handles out of the caller's table as one
   move, so a sibling's close or move refuses the spawn or waits for it, and restores both on a
   refusal. The space handle needs `TRANSFER` beside `MAP`, and the endpoint needs `TRANSFER`. The

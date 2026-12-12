@@ -1116,7 +1116,9 @@ it maps is copied once into that world, in the state the spawn's plan saw (an or
 after the plan gives a writable copy), with each executable copy charged first to the quota its
 original was charged to, and every record rebuilt at its address. The kernel
 then maps the ring, buffer 0 and time page, builds the table, ring, process and an observation in
-the caller's world, and creates the thread. Only once the thread exists does the endpoint move
+the caller's world, and creates the thread. Before building any of these or copying the space,
+the kernel reserves the thread debit, frames and an unmapped stack slot. Early refusal returns
+the whole reservation. Only once the thread exists does the endpoint move
 into the new table's first entry with exactly the rights the caller held, re-homed when the world
 differs, and the space go to the
 process, so a thread that cannot start leaves both where they were. The caller receives a process
