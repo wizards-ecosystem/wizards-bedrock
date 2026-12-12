@@ -78,6 +78,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
 
 [[package]]
+name = "e1000e"
+version = "0.5.0"
+
+[[package]]
 name = "eevdf"
 version = "0.5.0"
 
@@ -150,6 +154,13 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+
+[[package]]
+name = "image-store"
+version = "0.5.0"
+dependencies = [
+ "bedrock-sha256",
+]
 
 [[package]]
 name = "indexmap"
@@ -438,6 +449,10 @@ version = "0.5.0"
 dependencies = [
  "vstd",
 ]
+
+[[package]]
+name = "tmpfs"
+version = "0.5.0"
 
 [[package]]
 name = "trap-cause"

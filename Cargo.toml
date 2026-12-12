@@ -9,12 +9,14 @@ members = [
     "libs/boot-record",
     "libs/channel-state",
     "libs/checkpoint",
+    "libs/e1000e",
     "libs/eevdf",
     "libs/elf64",
     "libs/entropy",
     "libs/fat32",
     "libs/frame-space",
     "libs/handle-space",
+    "libs/image-store",
     "libs/lock-order",
     "libs/memory-map",
     "libs/memory-object",
@@ -35,6 +37,7 @@ members = [
     "libs/slab-layout",
     "libs/stack-layout",
     "libs/timebase",
+    "libs/tmpfs",
     "libs/tlb-generation",
     "libs/trap-cause",
     "libs/virtio",
@@ -60,12 +63,14 @@ default-members = [
     "libs/boot-record",
     "libs/channel-state",
     "libs/checkpoint",
+    "libs/e1000e",
     "libs/eevdf",
     "libs/elf64",
     "libs/entropy",
     "libs/fat32",
     "libs/frame-space",
     "libs/handle-space",
+    "libs/image-store",
     "libs/lock-order",
     "libs/memory-map",
     "libs/memory-object",
@@ -86,6 +91,7 @@ default-members = [
     "libs/slab-layout",
     "libs/stack-layout",
     "libs/timebase",
+    "libs/tmpfs",
     "libs/tlb-generation",
     "libs/trap-cause",
     "libs/virtio",
@@ -114,12 +120,14 @@ bedrock-sha256 = { path = "libs/bedrock-sha256" }
 boot-record = { path = "libs/boot-record" }
 channel-state = { path = "libs/channel-state" }
 checkpoint = { path = "libs/checkpoint" }
+e1000e = { path = "libs/e1000e" }
 eevdf = { path = "libs/eevdf" }
 elf64 = { path = "libs/elf64" }
 entropy = { path = "libs/entropy" }
 fat32 = { path = "libs/fat32" }
 frame-space = { path = "libs/frame-space" }
 handle-space = { path = "libs/handle-space" }
+image-store = { path = "libs/image-store" }
 lock-order = { path = "libs/lock-order" }
 memory-map = { path = "libs/memory-map" }
 memory-object = { path = "libs/memory-object" }
@@ -130,6 +138,7 @@ object-pool = { path = "libs/object-pool" }
 order-tree = { path = "libs/order-tree" }
 panic-record = { path = "libs/panic-record" }
 path-walk = { path = "libs/path-walk" }
+tmpfs = { path = "libs/tmpfs" }
 pci-config = { path = "libs/pci-config" }
 pixel = { path = "libs/pixel" }
 port-space = { path = "libs/port-space" }
