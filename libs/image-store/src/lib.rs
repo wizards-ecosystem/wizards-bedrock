@@ -105,18 +105,16 @@ impl<'a, M: Medium> Store<'a, M> {
     }
 
     pub fn reassign(mut self, new_owner: Owner) -> Result<Self, Error> {
-        if self.owner == new_owner {
-            return Ok(self);
-        }
         let mut scratch = [0; BLOCK_BYTES];
-        let root = self.current(&mut scratch)?;
-        let root = root
-            .successor(new_owner, FIRST_BLOCK, Reference::EMPTY)?
-            .commit(self.medium, &mut scratch)?;
-        // Both root slots retire the old owner before its blocks can be reused.
-        let root = root
-            .successor(new_owner, FIRST_BLOCK, Reference::EMPTY)?
-            .commit(self.medium, &mut scratch)?;
+        let current = self.current(&mut scratch)?;
+        let root = if self.owner == new_owner {
+            current
+        } else {
+            current
+                .successor(new_owner, FIRST_BLOCK, Reference::EMPTY)?
+                .commit(self.medium, &mut scratch)?
+        };
+        let root = root.writable(self.medium, &mut scratch)?;
         Self::attach(self.medium, new_owner, root)
     }
 
@@ -141,18 +139,14 @@ impl<'a, M: Medium> Store<'a, M> {
         let layout = Layout::new(len)?;
         let mut scratch = [0; BLOCK_BYTES];
         let root = self.current(&mut scratch)?;
+        // A lost reply may leave either generation durable. Recover it before the next write.
+        self.root = None;
+        let root = root.writable(self.medium, &mut scratch)?;
         let mut transaction = Transaction::new(root, self.medium.blocks());
-        let result = transaction.publish(self.medium, layout, expected, source, &mut scratch);
-        match result {
-            Ok((root, publication)) => {
-                self.root = Some(root);
-                Ok(publication)
-            }
-            Err(error) => {
-                self.root = None;
-                Err(error)
-            }
-        }
+        let (root, publication) =
+            transaction.publish(self.medium, layout, expected, source, &mut scratch)?;
+        self.root = Some(root);
+        Ok(publication)
     }
 
     pub fn len(&mut self, digest: Digest) -> Result<u64, Error> {

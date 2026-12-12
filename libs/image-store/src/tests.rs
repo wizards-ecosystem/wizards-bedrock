@@ -22,6 +22,7 @@ struct Disk {
     fault: Option<(usize, Failure)>,
     mutations: usize,
     reads: usize,
+    former_owner: Option<[u8; 32]>,
 }
 
 impl Disk {
@@ -33,6 +34,7 @@ impl Disk {
             fault: None,
             mutations: 0,
             reads: 0,
+            former_owner: None,
         }
     }
 
@@ -71,6 +73,19 @@ impl Medium for Disk {
 
     fn write(&mut self, block: u64, data: &Block) -> Result<(), Error> {
         assert!(block < self.blocks, "write escaped the leased extent");
+        if block >= 2
+            && let Some(owner) = self.former_owner
+        {
+            for peer in [0, 1] {
+                let mut fallback = self.clone();
+                fallback.crash();
+                fallback.durable.remove(&peer);
+                assert!(
+                    Store::open(&mut fallback, owner).is_err(),
+                    "storage reused while a former root could recover"
+                );
+            }
+        }
         match self.target() {
             None => {
                 self.pending.insert(block, Box::new(*data));
@@ -212,6 +227,31 @@ fn exercise_failures() -> Result<(), Error> {
     assert_eq!(store.read(old, 0, &mut output), Err(Error::Corrupt));
     assert_eq!(output, [0xd3; 19]);
     assert_eq!(store.publish(&original), Err(Error::Corrupt));
+
+    let mut success = stable.clone();
+    let store = Store::open(&mut success, OWNER)?;
+    let before = store.medium.mutations;
+    store.reassign(NEXT)?;
+    for step in 1..=success.mutations - before {
+        for failure in [Failure::Lose, Failure::Tear, Failure::Complete] {
+            let mut disk = stable.clone();
+            let store = Store::open(&mut disk, OWNER)?;
+            store.medium.fault = Some((store.medium.mutations + step, failure));
+            assert!(matches!(store.reassign(NEXT), Err(Error::Io)));
+            disk.crash();
+            match Store::open(&mut disk, OWNER) {
+                Ok(mut store) => verify(&mut store, old, &original)?,
+                Err(Error::WrongOwner) => {
+                    disk.former_owner = Some(OWNER);
+                    let mut recovered = Store::open(&mut disk, NEXT)?;
+                    assert_eq!(recovered.len(old), Err(Error::NotFound));
+                    recovered.publish(&updated)?;
+                    verify(&mut recovered, new, &updated)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
 
     let mut assigned = Store::open(&mut stable, OWNER)?.reassign(NEXT)?;
     assert_eq!(assigned.len(old), Err(Error::NotFound));

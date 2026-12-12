@@ -15,6 +15,7 @@ pub(super) struct Root {
     tail: u64,
     index: Reference,
     seal: Digest,
+    retire_previous: bool,
 }
 
 impl Root {
@@ -26,6 +27,7 @@ impl Root {
             tail: FIRST_BLOCK,
             index: Reference::EMPTY,
             seal: [0; 32],
+            retire_previous: false,
         }
     }
 
@@ -38,6 +40,7 @@ impl Root {
         Ok(Self {
             generation: self.generation.checked_add(1).ok_or(Error::Capacity)?,
             parent: self.seal,
+            retire_previous: owner != self.owner,
             owner,
             tail,
             index,
@@ -80,12 +83,34 @@ impl Root {
         medium.read(1, scratch)?;
         let odd = Self::decode(scratch, 1, blocks)?;
         match (even, odd) {
-            (Some(even), Some(odd)) if even.follows(odd) => Ok(Some(even)),
-            (Some(even), Some(odd)) if odd.follows(even) => Ok(Some(odd)),
+            (Some(even), Some(odd)) if even.follows(odd) => even.after(odd),
+            (Some(even), Some(odd)) if odd.follows(even) => odd.after(even),
             (Some(root), None) | (None, Some(root)) => Ok(Some(root)),
             (None, None) if blank_even => Ok(None),
             _ => Err(Error::Corrupt),
         }
+    }
+
+    fn after(mut self, old: Self) -> Result<Option<Self>, Error> {
+        if self.owner != old.owner {
+            if self.tail != FIRST_BLOCK {
+                return Err(Error::Corrupt);
+            }
+            self.retire_previous = true;
+        }
+        Ok(Some(self))
+    }
+
+    pub(super) fn writable(
+        self,
+        medium: &mut impl Medium,
+        scratch: &mut Block,
+    ) -> Result<Self, Error> {
+        if !self.retire_previous {
+            return Ok(self);
+        }
+        self.successor(self.owner, FIRST_BLOCK, Reference::EMPTY)?
+            .commit(medium, scratch)
     }
 
     fn follows(self, old: Self) -> bool {
@@ -151,6 +176,7 @@ impl Root {
             tail,
             index,
             seal,
+            retire_previous: false,
         }))
     }
 }
