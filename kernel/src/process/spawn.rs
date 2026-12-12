@@ -81,6 +81,7 @@ pub(crate) fn spawn(
         earmark,
     };
     if target == spawner.node {
+        let placement = staged.placement_cursor();
         let frames = frames_for(&world, isolated, 0, false).ok_or(Refusal::NoMemory)?;
         let earmark =
             frames::earmark(context, world.arena(), frames).map_err(|_| Refusal::NoMemory)?;
@@ -95,7 +96,7 @@ pub(crate) fn spawn(
         )
         .map_err(|(refusal, released)| {
             if let Some(space) = seat.as_mut() {
-                space.unshare(context);
+                space.unshare(context, placement);
                 if let Some(released) = released
                     && space.address().unbind(released).is_err()
                 {

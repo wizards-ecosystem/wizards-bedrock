@@ -541,9 +541,11 @@ impl Space {
         carried && records.count() + more <= memory_object::RECORDS
     }
 
-    // The ring, buffer 0 and time page records come down, their leaves cleared and their tables
-    // pruned, so a refused spawn leaves its staged space as it was.
-    pub(crate) fn unshare(&mut self, context: &mut ThreadContext) {
+    pub(crate) const fn placement_cursor(&self) -> u64 {
+        self.counter
+    }
+
+    pub(crate) fn unshare(&mut self, context: &mut ThreadContext, placement: u64) {
         let mut position = 0;
         while let Some(record) = self.records().get(position) {
             let Target::Shared(page) = record.value.target else {
@@ -565,6 +567,7 @@ impl Space {
                 .prune(at, record.extent.pages() * PAGE_SIZE, flush)
                 .wait(context);
         }
+        self.counter = placement;
     }
 
     // The frames a copy into another world takes, the state each object is copied in, and each
