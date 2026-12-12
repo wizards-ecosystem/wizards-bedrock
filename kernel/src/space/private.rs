@@ -118,7 +118,10 @@ impl PrivatePage {
         let object = source.object();
         let mut bytes = [0; 512];
         for offset in (0..PAGE_SIZE as usize).step_by(bytes.len()) {
-            assert!(object.read(offset as u64, &mut bytes) && frame.write_at(offset, &bytes));
+            assert!(
+                object.read(offset as u64, &mut bytes) && frame.write_at(offset, &bytes),
+                "a private initializer and its destination must contain a full page"
+            );
         }
         source
             .with_frame(context, |old| address.replace_read_only(at, old, &frame))
