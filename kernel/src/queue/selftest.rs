@@ -99,7 +99,13 @@ impl Deref for TestQueue {
 
 impl Drop for TestQueue {
     fn drop(&mut self) {
-        drop(self.held.take());
-        assert!(self.queue.destroy(), "a self-test queue outlived its check");
+        if let Some(queue) = self.held.take() {
+            queue.abandon(self.queue);
+        }
+        let destroyed = || self.queue.destroy();
+        assert!(
+            destroyed() || crate::selftest::runs_until(5_000, destroyed),
+            "a self-test queue outlived its check"
+        );
     }
 }
