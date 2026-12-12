@@ -75,6 +75,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-745** A tenant's world reaches only its own network. It holds no channel to the world manager
   or to another world, and its Linux sees only the virtual devices Bedrock serves it, because a
   channel out would make that guest a second manager.
+- **D-876** The root supervisor handles Phase 7's local world lifecycle through its bootstrap
+  capability. It creates the worlds for the witnesses, starts their programs, observes their
+  exits and reclaims their arenas. Phase 12's box lifecycle provides the first caller for
+  the separate root world manager in D-743 and D-744.
 - **D-746** The reference image of D-742 is a small Linux that runs standard container images,
   because boot time and snapshot size set how fast a world starts and how many fit on a machine.
 - **D-747** A tenant's world starts as a copy-on-write copy of a booted, frozen box rather than a

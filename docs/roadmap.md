@@ -224,6 +224,7 @@ Phase 7:
   The kernel copies the named Limine
   modules under D-775 and boots the ring 3 loader. The loader starts the supervisor, which observes
   the arena refusal, checks the sibling's frame counts and observes both echo and fault endings.
+  The supervisor handles local world lifecycle for these witnesses (D-876).
 - The supervisor enumerates the mounted FAT root through `ReadDirectory`. One FAT sector advances
   per request, and each continuation belongs to the directory and world that received it.
 - The supervisor delegates the keyboard, console and boot directory to a ring 3 terminal.
@@ -343,7 +344,6 @@ Later phases:
 | GPU device for Phase 19 | Before display work | VMware's SVGA and a driver world against the laptop's Gen 9.5 |
 | Who draws the screen: a small Bedrock compositor showing one world at a time, or the GPU passed to one Linux world that is then trusted with every pixel | Before Phase 19's display work | The laptop's display path and what a passed-through GPU can show of other worlds |
 | Who owns input, and whether one key always reaches Bedrock whatever a world does | Before Phase 19's input work | The laptop's I2C-HID and i8042 paths |
-| Whether a first world manager with a local order source lands beside Phase 7's supervisor, before Phase 12's | At Phase 7's close | What the supervisor witness already needs from world control |
 | The control system's protocol: wire format, versioning, key type, how the key is installed and rotated, and what a refused order answers (D-744) | Before the world manager takes remote orders | Phase 13's stack service and the key types `wost` can check |
 | Which queue the world manager holds on the stack service to hear the control system, and how its listener is limited | At Phase 13 | The stack service's socket interface |
 | How general writable block grants preserve zero-on-reuse (D-748) | Before issuing writable block grants | The store provides zero-on-read through sparse manifests and retires both old roots before reusing blocks (D-833). Raw grants need a separate admission and reuse policy |
