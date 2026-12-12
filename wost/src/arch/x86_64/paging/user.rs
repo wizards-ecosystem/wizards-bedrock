@@ -143,6 +143,10 @@ impl AddressSpace {
         self.replace_data_leaf(at, FrameRef::Writable(frame), frame, true)
     }
 
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the exclusive borrow serializes page table edits"
+    )]
     fn replace_data_leaf(
         &mut self,
         at: u64,
