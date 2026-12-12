@@ -69,6 +69,20 @@ pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
                     fs::read(&path)? == corrupt,
                     "a refused image changed the store"
                 );
+                corrupt.copy_from_slice(&result);
+                corrupt[EDGE..EDGE + BLOCK_BYTES].fill(0);
+                corrupt[EDGE + BLOCK_BYTES + 32] ^= 1;
+                fs::write(&path, &corrupt)?;
+                check_boot(
+                    run,
+                    &installation,
+                    StoreStep::Publish,
+                    Some("Store(Corrupt)"),
+                )?;
+                ensure!(
+                    fs::read(&path)? == corrupt,
+                    "a damaged root was reclaimed as a blank store"
+                );
                 fs::write(&path, &result)?;
             }
             disk = result;

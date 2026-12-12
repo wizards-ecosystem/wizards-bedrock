@@ -296,8 +296,8 @@ Phase 10:
   A lookup yields between components and directory sectors (D-818).
 - `cargo xtask store-check` publishes the flat ring 3 loader and a one-chunk clone, checks
   physical deduplication, and boots the loader recovered by SHA-256. It checks a damaged
-  image, a malformed partition, both guards, reassignment and sparse reads after reboot
-  (D-833, D-844). The storage authority is provisioned only on disposable QEMU media.
+  image, damaged roots, a malformed partition, both guards, reassignment and sparse reads
+  after reboot (D-833, D-844, D-854). Only disposable QEMU disks receive storage authority.
   The scratch client's small checkpoint and receipts continue to use the VirtIO write path.
 - A ring 3 server handles mutable tmpfs operations for one client world (D-827).
   The compatibility VFS, static boot files, devfs and FAT worker remain in the kernel.

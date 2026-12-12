@@ -194,7 +194,28 @@ fn exercise_failures() -> Result<(), Error> {
     blank.fault = Some((3, Failure::Tear));
     assert!(matches!(Store::claim(&mut blank, OWNER), Err(Error::Io)));
     blank.crash();
+    assert!(matches!(
+        Store::claim(&mut blank, NEXT),
+        Err(Error::Corrupt)
+    ));
     Store::claim(&mut blank, OWNER)?;
+    let mut suffix = blank.clone();
+    suffix.durable.get_mut(&1).ok_or(Error::Io)?[..BLOCK_BYTES - 512].fill(0);
+    assert!(matches!(
+        Store::claim(&mut suffix, NEXT),
+        Err(Error::Corrupt)
+    ));
+    Store::claim(&mut suffix, OWNER)?;
+    let mut damaged = run.clone();
+    damaged.durable.remove(&0);
+    damaged.durable.get_mut(&1).ok_or(Error::Io)?[32] ^= 1;
+    let bytes = damaged.durable.clone();
+    assert!(matches!(
+        Store::claim(&mut damaged, OWNER),
+        Err(Error::Corrupt)
+    ));
+    assert_eq!(damaged.durable, bytes);
+    assert!(damaged.pending.is_empty());
     blank.blocks -= 1;
     assert!(matches!(
         Store::claim(&mut blank, OWNER),

@@ -72,16 +72,12 @@ pub struct Store<'a, M> {
 
 impl<'a, M: Medium> Store<'a, M> {
     pub fn open(medium: &'a mut M, owner: Owner) -> Result<Self, Error> {
-        let root = Root::recover(medium, &mut [0; BLOCK_BYTES])?.ok_or(Error::Unclaimed)?;
+        let root = Root::recover(medium, &mut [0; BLOCK_BYTES], None)?;
         Self::attach(medium, owner, root)
     }
 
     pub fn claim(medium: &'a mut M, owner: Owner) -> Result<Self, Error> {
-        let mut scratch = [0; BLOCK_BYTES];
-        let root = match Root::recover(medium, &mut scratch)? {
-            Some(root) => root,
-            None => Root::initial(owner).commit(medium, &mut scratch)?,
-        };
+        let root = Root::recover(medium, &mut [0; BLOCK_BYTES], Some(owner))?;
         Self::attach(medium, owner, root)
     }
 
@@ -98,7 +94,7 @@ impl<'a, M: Medium> Store<'a, M> {
         if let Some(root) = self.root {
             return Ok(root);
         }
-        let root = Root::recover(self.medium, scratch)?.ok_or(Error::Unclaimed)?;
+        let root = Root::recover(self.medium, scratch, None)?;
         root.check_owner(self.owner)?;
         self.root = Some(root);
         Ok(root)

@@ -19,7 +19,7 @@ pub(super) struct Root {
 }
 
 impl Root {
-    pub(super) const fn initial(owner: Owner) -> Self {
+    const fn initial(owner: Owner) -> Self {
         Self {
             generation: 1,
             parent: [0; 32],
@@ -70,7 +70,8 @@ impl Root {
     pub(super) fn recover(
         medium: &mut impl Medium,
         scratch: &mut Block,
-    ) -> Result<Option<Self>, Error> {
+        claim: Option<Owner>,
+    ) -> Result<Self, Error> {
         let blocks = medium.blocks();
         if blocks <= FIRST_BLOCK {
             return Err(Error::Capacity);
@@ -85,20 +86,32 @@ impl Root {
         match (even, odd) {
             (Some(even), Some(odd)) if even.follows(odd) => even.after(odd),
             (Some(even), Some(odd)) if odd.follows(even) => odd.after(even),
-            (Some(root), None) | (None, Some(root)) => Ok(Some(root)),
-            (None, None) if blank_even => Ok(None),
+            (Some(root), None) | (None, Some(root)) => Ok(root),
+            (None, None) if blank_even => {
+                if let Some(owner) = claim {
+                    let initial = Self::initial(owner);
+                    if !initial.can_initialize(blocks, scratch) {
+                        return Err(Error::Corrupt);
+                    }
+                    initial.commit(medium, scratch)
+                } else if *scratch == [0; BLOCK_BYTES] {
+                    Err(Error::Unclaimed)
+                } else {
+                    Err(Error::Corrupt)
+                }
+            }
             _ => Err(Error::Corrupt),
         }
     }
 
-    fn after(mut self, old: Self) -> Result<Option<Self>, Error> {
+    fn after(mut self, old: Self) -> Result<Self, Error> {
         if self.owner != old.owner {
             if self.tail != FIRST_BLOCK {
                 return Err(Error::Corrupt);
             }
             self.retire_previous = true;
         }
-        Ok(Some(self))
+        Ok(self)
     }
 
     pub(super) fn writable(
@@ -117,21 +130,41 @@ impl Root {
         old.generation.checked_add(1) == Some(self.generation) && self.parent == old.seal
     }
 
-    pub(super) fn commit(
-        mut self,
-        medium: &mut impl Medium,
-        scratch: &mut Block,
-    ) -> Result<Self, Error> {
+    // On blank media only the first and last sectors of the initial root contain data.
+    fn can_initialize(mut self, blocks: u64, scratch: &mut Block) -> bool {
+        if scratch[64..CHECKSUM].iter().any(|&byte| byte != 0) {
+            return false;
+        }
+        let mut header = [0; 64];
+        header.copy_from_slice(&scratch[..64]);
+        let mut seal = [0; 32];
+        seal.copy_from_slice(&scratch[CHECKSUM..]);
+        if header == [0; 64] && seal == [0; 32] {
+            return true;
+        }
+        self.encode(blocks, scratch);
+        (header == scratch[..64] && seal == [0; 32]) || (header == [0; 64] && seal == self.seal)
+    }
+
+    fn encode(&mut self, blocks: u64, scratch: &mut Block) {
         scratch.fill(0);
         scratch[..8].copy_from_slice(MAGIC);
         put_number(&mut scratch[8..], self.generation);
-        put_number(&mut scratch[16..], medium.blocks());
+        put_number(&mut scratch[16..], blocks);
         put_number(&mut scratch[24..], self.tail);
         scratch[32..64].copy_from_slice(&self.owner);
         scratch[64..96].copy_from_slice(&self.parent);
         self.index.encode(&mut scratch[96..136]);
         self.seal = digest(&scratch[..CHECKSUM]);
         scratch[CHECKSUM..].copy_from_slice(&self.seal);
+    }
+
+    pub(super) fn commit(
+        mut self,
+        medium: &mut impl Medium,
+        scratch: &mut Block,
+    ) -> Result<Self, Error> {
+        self.encode(medium.blocks(), scratch);
         medium.flush()?;
         medium.write(self.generation % 2, scratch)?;
         medium.flush()?;

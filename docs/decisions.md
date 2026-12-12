@@ -1253,6 +1253,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   world. Moving the suffix after a size change bounds worst-case work by the
   world's byte quota and leaves no per-file allocation or free list.
 
+- **D-854** A blank first root alone cannot authorize an initial claim. The second
+  root must also be empty or contain only the header or checksum sector of the exact
+  initial root for this owner and extent. Other damage to both roots blocks a claim.
+  Opening an extent never repairs it.
+
 - **D-844** The cold boot check anchors execution to the flat loader in the boot image.
   Its SHA-256 selects the stored object and every byte must match before launch. A cloned
   image with one changed byte exercises chunk sharing but is never executed. A crash
