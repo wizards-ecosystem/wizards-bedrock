@@ -368,14 +368,15 @@ pub(super) fn calls_echo_on_both_paths(context: &mut ThreadContext) -> bool {
             && registry::pin(server_world, Admission::Live)
                 .is_some_and(|world| channel::ring_reading(&world))
     });
-    lent && worlds::killed(context, client_world, root, before + client_reserved)
-        && agreed(&last_rites_for(&server))
-        && worlds::killed(
-            context,
-            server_world,
-            root,
-            before + server_reserved + client_reserved,
-        )
+    let client_retired = worlds::killed(context, client_world, root, before + client_reserved);
+    let echoed = lent && client_retired && agreed(&last_rites_for(&server));
+    let server_retired = worlds::killed(
+        context,
+        server_world,
+        root,
+        before + server_reserved + client_reserved,
+    );
+    echoed && server_retired
 }
 
 // Records on 64 full pages, so the next one opens ordinal 64 and a directory level above it.
