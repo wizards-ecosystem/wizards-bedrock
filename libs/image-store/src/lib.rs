@@ -154,27 +154,73 @@ impl<'a, M: Medium> Store<'a, M> {
     pub fn read(&mut self, digest: Digest, offset: u64, into: &mut [u8]) -> Result<usize, Error> {
         let mut scratch = [0; BLOCK_BYTES];
         let root = self.current(&mut scratch)?;
-        let mut reader = image(self.medium, root, digest, &mut scratch)?;
-        let image_len = reader.len();
-        if offset >= image_len || into.is_empty() {
-            return Ok(0);
-        }
-        let mut chunk = [0; BLOCK_BYTES];
-        let len = usize::try_from(image_len - offset).unwrap_or(usize::MAX);
-        let count = len.min(into.len());
-        let mut written = 0;
-        let mut position = offset;
-        while written < count {
-            let index = position / BLOCK_BYTES as u64;
-            reader.chunk(self.medium, index, &mut scratch, &mut chunk)?;
-            let start = (position % BLOCK_BYTES as u64) as usize;
-            let n = (BLOCK_BYTES - start).min(count - written);
-            into[written..written + n].copy_from_slice(&chunk[start..start + n]);
-            written += n;
-            position += n as u64;
-        }
-        Ok(written)
+        read(self.medium, root, digest, offset, into, &mut scratch)
     }
+}
+
+#[derive(Debug)]
+pub struct ReadOnly {
+    root: Root,
+}
+
+impl ReadOnly {
+    // The caller keeps the same extent protected from mutation for the lifetime of the view.
+    pub fn open(medium: &mut impl Medium, owner: Owner) -> Result<Self, Error> {
+        let root = Root::read(medium, &mut [0; BLOCK_BYTES], None)?;
+        root.check_owner(owner)?;
+        Ok(Self { root })
+    }
+
+    pub fn len(&self, medium: &mut impl Medium, digest: Digest) -> Result<u64, Error> {
+        Ok(image(medium, self.root, digest, &mut [0; BLOCK_BYTES])?.len())
+    }
+
+    pub fn read(
+        &self,
+        medium: &mut impl Medium,
+        digest: Digest,
+        offset: u64,
+        into: &mut [u8],
+    ) -> Result<usize, Error> {
+        read(
+            medium,
+            self.root,
+            digest,
+            offset,
+            into,
+            &mut [0; BLOCK_BYTES],
+        )
+    }
+}
+
+fn read(
+    medium: &mut impl Medium,
+    root: Root,
+    digest: Digest,
+    offset: u64,
+    into: &mut [u8],
+    scratch: &mut Block,
+) -> Result<usize, Error> {
+    let mut reader = image(medium, root, digest, scratch)?;
+    let image_len = reader.len();
+    if offset >= image_len || into.is_empty() {
+        return Ok(0);
+    }
+    let mut chunk = [0; BLOCK_BYTES];
+    let len = usize::try_from(image_len - offset).unwrap_or(usize::MAX);
+    let count = len.min(into.len());
+    let mut written = 0;
+    let mut position = offset;
+    while written < count {
+        let index = position / BLOCK_BYTES as u64;
+        reader.chunk(medium, index, scratch, &mut chunk)?;
+        let start = (position % BLOCK_BYTES as u64) as usize;
+        let n = (BLOCK_BYTES - start).min(count - written);
+        into[written..written + n].copy_from_slice(&chunk[start..start + n]);
+        written += n;
+        position += n as u64;
+    }
+    Ok(written)
 }
 
 fn image(

@@ -22,13 +22,15 @@ pub(crate) enum ObjectType {
     CodeQuota,
     Console,
     Input,
+    ImageStore,
+    StoredImage,
 }
 
 impl ObjectType {
     pub(crate) const fn per_type_rights(self) -> Rights {
         match self {
             Self::Endpoint => Rights::READ.union(Rights::WRITE),
-            Self::File | Self::Input => Rights::READ,
+            Self::File | Self::Input | Self::ImageStore | Self::StoredImage => Rights::READ,
             Self::Directory => Rights::TRAVERSE.union(Rights::ENUMERATE),
             Self::Memory => Rights::READ
                 .union(Rights::WRITE)
@@ -55,6 +57,8 @@ impl ObjectType {
             8 => Self::CodeQuota,
             9 => Self::Console,
             10 => Self::Input,
+            11 => Self::ImageStore,
+            12 => Self::StoredImage,
             _ => return None,
         })
     }
@@ -69,7 +73,7 @@ pub(crate) const fn directory(directory: crate::vfs::Directory) -> ObjectRef {
 }
 
 // An object reference and its rights as plain bytes, so a frame can hold it; zero is none.
-pub(crate) const ENCODED: usize = 32;
+pub(crate) const TRANSIT: usize = 40;
 
 // A copy names the object; only `acquire` and `release` change what keeps it alive.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,6 +96,8 @@ pub(crate) enum ObjectRef {
     CodeQuota(NodeRef),
     Console,
     Input,
+    ImageStore,
+    StoredImage(image_store::Digest),
     // An object whose world died in transit, or that may not enter its holder's world: every use
     // answers `DEAD`.
     Dead(ObjectType),
@@ -111,6 +117,8 @@ impl ObjectRef {
             Self::CodeQuota(_) => ObjectType::CodeQuota,
             Self::Console => ObjectType::Console,
             Self::Input => ObjectType::Input,
+            Self::ImageStore => ObjectType::ImageStore,
+            Self::StoredImage(_) => ObjectType::StoredImage,
             Self::Dead(kind) => *kind,
         }
     }
@@ -129,6 +137,8 @@ impl ObjectRef {
             | Self::CodeQuota(_)
             | Self::Console
             | Self::Input
+            | Self::ImageStore
+            | Self::StoredImage(_)
             | Self::Dead(_) => None,
         }
     }
@@ -147,11 +157,15 @@ impl ObjectRef {
             | Self::CodeQuota(_)
             | Self::Console
             | Self::Input
+            | Self::ImageStore
+            | Self::StoredImage(_)
             | Self::Dead(_) => None,
         }
     }
 
-    pub(crate) fn encode(self, rights: Rights) -> [u8; ENCODED] {
+    pub(crate) fn encode(self, rights: Rights, origin: NodeRef) -> [u8; TRANSIT] {
+        let mut bytes = [0; TRANSIT];
+        bytes[4..8].copy_from_slice(&rights.bits().to_le_bytes());
         let (tag, [first, second, third]): (u8, [u64; 3]) = match self {
             Self::Endpoint(endpoint) => (1, [endpoint.to_bits(), 0, 0]),
             Self::Memory(memory) => (2, [memory.to_bits(), 0, 0]),
@@ -180,18 +194,25 @@ impl ObjectRef {
             Self::CodeQuota(node) => (14, [u64::from(node.node), u64::from(node.generation), 0]),
             Self::Console => (15, [0; 3]),
             Self::Input => (16, [0; 3]),
+            Self::ImageStore => (17, [0; 3]),
+            Self::StoredImage(digest) => {
+                // An immutable image has no world-local reference to release.
+                bytes[0] = 18;
+                bytes[8..].copy_from_slice(&digest);
+                return bytes;
+            }
         };
-        let mut bytes = [0; ENCODED];
         bytes[0] = tag;
-        bytes[4..8].copy_from_slice(&rights.bits().to_le_bytes());
         bytes[8..16].copy_from_slice(&first.to_le_bytes());
         bytes[16..24].copy_from_slice(&second.to_le_bytes());
-        bytes[24..].copy_from_slice(&third.to_le_bytes());
+        bytes[24..32].copy_from_slice(&third.to_le_bytes());
+        bytes[32..36].copy_from_slice(&origin.node.to_le_bytes());
+        bytes[36..].copy_from_slice(&origin.generation.to_le_bytes());
         bytes
     }
 
     // Only what `encode` wrote is ever decoded, so the narrowing casts are exact.
-    pub(crate) fn decode(bytes: [u8; ENCODED]) -> Option<(Self, Rights)> {
+    pub(crate) fn decode(bytes: [u8; TRANSIT]) -> Option<(Self, Rights, NodeRef)> {
         let word = |at: usize| {
             let mut word = [0; 8];
             word.copy_from_slice(&bytes[at..at + 8]);
@@ -239,9 +260,22 @@ impl ObjectRef {
             }),
             15 => Self::Console,
             16 => Self::Input,
+            17 => Self::ImageStore,
+            18 => Self::StoredImage(bytes[8..].try_into().ok()?),
             _ => return None,
         };
-        Some((object, rights))
+        let origin = if matches!(object, Self::StoredImage(_)) {
+            NodeRef {
+                node: 0,
+                generation: 0,
+            }
+        } else {
+            NodeRef {
+                node: u32::from_le_bytes(bytes[32..36].try_into().ok()?),
+                generation: u32::from_le_bytes(bytes[36..].try_into().ok()?),
+            }
+        };
+        Some((object, rights, origin))
     }
 
     // One more strong reference for a second handle; `false` when the object is already gone, and
@@ -258,6 +292,8 @@ impl ObjectRef {
             | Self::World(_)
             | Self::CodeQuota(_)
             | Self::Console
+            | Self::ImageStore
+            | Self::StoredImage(_)
             | Self::Dead(_) => true,
             Self::Reply(_) | Self::Input => false,
         }
@@ -278,6 +314,8 @@ impl ObjectRef {
             | Self::World(_)
             | Self::CodeQuota(_)
             | Self::Console
+            | Self::ImageStore
+            | Self::StoredImage(_)
             | Self::Dead(_) => {}
         }
     }

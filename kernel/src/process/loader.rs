@@ -45,6 +45,7 @@ pub(crate) fn spawn_loader(
     context: &mut ThreadContext,
     loader: &[u8],
     images: &[Image<'_>],
+    store_grant: Option<crate::nvme::StoreGrant>,
 ) -> Result<ObservationRef, Refusal> {
     let root = world::root().ok_or(Refusal::Dead)?;
     let world = registry::hold(root).ok_or(Refusal::Dead)?;
@@ -56,7 +57,8 @@ pub(crate) fn spawn_loader(
     let mut sizes = [0u64; MESSAGE_HANDLES as usize];
     let console_slot = images.len() + 2 + usize::from(directory.is_some());
     let input_slot = console_slot + usize::from(console);
-    let count = input_slot + usize::from(input);
+    let store_slot = input_slot + usize::from(input);
+    let count = store_slot + usize::from(store_grant.is_some());
     if count > roles.len() {
         return Err(Refusal::Limit);
     }
@@ -75,6 +77,9 @@ pub(crate) fn spawn_loader(
     }
     if input {
         roles[input_slot] = role::INPUT;
+    }
+    if store_grant.is_some() {
+        roles[store_slot] = role::IMAGE_STORE;
     }
     let mut message = [0u8; MESSAGE_BYTES as usize];
     let length = bootstrap::encode(
@@ -114,6 +119,10 @@ pub(crate) fn spawn_loader(
                 return Err(Refusal::Limit);
             }
             moved[input_slot] = Some((ObjectRef::Input, INPUT_RIGHTS));
+        }
+        if store_grant.is_some() {
+            let rights = Rights::TRANSFER.union(Rights::READ);
+            moved[store_slot] = Some((ObjectRef::ImageStore, rights));
         }
         if !channel::post_alone(&world, lone, &message[..length], &mut moved) {
             release_moved(&world, &mut moved);

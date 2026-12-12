@@ -13,6 +13,7 @@ use wost::sync::{Leaf, SpinLock};
 use super::ring::buffer_bounds;
 use super::{PendingKind, Process, Queue, QueueRef, WorkPhase, refuse, unresolved};
 use crate::handle::SlotReservation;
+use crate::object::ObjectRef;
 use crate::thread::ThreadContext;
 use crate::wait::WaitQueue;
 use crate::world::{World, registry};
@@ -41,6 +42,20 @@ struct DirectoryRequest {
 }
 
 #[derive(Debug)]
+struct ImageOpenRequest {
+    digest: image_store::Digest,
+    reservation: SlotReservation,
+}
+
+#[derive(Debug)]
+struct ImageReadRequest {
+    digest: image_store::Digest,
+    offset: u64,
+    at: usize,
+    wanted: usize,
+}
+
+#[derive(Debug)]
 struct ConsoleRequest {
     bytes: [u8; CONSOLE_BYTES],
     length: usize,
@@ -51,6 +66,8 @@ enum WorkPayload {
     OpenAt(OpenRequest),
     Read(ReadRequest),
     ReadDirectory(DirectoryRequest),
+    ImageOpen(ImageOpenRequest),
+    ImageRead(ImageReadRequest),
     WriteConsole(ConsoleRequest),
 }
 
@@ -444,6 +461,63 @@ impl WorkKey {
 }
 
 impl Queue {
+    pub(super) fn image_open(
+        &self,
+        process: Process<'_, '_>,
+        submission: Submission,
+    ) -> Option<Completion> {
+        let token = submission.token;
+        match process.table.resolve(process.context, submission.handle) {
+            Ok((ObjectRef::ImageStore, rights)) if rights.contains(Rights::READ) => {}
+            Ok((ObjectRef::ImageStore, _)) => return Some(refuse(token, status::DENIED)),
+            Ok(_) => return Some(refuse(token, status::BAD_HANDLE)),
+            Err(error) => return Some(refuse(token, unresolved(error))),
+        }
+        let mut digest = [0; 32];
+        if self.read_data(&submission, &mut digest) != Some(digest.len()) {
+            return Some(refuse(token, status::BAD_BUFFER));
+        }
+        let Ok(reservation) = process.table_ref.reserve_slot() else {
+            return Some(refuse(token, status::NO_HANDLE_SLOT));
+        };
+        process.world.files.submit(
+            process,
+            self,
+            token,
+            WorkPayload::ImageOpen(ImageOpenRequest {
+                digest,
+                reservation,
+            }),
+        )
+    }
+
+    pub(super) fn image_read(
+        &self,
+        process: Process<'_, '_>,
+        submission: Submission,
+    ) -> Option<Completion> {
+        let token = submission.token;
+        let digest = match process.table.resolve(process.context, submission.handle) {
+            Ok((ObjectRef::StoredImage(digest), rights)) if rights.contains(Rights::READ) => digest,
+            Ok((ObjectRef::StoredImage(_), _)) => return Some(refuse(token, status::DENIED)),
+            Ok(_) => return Some(refuse(token, status::BAD_HANDLE)),
+            Err(error) => return Some(refuse(token, unresolved(error))),
+        };
+        let Some((at, wanted)) = buffer_bounds(&submission) else {
+            return Some(refuse(token, status::BAD_BUFFER));
+        };
+        let request = ImageReadRequest {
+            digest,
+            offset: submission.offset,
+            at,
+            wanted: wanted.min(READ_BYTES),
+        };
+        process
+            .world
+            .files
+            .submit(process, self, token, WorkPayload::ImageRead(request))
+    }
+
     pub(super) fn open_at(
         &self,
         process: Process<'_, '_>,
@@ -573,8 +647,8 @@ impl Queue {
     ) -> Option<Completion> {
         let token = submission.token;
         match process.table.resolve(process.context, submission.handle) {
-            Ok((crate::object::ObjectRef::Console, rights)) if rights.contains(Rights::WRITE) => {}
-            Ok((crate::object::ObjectRef::Console, _)) => {
+            Ok((ObjectRef::Console, rights)) if rights.contains(Rights::WRITE) => {}
+            Ok((ObjectRef::Console, _)) => {
                 return Some(refuse(token, status::DENIED));
             }
             Ok(_) => return Some(refuse(token, status::BAD_HANDLE)),
@@ -666,6 +740,39 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
             }
         }
         WorkPayload::ReadDirectory(request) => serve_directory(queue, request),
+        WorkPayload::ImageOpen(ImageOpenRequest {
+            digest,
+            reservation,
+        }) => match crate::nvme::image_len(digest) {
+            Ok(_) => {
+                let rights = Rights::READ
+                    .union(Rights::DUPLICATE)
+                    .union(Rights::TRANSFER);
+                match reservation.install(context, ObjectRef::StoredImage(digest), rights, rights) {
+                    Ok(handle) => (status::OK, handle),
+                    Err(_) => (status::DENIED, 0),
+                }
+            }
+            Err(image_store::Error::NotFound) => (status::NOT_FOUND, 0),
+            Err(_) => (status::IO, 0),
+        },
+        WorkPayload::ImageRead(request) => {
+            let mut scratch = [0; READ_BYTES];
+            match crate::nvme::read_image(
+                request.digest,
+                request.offset,
+                &mut scratch[..request.wanted],
+            ) {
+                Ok(read) => {
+                    assert!(
+                        queue.write_data(request.at, &scratch[..read]),
+                        "bounded image read escaped the data area"
+                    );
+                    (status::OK, read as u64)
+                }
+                Err(_) => (status::IO, 0),
+            }
+        }
         WorkPayload::WriteConsole(request) => {
             match core::str::from_utf8(&request.bytes[..request.length]) {
                 Ok(text) if crate::dev::write_console(text) => (status::OK, request.length as u64),

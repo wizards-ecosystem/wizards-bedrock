@@ -13,6 +13,9 @@ const INVALID_OPCODE_VECTOR: u64 = 6;
 
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
+    if let Some(store) = program.grants.image_store {
+        return crate::stored_image::exercise(&mut program, store);
+    }
     if entry.argument() == witness::behaviour::SUPERVISOR_BLOCK_BENCH {
         return block_driver::exercise_bench(&mut program);
     }

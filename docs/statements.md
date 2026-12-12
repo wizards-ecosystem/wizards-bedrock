@@ -221,3 +221,14 @@ against them. A statement changes only together with the code it governs.
   live loan. A replacement cannot acquire it while a prior claim, mapping or revocation
   survives. A failed drain withholds the pages from reuse. An interrupt notification
   does not establish completion of an I/O operation.
+
+## Storage
+
+- **Publication.** Data reaches stable storage before a root names it. Acknowledgement
+  follows the root flush. The previous owner's data cannot be allocated again until
+  the old root is durably retired. Sparse bytes return zeros.
+- **Authority.** A delegated image identifies one digest on a fixed read-only root.
+  A read uses the submitting payer, cannot exceed its admitted buffer and cannot grant
+  a lookup or a write. A failed lookup releases its reserved handle slot.
+- **Namespace.** An invalid packet or exhausted file, data or open-token budget leaves
+  the tmpfs namespace unchanged. Unlink invalidates every open token for that file.

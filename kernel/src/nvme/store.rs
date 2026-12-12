@@ -1,13 +1,13 @@
 use fat32::SECTOR_BYTES;
-use image_store::{BLOCK_BYTES, Block, Error, Medium};
+use image_store::{BLOCK_BYTES, Block, Digest, Error, Medium, Owner, ReadOnly};
 use nvme::{Command, PollLimit, StorePartition, StoreStep, configuration, register, status};
 use wost::arch::current::pci::MappedBar;
 use wost::mm::{self, DmaSegment};
 use x86_paging::PAGE_SIZE;
 
 use super::{
-    BringUpError, COMMAND_TIMEOUT_MS, Controller, IO_QUEUE, NAMESPACE, clock_ns, fallback_polls,
-    read, write,
+    BringUpError, COMMAND_TIMEOUT_MS, CONTROLLER, Controller, IO_QUEUE, NAMESPACE, clock_ns,
+    fallback_polls, read, write,
 };
 use crate::{storage::StoreProvision, warn};
 
@@ -15,6 +15,17 @@ use crate::{storage::StoreProvision, warn};
 pub(super) struct StoreMedium<'controller> {
     controller: &'controller mut Controller,
     partition: StorePartition,
+}
+
+#[derive(Debug)]
+pub(super) struct ReadOnlyStore {
+    partition: StorePartition,
+    root: ReadOnly,
+}
+
+#[derive(Debug)]
+pub(crate) struct StoreGrant {
+    _private: (),
 }
 
 #[derive(Debug)]
@@ -45,13 +56,19 @@ impl<'controller> StoreMedium<'controller> {
         if controller.function != provision.address() || !controller.store_serial {
             return Err(StoreAdmissionError::WrongController);
         }
+        if controller.read_only_store.is_some()
+            || controller.write_data.is_some()
+            || controller.leased_lanes != 0
+        {
+            return Err(StoreAdmissionError::Device(BringUpError::NotReady));
+        }
         let mut mbr = [0; SECTOR_BYTES];
         controller
             .read_sectors(0, &mut mbr)
             .map_err(StoreAdmissionError::Device)?;
         let partition = StorePartition::parse(&mbr, controller.blocks, controller.block_bytes)
             .ok_or(StoreAdmissionError::Unprovisioned)?;
-        if provision.step() != StoreStep::Reopen
+        if matches!(provision.step(), StoreStep::Publish | StoreStep::Reassign)
             && let Err(reason) = controller.map_store_writer()
         {
             return controller
@@ -66,6 +83,21 @@ impl<'controller> StoreMedium<'controller> {
 
     pub(super) fn block_bytes(&self) -> u32 {
         self.controller.block_bytes
+    }
+
+    pub(super) fn serve(mut self, owner: Owner) -> Result<StoreGrant, Error> {
+        if self.controller.leased_lanes != 0
+            || self.controller.write_data.is_some()
+            || self.controller.read_only_store.is_some()
+        {
+            return Err(Error::Io);
+        }
+        let root = ReadOnly::open(&mut self, owner)?;
+        self.controller.read_only_store = Some(ReadOnlyStore {
+            partition: self.partition,
+            root,
+        });
+        Ok(StoreGrant { _private: () })
     }
 
     pub(super) fn shutdown(self) -> Result<(), BringUpError> {
@@ -88,6 +120,33 @@ impl<'controller> StoreMedium<'controller> {
         }
         Ok(())
     }
+}
+
+fn with_store<T>(
+    operation: impl FnOnce(&ReadOnly, &mut StoreMedium<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut held = CONTROLLER.lock();
+    let controller = held.as_mut().ok_or(Error::Unclaimed)?;
+    let ReadOnlyStore { partition, root } =
+        controller.read_only_store.take().ok_or(Error::Unclaimed)?;
+    let mut medium = StoreMedium {
+        controller,
+        partition,
+    };
+    let result = operation(&root, &mut medium);
+    medium.controller.read_only_store = Some(ReadOnlyStore {
+        partition: medium.partition,
+        root,
+    });
+    result
+}
+
+pub(crate) fn image_len(digest: Digest) -> Result<u64, Error> {
+    with_store(|root, medium| root.len(medium, digest))
+}
+
+pub(crate) fn read_image(digest: Digest, offset: u64, into: &mut [u8]) -> Result<usize, Error> {
+    with_store(|root, medium| root.read(medium, digest, offset, into))
 }
 
 impl Medium for StoreMedium<'_> {
@@ -151,7 +210,7 @@ impl Medium for StoreMedium<'_> {
 
 impl Controller {
     fn map_store_writer(&mut self) -> Result<(), BringUpError> {
-        if self.write_data.is_some() || self.dma.is_settled() {
+        if self.write_data.is_some() || self.read_only_store.is_some() || self.dma.is_settled() {
             return Err(BringUpError::NotReady);
         }
         let pages = (BLOCK_BYTES as u64).div_ceil(PAGE_SIZE) as usize;

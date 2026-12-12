@@ -152,6 +152,8 @@ pub enum Opcode {
     NvmeAttach,
     E1000eAttach,
     E1000eQueue,
+    ImageOpen,
+    ImageRead,
     Unknown(u32),
 }
 
@@ -198,6 +200,8 @@ impl Opcode {
             40 => Self::NvmeAttach,
             45 => Self::E1000eAttach,
             46 => Self::E1000eQueue,
+            47 => Self::ImageOpen,
+            48 => Self::ImageRead,
             other => Self::Unknown(other),
         }
     }
@@ -244,6 +248,8 @@ impl Opcode {
             Self::NvmeAttach => 40,
             Self::E1000eAttach => 45,
             Self::E1000eQueue => 46,
+            Self::ImageOpen => 47,
+            Self::ImageRead => 48,
             Self::Unknown(other) => other,
         }
     }

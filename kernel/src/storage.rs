@@ -36,6 +36,7 @@ impl StoreProvision {
             1 => ::nvme::StoreStep::Publish,
             2 => ::nvme::StoreStep::Reassign,
             3 => ::nvme::StoreStep::Reopen,
+            4 => ::nvme::StoreStep::Serve,
             _ => return None,
         };
         let address = pci_config::Address::new(bus, device, function, 0)?;

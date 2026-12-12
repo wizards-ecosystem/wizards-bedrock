@@ -13,6 +13,7 @@ pub enum StoreStep {
     Publish,
     Reassign,
     Reopen,
+    Serve,
 }
 
 #[derive(Debug)]

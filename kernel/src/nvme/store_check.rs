@@ -3,9 +3,10 @@ use bedrock_sha256::digest;
 use core::fmt;
 
 use image_store::{BLOCK_BYTES, Error, Medium, Owner, Store};
+use native_abi::witness::image_store::{DATA_BYTE, DATA_BYTES, DATA_DIGEST};
 use nvme::StoreStep;
 
-use super::store::{StoreAdmissionError, StoreMedium};
+use super::store::{StoreAdmissionError, StoreGrant, StoreMedium};
 use super::{BringUpError, CONTROLLER};
 use crate::{info, storage::StoreProvision};
 
@@ -59,6 +60,16 @@ pub(crate) fn exercise_store(
     Ok(restored)
 }
 
+pub(crate) fn serve_store(provision: StoreProvision) -> Result<StoreGrant, StoreExerciseError> {
+    let mut held = CONTROLLER.lock();
+    let controller = held.as_mut().ok_or(StoreExerciseError::NoController)?;
+    let medium = StoreMedium::open(controller, provision).map_err(StoreExerciseError::Admission)?;
+    let native_bytes = medium.block_bytes();
+    let grant = medium.serve(OWNER)?;
+    info!("nvme-store: Serve complete on {native_bytes}-byte blocks, read only");
+    Ok(grant)
+}
+
 fn operate(
     medium: &mut StoreMedium<'_>,
     step: StoreStep,
@@ -73,7 +84,7 @@ fn operate(
     *last ^= 0xa5;
     let original = digest(loader);
     let changed = digest(&scratch);
-    let old = [original, changed];
+    let old = [original, changed, DATA_DIGEST];
     match step {
         StoreStep::Publish => {
             let past_end = medium.blocks();
@@ -85,11 +96,16 @@ fn operate(
             let mut store = Store::claim(medium, OWNER)?;
             let first = store.publish(loader)?;
             let clone = store.publish(&scratch)?;
+            let served = store.publish_from(DATA_BYTES as u64, DATA_DIGEST, |offset, into| {
+                into.fill(if offset == 0 { 0 } else { DATA_BYTE });
+                Ok(())
+            })?;
             require(
                 first.digest == original
                     && clone.digest == changed
                     && clone.chunks_written == 1
-                    && clone.chunks_reused > 0,
+                    && clone.chunks_reused > 0
+                    && served.chunks_written == 1,
                 "the loader clone did not share unchanged chunks",
             )?;
             read_image(&mut store, &scratch)?;
@@ -126,12 +142,13 @@ fn operate(
             read_image(&mut store, &scratch)?;
             Ok(None)
         }
+        StoreStep::Serve => Err(StoreExerciseError::Contract("expected a read-only lease")),
     }
 }
 
 fn require_hidden(
     store: &mut Store<'_, StoreMedium<'_>>,
-    old: [image_store::Digest; 2],
+    old: [image_store::Digest; 3],
 ) -> Result<(), StoreExerciseError> {
     for key in old {
         require(

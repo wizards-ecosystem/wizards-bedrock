@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use bedrock_sha256::digest;
 
-use super::{BLOCK_BYTES, Block, Digest, Error, Medium, Store};
+use super::{BLOCK_BYTES, Block, Digest, Error, Medium, ReadOnly, Store};
 
 const OWNER: [u8; 32] = [17; 32];
 const NEXT: [u8; 32] = [29; 32];
@@ -291,6 +291,40 @@ fn exercise_failures() -> Result<(), Error> {
     Ok(())
 }
 
+fn exercise_read_only_and_root_regression() -> Result<(), Error> {
+    let mut disk = Disk::new(32);
+    let first = [0x2d; BLOCK_BYTES];
+    let second = [0xc4; BLOCK_BYTES];
+    let mut store = Store::claim(&mut disk, OWNER)?;
+    let old = store.publish(&first)?.digest;
+    let new = store.publish(&second)?.digest;
+    let mutations = disk.mutations;
+    let view = ReadOnly::open(&mut disk, OWNER)?;
+    let mut output = [0; 16];
+    assert_eq!(view.read(&mut disk, old, 0, &mut output)?, output.len());
+    assert_eq!(&output, &first[..output.len()]);
+    assert_eq!(view.len(&mut disk, new)?, BLOCK_BYTES as u64);
+    assert_eq!(disk.mutations, mutations);
+
+    let root = disk.durable.get_mut(&1).ok_or(Error::Io)?;
+    root[24..32].copy_from_slice(&2u64.to_le_bytes());
+    root[96..136].fill(0);
+    let checksum = BLOCK_BYTES - 32;
+    let seal = digest(&root[..checksum]);
+    root[checksum..].copy_from_slice(&seal);
+    let bytes = disk.durable.clone();
+    assert!(matches!(
+        ReadOnly::open(&mut disk, OWNER),
+        Err(Error::Corrupt)
+    ));
+    assert!(matches!(
+        Store::claim(&mut disk, OWNER),
+        Err(Error::Corrupt)
+    ));
+    assert_eq!(disk.durable, bytes);
+    Ok(())
+}
+
 fn exercise_scale() -> Result<(), Error> {
     let mut disk = Disk::new(5_000);
     let mut initial = vec![0; 1_900 * BLOCK_BYTES + 17];
@@ -355,5 +389,6 @@ fn exercise_scale() -> Result<(), Error> {
 #[test]
 fn committed_images_survive_failures_and_namespace_reuse() -> Result<(), Error> {
     exercise_failures()?;
+    exercise_read_only_and_root_regression()?;
     exercise_scale()
 }

@@ -36,6 +36,11 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
         grants: Some(grants),
     })?;
     let (kind, code) = program.wait(supervisor)?;
+    if grants.image_store.is_some() {
+        return (kind == wait::EXITED && code == witness::image_store::SUPERVISOR_AGREED)
+            .then_some(())
+            .ok_or(Failure::Child);
+    }
     if argument == witness::behaviour::SUPERVISOR_E1000E {
         return (kind == wait::EXITED
             && witness::e1000e::decode_sample(code).is_some_and(|(cpu, _)| cpu == 0))

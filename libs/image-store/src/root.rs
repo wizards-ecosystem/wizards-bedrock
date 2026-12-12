@@ -72,12 +72,23 @@ impl Root {
         scratch: &mut Block,
         claim: Option<Owner>,
     ) -> Result<Self, Error> {
-        let blocks = medium.blocks();
-        if blocks <= FIRST_BLOCK {
+        if medium.blocks() <= FIRST_BLOCK {
             return Err(Error::Capacity);
         }
         // Stabilize a root whose write may have completed before the caller lost its answer.
         medium.flush()?;
+        Self::read(medium, scratch, claim)
+    }
+
+    pub(super) fn read(
+        medium: &mut impl Medium,
+        scratch: &mut Block,
+        claim: Option<Owner>,
+    ) -> Result<Self, Error> {
+        let blocks = medium.blocks();
+        if blocks <= FIRST_BLOCK {
+            return Err(Error::Capacity);
+        }
         medium.read(0, scratch)?;
         let blank_even = *scratch == [0; BLOCK_BYTES];
         let even = Self::decode(scratch, 0, blocks)?;
@@ -86,7 +97,10 @@ impl Root {
         match (even, odd) {
             (Some(even), Some(odd)) if even.follows(odd) => even.after(odd),
             (Some(even), Some(odd)) if odd.follows(even) => odd.after(even),
-            (Some(root), None) | (None, Some(root)) => Ok(root),
+            (Some(mut root), None) | (None, Some(mut root)) => {
+                root.retire_previous = root.generation > 1 && root.tail == FIRST_BLOCK;
+                Ok(root)
+            }
             (None, None) if blank_even => {
                 if let Some(owner) = claim {
                     let initial = Self::initial(owner);
@@ -110,6 +124,10 @@ impl Root {
                 return Err(Error::Corrupt);
             }
             self.retire_previous = true;
+        } else if (self.tail != FIRST_BLOCK || old.tail != FIRST_BLOCK)
+            && (self.tail <= old.tail || self.index.block < old.tail)
+        {
+            return Err(Error::Corrupt);
         }
         Ok(self)
     }
@@ -172,27 +190,23 @@ impl Root {
     }
 
     fn decode(scratch: &Block, slot: u64, blocks: u64) -> Result<Option<Self>, Error> {
-        if &scratch[..8] != MAGIC {
+        let seal = digest(&scratch[..CHECKSUM]);
+        if scratch[CHECKSUM..] != seal {
             return Ok(None);
         }
         let generation = number(&scratch[8..]);
         let extent = number(&scratch[16..]);
         let tail = number(&scratch[24..]);
         let index = Reference::decode(&scratch[96..136]);
-        if generation == 0
+        if &scratch[..8] != MAGIC
+            || generation == 0
             || generation % 2 != slot
+            || extent != blocks
             || !(FIRST_BLOCK..=extent).contains(&tail)
             || !index.optional(tail)
             || (index == Reference::EMPTY) != (tail == FIRST_BLOCK)
             || scratch[136..CHECKSUM].iter().any(|&byte| byte != 0)
         {
-            return Ok(None);
-        }
-        let seal = digest(&scratch[..CHECKSUM]);
-        if scratch[CHECKSUM..] != seal {
-            return Ok(None);
-        }
-        if extent != blocks {
             return Err(Error::Corrupt);
         }
         let mut owner = [0; 32];
@@ -200,7 +214,7 @@ impl Root {
         let mut parent = [0; 32];
         parent.copy_from_slice(&scratch[64..96]);
         if generation == 1 && (parent != [0; 32] || index != Reference::EMPTY) {
-            return Ok(None);
+            return Err(Error::Corrupt);
         }
         Ok(Some(Self {
             generation,

@@ -139,7 +139,7 @@ pub mod bootstrap {
     pub const MAGIC: u32 = 0x5342_5A57;
     // A reader refuses another major and ignores a larger minor.
     pub const MAJOR: u16 = 1;
-    pub const MINOR: u16 = 1;
+    pub const MINOR: u16 = 2;
     pub const HEADER_BYTES: usize = 32;
     pub const ROLE_BYTES: usize = 4;
     pub const IMAGE_SIZE_BYTES: usize = size_of::<u64>();
@@ -166,6 +166,8 @@ pub mod bootstrap {
         pub const IMAGE: u16 = 5;
         pub const WORLD: u16 = 6;
         pub const CODE_QUOTA: u16 = 7;
+        pub const IMAGE_STORE: u16 = 8;
+        pub const STORED_IMAGE: u16 = 9;
     }
 
     pub fn encode(
@@ -543,6 +545,18 @@ pub mod witness {
         pub const NVME_DRIVER: u64 = 49;
         pub const SUPERVISOR_E1000E: u64 = 43;
         pub const E1000E: u64 = 44;
+        pub const STORED_IMAGE: u64 = 50;
+    }
+
+    pub mod image_store {
+        pub const DATA_BYTES: usize = 4096 + 17;
+        pub const DATA_BYTE: u8 = 0x62;
+        pub const DATA_DIGEST: [u8; 32] = [
+            0x55, 0x78, 0x39, 0xd3, 0x40, 0x8d, 0x80, 0x92, 0x23, 0xdb, 0x06, 0xa8, 0x0b, 0x80,
+            0x33, 0x69, 0x5b, 0x27, 0xf6, 0xf2, 0x44, 0x89, 0xf0, 0x22, 0xac, 0xb9, 0x11, 0x66,
+            0x05, 0xfb, 0xec, 0x82,
+        ];
+        pub const SUPERVISOR_AGREED: u64 = 0x5354_4f52;
     }
 
     // `SERVED` exits with its draw and this bit, so no failure status can pass for one.
@@ -647,6 +661,8 @@ impl Call {
 mod tests;
 
 pub mod tmpfs {
+    mod protocol;
+    pub use protocol::{ProtocolError, Request, Response};
     pub const VERSION: u64 = 1;
     pub const VERSION_SHIFT: u32 = 32;
     pub const PACKET: usize = 64;

@@ -84,6 +84,7 @@ pub(crate) fn boot(
     context: &mut thread::ThreadContext,
     loader: Result<&[u8], wost::boot::HandoffError>,
     witness: Result<&[u8], wost::boot::HandoffError>,
+    store_grant: Option<crate::nvme::StoreGrant>,
 ) {
     if let Err(reason) = admission::isolation() {
         crate::warn!("user: {reason}");
@@ -110,7 +111,7 @@ pub(crate) fn boot(
         name: b"witness.elf",
         bytes,
     };
-    match crate::process::spawn_loader(context, loader, &[witness]) {
+    match crate::process::spawn_loader(context, loader, &[witness], store_grant) {
         Ok(_) => crate::info!("user: started the loader"),
         Err(reason) => crate::warn!("user: loader refused: {reason:?}"),
     }

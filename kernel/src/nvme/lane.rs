@@ -49,7 +49,7 @@ pub(crate) fn open_lane(
     }
     let mut held = CONTROLLER.lock();
     let controller = held.as_mut().ok_or(BringUpError::NotReady)?;
-    if controller.dma.is_settled() {
+    if controller.dma.is_settled() || controller.read_only_store.is_some() {
         return Err(BringUpError::NotReady);
     }
     if blocks

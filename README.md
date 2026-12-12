@@ -9,7 +9,9 @@ Bedrock is an experimental Rust kernel for x86_64 and UEFI, run in disposable vi
 [Limine](https://github.com/limine-bootloader/limine) enters it in long mode; the kernel then
 installs its own descriptor and page tables, turns on the CPU's supervisor protections, schedules
 threads and fences PCI DMA behind VT-d. The FAT32 boot volume stays read-only.
-On a provisioned QEMU scratch disk the kernel can publish a loader image by digest and boot it. A ring 3 loader starts the boot
+On a provisioned QEMU scratch disk the kernel can publish a loader by digest and boot it.
+A separate read-only boot can delegate one immutable image to another world.
+A ring 3 loader starts the boot
 supervisor and terminal. Their access to kernel objects comes through capability handles.
 
 ## Quick start
@@ -86,7 +88,7 @@ on the exact commit.
 | 7 | `test-boot --debug` | the same with overflow checks on |
 | 8 | `boot-check --release` | the shipped image settles with no panic, runs ring 3 and reads an injected key |
 | 9 | `degraded-check --release` | a machine without x2APIC and one without an IOMMU each refuse what they must |
-| 10 | `store-check` | eleven cold boots check partition and root refusal, publication, corruption, recovery and reassignment |
+| 10 | `store-check` | thirteen cold boots check partition and root refusal, publication, corruption, recovery, reassignment and delegated reads |
 
 The performance checks run outside CI. `qualify-drivers` runs each gate once, continues after
 failures and exits unsuccessfully if any gate failed or lacked its required host backend. `recovery-check` applies the strict latency threshold

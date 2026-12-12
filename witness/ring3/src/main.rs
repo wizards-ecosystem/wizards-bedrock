@@ -12,6 +12,7 @@ mod handoff;
 mod nested_ipc;
 mod network;
 mod nvme_driver;
+mod stored_image;
 mod supervisor;
 mod terminal;
 mod tmpfs;
@@ -96,6 +97,12 @@ enum Failure {
 }
 
 fn behave(entry: &Entry) -> u64 {
+    if entry.argument() == witness::behaviour::STORED_IMAGE {
+        return match stored_image::run(entry) {
+            Ok(()) => AGREED,
+            Err(failure) => failure.exit_status(),
+        };
+    }
     if matches!(
         entry.argument(),
         witness::behaviour::BLOCK_PENDING

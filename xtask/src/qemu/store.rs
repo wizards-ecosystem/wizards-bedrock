@@ -3,7 +3,10 @@ use std::fs;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
-use image_store::{BLOCK_BYTES, Block, Error, Medium, Store};
+use boot_record::Record;
+use image_store::{BLOCK_BYTES, Block, Error, Medium, ReadOnly};
+use native_abi::witness;
+use native_abi::witness::image_store::{DATA_BYTE, DATA_BYTES, DATA_DIGEST, SUPERVISOR_AGREED};
 use nvme::{STORE_SCRATCH_BYTES, StorePartition, StoreStep};
 
 use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Remapping, serial};
@@ -37,7 +40,12 @@ pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
             disk[..512].copy_from_slice(&label);
         }
         fs::write(&path, &disk)?;
-        for step in [StoreStep::Publish, StoreStep::Reassign, StoreStep::Reopen] {
+        for step in [
+            StoreStep::Publish,
+            StoreStep::Serve,
+            StoreStep::Reassign,
+            StoreStep::Reopen,
+        ] {
             check_boot(run, &installation, step, None)?;
             let result = fs::read(&path)?;
             ensure!(
@@ -47,7 +55,7 @@ pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
                 "write escaped the provisioned partition"
             );
             ensure!(
-                (result == disk) == (step == StoreStep::Reopen),
+                (result == disk) == matches!(step, StoreStep::Serve | StoreStep::Reopen),
                 "unexpected disk change at {step:?}"
             );
             verify_contents(&result[EDGE..SIZE - EDGE], step, &loader)?;
@@ -102,6 +110,7 @@ fn check_boot(
         StoreStep::Publish => 1,
         StoreStep::Reassign => 2,
         StoreStep::Reopen => 3,
+        StoreStep::Serve => 4,
     };
     let command = installation.command(
         run,
@@ -116,12 +125,16 @@ fn check_boot(
     let bytes = if installation.native_4k { 4096 } else { 512 };
     let clean =
         format!("[info ] nvme-store: {step:?} complete on {bytes}-byte blocks, clean shutdown");
+    let serving = format!("[info ] nvme-store: Serve complete on {bytes}-byte blocks, read only");
+    let mut exits = [witness::AGREED, SUPERVISOR_AGREED, witness::LOADER_AGREED].into_iter();
+    let mut serving_ready = false;
     let mut stopped = false;
     loop {
         match machine.next(deadline)? {
             Event::Line(line) => {
                 serial::require_no_panic(&line, "NVMe image store")?;
                 stopped |= line == clean;
+                serving_ready |= line == serving;
                 from_store |= line == "[info ] nvme-store: starting the verified loader from NVMe";
                 if line.starts_with(&refused) {
                     ensure!(
@@ -131,7 +144,26 @@ fn check_boot(
                     );
                     return Ok(());
                 }
-                if line == "[info ] user: ring 3 call observed" {
+                if step == StoreStep::Serve {
+                    match serial::read_record(&line)? {
+                        Some(Record::Exit(exit)) => {
+                            ensure!(
+                                serving_ready && !from_store && !stopped,
+                                "missing read-only admission"
+                            );
+                            ensure!(
+                                exits.next() == Some(exit.status),
+                                "unexpected image service exit {:#x}",
+                                exit.status
+                            );
+                            if exits.len() == 0 {
+                                return Ok(());
+                            }
+                        }
+                        Some(Record::Fault(fault)) => bail!("image service fault: {fault:?}"),
+                        _ => {}
+                    }
+                } else if line == "[info ] user: ring 3 call observed" {
                     ensure!(
                         refusal.is_none() && stopped && from_store == (step != StoreStep::Reopen),
                         "ring 3 booted without its expected verified image"
@@ -139,7 +171,8 @@ fn check_boot(
                     return Ok(());
                 }
                 ensure!(
-                    !line.contains("fact name=settled") || stopped && refusal.is_none(),
+                    !line.contains("fact name=settled")
+                        || (stopped || serving_ready) && refusal.is_none(),
                     "missing NVMe handoff"
                 );
             }
@@ -153,17 +186,28 @@ fn check_boot(
 fn verify_contents(partition: &[u8], step: StoreStep, loader: &[u8]) -> Result<()> {
     let old = [0x42; 32];
     let new = [0x24; 32];
-    let (owner, rejected) = if step == StoreStep::Publish {
-        (old, new)
-    } else {
-        (new, old)
-    };
+    let original = matches!(step, StoreStep::Publish | StoreStep::Serve);
+    let (owner, rejected) = if original { (old, new) } else { (new, old) };
     let mut disk = Snapshot(partition);
     ensure!(
-        matches!(Store::open(&mut disk, rejected), Err(Error::WrongOwner)),
+        matches!(ReadOnly::open(&mut disk, rejected), Err(Error::WrongOwner)),
         "unexpected owner"
     );
-    let mut store = Store::open(&mut disk, owner)?;
+    let store = ReadOnly::open(&mut disk, owner)?;
+    if original {
+        let mut fixture = vec![0xcc; DATA_BYTES];
+        ensure!(
+            store.read(&mut disk, DATA_DIGEST, 0, &mut fixture)? == DATA_BYTES
+                && fixture[..BLOCK_BYTES].iter().all(|&byte| byte == 0)
+                && fixture[BLOCK_BYTES..].iter().all(|&byte| byte == DATA_BYTE),
+            "delegated image did not reach stable storage"
+        );
+    } else {
+        ensure!(
+            matches!(store.len(&mut disk, DATA_DIGEST), Err(Error::NotFound)),
+            "delegated image survived owner reassignment"
+        );
+    }
     let mut expected = loader.to_vec();
     for version in 0..3 {
         if version == 1 {
@@ -172,22 +216,22 @@ fn verify_contents(partition: &[u8], step: StoreStep, loader: &[u8]) -> Result<(
             expected.fill(0);
         }
         let digest = crate::sha256::digest(&expected);
-        if (version == 2) == (step == StoreStep::Publish) {
+        if (version == 2) == original {
             ensure!(
-                matches!(store.len(digest), Err(Error::NotFound)),
+                matches!(store.len(&mut disk, digest), Err(Error::NotFound)),
                 "digest visible across owners"
             );
             continue;
         }
         let mut restored = vec![0xcc; expected.len() + 1];
         ensure!(
-            store.len(digest)? == expected.len() as u64
-                && store.read(digest, 0, &mut restored)? == expected.len()
+            store.len(&mut disk, digest)? == expected.len() as u64
+                && store.read(&mut disk, digest, 0, &mut restored)? == expected.len()
                 && restored[..expected.len()] == expected
                 && restored[expected.len()] == 0xcc,
             "failed to restore published image at {step:?}"
         );
-        if step == StoreStep::Publish {
+        if original {
             for bytes in expected.chunks(BLOCK_BYTES) {
                 let mut page = [0; BLOCK_BYTES];
                 page[..bytes.len()].copy_from_slice(bytes);
@@ -228,6 +272,6 @@ impl Medium for Snapshot<'_> {
     }
 
     fn flush(&mut self) -> Result<(), Error> {
-        Ok(())
+        Err(Error::Io)
     }
 }

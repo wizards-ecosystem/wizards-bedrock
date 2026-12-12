@@ -262,7 +262,20 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     let masked = routing::mask_external_controllers(context, interrupts);
 
     let provision = storage::survey_the_bus(context, rsdp, dma_non_requester, dma_quiesced);
+    let mut store_grant = None;
     let restored = match (provision, loader) {
+        (Some(provision), Ok(_)) if provision.step() == ::nvme::StoreStep::Serve => {
+            match nvme::serve_store(provision) {
+                Ok(grant) => {
+                    store_grant = Some(grant);
+                    Ok(None)
+                }
+                Err(reason) => {
+                    warn!("nvme-store: Serve refused: {reason:?}");
+                    Err(())
+                }
+            }
+        }
         (Some(provision), Ok(bytes)) => {
             let step = provision.step();
             match nvme::exercise_store(provision, bytes) {
@@ -327,9 +340,9 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     match restored {
         Ok(Some(bytes)) => {
             info!("nvme-store: starting the verified loader from NVMe");
-            user::boot(context, Ok(&bytes), witness);
+            user::boot(context, Ok(&bytes), witness, store_grant);
         }
-        Ok(None) => user::boot(context, loader, witness),
+        Ok(None) => user::boot(context, loader, witness, store_grant),
         Err(()) => warn!("nvme-store: image admission failed; ring 3 stays closed"),
     }
     info!(

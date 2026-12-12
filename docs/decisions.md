@@ -1251,6 +1251,19 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Storage
 
+- **D-862** A same-owner successor with data must extend the allocation tail and name a
+  newly allocated index. A surviving empty successor after a damaged ownership transition
+  must restore redundancy before reuse. A valid checksum alone cannot establish either
+  property.
+- **D-863** A separate read-only boot on a provisioned extent fixes the mounted root
+  for its lifetime. The boot world owns digest lookup. A derived handle can cross worlds
+  and carries all 32 digest bytes in the existing transit slot because no origin count
+  is needed. Image operations use the existing charged file worker. The same controller
+  refuses raw queue grants while it holds this view.
+- **D-864** The mutable tmpfs client and server share a typed codec for the existing
+  packet format. Validate a request before changing the namespace and interpret each
+  reply against its request. The connection owns the instance.
+
 - **D-856** The controller and its fenced lanes share the queue arithmetic and completion
   decoder in `nvme-queue`. Keeping register access and command construction outside that unit
   lets Verus check the executable transitions without a model of the controller.

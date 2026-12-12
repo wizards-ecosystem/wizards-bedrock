@@ -63,6 +63,7 @@ pub(crate) fn prepare(
         block_bytes: 0,
         transfer_bytes: 0,
         store_serial: false,
+        read_only_store: None,
     };
 
     PrepareOutcome::Prepared(DisabledController {

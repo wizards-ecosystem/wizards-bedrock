@@ -10,7 +10,7 @@ use wost::mm::slab::{Hold, Refusal, Released, Removal};
 use wost::sync::SpinLock;
 
 use crate::arena::Local;
-use crate::object::{ENCODED, ObjectRef, ObjectType};
+use crate::object::{ObjectRef, ObjectType, TRANSIT};
 use crate::queue::{self, CallCell, Caller, QueueRef};
 use crate::rank;
 use crate::thread::Sleeper;
@@ -112,11 +112,12 @@ const _: () = assert!(
 
 const TRANSIT_AT: usize = BYTES as usize;
 
-const TRANSIT: usize = ENCODED + 8;
+// A reply mark needs only its tag, rights and three caller words.
+const CALL_BYTES: usize = 32;
 
 const CALLS_AT: usize = TRANSIT_AT + HANDLES as usize * TRANSIT;
 
-const FRAME_USED: usize = CALLS_AT + DESCRIPTORS as usize * ENCODED;
+const FRAME_USED: usize = CALLS_AT + DESCRIPTORS as usize * CALL_BYTES;
 
 const COPY_CHUNK: usize = 256;
 
@@ -126,12 +127,9 @@ const _: () = assert!(
 );
 
 fn hand(frame: &mut ArenaFrame, at: usize, moved: Option<(ObjectRef, Rights)>, origin: NodeRef) {
-    let mut encoded = [0; TRANSIT];
-    if let Some((object, rights)) = moved {
-        encoded[..ENCODED].copy_from_slice(&object.encode(rights));
-        encoded[ENCODED..ENCODED + 4].copy_from_slice(&origin.node.to_le_bytes());
-        encoded[ENCODED + 4..].copy_from_slice(&origin.generation.to_le_bytes());
-    }
+    let encoded = moved.map_or([0; TRANSIT], |(object, rights)| {
+        object.encode(rights, origin)
+    });
     assert!(
         frame.write_at(at, &encoded),
         "a transit slot left its frame"
@@ -144,23 +142,11 @@ fn peek(frame: &ArenaFrame, at: usize) -> Option<Carried> {
         frame.read_at(at, &mut encoded),
         "a transit slot left its frame"
     );
-    let mut object = [0; ENCODED];
-    object.copy_from_slice(&encoded[..ENCODED]);
-    let word = |at: usize| {
-        u32::from_le_bytes([
-            encoded[at],
-            encoded[at + 1],
-            encoded[at + 2],
-            encoded[at + 3],
-        ])
-    };
-    ObjectRef::decode(object).map(|(object, rights)| Carried {
+    let (object, rights, origin) = ObjectRef::decode(encoded)?;
+    Some(Carried {
         object,
         rights,
-        origin: NodeRef {
-            node: word(ENCODED),
-            generation: word(ENCODED + 4),
-        },
+        origin,
     })
 }
 
@@ -215,25 +201,29 @@ impl State {
     }
 
     fn mark(&mut self, index: u8, call: Option<Caller>) {
-        let encoded = call.map_or([0; ENCODED], |caller| {
-            ObjectRef::Reply(caller).encode(Rights::NONE)
+        let encoded = call.map_or([0; TRANSIT], |caller| {
+            ObjectRef::Reply(caller).encode(Rights::NONE, NOWHERE)
         });
         assert!(
-            self.bytes
-                .write_at(CALLS_AT + usize::from(index) * ENCODED, &encoded),
+            self.bytes.write_at(
+                CALLS_AT + usize::from(index) * CALL_BYTES,
+                &encoded[..CALL_BYTES]
+            ),
             "a call mark left its frame"
         );
     }
 
     fn called(&self, index: u8) -> Option<Caller> {
-        let mut encoded = [0; ENCODED];
+        let mut encoded = [0; TRANSIT];
         assert!(
-            self.bytes
-                .read_at(CALLS_AT + usize::from(index) * ENCODED, &mut encoded),
+            self.bytes.read_at(
+                CALLS_AT + usize::from(index) * CALL_BYTES,
+                &mut encoded[..CALL_BYTES]
+            ),
             "a call mark left its frame"
         );
         match ObjectRef::decode(encoded) {
-            Some((ObjectRef::Reply(caller), _)) => Some(caller),
+            Some((ObjectRef::Reply(caller), _, _)) => Some(caller),
             _ => None,
         }
     }
@@ -610,11 +600,13 @@ fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
             ObjectRef::ForeignMemory(_)
             | ObjectRef::Space(_)
             | ObjectRef::Process(_)
+            | ObjectRef::ImageStore
             | ObjectRef::Console
             | ObjectRef::Input => false,
             ObjectRef::World(node) | ObjectRef::CodeQuota(node) => there.governs(node),
             ObjectRef::Endpoint(_)
             | ObjectRef::File(_)
+            | ObjectRef::StoredImage(_)
             | ObjectRef::Directory(_)
             | ObjectRef::Reply(_)
             | ObjectRef::Dead(_) => true,

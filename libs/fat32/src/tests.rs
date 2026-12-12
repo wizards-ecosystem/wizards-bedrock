@@ -108,6 +108,7 @@ fn an_unreadable_speculative_link_does_not_fail_a_shorter_read() {
     volume.source.0.sectors[3].fill(0xE5);
     volume.source.0.sectors[131].fill(0xE5);
     let slot = &mut volume.source.0.sectors[131][..ENTRY_BYTES];
+    slot.fill(0);
     slot[..11].copy_from_slice(b"TARGET  TXT");
     slot[11] = attribute::ARCHIVE;
     assert!(volume.lookup(2, b"target.txt").is_ok());

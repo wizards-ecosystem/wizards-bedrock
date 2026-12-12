@@ -305,8 +305,9 @@ Phase 10:
   The scratch client's small checkpoint and receipts continue to use the VirtIO write path.
 - A ring 3 server handles mutable tmpfs operations for one client world (D-827).
   The compatibility VFS, static boot files, devfs and FAT worker remain in the kernel.
-  Moving those interfaces to services, exposing persistent images to general world clients
-  and admitting real disks are unfinished.
+  A read-only store boot can delegate an immutable image to another world by handle.
+  The client pays for reads and cannot open other digests. Moving the remaining file
+  interfaces to services, general provisioning and real disk admission remain open.
 - Each world funds eight file-work slots. Shared file work keeps the payer captured at
   admission. Direct NVMe reads and file turns charge the same device service tree.
   Explicit bandwidth reservations remain open.

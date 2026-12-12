@@ -1,9 +1,9 @@
-use native_abi::ring::{Opcode, Submission};
+use native_abi::ring::{Opcode, Submission, status};
 use native_abi::{
     tmpfs::{
-        CAPACITY, CLOSE, COMMAND_AT, CREATE, DATA_AT, FILES, HANDLES, LENGTH_AT, LOOKUP, OFFSET_AT,
-        OK, PACKET, PAYLOAD, READ, REFUSED, RESPONSE_LENGTH_AT, SHUTDOWN, TOKEN_AT, TRUNCATE,
-        UNLINK, VERSION, VERSION_SHIFT, WRITE,
+        CAPACITY, CLOSE, COMMAND_AT, CREATE, DATA_AT, FILES, HANDLES, LENGTH_AT, LOOKUP, OK,
+        PACKET, PAYLOAD, READ, REFUSED, RESPONSE_LENGTH_AT, Request, Response, SHUTDOWN, TOKEN_AT,
+        TRUNCATE, UNLINK, VERSION, VERSION_SHIFT, WRITE,
     },
     wait, witness,
 };
@@ -26,6 +26,18 @@ fn put(packet: &mut [u8; PACKET], at: usize, value: u64) {
     packet[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+fn file(
+    handles: &[Option<(u64, ::tmpfs::FileId)>; HANDLES],
+    token: u64,
+) -> Result<::tmpfs::FileId, ::tmpfs::Error> {
+    handles
+        .iter()
+        .flatten()
+        .find(|(handle, _)| *handle == token)
+        .map(|(_, file)| *file)
+        .ok_or(::tmpfs::Error::Stale)
+}
+
 pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
     let mut session = Session::open(entry)?;
     let mut data = Data::take(entry).ok_or(Failure::Entry)?;
@@ -45,39 +57,28 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
     let namespace = u64::from_le_bytes(seed);
     let mut next = 1u64;
     loop {
-        let (request, []) = handoff::read_packet::<PACKET, 0>(&mut session, &mut data, channel)?;
-        let command = word(&request, COMMAND_AT);
-        let op = command & u64::from(u32::MAX);
-        let handle = word(&request, TOKEN_AT);
-        let offset = usize::try_from(word(&request, OFFSET_AT)).ok();
-        let len = usize::try_from(word(&request, LENGTH_AT))
-            .ok()
-            .filter(|&n| n <= PAYLOAD);
+        let (request, []) =
+            match handoff::read_packet::<PACKET, 0>(&mut session, &mut data, channel) {
+                Ok(packet) => packet,
+                Err(Failure::Refused(Opcode::ChannelRead, status::PEER_CLOSED)) => break,
+                Err(error) => return Err(error),
+            };
         let mut reply = [0; PACKET];
-        let file = handles
-            .iter()
-            .flatten()
-            .find(|(token, _)| *token == handle)
-            .map(|(_, file)| *file);
+        let mut shutdown = false;
         let result: Result<(), ::tmpfs::Error> = (|| {
-            if command >> VERSION_SHIFT != VERSION {
-                return Err(::tmpfs::Error::NotFound);
-            }
-            match op {
-                CREATE | LOOKUP => {
-                    let name =
-                        &request[DATA_AT..DATA_AT + len.ok_or(::tmpfs::Error::InvalidName)?];
+            let request = Request::decode(&request).map_err(|_| ::tmpfs::Error::NotFound)?;
+            match request {
+                Request::Create(name) | Request::Lookup(name) => {
                     let slot = handles
                         .iter()
                         .position(Option::is_none)
                         .ok_or(::tmpfs::Error::NoSpace)?;
-                    // A per-instance permutation separates equal ordinals on sibling endpoints.
                     let ordinal = next
                         .checked_add(u64::from(next == namespace))
                         .ok_or(::tmpfs::Error::NoSpace)?;
                     let successor = ordinal.checked_add(1).ok_or(::tmpfs::Error::NoSpace)?;
                     let token = ordinal ^ namespace;
-                    let file = if op == CREATE {
+                    let file = if matches!(request, Request::Create(_)) {
                         store.create(world, name)?
                     } else {
                         store.lookup(world, name)?
@@ -86,31 +87,37 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
                     handles[slot] = Some((token, file));
                     put(&mut reply, TOKEN_AT, token);
                 }
-                READ => {
-                    let count = store.read(
-                        world,
-                        file.ok_or(::tmpfs::Error::Stale)?,
-                        offset.ok_or(::tmpfs::Error::NoSpace)?,
-                        &mut reply[DATA_AT..DATA_AT + len.ok_or(::tmpfs::Error::NoSpace)?],
-                    )?;
+                Request::Read {
+                    token,
+                    offset,
+                    length,
+                } => {
+                    let file = file(&handles, token)?;
+                    let offset = usize::try_from(offset).map_err(|_| ::tmpfs::Error::NoSpace)?;
+                    let count =
+                        store.read(world, file, offset, &mut reply[DATA_AT..DATA_AT + length])?;
                     put(&mut reply, RESPONSE_LENGTH_AT, count as u64);
                 }
-                WRITE => {
-                    let count = store.write(
-                        world,
-                        file.ok_or(::tmpfs::Error::Stale)?,
-                        offset.ok_or(::tmpfs::Error::NoSpace)?,
-                        &request[DATA_AT..DATA_AT + len.ok_or(::tmpfs::Error::NoSpace)?],
-                    )?;
+                Request::Write {
+                    token,
+                    offset,
+                    bytes,
+                } => {
+                    let file = file(&handles, token)?;
+                    let offset = usize::try_from(offset).map_err(|_| ::tmpfs::Error::NoSpace)?;
+                    let count = store.write(world, file, offset, bytes)?;
                     put(&mut reply, RESPONSE_LENGTH_AT, count as u64);
                 }
-                TRUNCATE => store.truncate(
-                    world,
-                    file.ok_or(::tmpfs::Error::Stale)?,
-                    offset.ok_or(::tmpfs::Error::NoSpace)?,
-                )?,
-                UNLINK => {
-                    let file = file.ok_or(::tmpfs::Error::Stale)?;
+                Request::Truncate { token, length } => {
+                    let file = file(&handles, token)?;
+                    store.truncate(
+                        world,
+                        file,
+                        usize::try_from(length).map_err(|_| ::tmpfs::Error::NoSpace)?,
+                    )?;
+                }
+                Request::Unlink { token } => {
+                    let file = file(&handles, token)?;
                     store.unlink(world, file)?;
                     for entry in &mut handles {
                         if entry.is_some_and(|(_, candidate)| candidate == file) {
@@ -118,15 +125,14 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
                         }
                     }
                 }
-                CLOSE => {
+                Request::Close { token } => {
                     let slot = handles
                         .iter()
-                        .position(|entry| entry.is_some_and(|(token, _)| token == handle))
+                        .position(|entry| entry.is_some_and(|(handle, _)| handle == token))
                         .ok_or(::tmpfs::Error::Stale)?;
                     handles[slot] = None;
                 }
-                SHUTDOWN => {}
-                _ => return Err(::tmpfs::Error::NotFound),
+                Request::Shutdown => shutdown = true,
             }
             Ok(())
         })();
@@ -135,8 +141,12 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
             COMMAND_AT,
             (VERSION << VERSION_SHIFT) | if result.is_ok() { OK } else { REFUSED },
         );
-        handoff::send_packet(&mut session, &mut data, channel, &reply, &[])?;
-        if op == SHUTDOWN && result.is_ok() {
+        match handoff::send_packet(&mut session, &mut data, channel, &reply, &[]) {
+            Ok(()) => {}
+            Err(Failure::Refused(Opcode::ChannelWrite, status::PEER_CLOSED)) => break,
+            Err(error) => return Err(error),
+        }
+        if shutdown && result.is_ok() {
             break;
         }
     }
@@ -154,15 +164,29 @@ fn request(
     bytes: &[u8],
     len: usize,
 ) -> Result<[u8; PACKET], Failure> {
-    if bytes.len() > PAYLOAD || len > PAYLOAD {
-        return Err(Failure::Child);
-    }
-    let mut packet = [0; PACKET];
-    put(&mut packet, COMMAND_AT, (VERSION << VERSION_SHIFT) | op);
-    put(&mut packet, TOKEN_AT, handle);
-    put(&mut packet, OFFSET_AT, offset);
-    put(&mut packet, LENGTH_AT, len as u64);
-    packet[DATA_AT..DATA_AT + bytes.len()].copy_from_slice(bytes);
+    let request = match op {
+        CREATE if bytes.len() == len => Request::Create(bytes),
+        LOOKUP if bytes.len() == len => Request::Lookup(bytes),
+        READ if bytes.is_empty() => Request::Read {
+            token: handle,
+            offset,
+            length: len,
+        },
+        WRITE if bytes.len() == len => Request::Write {
+            token: handle,
+            offset,
+            bytes,
+        },
+        TRUNCATE if bytes.is_empty() && len == 0 => Request::Truncate {
+            token: handle,
+            length: offset,
+        },
+        UNLINK if bytes.is_empty() && len == 0 => Request::Unlink { token: handle },
+        CLOSE if bytes.is_empty() && len == 0 => Request::Close { token: handle },
+        SHUTDOWN if bytes.is_empty() && len == 0 => Request::Shutdown,
+        _ => return Err(Failure::Child),
+    };
+    let packet = request.encode().map_err(|_| Failure::Child)?;
     handoff::send_packet(
         &mut program.session,
         &mut program.data,
@@ -172,6 +196,7 @@ fn request(
     )?;
     let (reply, []) =
         handoff::read_packet::<PACKET, 0>(&mut program.session, &mut program.data, channel)?;
+    Response::decode(&reply, request).map_err(|_| Failure::Child)?;
     Ok(reply)
 }
 
@@ -201,6 +226,50 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         })?;
         let reply = expect(program, channel, CREATE, 0, 0, b"file", (4, OK))?;
         let file = word(&reply, TOKEN_AT);
+        let mut aliases = [0; HANDLES - 1];
+        for alias in &mut aliases {
+            *alias = word(
+                &expect(program, channel, LOOKUP, 0, 0, b"file", (4, OK))?,
+                TOKEN_AT,
+            );
+        }
+        expect(program, channel, CREATE, 0, 0, b"unmade", (6, REFUSED))?;
+        for alias in aliases {
+            expect(program, channel, CLOSE, alias, 0, &[], (0, OK))?;
+        }
+        expect(program, channel, LOOKUP, 0, 0, b"unmade", (6, REFUSED))?;
+        expect(program, channel, WRITE, file, 0, b"safe", (4, OK))?;
+        for (command, length) in [
+            ((VERSION << VERSION_SHIFT) | WRITE, (PAYLOAD + 1) as u64),
+            (((VERSION + 1) << VERSION_SHIFT) | UNLINK, 0),
+            ((VERSION << VERSION_SHIFT) | 99, 0),
+            (((VERSION + 1) << VERSION_SHIFT) | SHUTDOWN, 0),
+        ] {
+            let mut malformed = [0; PACKET];
+            put(&mut malformed, COMMAND_AT, command);
+            put(&mut malformed, TOKEN_AT, file);
+            put(&mut malformed, LENGTH_AT, length);
+            handoff::send_packet(
+                &mut program.session,
+                &mut program.data,
+                channel,
+                &malformed,
+                &[],
+            )?;
+            let (reply, []) = handoff::read_packet::<PACKET, 0>(
+                &mut program.session,
+                &mut program.data,
+                channel,
+            )?;
+            if word(&reply, COMMAND_AT) != (VERSION << VERSION_SHIFT) | REFUSED {
+                return Err(Failure::Child);
+            }
+        }
+        let reply = expect(program, channel, READ, file, 0, &[], (4, OK))?;
+        if word(&reply, RESPONSE_LENGTH_AT) != 4 || &reply[DATA_AT..DATA_AT + 4] != b"safe" {
+            return Err(Failure::Child);
+        }
+        expect(program, channel, TRUNCATE, file, 0, &[], (0, OK))?;
         let alias = word(
             &expect(program, channel, LOOKUP, 0, 0, b"file", (4, OK))?,
             TOKEN_AT,
@@ -349,6 +418,17 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         expect(program, channel, SHUTDOWN, 0, 0, &[], (0, OK))?;
         program.handle(Opcode::Close, channel)?;
         if program.wait(process)? != (wait::EXITED, witness::AGREED) {
+            return Err(Failure::Child);
+        }
+        let (disconnected, channel) = program.spawn_connected(Child {
+            world,
+            argument: witness::behaviour::TMPFS,
+            stack_pages: 32,
+            grants: None,
+        })?;
+        expect(program, channel, CREATE, 0, 0, b"abandoned", (9, OK))?;
+        program.handle(Opcode::Close, channel)?;
+        if program.wait(disconnected)? != (wait::EXITED, witness::AGREED) {
             return Err(Failure::Child);
         }
         Ok(())

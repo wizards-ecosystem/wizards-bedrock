@@ -466,6 +466,8 @@ impl Queue {
             Opcode::OpenAt => return self.open_at(process, submission),
             Opcode::Read => return self.read(process, submission),
             Opcode::ReadDirectory => return self.read_directory(process, submission),
+            Opcode::ImageOpen => return self.image_open(process, submission),
+            Opcode::ImageRead => return self.image_read(process, submission),
             Opcode::WriteConsole => return self.write_console(process, submission),
             Opcode::ReadInput => return self.read_input(process, submission),
             Opcode::Random => self.random(process, submission),
@@ -1018,13 +1020,13 @@ impl Fields {
                 handle: true,
                 ..none
             },
-            Opcode::OpenAt | Opcode::WriteConsole => Self {
+            Opcode::OpenAt | Opcode::WriteConsole | Opcode::ImageOpen => Self {
                 handle: true,
                 length: true,
                 buffer: true,
                 ..none
             },
-            Opcode::Read => Self {
+            Opcode::Read | Opcode::ImageRead => Self {
                 handle: true,
                 offset: true,
                 length: true,

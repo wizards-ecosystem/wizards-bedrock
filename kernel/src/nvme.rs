@@ -33,7 +33,8 @@ pub(crate) use selftest::{
     queue_entries_for_test, read_block_probe_for_test, read_commands_for_test,
     read_limits_for_test, timeout_quiesces_for_test, unmapped_write_is_fenced_for_test,
 };
-pub(crate) use store_check::exercise_store;
+pub(crate) use store::{StoreGrant, image_len, read_image};
+pub(crate) use store_check::{exercise_store, serve_store};
 
 // The primary and admin pairs each have one outstanding command.
 const WANTED_ENTRIES: u32 = 8;
@@ -84,6 +85,7 @@ pub(crate) struct Controller {
     block_bytes: u32,
     transfer_bytes: u64,
     store_serial: bool,
+    read_only_store: Option<store::ReadOnlyStore>,
 }
 
 #[derive(Debug)]
@@ -662,5 +664,8 @@ pub(crate) fn read_sector(sector: u64, into: &mut [u8; fat32::SECTOR_BYTES]) -> 
 pub(crate) fn read_sectors(first: u64, into: &mut [u8]) -> Result<(), ()> {
     let mut held = CONTROLLER.lock();
     let controller = held.as_mut().ok_or(())?;
+    if controller.read_only_store.is_some() {
+        return Err(());
+    }
     controller.read_sectors(first, into).map_err(|_| ())
 }

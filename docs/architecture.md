@@ -872,9 +872,11 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 40 | `NvmeAttach` | the root lends `second` to `handle` on queue `length` for native blocks `[argument, offset)` and receives the generation and native block size |
 | 45 | `E1000eAttach` | the root lends `second` to `handle` with completion processor index `length` and receives the generation |
 | 46 | `E1000eQueue` | binds generation `argument` and obtains the DMA pair at `offset` |
+| 47 | `ImageOpen` | requires `READ` on the store, takes exactly 32 SHA-256 bytes and returns a `READ DUPLICATE TRANSFER` image handle or `NOT_FOUND` |
+| 48 | `ImageRead` | requires `READ` on an image and reads up to 512 bytes at `offset` into the selected buffer, returning the byte count or zero at EOF |
 
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
-(4), `CANCELLED` (5), `NOT_FOUND` (6, a cancel that named nothing in flight), `NO_ROOM` (7),
+(4), `CANCELLED` (5), `NOT_FOUND` (6, no matching operation, mapping or image), `NO_ROOM` (7),
 `BAD_BUFFER` (8), `NO_ENTRY` (9), `BAD_PATH` (10), `UNAVAILABLE` (11), `IO` (12, a device or
 volume failure), `NO_MEMORY` (13, the caller's arena cannot cover the operation), `BUSY` (14),
 `NO_QUOTA` (15, a code quota cannot cover an execute seal), `NO_ADDRESS` (16), `DEAD` (17, the
@@ -1425,12 +1427,21 @@ The boot check restores the loader by SHA-256 and compares it byte for byte agai
 the trusted boot module before executing it. It also checks a one-chunk clone, which
 never runs. The writable path ends with a flush, normal shutdown and DMA revocation.
 
+The separate `Serve` boot fixes the reassigned root read-only and uses the trusted loader
+module. Bootstrap 1.2 adds optional roles 8 (store) and 9 (image). Readers still accept 1.1.
+The boot world can open a digest, then delegate its image without granting the namespace.
+The full digest fits a 40-byte transit record because an immutable image needs no origin
+count. A namespace sent through a child bootstrap arrives dead. The controller cannot
+lend a raw queue with a mounted view. The host checks the whole disk for equality after
+the child reads across a sparse boundary and EOF on both block sizes.
+
 `libs/fat32` is a read-only, allocation-free FAT32 reader over any `Sectors` source, the same crate
 on the host and in the kernel. The volume starts at sector 2048 of the namespace
 (`kernel/src/fs.rs`), no partition table is read, and a volume larger than the namespace is
 refused. A cluster chain is bounded by the volume's
 cluster count and a directory walk by a fixed entry budget with a cycle check. Names are 8.3, and
-long-name entries and the volume label are skipped.
+long-name entries and the volume label are skipped. Failed speculative lookahead stops
+coalescing. A request that actually needs the missing link still gets the read failure.
 
 The VFS (`kernel/src/vfs.rs`) abstracts directories and dispatches by enum over three backends:
 FAT32, tmpfs (a small fixed arena populated once at boot, `kernel/src/tmpfs.rs`) and devfs, which
@@ -1460,7 +1471,9 @@ word at byte 0, token at 8, offset or truncate length at
 payload; write takes data; read takes a maximum payload length. A response carries the version and status in the high and low halves of the word at 0,
 new token at 8, transferred byte count at 16 and read data at 32. Shutdown ends the instance.
 Tokens are scoped to the issuing endpoint, including across server restarts. Requests carry no
-handles. Any holder of the endpoint may use its namespace and shut it down.
+handles. Any holder of the endpoint may use its namespace and shut it down. The server
+decodes the entire request before mutation and tears down its state on disconnect.
+The client checks the reply version, status and request-specific lengths and tokens.
 
 `RingEnter` admits file operations and console writes to an eight-slot FIFO in the submitting
 world (`kernel/src/queue/work.rs`). Its first queued request pays one arena frame, returned when
