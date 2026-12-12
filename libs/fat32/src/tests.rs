@@ -59,6 +59,62 @@ fn neither_a_reserved_link_nor_an_embedded_space_hides_anything() {
 }
 
 #[test]
+fn an_unreadable_speculative_link_does_not_fail_a_shorter_read() {
+    struct FailedTable(SectorImage);
+    impl Sectors for FailedTable {
+        type Error = ();
+
+        fn read_sector(
+            &mut self,
+            sector: u64,
+            into: &mut [u8; SECTOR_BYTES],
+        ) -> Result<(), Self::Error> {
+            if sector == 2 {
+                return Err(());
+            }
+            self.0.read_sector(sector, into)
+        }
+    }
+
+    let mut sectors = vec![[0; SECTOR_BYTES]; 140];
+    sectors[1][8..12].copy_from_slice(&130u32.to_le_bytes());
+    sectors[131].fill(0xA5);
+    let mut volume = Volume {
+        source: FailedTable(SectorImage {
+            sectors,
+            reads: Vec::new(),
+            read_limit: 32,
+        }),
+        base: 0,
+        bpb: Bpb {
+            sectors_per_cluster: 1,
+            reserved_sectors: 1,
+            fats: 1,
+            sectors_per_fat: 2,
+            active_fat: 0,
+            root_cluster: 2,
+            total_sectors: 140,
+        },
+    };
+    let entry = Entry::for_contents(2, 1025);
+    let mut bytes = [0; 1025];
+    assert_eq!(volume.read_file(&entry, 0, &mut bytes[..513]), Ok(513));
+    assert_eq!(bytes[512], 0xA5);
+    assert_eq!(
+        volume.read_file(&entry, 0, &mut bytes),
+        Err(FatError::Unreadable)
+    );
+
+    volume.source.0.sectors[3].fill(0xE5);
+    volume.source.0.sectors[131].fill(0xE5);
+    let slot = &mut volume.source.0.sectors[131][..ENTRY_BYTES];
+    slot[..11].copy_from_slice(b"TARGET  TXT");
+    slot[11] = attribute::ARCHIVE;
+    assert!(volume.lookup(2, b"target.txt").is_ok());
+    assert_eq!(volume.lookup(2, b"missing.txt"), Err(FatError::Unreadable));
+}
+
+#[test]
 fn lookup_resumes_across_directory_sectors() {
     let mut volume = image_volume(1, 4);
     set_link(&mut volume, FIRST_DATA_CLUSTER, FIRST_DATA_CLUSTER + 1);

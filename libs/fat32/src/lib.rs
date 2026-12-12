@@ -620,7 +620,8 @@ impl<S: Sectors> Volume<S> {
             cluster = match cluster {
                 Some(current) => match self.next_cluster(current, table) {
                     Ok(Next::Cluster(next)) => Some(next),
-                    Ok(Next::End | Next::Bad | Next::Free) | Err(FatError::BadCluster(_)) => None,
+                    Ok(Next::End | Next::Bad | Next::Free)
+                    | Err(FatError::BadCluster(_) | FatError::Unreadable) => None,
                     Err(reason) => return Err(reason),
                 },
                 None => None,

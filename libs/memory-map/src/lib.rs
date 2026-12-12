@@ -214,10 +214,8 @@ impl MemoryMap {
             return None;
         }
         let touches_framebuffer = self.regions().any(|region| {
-            region.len != 0
-                && region.kind == MemoryKind::Framebuffer
-                && region.base < end
-                && start < region.end()
+            let (base, limit) = region.extent(Coverage::Pages);
+            region.len != 0 && region.kind == MemoryKind::Framebuffer && base < end && start < limit
         });
         if !touches_framebuffer {
             return Some(DirectMapCache::Normal);

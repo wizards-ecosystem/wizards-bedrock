@@ -76,5 +76,9 @@ fn a_byte_granular_region_ending_mid_page_is_direct_mapped_to_its_last_page() {
         map.direct_map_cache(framebuffer_end - PAGE_SIZE, framebuffer_end),
         Some(DirectMapCache::Framebuffer)
     );
+    assert_eq!(
+        map.direct_map_cache(FRAMEBUFFER + FRAMEBUFFER_BYTES, framebuffer_end),
+        Some(DirectMapCache::Framebuffer)
+    );
     assert!(!map.covers(FRAMEBUFFER + FRAMEBUFFER_BYTES, framebuffer_end));
 }
