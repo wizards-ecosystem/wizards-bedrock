@@ -16,6 +16,7 @@ acpi-tables.workspace = true
 anyhow.workspace = true
 bedrock-sha256.workspace = true
 boot-record.workspace = true
+checkpoint.workspace = true
 elf64.workspace = true
 fatfs.workspace = true
 fscommon.workspace = true

@@ -1196,6 +1196,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-819** Translate the FAT sector view to 512-byte or 4 KiB NVMe blocks. Bound commands
   by Identify Controller and the 128 KiB transfer buffer. Retain the last completed range
   on this read-only namespace, so eight adjacent sectors can share a native read.
+- **D-820** On the fenced scratch disk, alternate two receipt slots after flushing each batch,
+  then flush the receipt before success. A connection generation cannot decide the outcome of
+  an earlier write. A replacement validates both identity and payload before accepting it.
+- **D-821** A single fenced writer publishes a checkpoint by predecessor and content identity.
+  Two root slots and room for two full generations let a crash leave the current root usable.
+  Stabilize visible writes before recycling any chunk. The client restores its state and folds
+  the committed tail, so a checkpoint can lag receipts without repeating device effects.
 - **D-08** WizFS is copy-on-write, checksummed and snapshotting, designed once behind the VFS with
   snapshot ids in the key, checksums beside pointers, one ordered journal and designed-in scrub and
   repair, its format in a host-tested `no_std` crate. It is built on the object store, with crash

@@ -379,6 +379,8 @@ dependencies = [
 name = "ring3-witness"
 version = "0.5.0"
 dependencies = [
+ "bedrock-sha256",
+ "checkpoint",
  "elf64",
  "native-abi",
  "virtio",
@@ -735,6 +737,7 @@ dependencies = [
  "anyhow",
  "bedrock-sha256",
  "boot-record",
+ "checkpoint",
  "elf64",
  "fatfs",
  "fscommon",

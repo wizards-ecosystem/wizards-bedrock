@@ -50,6 +50,7 @@ enum Remapping {
 enum BlockFixture {
     ReadOnly,
     Scratch,
+    Resume,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -188,11 +189,13 @@ impl Installation {
                     "driver=null-co,node-name=wizardblk,size=1048576,read-only=on,read-zeroes=on",
                 ]);
             }
-            BlockFixture::Scratch => {
+            BlockFixture::Scratch | BlockFixture::Resume => {
                 use crate::platform_acpi::{BLOCK_SCRATCH_FILE, block_scratch_table};
                 std::fs::write(run.path().join(BLOCK_SCRATCH_FILE), block_scratch_table())
                     .context("writing the block scratch handoff")?;
-                storage::create_scratch(run)?;
+                if block == BlockFixture::Scratch {
+                    storage::create_scratch(run)?;
+                }
                 command.args(["-acpitable", &format!("file={BLOCK_SCRATCH_FILE}")]);
                 command.args([
                     "-drive",

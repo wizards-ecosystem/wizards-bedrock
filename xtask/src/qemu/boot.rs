@@ -90,6 +90,7 @@ struct Boot {
     key_consumed: bool,
     loader_exited: bool,
     recovery: Option<Recovery>,
+    admissions: usize,
 }
 
 impl Boot {
@@ -108,6 +109,7 @@ impl Boot {
             key_consumed: false,
             loader_exited: false,
             recovery: None,
+            admissions: 0,
         })
     }
 
@@ -117,6 +119,7 @@ impl Boot {
             return Ok(());
         };
         self.records.observe(record);
+        self.admissions += usize::from(record == Record::Fact(Fact::VirtioBlockShards));
         self.settled |= record == SETTLED;
         self.key_consumed |= self.key_injected && record == KEY_CONSUMED;
         if let Record::Exit(exit) = record {
@@ -176,12 +179,35 @@ impl Boot {
 }
 
 pub(crate) fn boot_check(run: &RunDirectory) -> Result<()> {
+    let first = shipped(run, BlockFixture::Scratch, 0)?;
     let command = Installation::locate()?.command(
         run,
         Remapping::Present,
         Processors::Four,
-        BlockFixture::Scratch,
+        BlockFixture::Resume,
     )?;
+    let mut crash = Boot::launch(command, Control::Qmp, "interrupted", &[])?;
+    crash.until(
+        |boot| boot.admissions >= 2,
+        "start replacing the first driver",
+    )?;
+    ensure!(
+        crash.recovery.is_none(),
+        "write workload finished before interruption"
+    );
+    crash.finish()?;
+    let latest = storage::interrupted_head(run, first)?;
+    println!(
+        "[xtask] killed the VM during driver replacement, checkpoint {first}, last receipt {latest}"
+    );
+    shipped(run, BlockFixture::Resume, latest)?;
+    Ok(())
+}
+
+fn shipped(run: &RunDirectory, disk: BlockFixture, expected: u16) -> Result<u16> {
+    let mut installation = Installation::locate()?;
+    installation.native_4k = disk == BlockFixture::Resume;
+    let command = installation.command(run, Remapping::Present, Processors::Four, disk)?;
     println!("[xtask] booting the shipped kernel");
     let mut boot = Boot::launch(command, Control::Qmp, "shipped", SHIPPED_REQUIRED)?;
     boot.until_settled()?;
@@ -208,7 +234,14 @@ pub(crate) fn boot_check(run: &RunDirectory) -> Result<()> {
         .context("the shipped kernel did not report write recovery")?;
     let consumed = boot.key_consumed;
     boot.finish()?;
-    storage::verify_scratch(run, recovery.batches)?;
+    ensure!(
+        recovery.resumed == expected && recovery.batches > expected,
+        "expected scratch batch {expected}, resumed {} and finished {}",
+        recovery.resumed,
+        recovery.batches
+    );
+    let revision = if disk == BlockFixture::Scratch { 2 } else { 4 };
+    storage::verify_scratch(run, recovery.batches, revision)?;
     let samples = recovery.milliseconds.map(|ms| {
         if ms == MAX_SAMPLE_MS {
             format!("{ms}+ ms")
@@ -229,7 +262,7 @@ pub(crate) fn boot_check(run: &RunDirectory) -> Result<()> {
         "the shipped kernel never consumed the injected key"
     );
     println!("[xtask] shipped kernel falls back, boots, responds, and settles");
-    Ok(())
+    Ok(recovery.batches)
 }
 
 pub(crate) fn degraded_check(run: &RunDirectory) -> Result<()> {

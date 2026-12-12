@@ -1277,9 +1277,17 @@ its segment-zero PCI requester. A writable block attachment needs that QEMU hand
 FLUSH feature and the root client's explicit write flag. The client holds an intent journal outside
 the DMA loan and acknowledges each batch after FLUSH completes. It prepares a replacement address
 space while the current driver runs and keeps writing between three kills spaced a second apart.
-The new driver starts after the kill, checks the previous acknowledged batch and replays the
-pending one. The gate reports the time from each kill request to the replay acknowledgment and
-checks the backing file after QEMU exits.
+Each batch is flushed before its receipt, which is flushed before acknowledgment. A replacement
+checks the receipt and payload before deciding to replay. The gate cuts after posting data,
+after writing the receipt and after flushing it. It also kills an entire VM during replacement.
+
+The first 26 sectors form a `libs/checkpoint` extent. Two checksummed roots name up to twelve
+512-byte chunks by SHA-256. A fenced writer reuses unchanged chunks and writes changes outside
+the current root. After a flush it publishes the next root and flushes again. Matching retries
+validate the stored bytes. Conflicting successors fail. The driver stores a 4 KiB journal page,
+including opaque client state. A fresh client advances this state from the checkpoint through
+the surviving receipt. The host independently checks the hash chain and all occupied disk slots.
+This workload has one ordered stream, deterministic effects and a nonwrapping 16-bit batch id.
 
 VirtIO network uses the same requester admission and drain with a separate device service.
 One MSI-X entry signals the receive and transmit queues on the same processor. Each queue has
@@ -1372,11 +1380,12 @@ exact rustflags list with `--remap-path-prefix`, so shipped debug information na
 
 The QEMU machine is fixed (`xtask/src/qemu.rs`): `pc-q35-9.2` under TCG with
 `-cpu max,hypervisor=on,tcg-cpuid=on`, 512 MiB, an `intel-iommu` with interrupt
-remapping, a PCI bridge, two NVMe controllers, an isolated VirtIO network device, a read-only
-VirtIO block device behind a PCIe root port, EDK2 firmware from the QEMU install and the `WZDH`
-table. The shipped boot check requires both VirtIO transports and the ring-3 block replay. The release
-self-test and shipped boot check run with `-smp 2`; the debug self-test and degraded boots run
-with one processor. QMP drives controlled boots over bounded exchanges.
+remapping, a PCI bridge, two NVMe controllers, an isolated VirtIO network device, a VirtIO
+block device behind a PCIe root port, EDK2 firmware and the `WZDH` table. Block is read-only
+except on the shipped scratch workload. The release self-test runs on two processors with
+4 KiB NVMe blocks. The shipped workload runs three four-processor machines on the same scratch
+disk, the last with 4 KiB NVMe blocks. Debug self-test and degraded boots use one processor.
+QMP drives controlled boots over bounded exchanges.
 `cargo xtask vmware` generates `vm/self-test/` or `vm/shipped/` with the same devices in VMware form
 and four virtual CPUs.
 

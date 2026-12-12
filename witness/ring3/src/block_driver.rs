@@ -15,6 +15,7 @@ use crate::handoff;
 use crate::supervisor::{CHILD_FRAMES_PER_COLOUR, with_world, with_world_threads};
 
 pub(super) mod bench;
+mod durable;
 mod queue;
 
 use queue::{Operation, Queue, SECTOR_BYTES};
@@ -24,14 +25,44 @@ const SHARDS: usize = 4;
 const QUEUE_PAGES: u32 = (SHARDS * PAGES) as u32;
 const JOURNAL: u64 = QUEUE + QUEUE_PAGES as u64 * PAGE_BYTES as u64;
 const JOURNAL_PAGES: u32 = 2;
+// A durable driver holds a journal image across nested manifest, hash and queue operations.
+const DURABLE_STACK_PAGES: u32 = 8;
 const WRITE_MODE: u64 = 1 << 32;
 const SUBMITTED: u64 = 1;
 const COMPLETED: u64 = 2;
-const CUT: u64 = 1 << 63;
+const CUT_SHIFT: u32 = 62;
+const COMMITTED: u64 = 1 << 61;
+const FOUND_RECEIPT: u64 = 1 << 60;
 const FINISH: u64 = 0;
 const RESTART_INTERVAL_NS: u64 = 1_000_000_000;
 const NS_PER_MS: u64 = 1_000_000;
 const INTENT_BYTES: usize = size_of::<u64>() + SECTOR_BYTES;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    None,
+    Data,
+    Receipt,
+    Committed,
+}
+
+impl Cut {
+    fn from_command(command: u64) -> Self {
+        [Self::None, Self::Data, Self::Receipt, Self::Committed][(command >> CUT_SHIFT) as usize]
+    }
+
+    fn tag(self) -> u64 {
+        (self as u64) << CUT_SHIFT
+    }
+
+    fn expected_receipt(self) -> Option<bool> {
+        match self {
+            Self::None | Self::Data => Some(false),
+            Self::Receipt => None,
+            Self::Committed => Some(true),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Connection {
@@ -53,9 +84,22 @@ pub(super) enum Outcome {
     WriteRecovery(Recovery),
 }
 
+const STATE_OFFSET: usize = size_of::<u16>() + BATCH * INTENT_BYTES;
+const STATE_BYTES: usize = 32;
+const RESUME_BYTES: usize = 4 + STATE_BYTES;
+
+// The driver checkpoints opaque bytes. Only the client knows the transition for each receipt.
+fn advance(state: [u8; STATE_BYTES], batch: u16) -> [u8; STATE_BYTES] {
+    let mut transition = [0; STATE_BYTES + 2];
+    transition[..STATE_BYTES].copy_from_slice(&state);
+    transition[STATE_BYTES..].copy_from_slice(&batch.to_le_bytes());
+    bedrock_sha256::digest(&transition)
+}
+
 struct Journal {
     handle: u64,
     acknowledged: u16,
+    state: [u8; STATE_BYTES],
 }
 
 impl Journal {
@@ -71,7 +115,27 @@ impl Journal {
         Ok(Self {
             handle,
             acknowledged: 0,
+            state: [0; STATE_BYTES],
         })
+    }
+
+    fn resume(&mut self, program: &mut BootProgram, channel: u64) -> Result<u16, Failure> {
+        let (message, []) = handoff::read_packet::<RESUME_BYTES, 0>(
+            &mut program.session,
+            &mut program.data,
+            channel,
+        )?;
+        let through = u16::from_le_bytes([message[0], message[1]]);
+        self.acknowledged = u16::from_le_bytes([message[2], message[3]]);
+        if self.acknowledged > through {
+            return Err(Failure::Child);
+        }
+        self.state.copy_from_slice(&message[4..]);
+        while self.acknowledged < through {
+            self.acknowledged = self.pending()?;
+            self.state = advance(self.state, self.acknowledged);
+        }
+        Ok(through)
     }
 
     fn pending(&self) -> Result<u16, Failure> {
@@ -86,19 +150,29 @@ impl Journal {
             page.write(offset, &sector(batch, member).to_le_bytes());
             page.write(offset + size_of::<u64>(), &payload(batch, member));
         }
+        page.write(STATE_OFFSET, &advance(self.state, batch));
         page.write_u16(0, batch);
         fence(Ordering::Release);
         Ok(batch)
     }
 
-    fn acknowledge(&mut self, program: &mut BootProgram, channel: u64) -> Result<(), Failure> {
+    fn acknowledge(
+        &mut self,
+        program: &mut BootProgram,
+        channel: u64,
+        cut: Cut,
+    ) -> Result<(), Failure> {
         let through = self.pending()?;
-        handoff::receive::<0>(
-            &mut program.session,
-            &mut program.data,
-            channel,
-            u64::from(through),
-        )?;
+        let (answer, []) = handoff::read(&mut program.session, &mut program.data, channel)?;
+        let found = answer & FOUND_RECEIPT != 0;
+        if answer & !FOUND_RECEIPT != COMMITTED | u64::from(through)
+            || cut
+                .expected_receipt()
+                .is_some_and(|expected| expected != found)
+        {
+            return Err(Failure::Child);
+        }
+        journal_page(through).read(STATE_OFFSET, &mut self.state);
         self.acknowledged = through;
         Ok(())
     }
@@ -217,8 +291,10 @@ fn stream(
     standby: &mut Option<PreparedChild>,
 ) -> Result<Recovery, Failure> {
     let mut previous = None;
+    let mut resumed = 0;
     let mut killed_at = None;
     let mut milliseconds = [0; RECOVERIES];
+    let cuts: [Cut; RECOVERIES] = [Cut::Data, Cut::Receipt, Cut::Committed];
     for cycle in 0..=RECOVERIES {
         let finished = cycle == RECOVERIES;
         let active = with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
@@ -232,17 +308,19 @@ fn stream(
                 if !active.replaces(old) {
                     return Err(Failure::Child);
                 }
-                journal.acknowledge(program, active.channel)?;
+                journal.acknowledge(program, active.channel, cuts[cycle - 1])?;
                 let start = killed_at.ok_or(Failure::Child)?;
                 let elapsed = now(&mut program.session)?
                     .checked_sub(start)
                     .ok_or(Failure::Child)?;
                 milliseconds[cycle - 1] =
                     elapsed.div_ceil(NS_PER_MS).min(u64::from(MAX_SAMPLE_MS)) as u16;
+            } else {
+                resumed = journal.resume(program, active.channel)?;
             }
             if finished {
-                issue(program, journal, active.channel, false)?;
-                journal.acknowledge(program, active.channel)?;
+                issue(program, journal, active.channel, Cut::None)?;
+                journal.acknowledge(program, active.channel, Cut::None)?;
                 handoff::send(
                     &mut program.session,
                     &mut program.data,
@@ -254,7 +332,7 @@ fn stream(
                     return Err(Failure::Child);
                 }
             } else {
-                *standby = Some(program.prepare_child(STACK_PAGES)?);
+                *standby = Some(program.prepare_child(DURABLE_STACK_PAGES)?);
                 let started = if let Some(killed) = killed_at {
                     killed
                 } else {
@@ -262,15 +340,16 @@ fn stream(
                 };
                 let cut = started.saturating_add(RESTART_INTERVAL_NS);
                 while journal.acknowledged == 0 || now(&mut program.session)? < cut {
-                    issue(program, journal, active.channel, false)?;
-                    journal.acknowledge(program, active.channel)?;
+                    issue(program, journal, active.channel, Cut::None)?;
+                    journal.acknowledge(program, active.channel, Cut::None)?;
                 }
-                let submitted = issue(program, journal, active.channel, true)?;
+                let cut = cuts[cycle];
+                let submitted = issue(program, journal, active.channel, cut)?;
                 handoff::receive::<0>(
                     &mut program.session,
                     &mut program.data,
                     active.channel,
-                    u64::from(submitted),
+                    cut.tag() | u64::from(submitted),
                 )?;
                 killed_at = Some(now(&mut program.session)?);
             }
@@ -283,6 +362,7 @@ fn stream(
         previous = Some(active);
     }
     Ok(Recovery {
+        resumed,
         batches: journal.acknowledged,
         milliseconds,
     })
@@ -292,10 +372,10 @@ fn issue(
     program: &mut BootProgram,
     journal: &Journal,
     channel: u64,
-    cut: bool,
+    cut: Cut,
 ) -> Result<u16, Failure> {
     let batch = journal.prepare()?;
-    let command = u64::from(batch) | if cut { CUT } else { 0 };
+    let command = cut.tag() | u64::from(batch);
     handoff::send(
         &mut program.session,
         &mut program.data,
@@ -341,7 +421,11 @@ fn spawn(
     let child = Child {
         world,
         argument,
-        stack_pages: STACK_PAGES,
+        stack_pages: if journal.is_some() {
+            DURABLE_STACK_PAGES
+        } else {
+            STACK_PAGES
+        },
         grants: None,
     };
     let (process, channel) = if let Some(prepared) = standby.take() {
@@ -428,7 +512,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         if replay != (acknowledged != 0) {
             return Err(Failure::Child);
         }
-        return run_writes(&mut session, &mut data, queues, channel, acknowledged)
+        return durable::run(&mut session, &mut data, queues, channel, acknowledged)
             .map(|()| witness::AGREED);
     }
     if replay {
@@ -454,96 +538,8 @@ fn read_requests(shard: usize) -> [Operation<'static>; REQUESTS] {
     core::array::from_fn(|member| Operation::Read((shard * REQUESTS + member) as u64))
 }
 
-fn run_writes(
-    session: &mut Session,
-    data: &mut Data,
-    queues: &mut [Option<Queue>],
-    channel: u64,
-    mut acknowledged: u16,
-) -> Result<(), Failure> {
-    if acknowledged != 0 {
-        read_committed(queues, acknowledged)?;
-        acknowledged = acknowledged.checked_add(1).ok_or(Failure::Child)?;
-        write_batch(queues, acknowledged, true)?;
-        handoff::send(session, data, channel, u64::from(acknowledged), &[])?;
-    }
-    loop {
-        let (command, []) = handoff::read(session, data, channel)?;
-        if command == FINISH {
-            return Ok(());
-        }
-        let batch = acknowledged.checked_add(1).ok_or(Failure::Child)?;
-        if command & !CUT != u64::from(batch) {
-            return Err(Failure::Child);
-        }
-        let commit = command & CUT == 0;
-        write_batch(queues, batch, commit)?;
-        handoff::send(session, data, channel, u64::from(batch), &[])?;
-        if !commit {
-            handoff::read::<0>(session, data, channel)?;
-            return Err(Failure::Child);
-        }
-        acknowledged = batch;
-    }
-}
-
-fn write_batch(queues: &mut [Option<Queue>], batch: u16, commit: bool) -> Result<(), Failure> {
-    let page = read_batch(batch)?;
-    for first in (0..BATCH).step_by(queues.len()) {
-        let count = queues.len().min(BATCH - first);
-        let wait = commit || first + count < BATCH;
-        let mut posted = [None; SHARDS];
-        for (index, slot) in posted[..count].iter_mut().enumerate() {
-            let (sector, payload) = read_intent(&page, first + index);
-            let queue = shard(queues, index)?;
-            *slot = Some(queue.submit(&[Operation::Write(sector, &payload)], wait)?);
-        }
-        if wait {
-            for (index, posted) in posted.into_iter().take(count).enumerate() {
-                shard(queues, index)?.complete(posted.ok_or(Failure::Child)?)?;
-            }
-        }
-    }
-    if commit {
-        let queue = shard(queues, 0)?;
-        let posted = queue.submit(&[Operation::Flush], true)?;
-        queue.complete(posted)?;
-    }
-    Ok(())
-}
-
-fn read_committed(queues: &mut [Option<Queue>], batch: u16) -> Result<(), Failure> {
-    let page = read_batch(batch)?;
-    for index in 0..BATCH {
-        let (sector, expected) = read_intent(&page, index);
-        let queue = shard(queues, index)?;
-        let posted = queue.submit(&[Operation::Read(sector)], true)?;
-        queue.complete(posted)?;
-        queue.read_data(posted, 0, &expected)?;
-    }
-    Ok(())
-}
-
 fn journal_page(batch: u16) -> Data {
     Data::mapped(JOURNAL + u64::from(batch % JOURNAL_PAGES as u16) * PAGE_BYTES as u64)
-}
-
-fn read_batch(batch: u16) -> Result<Data, Failure> {
-    let page = journal_page(batch);
-    fence(Ordering::Acquire);
-    if page.read_u16(0) != batch {
-        return Err(Failure::Child);
-    }
-    Ok(page)
-}
-
-fn read_intent(page: &Data, member: usize) -> (u64, [u8; SECTOR_BYTES]) {
-    let offset = size_of::<u16>() + member * INTENT_BYTES;
-    let mut sector = [0; size_of::<u64>()];
-    let mut payload = [0; SECTOR_BYTES];
-    page.read(offset, &mut sector);
-    page.read(offset + sector.len(), &mut payload);
-    (u64::from_le_bytes(sector), payload)
 }
 
 fn queue_count(count: u64) -> Result<usize, Failure> {

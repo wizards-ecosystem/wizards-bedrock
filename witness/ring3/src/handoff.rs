@@ -98,17 +98,27 @@ pub(super) fn send(
     number: u64,
     handles: &[(u64, Rights)],
 ) -> Result<(), Failure> {
-    let mut packet = [0; message::BYTES_AT + 8];
+    send_packet(session, data, to, &number.to_le_bytes(), handles)
+}
+
+pub(super) fn send_packet(
+    session: &mut Session,
+    data: &mut Data,
+    to: u64,
+    bytes: &[u8],
+    handles: &[(u64, Rights)],
+) -> Result<(), Failure> {
+    let mut packet = [0; message::BYTES_AT];
     put_word(&mut packet, message::VERSION_AT, message::VERSION);
-    put_word(&mut packet, message::BYTES, 8);
+    put_word(&mut packet, message::BYTES, bytes.len() as u32);
     put_word(&mut packet, message::HANDLES, handles.len() as u32);
     for (index, (handle, rights)) in handles.iter().enumerate() {
         let at = message::ENTRIES_AT + index * message::ENTRY_BYTES;
         packet[at..][..8].copy_from_slice(&handle.to_le_bytes());
         put_word(&mut packet, at + 8, rights.bits());
     }
-    packet[message::BYTES_AT..].copy_from_slice(&number.to_le_bytes());
     data.write(0, &packet);
+    data.write(message::BYTES_AT, bytes);
     session.simple(Opcode::ChannelWrite, to)?;
     Ok(())
 }
@@ -131,15 +141,24 @@ pub(super) fn read<const N: usize>(
     data: &mut Data,
     from: u64,
 ) -> Result<(u64, [u64; N]), Failure> {
+    let (payload, handles) = read_packet(session, data, from)?;
+    Ok((u64::from_le_bytes(payload), handles))
+}
+
+pub(super) fn read_packet<const B: usize, const N: usize>(
+    session: &mut Session,
+    data: &mut Data,
+    from: u64,
+) -> Result<([u8; B], [u64; N]), Failure> {
     let mut header = [0; message::ENTRIES_AT];
     put_word(&mut header, message::VERSION_AT, message::VERSION);
-    put_word(&mut header, message::BYTE_CAPACITY, 8);
+    put_word(&mut header, message::BYTE_CAPACITY, B as u32);
     put_word(&mut header, message::HANDLE_CAPACITY, N as u32);
     data.write(0, &header);
     let answer = session.simple(Opcode::ChannelRead, from)?;
-    let mut payload = [0; 8];
+    let mut payload = [0; B];
     data.read(message::BYTES_AT, &mut payload);
-    if answer.value != 8 || answer.extra != N as u64 {
+    if answer.value != B as u64 || answer.extra != N as u64 {
         return Err(Failure::Child);
     }
     let mut handles = [0; N];
@@ -149,7 +168,7 @@ pub(super) fn read<const N: usize>(
         data.read(at, &mut entry);
         *handle = u64::from_le_bytes(entry);
     }
-    Ok((u64::from_le_bytes(payload), handles))
+    Ok((payload, handles))
 }
 
 fn put_word(bytes: &mut [u8], at: usize, value: u32) {

@@ -25,10 +25,121 @@ pub(super) fn create_scratch(run: &RunDirectory) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn verify_scratch(run: &RunDirectory, committed: u16) -> Result<()> {
+struct Snapshot<'a>(&'a mut File);
+
+impl checkpoint::Medium for Snapshot<'_> {
+    fn read(&mut self, sector: u8) -> Result<checkpoint::Sector, checkpoint::Error> {
+        let mut bytes = [0; BLOCK_BYTES as usize];
+        self.0
+            .seek(SeekFrom::Start(u64::from(sector) * BLOCK_BYTES))
+            .and_then(|_| self.0.read_exact(&mut bytes))
+            .map_err(|_| checkpoint::Error::Io)?;
+        Ok(bytes)
+    }
+
+    fn write(&mut self, _: u8, _: &checkpoint::Sector) -> Result<(), checkpoint::Error> {
+        Err(checkpoint::Error::Io)
+    }
+
+    fn flush(&mut self) -> Result<(), checkpoint::Error> {
+        Ok(())
+    }
+}
+
+fn verify_snapshot(image: &mut File, batch: u16, revision: u64) -> Result<()> {
+    let mut page = [[0; BLOCK_BYTES as usize]; native_abi::PAGE_BYTES / BLOCK_BYTES as usize];
+    let (head, count) = checkpoint::restore(&mut Snapshot(image), &mut page)?
+        .context("missing journal checkpoint")?;
+    ensure!(
+        head.revision == revision && count == page.len(),
+        "unexpected checkpoint {head:?}, {count} chunks"
+    );
+    let mut expected = [0; native_abi::PAGE_BYTES];
+    expected[..2].copy_from_slice(&batch.to_le_bytes());
+    let mut offset = 2;
+    for member in 0..block_write::BATCH {
+        let address = block_write::sector(batch, member).to_le_bytes();
+        let bytes = block_write::payload(batch, member);
+        expected[offset..offset + address.len()].copy_from_slice(&address);
+        offset += address.len();
+        expected[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        offset += bytes.len();
+    }
+    let mut state = [0; 32];
+    for seq in 1..=batch {
+        let mut transition = bedrock_sha256::Hasher::new();
+        transition.update(&state)?;
+        transition.update(&seq.to_le_bytes())?;
+        state = transition.finish();
+    }
+    expected[offset..offset + state.len()].copy_from_slice(&state);
+    ensure!(
+        page.as_flattened() == expected,
+        "wrong journal checkpoint for batch {batch}"
+    );
+    println!(
+        "[xtask] restored journal revision {revision} for batch {batch}, SHA-256 {}",
+        crate::sha256::hex(&head.content)
+    );
+    Ok(())
+}
+
+pub(super) fn interrupted_head(run: &RunDirectory, checkpoint: u16) -> Result<u16> {
     let mut image = File::open(run.path().join(SCRATCH_IMAGE_NAME))?;
-    image.seek(SeekFrom::Start(block_write::FIRST_SECTOR * BLOCK_BYTES))?;
+    verify_snapshot(&mut image, checkpoint, 2)?;
+    image.seek(SeekFrom::Start(
+        block_write::FIRST_RECEIPT_SECTOR * BLOCK_BYTES,
+    ))?;
     let mut sector = [0; BLOCK_BYTES as usize];
+    let mut last = 0;
+    for lba in block_write::FIRST_RECEIPT_SECTOR..block_write::FIRST_SECTOR {
+        image.read_exact(&mut sector)?;
+        if let Some(batch) = block_write::decode_receipt(lba, &sector) {
+            last = last.max(batch);
+        }
+    }
+    ensure!(
+        last > checkpoint,
+        "interrupted guest did not commit a receipt beyond the checkpoint"
+    );
+    image.seek(SeekFrom::Start(block_write::sector(last, 0) * BLOCK_BYTES))?;
+    for member in 0..block_write::BATCH {
+        image.read_exact(&mut sector)?;
+        ensure!(
+            sector == block_write::payload(last, member),
+            "incomplete batch {last} after VM kill"
+        );
+    }
+    Ok(last)
+}
+
+pub(super) fn verify_scratch(run: &RunDirectory, committed: u16, revision: u64) -> Result<()> {
+    let mut image = File::open(run.path().join(SCRATCH_IMAGE_NAME))?;
+    let mut sector = [0; BLOCK_BYTES as usize];
+    verify_snapshot(&mut image, committed, revision)?;
+    let start = checkpoint::SECTORS as u64;
+    image.seek(SeekFrom::Start(start * BLOCK_BYTES))?;
+    for lba in start..block_write::FIRST_RECEIPT_SECTOR {
+        image.read_exact(&mut sector)?;
+        ensure!(
+            sector == [0; BLOCK_BYTES as usize],
+            "unexpected write to scratch sector {lba}"
+        );
+    }
+    for lba in block_write::FIRST_RECEIPT_SECTOR..block_write::FIRST_SECTOR {
+        image.read_exact(&mut sector)?;
+        let batch = if lba == block_write::receipt_sector(committed) {
+            committed
+        } else {
+            committed
+                .checked_sub(1)
+                .context("missing previous scratch batch")?
+        };
+        ensure!(
+            block_write::decode_receipt(lba, &sector) == Some(batch),
+            "scratch receipt at sector {lba} does not validate for batch {batch}"
+        );
+    }
     for slot in 1..=block_write::DISK_BATCHES {
         let batch = committed
             .checked_sub(slot)

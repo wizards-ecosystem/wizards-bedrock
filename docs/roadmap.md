@@ -258,7 +258,7 @@ Phase 9:
 - VirtIO block runs per-core queues in one driver process (D-799). The read-only restart
   witness fills all 32 request slots on each active queue after reconnect (D-803). The QEMU
   scratch witness streams writes and measures three recoveries with kills a second apart.
-  It keeps a client-owned journal and checks acknowledged data after reconnect (D-802).
+  It verifies receipts and restores client state after a whole VM dies (D-820, D-821).
   NVMe retains its domain.
 - VirtIO network runs a receive/transmit pair in a fenced process (D-807).
   `cargo xtask net-check` exchanges batches of 32 Ethernet frames with an isolated QEMU
@@ -280,6 +280,8 @@ Phase 10:
   for 512-byte and 4 KiB blocks (D-819). Writes, flush and shutdown remain open.
 - FAT32 starts at sector 2048. File seeks yield after at most twelve table reads per turn
   (D-811). A lookup yields between components and directory sectors (D-818).
+- A single-writer copy-on-write extent checkpoints up to 6 KiB with content checksums,
+  chunk reuse and compare-and-publish. It backs the scratch client's journal (D-821).
   The object store needs a partition table, a bounded block-range capability and extents over
   buffers mapped once.
 - The VFS, tmpfs, devfs and file worker run in the kernel (`kernel/src/vfs.rs`,

@@ -303,18 +303,21 @@ pub mod witness {
     }
 
     pub mod block_write {
-        const REPORT: u64 = 0x4257 << 48;
-        const SAMPLE_BITS: usize = 10;
+        const SAMPLE_BITS: usize = 9;
+        const REPORT_SHIFT: usize = 32 + SAMPLE_BITS * RECOVERIES;
+        const REPORT: u64 = 0b01101 << REPORT_SHIFT;
         pub const MAX_SAMPLE_MS: u16 = (1 << SAMPLE_BITS) - 1;
         pub const RECOVERIES: usize = 3;
         pub const DISK_SECTORS: u64 = 2048;
         pub const FIRST_SECTOR: u64 = 32;
+        pub const FIRST_RECEIPT_SECTOR: u64 = FIRST_SECTOR - 2;
         pub const BATCH: usize = 4;
         pub const SECTOR_BYTES: usize = 512;
         pub const DISK_BATCHES: u16 = ((DISK_SECTORS - FIRST_SECTOR) / BATCH as u64) as u16;
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct Recovery {
+            pub resumed: u16,
             pub batches: u16,
             pub milliseconds: [u16; RECOVERIES],
         }
@@ -322,22 +325,25 @@ pub mod witness {
         impl Recovery {
             pub fn encode(self) -> u64 {
                 self.milliseconds.into_iter().enumerate().fold(
-                    REPORT | u64::from(self.batches),
+                    REPORT | (u64::from(self.resumed) << 16) | u64::from(self.batches),
                     |bits, (index, sample)| {
-                        bits | (u64::from(sample.min(MAX_SAMPLE_MS)) << (16 + index * SAMPLE_BITS))
+                        bits | (u64::from(sample.min(MAX_SAMPLE_MS)) << (32 + index * SAMPLE_BITS))
                     },
                 )
             }
 
             pub fn decode(bits: u64) -> Option<Self> {
-                if bits >> 46 != REPORT >> 46 {
+                if bits >> REPORT_SHIFT != REPORT >> REPORT_SHIFT {
                     return None;
                 }
                 let batches = bits as u16;
+                let resumed = (bits >> 16) as u16;
+                let committed = batches.checked_sub(resumed)?;
                 let milliseconds = core::array::from_fn(|index| {
-                    (bits >> (16 + index * SAMPLE_BITS)) as u16 & MAX_SAMPLE_MS
+                    (bits >> (32 + index * SAMPLE_BITS)) as u16 & MAX_SAMPLE_MS
                 });
-                (usize::from(batches) > RECOVERIES).then_some(Self {
+                (usize::from(committed) > RECOVERIES).then_some(Self {
+                    resumed,
                     batches,
                     milliseconds,
                 })
@@ -357,6 +363,38 @@ pub mod witness {
                 *chunk = word;
             }
             bytes
+        }
+
+        pub fn receipt_sector(batch: u16) -> u64 {
+            FIRST_RECEIPT_SECTOR + u64::from(batch % 2)
+        }
+
+        pub fn receipt(batch: u16) -> [u8; SECTOR_BYTES] {
+            let mut digest = 0xcbf2_9ce4_8422_2325u64;
+            for member in 0..BATCH {
+                for byte in sector(batch, member)
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(payload(batch, member))
+                {
+                    digest = (digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            let mut record = [0; 16];
+            record[..6].copy_from_slice(b"WBRC01");
+            record[6..8].copy_from_slice(&batch.to_le_bytes());
+            record[8..].copy_from_slice(&digest.to_le_bytes());
+            let mut bytes = [0; SECTOR_BYTES];
+            for chunk in bytes.as_chunks_mut::<16>().0 {
+                *chunk = record;
+            }
+            bytes
+        }
+
+        pub fn decode_receipt(lba: u64, bytes: &[u8; SECTOR_BYTES]) -> Option<u16> {
+            let batch = u16::from_le_bytes([bytes[6], bytes[7]]);
+            (batch != 0 && lba == receipt_sector(batch) && *bytes == receipt(batch))
+                .then_some(batch)
         }
     }
 
