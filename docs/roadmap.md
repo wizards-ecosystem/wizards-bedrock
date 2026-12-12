@@ -308,8 +308,9 @@ Phase 10:
   A lookup yields between components and directory sectors (D-818).
 - `cargo xtask store-check` publishes the flat ring 3 loader and a one-chunk clone, checks
   physical deduplication, and boots the loader recovered by SHA-256. It checks a damaged
-  image, damaged roots, a malformed partition, both guards, reassignment and sparse reads
-  after reboot (D-833, D-844, D-854). Only disposable QEMU disks receive storage authority.
+  image, a damaged mounted index, damaged roots, a malformed partition, both guards,
+  reassignment and sparse reads after reboot (D-833, D-844, D-854, D-872). Only disposable
+  QEMU disks receive storage authority.
   The scratch client's small checkpoint and receipts continue to use the VirtIO write path.
 - A ring 3 server handles mutable tmpfs operations for one client world (D-827).
   The compatibility VFS, static boot files, devfs and FAT worker remain in the kernel.
@@ -344,7 +345,7 @@ Later phases:
 | Whether a first world manager with a local order source lands beside Phase 7's supervisor, before Phase 12's | At Phase 7's close | What the supervisor witness already needs from world control |
 | The control system's protocol: wire format, versioning, key type, how the key is installed and rotated, and what a refused order answers (D-744) | Before the world manager takes remote orders | Phase 13's stack service and the key types `wost` can check |
 | Which queue the world manager holds on the stack service to hear the control system, and how its listener is limited | At Phase 13 | The stack service's socket interface |
-| How reused storage reads as zeros (D-748): zeroing a block on reuse, or recording which ranges an owner wrote and answering zeros for the rest; the store's deduplication must never let one owner learn another's data | At Phase 10 | NVMe deallocate and write-zeroes behaviour on the laptop's SM2263 and in QEMU |
+| How general writable block grants preserve zero-on-reuse (D-748) | Before issuing writable block grants | The store provides zero-on-read through sparse manifests and retires both old roots before reusing blocks (D-833). Raw grants need a separate admission and reuse policy |
 | The reseed signal: which virtual device tells a copy's Linux to reseed, and how Bedrock checks the guest did (D-747) | At Phase 12 | Linux's VM generation ID and vsock paths |
 | The reference image (D-746): which small Linux, which container runtime inside it, and how a standard container image reaches the world | At Phase 12 | Image size and boot-then-clone time |
 | Cloud NICs (virtio-net, ENA, gVNIC) | At a named deployment | That deployment |

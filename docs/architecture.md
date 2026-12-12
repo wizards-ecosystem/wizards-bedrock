@@ -1194,8 +1194,9 @@ so a ring view always names the kernel's ring, and `_start` and the start functi
 unsafe. `call` refuses a user-half `ThreadBase`, which `set_thread_base` sets only to a
 `&'static u64`, so `thread_word` reads only an immutable word.
 
-`xtask` builds the loader and witness in release, in `target/witness`, with `-C code-model=small`
-appended to the kernel target's flags and no LTO. It packs the read-only loader loads at `0x200000`
+`xtask` builds the loader and witness in release, in `target/witness`, using the pinned sysroot's
+code model so link-time optimization can specialize DMA access across crates. The linker script
+keeps both binaries in the low signed 32-bit range. `xtask` packs the loader loads at `0x200000`
 as a flat image. The witness links as a static `ET_EXEC` at `0x400000` through
 `witness/ring3/link.ld`. Its text, read-only and writable loads are page aligned, and program
 header 0 is the text load. `xtask/src/image/witness.rs` refuses an image with a dynamic section or

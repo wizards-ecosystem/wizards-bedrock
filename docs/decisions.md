@@ -561,6 +561,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-814** Measure both the TSC and local APIC timer against the PIT even when an invariant
   counter has a complete CPUID rate (amends D-36). Measuring one clock only against the other
   cannot establish their scale. Refuse an inconsistent rated TSC and keep the PIT watchdog.
+- **D-873** Start-up calibration latches count and status together in PIT mode 0. Reject
+  unloaded samples, terminal output or a count that increases. The terminal bit stays high
+  through a numerical wrap and distinguishes it from a late poll inside the 20–30 ms window.
+  Two consecutive windows must still agree for both measured rates.
 - **D-572** The processor that calibrated the clock owns it and its PIT watchdog. The conversion is
   published with Release after the origin and read with Acquire, and revocation is one
   compare-and-swap of a word that carries the last trusted reading, so no reader on any processor

@@ -183,6 +183,17 @@ impl Reader {
         self.layout.len()
     }
 
+    pub(super) fn verify_root(
+        &self,
+        medium: &mut impl Medium,
+        scratch: &mut Block,
+    ) -> Result<(), Error> {
+        if let Some(level) = self.layout.levels.checked_sub(1) {
+            self.load_page(medium, self.root, level, 0, scratch)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn chunk(
         &mut self,
         medium: &mut impl Medium,
@@ -231,19 +242,32 @@ impl Reader {
         }
         let mut reference = self.root;
         for (level, &ordinal) in ordinals[..self.layout.levels].iter().enumerate().rev() {
-            if reference.block != self.layout.page(self.start, level, ordinal) {
-                return Err(Error::Corrupt);
-            }
-            reference.load(medium, scratch)?;
-            if &scratch[..8] != MAGIC
-                || usize::from(scratch[8]) != level
-                || u64::from(scratch[9]) != self.layout.entries(level, ordinal)
-            {
-                return Err(Error::Corrupt);
-            }
+            self.load_page(medium, reference, level, ordinal, scratch)?;
             if level != 0 {
                 reference = Reference::decode(entry(scratch, ordinals[level - 1] % FANOUT));
             }
+        }
+        Ok(())
+    }
+
+    fn load_page(
+        &self,
+        medium: &mut impl Medium,
+        reference: Reference,
+        level: usize,
+        ordinal: u64,
+        scratch: &mut Block,
+    ) -> Result<(), Error> {
+        if reference.block != self.layout.page(self.start, level, ordinal) {
+            return Err(Error::Corrupt);
+        }
+        reference.load(medium, scratch)?;
+        let count = self.layout.entries(level, ordinal);
+        if &scratch[..8] != MAGIC
+            || usize::from(scratch[8]) != level
+            || u64::from(scratch[9]) != count
+        {
+            return Err(Error::Corrupt);
         }
         Ok(())
     }

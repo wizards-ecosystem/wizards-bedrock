@@ -78,6 +78,14 @@ pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
                     "a refused image changed the store"
                 );
                 corrupt.copy_from_slice(&result);
+                damage_active_index(&mut corrupt[EDGE..SIZE - EDGE])?;
+                fs::write(&path, &corrupt)?;
+                check_boot(run, &installation, StoreStep::Serve, Some("Store(Corrupt)"))?;
+                ensure!(
+                    fs::read(&path)? == corrupt,
+                    "a refused mount changed the store"
+                );
+                corrupt.copy_from_slice(&result);
                 corrupt[EDGE..EDGE + BLOCK_BYTES].fill(0);
                 corrupt[EDGE + BLOCK_BYTES + 32] ^= 1;
                 fs::write(&path, &corrupt)?;
@@ -97,6 +105,23 @@ pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
             println!("[xtask] verified NVMe {bytes}-byte blocks after {step:?}");
         }
     }
+    Ok(())
+}
+
+fn damage_active_index(partition: &mut [u8]) -> Result<()> {
+    let field = |root: &[u8], at: usize| u64::from_le_bytes(core::array::from_fn(|i| root[at + i]));
+    let root = partition
+        .chunks_exact(BLOCK_BYTES)
+        .take(2)
+        .max_by_key(|root| field(root, 8))
+        .context("missing image store roots")?;
+    let index = usize::try_from(field(root, 96))?;
+    ensure!(index >= 2, "the published store root is empty");
+    let block = partition
+        .chunks_exact_mut(BLOCK_BYTES)
+        .nth(index)
+        .context("index root is outside the published partition")?;
+    block[0] ^= 1;
     Ok(())
 }
 
@@ -139,7 +164,9 @@ fn check_boot(
                 if line.starts_with(&refused) {
                     ensure!(
                         refusal.is_some_and(|error| line == format!("{refused} {error}"))
-                            && !stopped,
+                            && !stopped
+                            && !serving_ready
+                            && !from_store,
                         "unexpected storage failure: {line}"
                     );
                     return Ok(());
@@ -148,7 +175,7 @@ fn check_boot(
                     match serial::read_record(&line)? {
                         Some(Record::Exit(exit)) => {
                             ensure!(
-                                serving_ready && !from_store && !stopped,
+                                refusal.is_none() && serving_ready && !from_store && !stopped,
                                 "missing read-only admission"
                             );
                             ensure!(

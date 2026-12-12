@@ -88,7 +88,7 @@ on the exact commit.
 | 7 | `test-boot --debug` | the same with overflow checks on |
 | 8 | `boot-check --release` | the shipped image settles with no panic, runs ring 3 and reads an injected key |
 | 9 | `degraded-check --release` | a machine without x2APIC and one without an IOMMU each refuse what they must |
-| 10 | `store-check` | thirteen cold boots check partition and root refusal, publication, corruption, recovery, reassignment and delegated reads |
+| 10 | `store-check` | fifteen cold boots check partition, root and index refusal, publication, corruption, recovery, reassignment and delegated reads |
 
 The performance checks run outside CI. `qualify-drivers` runs each gate once, continues after
 failures and exits unsuccessfully if any gate failed or lacked its required host backend. `recovery-check` applies the strict latency threshold

@@ -206,6 +206,18 @@ impl Node {
     }
 }
 
+pub(super) fn verify_root(
+    medium: &mut impl Medium,
+    reference: Reference,
+    tail: u64,
+    scratch: &mut Block,
+) -> Result<(), Error> {
+    if reference != Reference::EMPTY {
+        Node::load(medium, tail, reference, None, scratch)?;
+    }
+    Ok(())
+}
+
 pub(super) fn find(
     medium: &mut impl Medium,
     mut reference: Reference,

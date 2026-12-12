@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use bedrock_sha256::digest;
 
 use super::{BLOCK_BYTES, Block, Digest, Error, Medium, ReadOnly, Store};
+use crate::index::{self, Key};
+use crate::root::Root;
 
 const OWNER: [u8; 32] = [17; 32];
 const NEXT: [u8; 32] = [29; 32];
@@ -305,6 +307,38 @@ fn exercise_read_only_and_root_regression() -> Result<(), Error> {
     assert_eq!(&output, &first[..output.len()]);
     assert_eq!(view.len(&mut disk, new)?, BLOCK_BYTES as u64);
     assert_eq!(disk.mutations, mutations);
+
+    let mut scratch = [0; BLOCK_BYTES];
+    let selected = Root::read(&mut disk, &mut scratch, None)?;
+    let manifest = index::find(
+        &mut disk,
+        selected.index(),
+        selected.tail(),
+        Key::image(new),
+        &mut scratch,
+    )?
+    .ok_or(Error::NotFound)?
+    .reference;
+    let mut damaged_index = disk.clone();
+    damaged_index
+        .durable
+        .get_mut(&selected.index().block)
+        .ok_or(Error::NotFound)?[0] ^= 1;
+    assert!(matches!(
+        ReadOnly::open(&mut damaged_index, OWNER),
+        Err(Error::Corrupt)
+    ));
+    assert_eq!(damaged_index.mutations, mutations);
+
+    let mut damaged_manifest = disk.clone();
+    damaged_manifest
+        .durable
+        .get_mut(&manifest.block)
+        .ok_or(Error::NotFound)?[0] ^= 1;
+    let view = ReadOnly::open(&mut damaged_manifest, OWNER)?;
+    assert_eq!(view.len(&mut damaged_manifest, new), Err(Error::Corrupt));
+    assert_eq!(view.len(&mut damaged_manifest, old)?, BLOCK_BYTES as u64);
+    assert_eq!(damaged_manifest.mutations, mutations);
 
     let root = disk.durable.get_mut(&1).ok_or(Error::Io)?;
     root[24..32].copy_from_slice(&2u64.to_le_bytes());

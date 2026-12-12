@@ -148,7 +148,7 @@ impl<'a, M: Medium> Store<'a, M> {
     pub fn len(&mut self, digest: Digest) -> Result<u64, Error> {
         let mut scratch = [0; BLOCK_BYTES];
         let root = self.current(&mut scratch)?;
-        Ok(image(self.medium, root, digest, &mut scratch)?.len())
+        image_len(self.medium, root, digest, &mut scratch)
     }
 
     pub fn read(&mut self, digest: Digest, offset: u64, into: &mut [u8]) -> Result<usize, Error> {
@@ -166,13 +166,15 @@ pub struct ReadOnly {
 impl ReadOnly {
     // The caller keeps the same extent protected from mutation for the lifetime of the view.
     pub fn open(medium: &mut impl Medium, owner: Owner) -> Result<Self, Error> {
-        let root = Root::read(medium, &mut [0; BLOCK_BYTES], None)?;
+        let mut scratch = [0; BLOCK_BYTES];
+        let root = Root::read(medium, &mut scratch, None)?;
         root.check_owner(owner)?;
+        index::verify_root(medium, root.index(), root.tail(), &mut scratch)?;
         Ok(Self { root })
     }
 
     pub fn len(&self, medium: &mut impl Medium, digest: Digest) -> Result<u64, Error> {
-        Ok(image(medium, self.root, digest, &mut [0; BLOCK_BYTES])?.len())
+        image_len(medium, self.root, digest, &mut [0; BLOCK_BYTES])
     }
 
     pub fn read(
@@ -191,6 +193,17 @@ impl ReadOnly {
             &mut [0; BLOCK_BYTES],
         )
     }
+}
+
+fn image_len(
+    medium: &mut impl Medium,
+    root: Root,
+    digest: Digest,
+    scratch: &mut Block,
+) -> Result<u64, Error> {
+    let reader = image(medium, root, digest, scratch)?;
+    reader.verify_root(medium, scratch)?;
+    Ok(reader.len())
 }
 
 fn read(
