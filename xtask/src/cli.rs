@@ -33,6 +33,7 @@ CHECK TASKS:
 
 NOT IN CI:
     ipc-bench         generate a channel throughput machine, or run it in QEMU with --
+    qualify-drivers   run all six driver checks serially and report every failure
     recovery-check    require all six durable driver recoveries in under 50 ms
     block-bench       compare kernel and fenced VirtIO block reads on four QEMU processors
     e1000e-check      compare kernel and fenced 82574L on four CPUs
@@ -80,6 +81,7 @@ pub enum Task {
         kernel: Kernel,
         qemu_args: Option<Vec<OsString>>,
     },
+    QualifyDrivers,
     RecoveryCheck,
     BlockBench,
     E1000eCheck,
@@ -225,6 +227,7 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
             kernel: Kernel::IpcBench(options.pins.unwrap_or_default()),
             qemu_args: options.passthrough,
         },
+        "qualify-drivers" => Task::QualifyDrivers,
         "recovery-check" => Task::RecoveryCheck,
         "block-bench" => Task::BlockBench,
         "e1000e-check" => Task::E1000eCheck,

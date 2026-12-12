@@ -54,6 +54,7 @@ pub fn run(task: Task) -> Result<()> {
             image::build(&paths, cargo::Profile::Release, kernel, &run.image(), None)?;
             qemu::run(&run, &qemu_args)
         }
+        Task::QualifyDrivers => qualify_drivers(),
         Task::RecoveryCheck => exercise(&paths, Kernel::Shipped, qemu::recovery_check),
         Task::BlockBench => {
             let run = RunDirectory::create(&paths)?;
@@ -93,4 +94,32 @@ fn exercise(paths: &Paths, kernel: Kernel, check: fn(&RunDirectory) -> Result<()
     let run = RunDirectory::create(paths)?;
     image::build(paths, cargo::Profile::Release, kernel, &run.image(), None)?;
     check(&run)
+}
+
+fn qualify_drivers() -> Result<()> {
+    let mut failures = Vec::new();
+    for (name, task) in [
+        ("recovery-check", Task::RecoveryCheck),
+        ("e1000e-check", Task::E1000eCheck),
+        ("block-bench", Task::BlockBench),
+        ("nvme-bench", Task::NvmeBench),
+        ("net-check", Task::NetCheck),
+        ("net-bench", Task::NetBench),
+    ] {
+        println!("[xtask] qualifying {name}");
+        match run(task) {
+            Ok(()) => println!("[xtask] {name} passed"),
+            Err(reason) => {
+                eprintln!("[xtask] {name} failed: {reason:#}");
+                failures.push(name);
+            }
+        }
+    }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "driver qualification failed for {}",
+        failures.join(", ")
+    );
+    println!("[xtask] driver qualification passed");
+    Ok(())
 }

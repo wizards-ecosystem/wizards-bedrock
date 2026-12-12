@@ -42,6 +42,7 @@ cargo xtask image              write target/bedrock.img
 cargo xtask run                boot the shipped image in QEMU, serial on stdio
 cargo xtask test-boot          boot the self-test kernel and read its verdict
 cargo xtask store-check        recover a loader by digest on 512-byte and 4 KiB NVMe
+cargo xtask qualify-drivers    run all six driver checks serially and retain every failure
 cargo xtask recovery-check     require each durable VirtIO restart in less than 50 ms
 cargo xtask block-bench        compare four VirtIO block queues at batch 32
 cargo xtask nvme-bench         compare four NVMe queues on both block sizes
@@ -87,7 +88,8 @@ on the exact commit.
 | 9 | `degraded-check --release` | a machine without x2APIC and one without an IOMMU each refuse what they must |
 | 10 | `store-check` | nine fresh boots cover partition refusal, publication, corruption, recovery and reassignment |
 
-The performance checks run separately. `recovery-check` applies the strict latency threshold
+The performance checks run outside CI. `qualify-drivers` runs each gate once, continues after
+failures and exits unsuccessfully if any gate failed or lacked its required host backend. `recovery-check` applies the strict latency threshold
 after both disk inspections and the interrupted VM boot. `net-bench` needs Linux TAP and private
 network and user namespaces. The 82574L comparison drives one pair at a time.
 
