@@ -7,6 +7,11 @@
 
 pub use timebase::PollLimit;
 
+mod partition;
+pub use partition::{STORE_SCRATCH_BYTES, STORE_SCRATCH_SERIAL, StorePartition, StoreStep};
+mod batch;
+pub use batch::{READ_BATCH, ReadBatch};
+
 use core::fmt;
 
 pub const SUBMISSION_ENTRY_BYTES: usize = 64;
@@ -36,6 +41,13 @@ pub const NAMESPACE_IDENTIFY_BYTES: usize =
     identify::LBA_FORMATS + MAX_LBA_FORMATS as usize * LBA_FORMAT_BYTES;
 
 pub const CONTROLLER_IDENTIFY_BYTES: usize = identify::MDTS + 1;
+
+pub fn is_store_controller(identify: &[u8; CONTROLLER_IDENTIFY_BYTES]) -> bool {
+    let serial = &identify[4..24];
+    serial
+        .strip_prefix(STORE_SCRATCH_SERIAL.as_bytes())
+        .is_some_and(|tail| tail.iter().all(|byte| matches!(byte, 0 | b' ')))
+}
 
 // `close` frees no DMA memory; only a completion or verified quiescence returns it.
 #[derive(PartialEq, Eq, Debug)]
@@ -100,6 +112,10 @@ impl DmaState {
     pub fn close(&mut self) {
         self.state = DmaOwnership::Closed;
     }
+
+    pub const fn is_idle(&self) -> bool {
+        matches!(self.state, DmaOwnership::Idle)
+    }
 }
 
 // Base 2.2 §3.1.
@@ -119,11 +135,15 @@ pub mod configuration {
     pub const PAGE_SIZE_SHIFT: u32 = 7;
     pub const SUBMISSION_ENTRY_SHIFT: u32 = 16;
     pub const COMPLETION_ENTRY_SHIFT: u32 = 20;
+    pub const SHUTDOWN_MASK: u32 = 0b11 << 14;
+    pub const SHUTDOWN_NORMAL: u32 = 0b01 << 14;
 }
 
 pub mod status {
     pub const READY: u32 = 1;
     pub const FATAL: u32 = 1 << 1;
+    pub const SHUTDOWN_MASK: u32 = 0b11 << 2;
+    pub const SHUTDOWN_COMPLETE: u32 = 0b10 << 2;
 }
 
 // These prove nothing about where they were read, so hardware authority must keep the mapping.
@@ -308,6 +328,8 @@ mod feature {
 }
 
 mod nvm {
+    pub(super) const FLUSH: u8 = 0x00;
+    pub(super) const WRITE: u8 = 0x01;
     pub(super) const READ: u8 = 0x02;
 }
 
@@ -426,14 +448,52 @@ impl Command {
         namespace: u32,
         address: u64,
         page_size: u64,
-        transfer: ReadTransfer,
+        transfer: BlockTransfer,
+        list: Option<u64>,
+    ) -> Option<Self> {
+        Self::transfer(nvm::READ, id, namespace, address, page_size, transfer, list)
+    }
+
+    pub const fn write(
+        id: u16,
+        namespace: u32,
+        address: u64,
+        page_size: u64,
+        transfer: BlockTransfer,
+        list: Option<u64>,
+    ) -> Option<Self> {
+        Self::transfer(
+            nvm::WRITE,
+            id,
+            namespace,
+            address,
+            page_size,
+            transfer,
+            list,
+        )
+    }
+
+    pub const fn flush(id: u16, namespace: u32) -> Option<Self> {
+        if namespace == 0 {
+            return None;
+        }
+        Some(Self::empty(nvm::FLUSH, id).with_namespace(namespace))
+    }
+
+    const fn transfer(
+        opcode: u8,
+        id: u16,
+        namespace: u32,
+        address: u64,
+        page_size: u64,
+        transfer: BlockTransfer,
         list: Option<u64>,
     ) -> Option<Self> {
         if namespace == 0 || !Self::contiguous_extent(address, transfer.bytes(), page_size) {
             return None;
         }
         let lba = transfer.lba();
-        let mut command = Self::empty(nvm::READ, id)
+        let mut command = Self::empty(opcode, id)
             .with_namespace(namespace)
             .with_buffer(address);
         let pages = transfer.bytes().div_ceil(page_size);
@@ -473,6 +533,7 @@ impl Command {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Completion {
+    result: u32,
     pub submission_head: u16,
     pub submission_queue: u16,
     pub id: u16,
@@ -485,6 +546,7 @@ impl Completion {
         let dword2 = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         let dword3 = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
         Self {
+            result: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
             submission_head: dword2 as u16,
             submission_queue: (dword2 >> 16) as u16,
             id: dword3 as u16,
@@ -508,6 +570,16 @@ impl Completion {
 
     pub const fn is_success(self) -> bool {
         self.status == 0
+    }
+
+    pub const fn allocated_queue_pairs(self) -> u32 {
+        let submission = (self.result & u16::MAX as u32) + 1;
+        let completion = (self.result >> 16) + 1;
+        if submission < completion {
+            submission
+        } else {
+            completion
+        }
     }
 }
 
@@ -633,7 +705,7 @@ impl Namespace {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ReadTransfer {
+pub struct BlockTransfer {
     lba: u64,
     blocks: u32,
     bytes: u64,
@@ -666,7 +738,7 @@ impl fmt::Display for TransferError {
 
 impl core::error::Error for TransferError {}
 
-impl ReadTransfer {
+impl BlockTransfer {
     pub const fn new(
         lba: u64,
         blocks: u32,
