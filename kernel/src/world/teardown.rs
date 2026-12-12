@@ -7,7 +7,7 @@ use super::{Killer, WORDS, registry};
 use crate::thread::ThreadContext;
 use crate::{memory, reaper, space, thread};
 
-// Surrendered frames one dissolve call zeroes with interrupts off.
+// Surrendered frames one dissolve call scrubs and credits.
 const DISSOLVE_CHUNK: u32 = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

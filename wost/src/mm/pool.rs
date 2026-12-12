@@ -61,7 +61,7 @@ impl fmt::Display for Refused {
             Self::NoNode => "every arena node is in use",
             Self::Stale => "the arena is gone or dying",
             Self::Mask => "the colour mask lies outside the parent's",
-            Self::Busy => "the arena still has earmarks or frame tokens outstanding",
+            Self::Busy => "the arena has a scrub, earmark or frame token pending",
             Self::Twice => "the root arena already exists",
         })
     }
@@ -74,6 +74,7 @@ struct Node {
     generation: u32,
     live: bool,
     dying: bool,
+    scrubbing: bool,
     earmarked: usize,
     tokens: usize,
     // The last frame surrendered, whose record links the one before it.
@@ -86,6 +87,7 @@ impl Node {
         generation: 0,
         live: false,
         dying: false,
+        scrubbing: false,
         earmarked: 0,
         tokens: 0,
         surrendered: Link::END,
@@ -141,6 +143,7 @@ impl Nodes {
         );
         node.live = true;
         node.dying = false;
+        node.scrubbing = false;
         node.earmarked = 0;
         node.tokens = 0;
         node.surrendered = Link::END;
@@ -669,32 +672,41 @@ pub enum Dissolved {
 // Refuses until every token is released or surrendered, so no safe handle reaches what it frees
 // and every frame still charged is on the surrendered list; frees at most `budget` per call.
 pub fn dissolve(arena: ArenaId, heir: ArenaId, budget: u32) -> Result<Dissolved, Refused> {
+    let first = {
+        let mut guard = FRAMES.lock_leaf();
+        let nodes = &mut guard.nodes;
+        if arena == heir || nodes.live(heir).is_none() {
+            return Err(Refused::Stale);
+        }
+        let node = nodes.live(arena).ok_or(Refused::Stale)?;
+        if node.earmarked != 0 || node.tokens != 0 || node.scrubbing {
+            return Err(Refused::Busy);
+        }
+        node.dying = true;
+        node.scrubbing = true;
+        node.surrendered
+    };
+    let scrubbed = scrub_prefix(arena, first, budget);
     let colours = super::colours();
     let mut guard = FRAMES.lock_leaf();
     let Frames { space, pool, nodes } = &mut *guard;
-    if arena == heir || nodes.live(heir).is_none() {
+    let heir_live = nodes.live(heir).is_some();
+    let Some(node) = nodes.live(arena) else {
+        panic!("a scrubbing arena was retired");
+    };
+    assert!(
+        node.scrubbing && node.surrendered == first,
+        "an arena's surrendered list changed under its scrubber"
+    );
+    node.scrubbing = false;
+    if !heir_live {
         return Err(Refused::Stale);
     }
-    let node = nodes.live(arena).ok_or(Refused::Stale)?;
-    if node.earmarked != 0 || node.tokens != 0 {
-        return Err(Refused::Busy);
-    }
-    node.dying = true;
-    for _ in 0..budget {
+    for _ in 0..scrubbed {
         let Some(frame) = node.surrendered.frame() else {
-            break;
+            panic!("an arena's surrendered list ended before the scrubbed prefix");
         };
-        let record = table::release(frame);
-        node.surrendered = match record.owner() {
-            Owner::Surrendered(index, _, next) if index == arena.record() => next,
-            _ => panic!(
-                "frame {frame} on arena {}'s surrendered list is {record:?}",
-                arena.index
-            ),
-        };
-        // SAFETY: the frame's token ended at its surrender, so nothing names it, and a surrendered
-        // frame was writable, so its leaf is.
-        unsafe { zero_frame(frame) };
+        node.surrendered = surrendered_next(arena, frame, table::release(frame).owner());
         let freed = space.free_reserved(frame, colours, pool, &mut node.reservation);
         assert!(
             freed.is_ok(),
@@ -711,7 +723,7 @@ pub fn dissolve(arena: ArenaId, heir: ArenaId, budget: u32) -> Result<Dissolved,
     );
     let mut reservation = core::mem::replace(&mut node.reservation, Reservation::EMPTY);
     let Some(heir) = nodes.live(heir) else {
-        return Err(Refused::Stale);
+        panic!("a checked heir vanished under the frame lock");
     };
     if !reservation.return_to(&mut heir.reservation) {
         let Some(node) = nodes.live(arena) else {
@@ -730,6 +742,29 @@ pub fn dissolve(arena: ArenaId, heir: ArenaId, budget: u32) -> Result<Dissolved,
         nodes.full &= !(1 << (index / 64));
     }
     Ok(Dissolved::Done)
+}
+
+fn scrub_prefix(arena: ArenaId, mut at: Link, budget: u32) -> u32 {
+    for scrubbed in 0..budget {
+        let Some(frame) = at.frame() else {
+            return scrubbed;
+        };
+        at = surrendered_next(arena, frame, table::read(frame).owner());
+        // SAFETY: the only dissolver holds this prefix, no tokens or earmarks remain, and a
+        // surrendered frame has a writable leaf and stays taken until the scrub is published.
+        unsafe { zero_frame(frame) };
+    }
+    budget
+}
+
+fn surrendered_next(arena: ArenaId, frame: usize, owner: Owner) -> Link {
+    match owner {
+        Owner::Surrendered(index, _, next) if index == arena.record() => next,
+        _ => panic!(
+            "frame {frame} on arena {}'s surrendered list has owner {owner:?}",
+            arena.index
+        ),
+    }
 }
 
 // Every frame record naming an arena is counted in its reservation's `used`, so none left is zero.
