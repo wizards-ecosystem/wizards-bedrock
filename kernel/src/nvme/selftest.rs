@@ -77,6 +77,21 @@ fn cycle_dma_windows(function: Address) -> Option<()> {
         space.unmap_segment(&mut page).ok()?;
         scratch.push(page);
     }
+    let (pairs, _) = scratch[..4].as_chunks_mut::<2>();
+    space.map_segment_for_device_write(&mut pairs[1][1]).ok()?;
+    if space.map_queue_pairs(pairs).is_ok()
+        || pairs.as_flattened()[..3]
+            .iter()
+            .any(DmaSegment::has_mapping)
+        || !pairs[1][1].has_mapping()
+    {
+        return None;
+    }
+    space.unmap_segment(&mut pairs[1][1]).ok()?;
+    space.map_queue_pairs(pairs).ok()?;
+    for page in pairs.as_flattened_mut() {
+        space.unmap_segment(page).ok()?;
+    }
     Some(())
 }
 

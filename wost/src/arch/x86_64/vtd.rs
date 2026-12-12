@@ -454,13 +454,39 @@ impl Vtd {
         }
     }
 
-    fn map_segment_with<const DEVICE_READS: bool, const DEVICE_WRITES: bool>(
+    fn map_segments(
+        &mut self,
+        slot: usize,
+        segments: &mut [DmaSegment],
+        device_reads: impl Fn(usize) -> bool,
+    ) -> Result<(), SegmentChangeError> {
+        self.verify_idle_queue()
+            .map_err(SegmentChangeError::Refused)?;
+        for (index, segment) in segments.iter_mut().enumerate() {
+            let staged = if device_reads(index) {
+                self.stage_segment::<true, false>(slot, segment)
+            } else {
+                self.stage_segment::<false, true>(slot, segment)
+            };
+            if let Err(error) = staged {
+                // The refused segment can already be mapped. Undo only our prefix.
+                self.revoke_mapped(slot, &mut segments[..index])
+                    .map_err(SegmentChangeError::Retained)?;
+                return Err(error);
+            }
+        }
+        if let Err(reason) = self.invalidate(Invalidation::Iotlb) {
+            let _ = self.revoke_mapped(slot, segments);
+            return Err(SegmentChangeError::Retained(reason));
+        }
+        Ok(())
+    }
+
+    fn stage_segment<const DEVICE_READS: bool, const DEVICE_WRITES: bool>(
         &mut self,
         slot: usize,
         segment: &mut DmaSegment,
     ) -> Result<(), SegmentChangeError> {
-        self.verify_idle_queue()
-            .map_err(SegmentChangeError::Refused)?;
         let Some((physical, length)) = segment.address().zip(segment.len()) else {
             return Err(SegmentChangeError::Refused(Error::InvalidRange));
         };
@@ -526,44 +552,50 @@ impl Vtd {
             }
             page += PAGE;
         }
-        if let Err(reason) = self.invalidate(Invalidation::Iotlb) {
-            let _ = self.clear_range(slot, start, last);
-            return Err(SegmentChangeError::Retained(reason));
-        }
         Ok(())
     }
 
     fn unmap(&mut self, slot: usize, segment: &mut DmaSegment) -> Result<(), SegmentChangeError> {
-        let owner = self.active_mut(slot).owner;
-        if !segment.is_mapped_by(owner) {
+        if !segment.is_mapped_by(self.active_mut(slot).owner) || segment.is_retained() {
             return Err(SegmentChangeError::Refused(Error::InvalidRange));
         }
-        let Some((physical, length)) = segment.address().zip(segment.len()) else {
-            return Err(SegmentChangeError::Refused(Error::InvalidRange));
-        };
-        let Some(last) = length
-            .checked_sub(1)
-            .and_then(|last| physical.get().checked_add(last))
-        else {
-            return Err(SegmentChangeError::Refused(Error::InvalidRange));
-        };
-        let start = physical.get() & !(PAGE - 1);
-        if let Err(reason) = self.revoke_range(slot, start, last) {
-            segment.retain();
-            Err(SegmentChangeError::Retained(reason))
-        } else {
-            assert!(
-                segment.release_mapping(owner),
-                "mapping owner changed during revocation"
-            );
-            self.active_mut(slot).mappings -= 1;
-            Ok(())
-        }
+        self.revoke_mapped(slot, core::slice::from_mut(segment))
+            .map_err(SegmentChangeError::Retained)
     }
 
-    fn revoke_range(&mut self, slot: usize, start: u64, last: u64) -> Result<(), Error> {
-        let cleared = self.clear_range(slot, start, last);
-        self.finish_revocation(slot, cleared)
+    fn revoke_mapped(&mut self, slot: usize, mapped: &mut [DmaSegment]) -> Result<(), Error> {
+        if mapped.is_empty() {
+            return Ok(());
+        }
+        let mut cleared = Ok(());
+        for segment in mapped.iter() {
+            cleared = cleared.and(self.clear_segment(slot, segment));
+        }
+        if let Err(reason) = self.finish_revocation(slot, cleared) {
+            for segment in mapped {
+                segment.retain();
+            }
+            return Err(reason);
+        }
+        let domain = self.active_mut(slot);
+        for segment in mapped {
+            assert!(
+                segment.release_mapping(domain.owner),
+                "mapping owner changed during revocation"
+            );
+            domain.mappings -= 1;
+        }
+        Ok(())
+    }
+
+    fn clear_segment(&mut self, slot: usize, segment: &DmaSegment) -> Result<(), Error> {
+        let physical = segment.address().ok_or(Error::InvalidRange)?.get();
+        let last = segment
+            .len()
+            .and_then(|length| length.checked_sub(1))
+            .and_then(|offset| physical.checked_add(offset))
+            .ok_or(Error::InvalidRange)?;
+        self.clear_range(slot, physical & !(PAGE - 1), last)
     }
 
     fn finish_revocation(&mut self, slot: usize, cleared: Result<(), Error>) -> Result<(), Error> {
@@ -1213,7 +1245,7 @@ impl DmaSpace<'_> {
         segment: &mut DmaSegment,
     ) -> Result<(), SegmentChangeError> {
         self.unit
-            .map_segment_with::<true, false>(self.slot, segment)
+            .map_segments(self.slot, core::slice::from_mut(segment), |_| true)
     }
 
     #[must_use = "an unmapped segment cannot be reached by the device"]
@@ -1222,7 +1254,21 @@ impl DmaSpace<'_> {
         segment: &mut DmaSegment,
     ) -> Result<(), SegmentChangeError> {
         self.unit
-            .map_segment_with::<false, true>(self.slot, segment)
+            .map_segments(self.slot, core::slice::from_mut(segment), |_| false)
+    }
+
+    #[must_use = "the device must wait for all queue mappings"]
+    pub fn map_queue_pairs(
+        &mut self,
+        pairs: &mut [[DmaSegment; 2]],
+    ) -> Result<(), SegmentChangeError> {
+        if pairs.is_empty() {
+            return Err(SegmentChangeError::Refused(Error::InvalidRange));
+        }
+        self.unit
+            .map_segments(self.slot, pairs.as_flattened_mut(), |index| {
+                index.is_multiple_of(2)
+            })
     }
 
     #[must_use = "a still-mapped segment is still reachable by the device"]

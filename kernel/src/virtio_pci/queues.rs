@@ -101,14 +101,9 @@ fn admit(
     if !tail.is_empty() {
         return Err(Error::Memory);
     }
-    for [outbound, inbound] in pairs {
-        isolation
-            .map_segment_for_device_read(outbound)
-            .map_err(|_| Error::Isolation)?;
-        isolation
-            .map_segment_for_device_write(inbound)
-            .map_err(|_| Error::Isolation)?;
-    }
+    isolation
+        .map_queue_pairs(pairs)
+        .map_err(|_| Error::Isolation)?;
     let domain = isolation.domain().ok_or(Error::Isolation)?;
     let interrupts = isolation.interrupt_isolation().ok_or(Error::Isolation)?;
     iommu::admit_upstream_bus_master(&domain, &interrupts).map_err(Error::Admission)?;

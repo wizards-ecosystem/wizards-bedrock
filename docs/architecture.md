@@ -1256,7 +1256,8 @@ configuration, verifies the bus-master fence, resets the device and negotiates V
 It checks the required queue limits and notification addresses. A read-only block device with
 `ACCESS_PLATFORM` keeps its fenced PCI lease and BAR mappings available for the root supervisor.
 Once attached, the requester can read the descriptor, request and available-ring page and write
-the separate used-ring and status page. Four more page pairs carry sectors for block writes and
+the separate used-ring and status page. All queue pairs share one IOTLB invalidation before
+bus mastering starts. Four more page pairs carry sectors for block writes and
 reads respectively. Each queue has 128 descriptors and room for 32 outstanding requests. The
 driver publishes the whole batch with one available-index update and one doorbell.
 

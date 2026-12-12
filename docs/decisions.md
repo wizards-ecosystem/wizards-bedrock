@@ -1393,6 +1393,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-792** A fenced requester can retire its domain with the complete set of live DMA segments.
   Segment ownership returns only after context invalidation and DMA drain complete. If device
   reset cannot be confirmed, the PCI lease stays quarantined even after a successful DMA drain.
+- **D-824** Stage the outbound and inbound segments of all VirtIO queues under one unit
+  lock and wait once for the IOTLB invalidation before enabling bus mastering. On refusal,
+  clear only the new prefix and drain it together. An uncertain drain retains that prefix.
+  A segment already mapped at the time of refusal keeps its original owner.
 - **D-791** A remapping unit enables queued invalidation during takeover and keeps it enabled.
   One synchronous queue serves context, IOTLB and interrupt-entry invalidations. A submission
   completes when its wait descriptor writes status and the head reaches its tail. Revocation
