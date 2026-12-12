@@ -1,6 +1,6 @@
 use core::fmt;
 
-use crate::{CellRefusal, InboxRefusal, NotArmed, Unexpected};
+use crate::{CellRefusal, InboxRefusal, Unexpected};
 
 impl fmt::Display for Unexpected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -31,11 +31,3 @@ impl fmt::Display for InboxRefusal {
 }
 
 impl core::error::Error for InboxRefusal {}
-
-impl fmt::Display for NotArmed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the receiver is not armed on this endpoint")
-    }
-}
-
-impl core::error::Error for NotArmed {}

@@ -166,6 +166,9 @@ against them. A statement changes only together with the code it governs.
   holds.
 - **Order.** Each committed message is read once, in the order its endpoint committed it, or is
   destroyed with the endpoint. Calls and messages share that order.
+- **Waiting readers.** The endpoint wakes the oldest armed reader first. Cancelling
+  a reader preserves the order of every other reader. A full queue refuses another
+  reader without changing its contents.
 - **Call.** Each call has exactly one outcome: a reply, abandoned, peer closed, cancelled or timed
   out. A reply right names one call and succeeds at most once. A call the server received is never
   reported as peer closed.

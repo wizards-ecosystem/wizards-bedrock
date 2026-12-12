@@ -1,7 +1,7 @@
 use core::ops::Deref;
 use core::sync::atomic::Ordering;
 
-use channel_state::{BYTES, DESCRIPTORS, HANDLES, Inbox, Link, Span};
+use channel_state::{BYTES, DESCRIPTORS, HANDLES, Inbox, Receivers, Span};
 use native_abi::Rights;
 use native_abi::limits::{MESSAGE_BYTES, MESSAGE_HANDLES};
 use world_tree::{Admission, NodeRef, WorldState};
@@ -25,9 +25,6 @@ const _: () = assert!(
 // No `DUPLICATE`: an endpoint has one handle, so a move always carries its only reference.
 pub(crate) const RIGHTS: Rights = Rights::TRANSFER.union(Rights::READ).union(Rights::WRITE);
 
-// Reads waiting on one endpoint; a write wakes the oldest.
-const ARMED: usize = 8;
-
 // Records a write moves on to, by a forward or a restart from its own link, before it answers busy.
 const HOPS: u32 = 4;
 
@@ -40,6 +37,13 @@ pub(crate) const NONE_MOVED: Moved = [None; MESSAGE_HANDLES as usize];
 pub(crate) struct Peer {
     pub(crate) world: NodeRef,
     pub(crate) endpoint: Local<Endpoint>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Link {
+    Open(Peer),
+    PeerClosed,
+    Forwarded(Peer),
 }
 
 // A moved reference as a read takes it out, with the world whose count it holds.
@@ -88,12 +92,12 @@ pub(crate) struct Endpoint {
 
 #[derive(Debug)]
 struct State {
-    link: Link<Peer>,
+    link: Link,
     inbox: Inbox,
     // The byte ring, then each moved object's strong reference and its world, held until read,
     // then the caller of each descriptor that holds a call.
     bytes: ArenaFrame,
-    armed: [Option<Reader>; ARMED],
+    armed: Receivers<Reader>,
     doomed: Option<Local<Endpoint>>,
     // Being re-homed: commits and relinks wait until it forwards.
     frozen: bool,
@@ -360,7 +364,7 @@ impl Endpoint {
             .checked_mul(endpoints)
     }
 
-    fn insert(earmark: &mut Earmark, world: &World, link: Link<Peer>) -> Option<Local<Self>> {
+    fn insert(earmark: &mut Earmark, world: &World, link: Link) -> Option<Local<Self>> {
         let bytes = earmark.take(FrameKind::ArenaData)?;
         Some(Self::place(earmark, world, bytes, Inbox::EMPTY, link))
     }
@@ -370,14 +374,14 @@ impl Endpoint {
         world: &World,
         bytes: ArenaFrame,
         inbox: Inbox,
-        link: Link<Peer>,
+        link: Link,
     ) -> Local<Self> {
         world.endpoints.insert(earmark, || Self {
             state: SpinLock::new(State {
                 link,
                 inbox,
                 bytes,
-                armed: [None; ARMED],
+                armed: Receivers::EMPTY,
                 doomed: None,
                 frozen: false,
                 left: 0,
@@ -661,19 +665,13 @@ fn commit(
     if let Some((caller, cell)) = call {
         cell.commit(caller);
     }
-    Ok(Commit::Done(pop_armed(&mut state)))
+    Ok(Commit::Done(state.armed.remove(0)))
 }
 
 fn spanned(spans: [Span; 2]) -> impl Iterator<Item = usize> {
     spans
         .into_iter()
         .flat_map(|span| usize::from(span.at)..usize::from(span.at) + usize::from(span.len))
-}
-
-fn pop_armed(state: &mut State) -> Option<Reader> {
-    let first = state.armed[0].take();
-    state.armed.rotate_left(1);
-    first
 }
 
 pub(crate) fn head(world: &World, endpoint: Local<Endpoint>) -> Head {
@@ -706,6 +704,7 @@ pub(crate) fn ring_reading(world: &World) -> bool {
             held.state
                 .lock_leaf()
                 .armed
+                .slots()
                 .iter()
                 .any(|reader| matches!(reader, Some(Reader::Ring { .. })))
         });
@@ -902,7 +901,7 @@ pub(crate) fn forfeit(endpoint: Peer) {
 }
 
 // The new home's link moves on only from the one it was copied with, so a later step wins.
-fn settle_home(world: &World, home: Local<Endpoint>, copied: Link<Peer>, now: Link<Peer>) -> bool {
+fn settle_home(world: &World, home: Local<Endpoint>, copied: Link, now: Link) -> bool {
     let hold = held(world, home);
     let mut state = hold.state.lock_leaf();
     let settled = state.link == copied;
@@ -923,7 +922,7 @@ enum Repoint {
 // is waited out, since its freeze is one pinned step that waits on nothing, and a forwarded peer
 // is followed even in a dying world, whose teardown unnames it before that world closes. Only a
 // peer never forwarded whose world is gone or dying closes the new home.
-fn repoint(world: &World, first: Peer, home: Peer, copied: Link<Peer>) {
+fn repoint(world: &World, first: Peer, home: Peer, copied: Link) {
     let mut peer = first;
     loop {
         let Some(there) = reach_record(world, peer) else {
@@ -966,7 +965,7 @@ fn repoint(world: &World, first: Peer, home: Peer, copied: Link<Peer>) {
 
 // In the relink's pinned step, so the peer's world cannot close before the read-back: the home
 // names the peer, then reads it back, and a close of the peer in between is seen here.
-fn settle(world: &World, there: &World, home: Peer, copied: Link<Peer>, peer: Peer) {
+fn settle(world: &World, there: &World, home: Peer, copied: Link, peer: Peer) {
     if !settle_home(world, home.endpoint, copied, Link::Open(peer)) {
         return;
     }
@@ -1052,27 +1051,34 @@ pub(crate) fn arm(
         if state.inbox.count() > 0 || state.closed() || state.leaving() {
             return Err(ArmRefusal::Readable);
         }
-        let free = state
+        state
             .armed
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .ok_or(ArmRefusal::Full)?;
-        *free = Some(reader);
-        Ok(())
+            .push(reader)
+            .then_some(())
+            .ok_or(ArmRefusal::Full)
     })
     .unwrap_or(Err(ArmRefusal::Readable))
+}
+
+fn cancel_reader(state: &mut State, reader: Reader) -> bool {
+    let Some(at) = state
+        .armed
+        .slots()
+        .iter()
+        .position(|slot| *slot == Some(reader))
+    else {
+        return false;
+    };
+    state.armed.remove(at).is_some()
 }
 
 // A settled read that a write had already woken passes the wake on.
 pub(crate) fn disarm(world: &World, endpoint: Local<Endpoint>, reader: Reader) {
     let next = named(world, endpoint, |state| {
-        match state.armed.iter().position(|slot| *slot == Some(reader)) {
-            Some(at) => {
-                state.armed[at] = None;
-                state.armed[at..].rotate_left(1);
-                None
-            }
-            None => next_reader(state),
+        if cancel_reader(state, reader) {
+            None
+        } else {
+            next_reader(state)
         }
     });
     if let Some(next) = next.flatten() {
@@ -1080,18 +1086,9 @@ pub(crate) fn disarm(world: &World, endpoint: Local<Endpoint>, reader: Reader) {
     }
 }
 
-// A woken reader takes itself off the endpoint; `false` when a write already took it, so the
-// wake is its to use or pass on.
+// A woken reader takes itself off the endpoint; false when a writer already took it.
 pub(crate) fn unarm(world: &World, endpoint: Local<Endpoint>, reader: Reader) -> bool {
-    named(world, endpoint, |state| {
-        let found = state.armed.iter().position(|slot| *slot == Some(reader));
-        if let Some(at) = found {
-            state.armed[at] = None;
-            state.armed[at..].rotate_left(1);
-        }
-        found.is_some()
-    })
-    .unwrap_or(false)
+    named(world, endpoint, |state| cancel_reader(state, reader)).unwrap_or(false)
 }
 
 // A read that ends without taking the head message wakes the next waiting read, so none stays
@@ -1106,7 +1103,7 @@ fn next_reader(state: &mut State) -> Option<Reader> {
     if state.inbox.count() == 0 {
         None
     } else {
-        pop_armed(state)
+        state.armed.remove(0)
     }
 }
 
@@ -1187,7 +1184,7 @@ fn destroy(world: &World, first: Local<Endpoint>) {
                 dispose(world, carried, &mut doomed);
             }
             let mut state = held.state.lock_leaf();
-            let armed = core::mem::replace(&mut state.armed, [None; ARMED]);
+            let armed = core::mem::replace(&mut state.armed, Receivers::EMPTY);
             (core::mem::replace(&mut state.link, Link::PeerClosed), armed)
         };
         wake(armed);
@@ -1237,7 +1234,7 @@ fn close_toward(world: &World, mut peer: Peer, closed: Peer, doomed: &mut Option
                 Link::Forwarded(to) => Some(to),
                 Link::Open(_) | Link::PeerClosed => None,
             };
-            (core::mem::replace(&mut state.armed, [None; ARMED]), next)
+            (core::mem::replace(&mut state.armed, Receivers::EMPTY), next)
         };
         wake(armed);
         match &there {
@@ -1251,8 +1248,8 @@ fn close_toward(world: &World, mut peer: Peer, closed: Peer, doomed: &mut Option
     }
 }
 
-fn wake(armed: [Option<Reader>; ARMED]) {
-    for reader in armed.into_iter().flatten() {
+fn wake(armed: Receivers<Reader>) {
+    for reader in armed.slots().iter().flatten() {
         reader.wake();
     }
 }

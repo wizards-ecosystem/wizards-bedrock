@@ -6,7 +6,6 @@ mod cell;
 #[cfg_attr(verus_only, verifier::external)]
 mod fmt;
 mod inbox;
-mod peer;
 pub mod proof;
 mod receivers;
 
@@ -14,8 +13,7 @@ use vstd::prelude::verus_verify;
 
 pub use cell::{CallEvent, CallState, Cell, CellRefusal, GENERATION_LIMIT};
 pub use inbox::{BYTES, DESCRIPTORS, Descriptor, Entry, HANDLES, Inbox, InboxRefusal, Span};
-pub use peer::{Hop, Link, Route, route};
-pub use receivers::{NotArmed, Receivers, Relink};
+pub use receivers::{ARMED, Receivers};
 
 #[verus_verify]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

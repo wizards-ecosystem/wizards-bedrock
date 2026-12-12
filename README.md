@@ -86,7 +86,7 @@ on the exact commit.
 | 7 | `test-boot --debug` | the same with overflow checks on |
 | 8 | `boot-check --release` | the shipped image settles with no panic, runs ring 3 and reads an injected key |
 | 9 | `degraded-check --release` | a machine without x2APIC and one without an IOMMU each refuse what they must |
-| 10 | `store-check` | nine fresh boots cover partition refusal, publication, corruption, recovery and reassignment |
+| 10 | `store-check` | eleven cold boots check partition and root refusal, publication, corruption, recovery and reassignment |
 
 The performance checks run outside CI. `qualify-drivers` runs each gate once, continues after
 failures and exits unsuccessfully if any gate failed or lacked its required host backend. `recovery-check` applies the strict latency threshold
@@ -124,7 +124,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `address` | physical addresses below the page-table limit |
 | `bedrock-sha256` | SHA-256 over resident and streaming bytes |
 | `boot-record` | the versioned one-line records a boot is judged by |
-| `channel-state` | inbox rings, the call cell machine, receiver queues and the peer check |
+| `channel-state` | inbox rings, bounded reader queues and the call cell machine |
 | `checkpoint` | copy-on-write checkpoints for a fenced extent |
 | `e1000e` | Intel 82574L register and descriptor operations |
 | `eevdf` | virtual-deadline scheduling arithmetic |

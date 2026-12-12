@@ -1,6 +1,6 @@
 [package]
 name = "channel-state"
-description = "Inbox rings, the call cell machine, receiver queues and the peer check"
+description = "Inbox rings, bounded reader queues and the call cell machine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

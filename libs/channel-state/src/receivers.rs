@@ -1,119 +1,127 @@
+use vstd::prelude::verus;
 #[cfg(verus_only)]
 use vstd::prelude::*;
-use vstd::prelude::{verus, verus_verify};
-
-// The head and tail of a singly linked FIFO whose links live in the receivers themselves.
-#[verus_verify]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Receivers<Id> {
-    head: Option<Id>,
-    tail: Option<Id>,
-}
-
-// The caller writes `next` into the link of `of`.
-#[verus_verify]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Relink<Id> {
-    pub of: Id,
-    pub next: Option<Id>,
-}
 
 verus! {
 
-impl<Id: Copy + PartialEq> Receivers<Id> {
-    pub exec const EMPTY: Self = Self {
-        head: None,
-        tail: None,
-    };
+pub const ARMED: usize = 8;
+
+#[derive(Debug)]
+pub struct Receivers<Id> {
+    slots: [Option<Id>; ARMED],
+    count: usize,
+}
+
+impl<Id> Receivers<Id> {
+    #[verifier::type_invariant]
+    closed spec fn packed(self) -> bool {
+        packed(self.slots, self.count)
+    }
+
+    pub closed spec fn readers(self) -> Seq<Id> {
+        readers(self.slots, self.count)
+    }
+
+    pub fn slots(&self) -> (out: &[Option<Id>; ARMED])
+        ensures
+            forall|i: int| 0 <= i < ARMED ==> #[trigger] out@[i] ==
+                if i < self.readers().len() { Some(self.readers()[i]) } else { None },
+    {
+        proof { use_type_invariant(self); }
+        &self.slots
+    }
+}
+
+impl<Id: Copy> Receivers<Id> {
+    pub exec const EMPTY: Self = Self { slots: [None; ARMED], count: 0 };
+
+    pub fn push(&mut self, reader: Id) -> (accepted: bool)
+        ensures
+            accepted == (old(self).readers().len() < ARMED),
+            final(self).readers() == if accepted {
+                old(self).readers().push(reader)
+            } else { old(self).readers() },
+    {
+        proof { use_type_invariant(&*self); }
+        if self.count == ARMED {
+            return false;
+        }
+        append(&mut self.slots, &mut self.count, reader);
+        true
+    }
+
+    pub fn remove(&mut self, at: usize) -> (removed: Option<Id>)
+        ensures
+            if at < old(self).readers().len() {
+                removed == Some(old(self).readers()[at as int]) &&
+                final(self).readers() == old(self).readers().remove(at as int)
+            } else {
+                removed.is_none() && *final(self) == *old(self)
+            },
+    {
+        proof { use_type_invariant(&*self); }
+        if at >= self.count {
+            return None;
+        }
+        let removed = self.slots[at];
+        shift(&mut self.slots, &mut self.count, at);
+        removed
+    }
+}
+
+spec fn packed<Id>(slots: [Option<Id>; ARMED], count: usize) -> bool {
+    &&& count <= ARMED
+    &&& forall|i: int| 0 <= i < ARMED ==> (#[trigger] slots@[i] is Some) == (i < count)
+}
+
+spec fn readers<Id>(slots: [Option<Id>; ARMED], count: usize) -> Seq<Id> {
+    Seq::new(count as nat, |i: int| slots@[i]->Some_0)
+}
+
+fn append<Id: Copy>(slots: &mut [Option<Id>; ARMED], count: &mut usize, reader: Id)
+    requires
+        packed(*old(slots), *old(count)),
+        *old(count) < ARMED,
+    ensures
+        packed(*final(slots), *final(count)),
+        readers(*final(slots), *final(count)) == readers(*old(slots), *old(count)).push(reader),
+    no_unwind
+{
+    slots[*count] = Some(reader);
+    proof {
+        assert(readers(*slots, (*count + 1) as usize) =~= readers(*old(slots), *old(count)).push(reader));
+    }
+    *count += 1;
+}
+
+fn shift<Id: Copy>(slots: &mut [Option<Id>; ARMED], count: &mut usize, at: usize)
+    requires
+        packed(*old(slots), *old(count)),
+        at < *old(count),
+    ensures
+        packed(*final(slots), *final(count)),
+        readers(*final(slots), *final(count)) == readers(*old(slots), *old(count)).remove(at as int),
+    no_unwind
+{
+    let end = *count - 1;
+    let mut i = at;
+    while i < end
+        invariant
+            at <= i <= end < ARMED,
+            end + 1 == *old(count),
+            packed(*old(slots), *old(count)),
+            forall|j: int| 0 <= j < ARMED ==> #[trigger] slots@[j] ==
+                if at <= j < i { old(slots)@[j + 1] } else { old(slots)@[j] },
+        decreases end - i,
+    {
+        slots[i] = slots[i + 1];
+        i += 1;
+    }
+    slots[i] = None;
+    proof {
+        assert(readers(*slots, end) =~= readers(*old(slots), *old(count)).remove(at as int));
+    }
+    *count = end;
 }
 
 } // verus!
-
-#[verus_verify]
-impl<Id: Copy + PartialEq> Receivers<Id> {
-    pub fn head(self) -> Option<Id> {
-        self.head
-    }
-
-    // `id` must be unlinked, with its own link already empty.
-    #[must_use]
-    pub fn push(self, id: Id) -> (Self, Option<Relink<Id>>) {
-        let mut relink = None;
-        if let Some(tail) = self.tail {
-            relink = Some(Relink {
-                of: tail,
-                next: Some(id),
-            });
-        }
-        let head = if self.head.is_none() {
-            Some(id)
-        } else {
-            self.head
-        };
-        (
-            Self {
-                head,
-                tail: Some(id),
-            },
-            relink,
-        )
-    }
-
-    // `after_head` is the link the head holds.
-    #[must_use]
-    pub fn pop(self, after_head: Option<Id>) -> (Self, Option<Id>) {
-        let Some(head) = self.head else {
-            return (self, None);
-        };
-        if self.tail == Some(head) {
-            return (Self::EMPTY, Some(head));
-        }
-        (
-            Self {
-                head: after_head,
-                tail: self.tail,
-            },
-            Some(head),
-        )
-    }
-
-    // `before` is the receiver whose link names `id`, or `None` when `id` is the head.
-    pub fn unlink(
-        self,
-        id: Id,
-        before: Option<Id>,
-        after: Option<Id>,
-    ) -> Result<(Self, Option<Relink<Id>>), NotArmed> {
-        let Some(head) = self.head else {
-            return Err(NotArmed);
-        };
-        let relink = match before {
-            None => {
-                if head != id {
-                    return Err(NotArmed);
-                }
-                None
-            }
-            Some(before) => {
-                if before == id {
-                    return Err(NotArmed);
-                }
-                Some(Relink {
-                    of: before,
-                    next: after,
-                })
-            }
-        };
-        let head = if before.is_none() { after } else { Some(head) };
-        let tail = if self.tail == Some(id) {
-            before
-        } else {
-            self.tail
-        };
-        Ok((Self { head, tail }, relink))
-    }
-}
-
-#[verus_verify]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct NotArmed;

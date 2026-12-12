@@ -943,6 +943,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   readers, built in its slot, plus one arena data frame for its 2304-byte byte ring and its 32
   moved references, each encoded as 24 plain bytes, so neither a write nor a destruction holds a
   page-sized value on a kernel stack.
+- **D-855** The endpoint uses the same bounded FIFO that Verus checks in
+  `channel-state`. A count identifies the occupied prefix. Appending takes one store
+  and a count increment. Removing a reader shifts only its successors. The kernel
+  matches reader identities and follows peer records under their locks. The unused
+  linked queue and single-hop routing model are retired.
+
 - **D-552** An endpoint keeps 8 armed readers in a fixed array in its record instead of a list
   linked through the readers' pending entries, so a write, a cancel and a destruction each touch one
   endpoint lock and no other object's; a ninth waiting read answers `NO_ROOM`.
