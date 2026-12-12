@@ -339,7 +339,8 @@ fn stream(
                     now(&mut program.session)?
                 };
                 let cut = started.saturating_add(RESTART_INTERVAL_NS);
-                while journal.acknowledged == 0 || now(&mut program.session)? < cut {
+                let baseline = journal.acknowledged;
+                while journal.acknowledged == baseline || now(&mut program.session)? < cut {
                     issue(program, journal, active.channel, Cut::None)?;
                     journal.acknowledge(program, active.channel, Cut::None)?;
                 }

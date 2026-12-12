@@ -16,12 +16,45 @@ const VOLUME_SECTOR: u64 = 2048;
 pub(crate) const NAMESPACE_BYTES: u64 = VOLUME_SECTOR * BLOCK_BYTES + corpus::VOLUME_BYTES as u64;
 pub(super) const SCRATCH_IMAGE_NAME: &str = "block-scratch.img";
 
-pub(super) fn create_scratch(run: &RunDirectory) -> Result<()> {
-    OpenOptions::new()
+type Seed = [u8; 32];
+
+pub(super) fn create_scratch(run: &RunDirectory) -> Result<Seed> {
+    let mut image = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
-        .open(run.path().join(SCRATCH_IMAGE_NAME))?
-        .set_len(block_write::DISK_SECTORS * BLOCK_BYTES)?;
+        .open(run.path().join(SCRATCH_IMAGE_NAME))?;
+    image.set_len(block_write::DISK_SECTORS * BLOCK_BYTES)?;
+    // Only the provisioner retains the initial state after the first two publications.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let seed = crate::sha256::digest(&now.as_nanos().to_le_bytes());
+    let mut page = [[0; BLOCK_BYTES as usize]; native_abi::PAGE_BYTES / BLOCK_BYTES as usize];
+    let offset = 2 + block_write::BATCH * (8 + block_write::SECTOR_BYTES);
+    page.as_flattened_mut()[offset..offset + seed.len()].copy_from_slice(&seed);
+    checkpoint::publish(&mut Snapshot(&mut image), None, &page)?;
+    Ok(seed)
+}
+
+pub(super) fn pause_replacement(run: &RunDirectory, pause: bool) -> Result<()> {
+    let mut image = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(run.path().join(SCRATCH_IMAGE_NAME))?;
+    let control = SeekFrom::Start(block_write::CONTROL_SECTOR * BLOCK_BYTES);
+    let zero = [0; block_write::SECTOR_BYTES];
+    let marker = block_write::PAUSE_REPLACEMENT;
+    let (expected, next) = if pause {
+        (zero, marker)
+    } else {
+        (marker, zero)
+    };
+    let mut found = zero;
+    image.seek(control)?;
+    image.read_exact(&mut found)?;
+    ensure!(found == expected, "unexpected scratch control sector");
+    image.seek(control)?;
+    image.write_all(&next)?;
+    image.sync_all()?;
     Ok(())
 }
 
@@ -37,16 +70,19 @@ impl checkpoint::Medium for Snapshot<'_> {
         Ok(bytes)
     }
 
-    fn write(&mut self, _: u8, _: &checkpoint::Sector) -> Result<(), checkpoint::Error> {
-        Err(checkpoint::Error::Io)
+    fn write(&mut self, sector: u8, data: &checkpoint::Sector) -> Result<(), checkpoint::Error> {
+        self.0
+            .seek(SeekFrom::Start(u64::from(sector) * BLOCK_BYTES))
+            .and_then(|_| self.0.write_all(data))
+            .map_err(|_| checkpoint::Error::Io)
     }
 
     fn flush(&mut self) -> Result<(), checkpoint::Error> {
-        Ok(())
+        self.0.sync_all().map_err(|_| checkpoint::Error::Io)
     }
 }
 
-fn verify_snapshot(image: &mut File, batch: u16, revision: u64) -> Result<()> {
+fn verify_snapshot(image: &mut File, batch: u16, revision: u64, seed: Seed) -> Result<()> {
     let mut page = [[0; BLOCK_BYTES as usize]; native_abi::PAGE_BYTES / BLOCK_BYTES as usize];
     let (head, count) = checkpoint::restore(&mut Snapshot(image), &mut page)?
         .context("missing journal checkpoint")?;
@@ -65,7 +101,7 @@ fn verify_snapshot(image: &mut File, batch: u16, revision: u64) -> Result<()> {
         expected[offset..offset + bytes.len()].copy_from_slice(&bytes);
         offset += bytes.len();
     }
-    let mut state = [0; 32];
+    let mut state = seed;
     for seq in 1..=batch {
         let mut transition = bedrock_sha256::Hasher::new();
         transition.update(&state)?;
@@ -84,9 +120,12 @@ fn verify_snapshot(image: &mut File, batch: u16, revision: u64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn interrupted_head(run: &RunDirectory, checkpoint: u16) -> Result<u16> {
-    let mut image = File::open(run.path().join(SCRATCH_IMAGE_NAME))?;
-    verify_snapshot(&mut image, checkpoint, 2)?;
+pub(super) fn interrupted_head(run: &RunDirectory, checkpoint: u16, seed: Seed) -> Result<u16> {
+    let mut image = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(run.path().join(SCRATCH_IMAGE_NAME))?;
+    verify_snapshot(&mut image, checkpoint, 3, seed)?;
     image.seek(SeekFrom::Start(
         block_write::FIRST_RECEIPT_SECTOR * BLOCK_BYTES,
     ))?;
@@ -113,10 +152,25 @@ pub(super) fn interrupted_head(run: &RunDirectory, checkpoint: u16) -> Result<u1
     Ok(last)
 }
 
-pub(super) fn verify_scratch(run: &RunDirectory, committed: u16, revision: u64) -> Result<()> {
-    let mut image = File::open(run.path().join(SCRATCH_IMAGE_NAME))?;
+pub(super) fn verify_scratch(
+    run: &RunDirectory,
+    committed: u16,
+    revision: u64,
+    seed: Seed,
+) -> Result<()> {
+    let mut image = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(run.path().join(SCRATCH_IMAGE_NAME))?;
     let mut sector = [0; BLOCK_BYTES as usize];
-    verify_snapshot(&mut image, committed, revision)?;
+    verify_snapshot(&mut image, committed, revision, seed)?;
+    let mut extent = [0; checkpoint::SECTORS * BLOCK_BYTES as usize];
+    image.rewind()?;
+    image.read_exact(&mut extent)?;
+    ensure!(
+        !extent.windows(seed.len()).any(|part| part == seed),
+        "initial state survived recycling"
+    );
     let start = checkpoint::SECTORS as u64;
     image.seek(SeekFrom::Start(start * BLOCK_BYTES))?;
     for lba in start..block_write::FIRST_RECEIPT_SECTOR {

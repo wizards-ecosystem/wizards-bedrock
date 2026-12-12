@@ -1287,13 +1287,17 @@ the DMA loan and acknowledges each batch after FLUSH completes. It prepares a re
 space while the current driver runs and keeps writing between three kills spaced a second apart.
 Each batch is flushed before its receipt, which is flushed before acknowledgment. A replacement
 checks the receipt and payload before deciding to replay. The gate cuts after posting data,
-after writing the receipt and after flushing it. It also kills an entire VM during replacement.
+after writing the receipt and after flushing it. During the interrupted boot a control sector holds the replacement
+before replay. The host kills that VM, checks the disk, clears the control sector and
+requires a fresh machine to resume at the last surviving receipt.
 
 The first 26 sectors form a `libs/checkpoint` extent. Two checksummed roots name up to twelve
 512-byte chunks by SHA-256. A fenced writer reuses unchanged chunks and writes changes outside
 the current root. After a flush it publishes the next root and flushes again. Matching retries
 validate the stored bytes. Conflicting successors fail. The driver stores a 4 KiB journal page,
-including opaque client state. A fresh client advances this state from the checkpoint through
+including opaque client state. The host provisions a checksummed starting revision with
+a different seed per run and verifies that the first two updates recycle the seed bytes.
+A fresh client advances the remaining state from the checkpoint through
 the surviving receipt. The host independently checks the hash chain and all occupied disk slots.
 This workload has one ordered stream, deterministic effects and a nonwrapping 16-bit batch id.
 

@@ -168,46 +168,57 @@ impl Boot {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<()> {
-        let _ = self.machine.child.kill();
+    fn stop(&mut self) -> Result<()> {
+        self.machine.child.kill().context("interrupting QEMU")?;
         let deadline = Instant::now() + SETTLE;
-        while let Event::Line(line) = self.machine.next(deadline)? {
-            self.observe(&line)?;
+        loop {
+            match self.machine.next(deadline)? {
+                Event::Line(line) => self.observe(&line)?,
+                Event::Exited(_) => return self.records.require_all(self.kernel),
+                Event::TimedOut => bail!("QEMU did not exit after interruption"),
+            }
         }
-        self.records.require_all(self.kernel)
     }
 }
 
 pub(crate) fn boot_check(run: &RunDirectory) -> Result<()> {
-    let first = shipped(run, BlockFixture::Scratch, 0)?;
+    let seed = storage::create_scratch(run)?;
+    let first = shipped(run, seed, 0)?;
+    storage::pause_replacement(run, true)?;
     let command = Installation::locate()?.command(
         run,
         Remapping::Present,
         Processors::Four,
-        BlockFixture::Resume,
+        BlockFixture::Scratch,
     )?;
     let mut crash = Boot::launch(command, Control::Qmp, "interrupted", &[])?;
     crash.until(
         |boot| boot.admissions >= 2,
         "start replacing the first driver",
     )?;
+    crash.stop()?;
     ensure!(
-        crash.recovery.is_none(),
+        crash.recovery.is_none() && !crash.loader_exited,
         "write workload finished before interruption"
     );
-    crash.finish()?;
-    let latest = storage::interrupted_head(run, first)?;
+    storage::pause_replacement(run, false)?;
+    let latest = storage::interrupted_head(run, first, seed)?;
     println!(
         "[xtask] killed the VM during driver replacement, checkpoint {first}, last receipt {latest}"
     );
-    shipped(run, BlockFixture::Resume, latest)?;
+    shipped(run, seed, latest)?;
     Ok(())
 }
 
-fn shipped(run: &RunDirectory, disk: BlockFixture, expected: u16) -> Result<u16> {
+fn shipped(run: &RunDirectory, seed: [u8; 32], expected: u16) -> Result<u16> {
     let mut installation = Installation::locate()?;
-    installation.native_4k = disk == BlockFixture::Resume;
-    let command = installation.command(run, Remapping::Present, Processors::Four, disk)?;
+    installation.native_4k = expected != 0;
+    let command = installation.command(
+        run,
+        Remapping::Present,
+        Processors::Four,
+        BlockFixture::Scratch,
+    )?;
     println!("[xtask] booting the shipped kernel");
     let mut boot = Boot::launch(command, Control::Qmp, "shipped", SHIPPED_REQUIRED)?;
     boot.until_settled()?;
@@ -233,15 +244,15 @@ fn shipped(run: &RunDirectory, disk: BlockFixture, expected: u16) -> Result<u16>
         .recovery
         .context("the shipped kernel did not report write recovery")?;
     let consumed = boot.key_consumed;
-    boot.finish()?;
+    boot.stop()?;
     ensure!(
         recovery.resumed == expected && recovery.batches > expected,
         "expected scratch batch {expected}, resumed {} and finished {}",
         recovery.resumed,
         recovery.batches
     );
-    let revision = if disk == BlockFixture::Scratch { 2 } else { 4 };
-    storage::verify_scratch(run, recovery.batches, revision)?;
+    let revision = if expected == 0 { 3 } else { 5 };
+    storage::verify_scratch(run, recovery.batches, revision, seed)?;
     let samples = recovery.milliseconds.map(|ms| {
         if ms == MAX_SAMPLE_MS {
             format!("{ms}+ ms")
@@ -302,7 +313,7 @@ pub(crate) fn degraded_check(run: &RunDirectory) -> Result<()> {
 fn settle(mut boot: Boot) -> Result<()> {
     boot.until_settled()?;
     boot.watch(SETTLE)?;
-    boot.finish()
+    boot.stop()
 }
 
 // `info irq` lists only interrupts that fired, so a missing row is a zero count.

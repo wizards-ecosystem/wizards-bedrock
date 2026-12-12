@@ -311,6 +311,8 @@ pub mod witness {
         pub const DISK_SECTORS: u64 = 2048;
         pub const FIRST_SECTOR: u64 = 32;
         pub const FIRST_RECEIPT_SECTOR: u64 = FIRST_SECTOR - 2;
+        pub const CONTROL_SECTOR: u64 = FIRST_RECEIPT_SECTOR - 1;
+        pub const PAUSE_REPLACEMENT: [u8; SECTOR_BYTES] = [0xA7; SECTOR_BYTES];
         pub const BATCH: usize = 4;
         pub const SECTOR_BYTES: usize = 512;
         pub const DISK_BATCHES: u16 = ((DISK_SECTORS - FIRST_SECTOR) / BATCH as u64) as u16;

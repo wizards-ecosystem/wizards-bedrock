@@ -3,7 +3,8 @@ mod snapshot;
 use core::sync::atomic::{Ordering, fence};
 
 use native_abi::witness::block_write::{
-    BATCH, FIRST_RECEIPT_SECTOR, decode_receipt, payload, receipt, receipt_sector, sector,
+    BATCH, CONTROL_SECTOR, FIRST_RECEIPT_SECTOR, PAUSE_REPLACEMENT, decode_receipt, payload,
+    receipt, receipt_sector, sector,
 };
 use witness_rt::Data;
 
@@ -24,6 +25,11 @@ pub(super) fn run(
         acknowledged = resume(queues, &mut message)?;
         handoff::send_packet(session, data, channel, &message, &[])?;
     } else {
+        // The interrupted boot holds the first replacement until the host kills the VM.
+        if shard(queues, 0)?.read_sector(CONTROL_SECTOR)? == PAUSE_REPLACEMENT {
+            handoff::read::<0>(session, data, channel)?;
+            return Err(Failure::Child);
+        }
         if !has_receipt(queues, acknowledged)? {
             return Err(Failure::Child);
         }
