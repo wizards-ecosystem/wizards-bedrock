@@ -1,4 +1,4 @@
-use native_abi::ring::Opcode;
+use native_abi::ring::{Opcode, Submission};
 use native_abi::{
     tmpfs::{
         CAPACITY, CLOSE, COMMAND_AT, CREATE, DATA_AT, FILES, HANDLES, LENGTH_AT, LOOKUP, OFFSET_AT,
@@ -33,6 +33,16 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
     let mut store = Store::new();
     let world = store.create_world(LIMIT).map_err(|_| Failure::Child)?;
     let mut handles: [Option<(u64, ::tmpfs::FileId)>; HANDLES] = [None; HANDLES];
+    let mut seed = [0; 8];
+    let drawn = session.submit(Submission {
+        length: seed.len() as u32,
+        ..Submission::simple(Opcode::Random, 0, 0)
+    })?;
+    if drawn.value != seed.len() as u64 {
+        return Err(Failure::Child);
+    }
+    data.read(0, &mut seed);
+    let namespace = u64::from_le_bytes(seed);
     let mut next = 1u64;
     loop {
         let (request, []) = handoff::read_packet::<PACKET, 0>(&mut session, &mut data, channel)?;
@@ -61,13 +71,18 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
                         .iter()
                         .position(Option::is_none)
                         .ok_or(::tmpfs::Error::NoSpace)?;
-                    let token = next;
-                    next = next.checked_add(1).ok_or(::tmpfs::Error::NoSpace)?;
+                    // A per-instance permutation separates equal ordinals on sibling endpoints.
+                    let ordinal = next
+                        .checked_add(u64::from(next == namespace))
+                        .ok_or(::tmpfs::Error::NoSpace)?;
+                    let successor = ordinal.checked_add(1).ok_or(::tmpfs::Error::NoSpace)?;
+                    let token = ordinal ^ namespace;
                     let file = if op == CREATE {
                         store.create(world, name)?
                     } else {
                         store.lookup(world, name)?
                     };
+                    next = successor;
                     handles[slot] = Some((token, file));
                     put(&mut reply, TOKEN_AT, token);
                 }
@@ -220,6 +235,8 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
                 8,
             );
             expect(program, other_channel, READ, alias, 0, &[], (1, REFUSED))?;
+            expect(program, other_channel, READ, file, 0, &[], (1, REFUSED))?;
+            expect(program, channel, READ, other_file, 0, &[], (1, REFUSED))?;
             expect(
                 program,
                 other_channel,

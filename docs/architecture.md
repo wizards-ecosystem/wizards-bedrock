@@ -1428,7 +1428,9 @@ the suffix on resize, after checking the new total. No request can grow the aren
 32 bytes, excluding NUL, slash, `.` and `..`. Create, lookup, read, write, truncate, unlink and
 close all refuse invalid or exhausted requests. Writes and growth are atomic on quota failure,
 including integer overflow. Gaps and grown or reused bytes read as zero. Unlink invalidates all
-open tokens for that file; close invalidates one token. Generations prevent deleted identities
+open tokens for that file. Close invalidates one token. Each instance draws a mask
+from its world's random stream to separate equal open ordinals across endpoints.
+Only successful opens consume ordinals. Zero is skipped. Generations prevent deleted identities
 from becoming valid when slots are reused. Killing the world reclaims the service and its pages.
 
 `native_abi::tmpfs` names its channel protocol. Every message is exactly 64 bytes with little-endian

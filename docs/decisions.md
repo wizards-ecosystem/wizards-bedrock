@@ -1246,6 +1246,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
   take this path.
 - **D-849** Validate every DMA mapping owner before revoking any page of a loan.
   Clear the entire batch and drain once. A failed drain retains the entire batch.
+- **D-853** Mix each tmpfs open ordinal with an independent per-instance mask.
+  A failed lookup consumes no ordinal. Check stale tokens against live files on
+  both sibling endpoints. The endpoint remains the namespace authority.
 - **D-850** Mutable tmpfs shares one fixed byte arena across all file slots in a
   world. Moving the suffix after a size change bounds worst-case work by the
   world's byte quota and leaves no per-file allocation or free list.
