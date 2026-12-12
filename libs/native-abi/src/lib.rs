@@ -287,6 +287,7 @@ pub mod witness {
         const TAG: u64 = 0x4e42;
         const TIME_MASK: u64 = (1 << 48) - 1;
         const ETHERTYPE: [u8; 2] = [0x88, 0xb5];
+        const MEMBER_AT: usize = 15;
 
         pub fn is_witness_frame(frame: &[u8]) -> bool {
             frame.get(12..14) == Some(ETHERTYPE.as_slice())
@@ -299,7 +300,7 @@ pub mod witness {
             bytes[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1 + u8::from(reply)]);
             bytes[12..14].copy_from_slice(&ETHERTYPE);
             bytes[14] = round as u8;
-            bytes[15] = member as u8;
+            bytes[MEMBER_AT] = member as u8;
             bytes
         }
 
@@ -315,6 +316,36 @@ pub mod witness {
             bytes
         }
 
+        #[derive(Debug)]
+        pub struct Replies {
+            round: usize,
+            shard: usize,
+            received: u32,
+        }
+
+        impl Replies {
+            pub const fn new(round: usize, shard: usize) -> Self {
+                Self {
+                    round,
+                    shard,
+                    received: 0,
+                }
+            }
+
+            pub fn accept(&mut self, frame: &[u8]) -> bool {
+                let Some(&member) = frame.get(MEMBER_AT) else {
+                    return false;
+                };
+                let member = usize::from(member);
+                if member >= BATCH || frame != shard_frame(self.round, self.shard, member, true) {
+                    return false;
+                }
+                let previous = self.received;
+                self.received |= 1 << member;
+                self.received != previous
+            }
+        }
+
         pub fn encode_sample(elapsed: u64) -> Option<u64> {
             (elapsed > 0 && elapsed <= TIME_MASK).then_some((TAG << 48) | elapsed)
         }
@@ -322,6 +353,25 @@ pub mod witness {
         pub fn decode_sample(code: u64) -> Option<u64> {
             let elapsed = code & TIME_MASK;
             (code >> 48 == TAG && elapsed > 0).then_some(elapsed)
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::{Replies, shard_frame};
+
+            #[test]
+            fn replies_validate_every_frame_regardless_of_receive_order() {
+                let mut replies = Replies::new(141, 3);
+                let second = shard_frame(141, 3, 1, true);
+                assert!(replies.accept(&second));
+                assert!(!replies.accept(&second));
+                assert!(!replies.accept(&shard_frame(141, 2, 0, true)));
+                assert!(!replies.accept(&shard_frame(140, 3, 0, true)));
+                let mut damaged = shard_frame(141, 3, 0, true);
+                damaged[30] ^= 1;
+                assert!(!replies.accept(&damaged));
+                assert!(replies.accept(&shard_frame(141, 3, 0, true)));
+            }
         }
     }
 

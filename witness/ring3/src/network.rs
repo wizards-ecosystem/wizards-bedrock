@@ -268,8 +268,13 @@ fn batches(
             .each_ref()
             .map(<[u8; network::FRAME_BYTES]>::as_slice);
         signal.deadline = uptime().saturating_add(IO_TIMEOUT_NS);
+        let mut replies = network::Replies::new(round, shard);
         pair.exchange(pages, &frames, signal, |member, got| {
-            got == frame(member, true)
+            if round < ROUNDS {
+                got == frame(member, true)
+            } else {
+                replies.accept(got)
+            }
         })
         .map_err(exchange_failure)?;
     }

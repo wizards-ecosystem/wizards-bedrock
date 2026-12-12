@@ -1503,6 +1503,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
   killed. The host verifies one further batch per lane when the replacement reconnects
   the same client loan. Three paired samples must produce a median fenced throughput
   within ten percent of the kernel.
+- **D-874** In the four-pair comparison, verify reply identity by lane, round and member.
+  Each batch still requires every frame exactly once, with every byte checked. The order
+  in which receive descriptors complete does not determine frame identity.
 
 - **D-839** The VirtIO block witness submits address queries for all attached shards as one
   stream of ring batches. Each query retains the same process and generation checks; filling the

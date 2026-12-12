@@ -216,9 +216,10 @@ fn batches(
             .each_ref()
             .map(<[u8; network::FRAME_BYTES]>::as_slice);
         signal.deadline = time::now_ns().saturating_add(IO_TIMEOUT_NS);
+        let mut replies = network::Replies::new(round, shard);
         work.pair
-            .exchange(&mut memory, &frames, &mut signal, |member, frame| {
-                frame == network::shard_frame(round, shard, member, true)
+            .exchange(&mut memory, &frames, &mut signal, |_, frame| {
+                replies.accept(frame)
             })
             .map_err(|reason| match reason {
                 ExchangeError::Ring(error) => {
