@@ -79,10 +79,15 @@ impl Controller {
         self.store_serial = nvme::is_store_controller(&identify);
         let data_bytes = self.data.segment().len().ok_or(BringUpError::NoMemory)?;
         self.transfer_bytes = self.capabilities.transfer_limit(&identify).min(data_bytes);
-        self.identify_namespace(address, capacity)
+        self.identify_namespace(address, capacity, bedrock_sha256::digest(&identify))
     }
 
-    fn identify_namespace(&mut self, address: u64, capacity: Capacity) -> Result<(), BringUpError> {
+    fn identify_namespace(
+        &mut self,
+        address: u64,
+        capacity: Capacity,
+        model: [u8; 32],
+    ) -> Result<(), BringUpError> {
         let command = Command::identify_namespace(self.take_id(), NAMESPACE, address, PAGE_SIZE)
             .ok_or(BringUpError::NotReady)?;
         self.submit_admin(command)?;
@@ -91,7 +96,13 @@ impl Controller {
         if !self.data.segment().read_at(0, &mut identify) {
             return Err(BringUpError::NoMemory);
         }
-        self.configure_namespace(&identify, capacity)
+        let identity = [model, bedrock_sha256::digest(&identify)];
+        if self.identity.is_some_and(|expected| expected != identity) {
+            return Err(BringUpError::IdentityChanged);
+        }
+        self.configure_namespace(&identify, capacity)?;
+        self.identity = Some(identity);
+        Ok(())
     }
 
     fn configure_namespace(
@@ -424,10 +435,19 @@ impl Controller {
     }
 
     pub(super) fn fail_controller<T>(&mut self, error: BringUpError) -> Result<T, BringUpError> {
-        warn!("nvme: {error}; the controller is stopped for the rest of the boot");
+        warn!("nvme: {error}, stopping the controller");
+        let restartable = error == BringUpError::Timeout
+            && !self.dma.is_settled()
+            && self.device.is_some()
+            && !self.store_serial
+            && self.write_data.is_none();
         self.stop_dma();
-        if self.dma.is_quiesced() && !self.revoke_dma() {
-            warn!("nvme: a quiesced controller still has a dma mapping");
+        if self.dma.is_quiesced() {
+            if self.revoke_dma() {
+                self.restartable = restartable;
+            } else {
+                warn!("nvme: a quiesced controller still has a dma mapping");
+            }
         }
         Err(error)
     }
@@ -460,7 +480,7 @@ impl Controller {
         }
     }
 
-    fn has_dma_mappings(&self) -> bool {
+    pub(super) fn has_dma_mappings(&self) -> bool {
         self.admin.has_mappings()
             || self.io.as_ref().is_some_and(QueuePair::has_mappings)
             || self

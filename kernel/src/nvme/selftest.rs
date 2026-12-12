@@ -134,17 +134,48 @@ fn lanes_reconnect_and_quiesce() -> Option<bool> {
             Err(())
         )
         && reconnected.close(&mut replacement).is_ok()
+        && super::readmit_for_grant(&grant).is_err()
         && peer.close(&mut peer_pages).is_ok()
         && unmapped(&replacement)
         && unmapped(&peer_pages)
         && matches!(
-            open_lane(0, &mut replacement, grant),
+            open_lane(0, &mut replacement, grant.clone()),
             Err(BringUpError::NotReady)
         );
     crate::info!(
         "nvme: {geometry}-byte batch grant, wrap, reconnect, and timeout fencing: {revoked}"
     );
-    Some(revoked)
+    if !revoked || super::readmit_for_grant(&grant).is_err() {
+        return Some(false);
+    }
+    let mut fresh = open_lane(0, &mut replacement, grant.clone()).ok()?;
+    fresh.read_batch(1).ok()?;
+    let restored = lane_data_matches(&replacement, 1, geometry)
+        && fresh.close(&mut replacement).is_ok()
+        && unmapped(&replacement)
+        && super::read_sector(0, &mut [0; fat32::SECTOR_BYTES]).is_ok();
+    if !restored || !time_out_primary() {
+        return Some(false);
+    }
+    // A different namespace must not inherit this controller's admitted grants.
+    CONTROLLER.lock().as_mut()?.identity.as_mut()?[1][0] ^= 1;
+    let refused = matches!(
+        super::readmit_for_grant(&grant),
+        Err(BringUpError::IdentityChanged)
+    ) && super::readmit_for_grant(&grant).is_err()
+        && super::read_sector(0, &mut [0; fat32::SECTOR_BYTES]).is_err()
+        && CONTROLLER.lock().as_ref().is_some_and(|controller| {
+            controller.dma.is_quiesced()
+                && !controller.has_dma_mappings()
+                && controller
+                    .device
+                    .as_ref()
+                    .is_some_and(|device| device.verify_bus_master_fence().is_ok())
+        });
+    crate::info!(
+        "nvme: {geometry}-byte controller recovered and refused changed identity: {refused}"
+    );
+    Some(refused)
 }
 
 fn lane_pages() -> Option<Vec<DmaSegment>> {

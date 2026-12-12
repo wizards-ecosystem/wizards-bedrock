@@ -28,9 +28,9 @@ pub use capability::{
 pub use claims::{FunctionAuthority, FunctionClaimError, FunctionClaims};
 pub use command_state::{
     CommandAccess, CommandState, EnableError, EnableFailure, FunctionReleaseError,
-    FunctionReleaseFailure, RestoreFailure, admit_bridge_bus_master, commit_command,
+    FunctionReleaseFailure, RestoreFailure, admit_bridge_bus_master,
     disable_bus_master_for_retirement, fence_bus_master, release_function, restore_command,
-    verify_bus_master_fence,
+    verify_bus_master_fence, verify_command,
 };
 pub use ecam::EcamWindow;
 pub use fence::{

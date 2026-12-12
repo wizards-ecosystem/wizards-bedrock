@@ -685,15 +685,13 @@ pub fn restore_command(
     })
 }
 
-pub fn commit_command(function: &FunctionClaim, state: CommandState) -> Result<(), RestoreFailure> {
+pub fn verify_command(function: &FunctionClaim, state: &CommandState) -> Result<(), EnableError> {
     let mut configuration = CONFIGURATION.lock_leaf();
     let Configuration { access, functions } = &mut *configuration;
-    if !functions.holds(&function.authority) {
-        return pci_config::commit_command(functions, &function.authority, state, |_, _| None);
-    }
-    pci_config::commit_command(functions, &function.authority, state, |at, operation| {
+    pci_config::verify_command(functions, &function.authority, state, |at, operation| {
         access.command(at, operation)
     })
+    .map(|_| ())
 }
 
 // The whole probe runs under one hold of the pair, so no one sees a probe value.

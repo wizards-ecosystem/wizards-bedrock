@@ -786,17 +786,9 @@ impl Device {
         }
     }
 
-    pub(crate) fn commit(&mut self) -> Result<(), EnableError> {
-        if let Some(state) = self.command_state.take()
-            && let Err(failure) = pci::commit_command(&self.function, state)
-        {
-            let reason = failure.reason();
-            self.command_state = Some(failure.into_state());
-            self.uncertain = true;
-            return Err(reason);
-        }
-        self.uncertain = false;
-        Ok(())
+    pub(crate) fn verify_command(&self) -> Result<(), EnableError> {
+        let state = self.command_state.as_ref().ok_or(EnableError::Stale)?;
+        pci::verify_command(&self.function, state)
     }
 
     // Selection may touch the next candidate only after this returns released.

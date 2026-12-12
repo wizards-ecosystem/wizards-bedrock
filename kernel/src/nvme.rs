@@ -17,6 +17,7 @@ mod io;
 mod lane;
 mod preparation;
 mod queues;
+mod recovery;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod store;
@@ -26,6 +27,7 @@ use io::TransferBuffer;
 pub(crate) use lane::{LANES, Lane, open_lane};
 pub(crate) use preparation::prepare;
 use queues::QueuePair;
+pub(crate) use recovery::readmit_for_grant;
 #[cfg(feature = "selftest")]
 pub(crate) use selftest::{
     queue_entries_for_test, read_block_probe_for_test, read_commands_for_test,
@@ -33,7 +35,7 @@ pub(crate) use selftest::{
 };
 pub(crate) use store_check::exercise_store;
 
-// One polled command is outstanding at a time; clamped to `CAP.MQES`, which may be less.
+// The primary and admin pairs each have one outstanding command.
 const WANTED_ENTRIES: u32 = 8;
 
 const IO_QUEUE: u16 = 1;
@@ -57,6 +59,9 @@ const MAX_READY_POLLS: u64 = 20_000_000;
 #[derive(Debug)]
 pub(crate) struct Controller {
     function: pci_config::Address,
+    device: Option<crate::pci::Device>,
+    identity: Option<[[u8; 32]; 2]>,
+    restartable: bool,
     // Must be mapped uncacheable; bus mastering follows only an exact disabled readback.
     registers: Option<MappedBar>,
     capabilities: Capabilities,
@@ -225,6 +230,7 @@ pub(crate) enum BringUpError {
     PageSize,
     QueueSize,
     LaneBusy,
+    IdentityChanged,
     NoMemory,
     NotReady,
     Command(u16),
@@ -249,6 +255,9 @@ impl fmt::Display for BringUpError {
             }
             Self::QueueSize => {
                 formatter.write_str("the controller did not grant the required queue capacity")
+            }
+            Self::IdentityChanged => {
+                formatter.write_str("controller or namespace identity changed")
             }
             Self::LaneBusy => formatter.write_str("the queue is already lent to an I/O lane"),
             Self::NoMemory => formatter.write_str("no memory for the queues"),
@@ -474,24 +483,7 @@ pub(crate) fn start(
         configuration,
         capacity,
     }) = prepared;
-    let capabilities = controller.capabilities;
-    let enabled = controller
-        .registers
-        .as_mut()
-        .ok_or(BringUpError::NotMapped)
-        .and_then(|registers| write(registers, register::CC, configuration))
-        .and_then(|()| {
-            let registers = controller
-                .registers
-                .as_mut()
-                .ok_or(BringUpError::NotMapped)?;
-            wait_for_ready(registers, capabilities, Readiness::Ready)
-        });
-    if let Err(reason) = enabled {
-        let retirement = controller.retire(device, context);
-        return Err(StartFailure { reason, retirement });
-    }
-    if let Err(reason) = controller.identify(capacity) {
+    if let Err(reason) = controller.activate(configuration, capacity) {
         let retirement = controller.retire(device, context);
         return Err(StartFailure { reason, retirement });
     }
@@ -508,21 +500,28 @@ pub(crate) fn start(
     Ok(controller)
 }
 
-impl DisabledController {
+impl Controller {
+    fn activate(&mut self, configuration: u32, capacity: Capacity) -> Result<(), BringUpError> {
+        let registers = self.registers.as_mut().ok_or(BringUpError::NotMapped)?;
+        write(registers, register::CC, configuration)?;
+        wait_for_ready(registers, self.capabilities, Readiness::Ready)?;
+        self.identify(capacity)
+    }
+
     // Separate so each refusal builds a small error: debug builds give temporaries a slot each.
     fn admit(&mut self, device: &mut crate::pci::Device) -> Result<(), BusMasterAdmissionError> {
         let mut installed = crate::iommu::installed();
         let Some(mut isolation) = installed.space(device.at()) else {
             return Err(BusMasterAdmissionError::Unisolated);
         };
-        if !self.controller.admin.map_into(&mut isolation) {
+        if !self.admin.map_into(&mut isolation) {
             return Err(BusMasterAdmissionError::QueuesUnreachable);
         }
         isolation
-            .map_segment_for_device_write(self.controller.data.segment_mut())
+            .map_segment_for_device_write(self.data.segment_mut())
             .map_err(|_| BusMasterAdmissionError::TransferUnreachable)?;
         isolation
-            .map_segment_for_device_read(&mut self.controller.prp_list)
+            .map_segment_for_device_read(&mut self.prp_list)
             .map_err(|_| BusMasterAdmissionError::TransferUnreachable)?;
         let domain = isolation
             .domain()
@@ -530,7 +529,7 @@ impl DisabledController {
         let interrupts = isolation
             .interrupt_isolation()
             .ok_or(BusMasterAdmissionError::Unisolated)?;
-        let Some(registers) = self.controller.registers.as_ref() else {
+        let Some(registers) = self.registers.as_ref() else {
             return Err(BusMasterAdmissionError::NotMapped);
         };
         let authority = match registers.observe_nvme_disabled() {
@@ -543,12 +542,14 @@ impl DisabledController {
             .admit_bus_master(authority, domain, interrupts)
             .map_err(BusMasterAdmissionError::Command)
     }
+}
 
+impl DisabledController {
     pub(crate) fn admit_bus_master(
         mut self,
         device: &mut crate::pci::Device,
     ) -> BusMasterAdmission {
-        match self.admit(device) {
+        match self.controller.admit(device) {
             Ok(()) => BusMasterAdmission::Admitted(BusMasterAdmittedController(self)),
             Err(reason) => BusMasterAdmission::Refused(BusMasterAdmissionFailure {
                 reason,
@@ -589,7 +590,8 @@ struct RetainedController {
     device: Option<crate::pci::Device>,
 }
 
-pub(crate) fn keep(controller: Controller) {
+pub(crate) fn keep(mut controller: Controller, device: crate::pci::Device) {
+    controller.device = Some(device);
     *CONTROLLER.lock() = Some(controller);
 }
 

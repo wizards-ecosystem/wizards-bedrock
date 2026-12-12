@@ -37,16 +37,12 @@ pub(crate) fn prepare(
         return PrepareOutcome::Failed(retire_disabled(context, registers, reason));
     }
 
-    // `MPS` is the host page size as `log2 - 12`; the entry sizes are fixed logarithms.
-    let page_shift = PAGE_SIZE.trailing_zeros() - 12;
-    let cc = configuration::ENABLE
-        | (page_shift << configuration::PAGE_SIZE_SHIFT)
-        | (nvme::IOSQES << configuration::SUBMISSION_ENTRY_SHIFT)
-        | (nvme::IOCQES << configuration::COMPLETION_ENTRY_SHIFT);
-
     // Cleanup owns every published queue address before the enable write.
     let controller = Controller {
         function,
+        device: None,
+        identity: None,
+        restartable: false,
         registers: Some(registers),
         capabilities,
         admin,
@@ -71,9 +67,18 @@ pub(crate) fn prepare(
 
     PrepareOutcome::Prepared(DisabledController {
         controller,
-        configuration: cc,
+        configuration: controller_configuration(),
         capacity,
     })
+}
+
+pub(super) const fn controller_configuration() -> u32 {
+    // `MPS` is the host page size as `log2 - 12`; the entry sizes are fixed logarithms.
+    let page_shift = PAGE_SIZE.trailing_zeros() - 12;
+    configuration::ENABLE
+        | (page_shift << configuration::PAGE_SIZE_SHIFT)
+        | (nvme::IOSQES << configuration::SUBMISSION_ENTRY_SHIFT)
+        | (nvme::IOCQES << configuration::COMPLETION_ENTRY_SHIFT)
 }
 
 fn allocate_transfer() -> Option<(DmaSegment, DmaSegment)> {
@@ -90,7 +95,7 @@ fn allocate_transfer() -> Option<(DmaSegment, DmaSegment)> {
     Some((data, list))
 }
 
-fn read_capabilities(registers: &MappedBar) -> Result<Capabilities, BringUpError> {
+pub(super) fn read_capabilities(registers: &MappedBar) -> Result<Capabilities, BringUpError> {
     // `CAP` in two halves: an `MmioRegion` makes 32-bit accesses, which this register allows.
     let low = read(registers, register::CAP)?;
     let high = read(registers, register::CAP + 4)?;
@@ -99,7 +104,9 @@ fn read_capabilities(registers: &MappedBar) -> Result<Capabilities, BringUpError
     ))
 }
 
-fn allocate_admin(capabilities: Capabilities) -> Result<(QueuePair, Capacity), BringUpError> {
+pub(super) fn allocate_admin(
+    capabilities: Capabilities,
+) -> Result<(QueuePair, Capacity), BringUpError> {
     if !capabilities.supports_nvm_command_set() {
         return Err(BringUpError::NoCommandSet);
     }
@@ -113,7 +120,7 @@ fn allocate_admin(capabilities: Capabilities) -> Result<(QueuePair, Capacity), B
     Ok((admin, capacity))
 }
 
-fn program_admin_registers(
+pub(super) fn program_admin_registers(
     registers: &mut MappedBar,
     admin: &QueuePair,
     capacity: Capacity,

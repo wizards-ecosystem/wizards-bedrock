@@ -399,13 +399,13 @@ fn start_candidate(
             return CandidateStage::Retire(device);
         }
     }
-    if let Err(reason) = device.commit() {
-        warn!("nvme: pci command commit refused: {reason}");
+    if let Err(reason) = device.verify_command() {
+        warn!("nvme: pci command readback refused: {reason}");
         pci::retain_failed_commit(device);
         nvme::keep_uncommitted(controller);
         return CandidateStage::Settled(Selection::Halted);
     }
-    nvme::keep(controller);
+    nvme::keep(controller, device);
     CandidateStage::Settled(Selection::Selected)
 }
 

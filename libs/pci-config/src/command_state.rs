@@ -219,11 +219,24 @@ pub fn fence_bus_master<const N: usize>(
 }
 
 pub fn verify_bus_master_fence<const N: usize>(
-    functions: &mut FunctionClaims<N>,
+    functions: &FunctionClaims<N>,
+    authority: &FunctionAuthority,
+    state: &CommandState,
+    access: impl FnMut(Address, CommandAccess) -> Option<u32>,
+) -> Result<(), EnableError> {
+    let current = verify_command(functions, authority, state, access)?;
+    if current & command::BUS_MASTER != 0 {
+        return Err(EnableError::Refused(current));
+    }
+    Ok(())
+}
+
+pub fn verify_command<const N: usize>(
+    functions: &FunctionClaims<N>,
     authority: &FunctionAuthority,
     state: &CommandState,
     mut access: impl FnMut(Address, CommandAccess) -> Option<u32>,
-) -> Result<(), EnableError> {
+) -> Result<u16, EnableError> {
     if !functions.holds(authority)
         || !functions.commands.holds(authority, state.lease)
         || state.phase != CommandPhase::Installed
@@ -235,10 +248,7 @@ pub fn verify_bus_master_fence<const N: usize>(
     if current != state.installed {
         return Err(EnableError::Changed(current));
     }
-    if current & command::BUS_MASTER != 0 {
-        return Err(EnableError::Refused(current));
-    }
-    Ok(())
+    Ok(current)
 }
 
 fn begin_command<const N: usize>(
@@ -519,55 +529,5 @@ pub(crate) fn restore_command_with_leases<const N: usize>(
             reason: EnableError::Access,
             state,
         }),
-    }
-}
-
-pub fn commit_command<const N: usize>(
-    functions: &mut FunctionClaims<N>,
-    authority: &FunctionAuthority,
-    state: CommandState,
-    access: impl FnMut(Address, CommandAccess) -> Option<u32>,
-) -> Result<(), RestoreFailure> {
-    if !functions.holds(authority) {
-        return Err(RestoreFailure {
-            reason: EnableError::Stale,
-            state,
-        });
-    }
-    commit_command_with_leases(&mut functions.commands, authority, state, access)
-}
-
-pub(crate) fn commit_command_with_leases<const N: usize>(
-    leases: &mut CommandLeases<N>,
-    authority: &FunctionAuthority,
-    state: CommandState,
-    mut access: impl FnMut(Address, CommandAccess) -> Option<u32>,
-) -> Result<(), RestoreFailure> {
-    if !leases.holds(authority, state.lease) || state.phase != CommandPhase::Installed {
-        return Err(RestoreFailure {
-            reason: EnableError::Stale,
-            state,
-        });
-    }
-    let Some(bits) = access(state.lease.command_address(), CommandAccess::Read) else {
-        return Err(RestoreFailure {
-            reason: EnableError::Access,
-            state,
-        });
-    };
-    let current = bits as u16;
-    if current != state.installed {
-        return Err(RestoreFailure {
-            reason: EnableError::Changed(current),
-            state,
-        });
-    }
-    if leases.release(state.lease) {
-        Ok(())
-    } else {
-        Err(RestoreFailure {
-            reason: EnableError::Stale,
-            state,
-        })
     }
 }
