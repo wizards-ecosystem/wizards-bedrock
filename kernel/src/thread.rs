@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use boot_record::{Ran, Record};
 use eevdf::{BASE_WEIGHT, Entity, Load, Pick};
+use service_tree::Debt;
 use stack_layout::StackLayout;
 use wake_state::{Event, State as Wake, Word};
 use world_tree::{NodeRef, Path, WorldState};
@@ -640,7 +641,7 @@ impl RunQueue {
             sched.end_loan();
             sched.lag = 0;
         });
-        self.place(next);
+        self.place(next, None);
         true
     }
 
@@ -753,8 +754,7 @@ impl RunQueue {
         self.next_event(now)
     }
 
-    // The arriving thread's processor is this one, and it may not yet be off its last one.
-    fn place(&mut self, thread: &Resolved) {
+    fn restore_loan(thread: &Resolved) {
         let donation = sched(thread, |sched| {
             sched.charge_to.filter(|_| sched.lent.is_none())
         });
@@ -772,6 +772,11 @@ impl RunQueue {
                 sched.lent = payer;
             });
         }
+    }
+
+    // The arriving thread's processor is this one, and it may not yet be off its last one.
+    fn place(&mut self, thread: &Resolved, debt: Option<Debt>) {
+        Self::restore_loan(thread);
         let (account, path) = Self::account(thread);
         let average = self.average(account);
         sched(thread, |sched| {
@@ -788,6 +793,9 @@ impl RunQueue {
         });
         self.accounts.ready_mut(account).push(thread);
         self.accounts.activate(account, &path);
+        if let Some(debt) = debt {
+            self.accounts.merge_debt(debt);
+        }
         self.ready += 1;
     }
 
@@ -837,7 +845,7 @@ impl RunQueue {
             if let Some(wait) = wait
                 && claim(&first, wait.sequence) == Some(Wake::Waking)
             {
-                self.place(&first);
+                self.place(&first, None);
                 assert!(
                     advance(&first, Event::Place).is_some(),
                     "a claimed sleeper could not be placed"
@@ -883,8 +891,8 @@ impl RunQueue {
         true
     }
 
-    // The first ready thread off every processor leaves, carrying its lag from this queue's average.
-    fn take_off_cpu(&mut self, thief: usize) -> Option<Resolved> {
+    // The first ready thread off every processor leaves with thread lag and subtree debt.
+    fn take_off_cpu(&mut self, thief: usize) -> Option<(Resolved, Option<Debt>)> {
         let mut account = self.accounts.first();
         while let Some(group) = account {
             let mut cursor = self.accounts.ready(group).first.clone();
@@ -904,7 +912,9 @@ impl RunQueue {
                         }
                         sched.cpu = thief;
                     });
-                    return Some(at);
+                    let (account, path) = Self::account(&at);
+                    let debt = self.accounts.take_debt(account, &path);
+                    return Some((at, debt));
                 }
                 cursor = sched(&at, |sched| sched.next.clone());
             }
@@ -983,6 +993,19 @@ fn notify(target: usize) {
     if target != this_processor() {
         percpu::send_reschedule(target);
     }
+}
+
+// The caller holds the thread off both processors and holds neither run queue.
+fn take_migration_debt(thread: &Resolved, source: usize, target: usize) -> Option<Debt> {
+    if source == target {
+        return None;
+    }
+    RunQueue::restore_loan(thread);
+    let (account, path) = RunQueue::account(thread);
+    QUEUES[source]
+        .lock_ranked()
+        .accounts
+        .take_debt(account, &path)
 }
 
 static REPORTED: AtomicU64 = AtomicU64::new(0);
@@ -1479,17 +1502,19 @@ fn steal(context: &mut ThreadContext) -> bool {
             *count = QUEUES[cpu].lock(context).ready as u32;
         }
     }
-    let Some(source) = wake_state::steal_source(&ready, me) else {
-        return false;
-    };
-    let saved = interrupt::disable();
-    let taken = QUEUES[source].lock(context).take_off_cpu(me);
-    let stolen = taken.is_some();
-    if let Some(taken) = taken {
-        QUEUES[me].lock(context).place(&taken);
+    while let Some(source) = wake_state::steal_source(&ready, me) {
+        let saved = interrupt::disable();
+        let taken = QUEUES[source].lock(context).take_off_cpu(me);
+        if let Some((thread, debt)) = taken {
+            QUEUES[me].lock(context).place(&thread, debt);
+            saved.restore();
+            return true;
+        }
+        saved.restore();
+        // A pinned or still-running queue cannot rule out another source.
+        ready[source] = 0;
     }
-    saved.restore();
-    stolen
+    false
 }
 
 // It runs only when nothing else can, so it never logs: a thread lock it held could wait forever.
@@ -1678,6 +1703,7 @@ fn mark_runnable_on(thread: ThreadRef, selected: Option<usize>) {
     let me = this_processor();
     let cpu = selected.unwrap_or_else(|| target_for(me));
     let held = resolved(thread);
+    let debt = take_migration_debt(&held, me, cpu);
     let event = {
         let mut queue = QUEUES[cpu].lock_ranked();
         // Charged first, so the alarm below ends the running slice where it really ends.
@@ -1690,7 +1716,7 @@ fn mark_runnable_on(thread: ThreadRef, selected: Option<usize>) {
             sched.cpu = cpu;
             sched.pinned |= selected.is_some();
         });
-        queue.place(&held);
+        queue.place(&held, debt);
         (cpu == me && queue.current.is_some()).then(|| queue.next_event(now))
     };
     drop(held);
@@ -2045,10 +2071,6 @@ fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Opt
     }
     queue.leave_current();
     if let Some(next) = handed {
-        assert!(
-            advance(&next, Event::Place).is_some(),
-            "a handed thread could not be placed"
-        );
         if let Some(payer) = payer {
             let loan = Donation {
                 root: donation.map_or(call, |donation| donation.root),
@@ -2065,7 +2087,22 @@ fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Opt
                 });
             }
         }
-        queue.place(&next);
+        let source = sched(&next, |sched| sched.cpu);
+        let debt = if source == cpu {
+            None
+        } else {
+            // The blocked caller is off the ready tree while the source queue is locked.
+            drop(queue);
+            let debt = take_migration_debt(&next, source, cpu);
+            queue = QUEUES[cpu].lock(context);
+            debt
+        };
+        sched(&next, |sched| sched.cpu = cpu);
+        assert!(
+            advance(&next, Event::Place).is_some(),
+            "a handed thread could not be placed"
+        );
+        queue.place(&next, debt);
     }
     let next = queue
         .choose(Mode::Leave)
@@ -2142,21 +2179,24 @@ fn place_woken(held: &Resolved) {
     while held.task.is_on_cpu() {
         core::hint::spin_loop();
     }
+    let saved = interrupt::disable();
     let (previous, pinned) = sched(held, |sched| (sched.cpu, sched.pinned));
     let cpu = if pinned {
         previous
     } else {
         target_for(previous)
     };
+    let debt = take_migration_debt(held, previous, cpu);
     sched(held, |sched| sched.cpu = cpu);
     let mut queue = QUEUES[cpu].lock_ranked();
-    queue.place(held);
+    queue.place(held, debt);
     assert!(
         advance(held, Event::Place).is_some(),
         "a claimed thread could not be placed"
     );
     drop(queue);
     notify(cpu);
+    saved.restore();
 }
 
 // It stands on the stack and tables its teardown frees, so the reaper does that work.

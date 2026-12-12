@@ -529,9 +529,14 @@ after end-of-interrupt, and only when it had interrupts enabled. Every spin lock
 so critical sections need no preempt count. A ring 3 thread is preempted in its handoff, as a
 thread. Every lock is dropped before a switch. A new or woken thread goes to its last processor if
 that one idles, else to an idle one, else to its last, and any other processor it lands on gets the
-reschedule vector. An idle processor steals the first ready thread off every processor from the
-queue with the most, holding one run-queue lock at a time and interrupts off from the take to the
-place, so a runnable thread is on no queue and no processor only inside that one move.
+reschedule vector. An idle processor tries the busiest queue first, then the next if all
+candidates are pinned or still running. A move keeps interrupts off and holds at most one
+queue lock. Along with thread lag, the last runnable member takes any service above the
+local floor from each inactive level of its payer's path. An active branch keeps its own
+position. The destination adds these differences to its floor-clamped keys. Unopposed
+work advances the floor by at most the turn cost. No move changes completed service totals.
+This bounds the work of a transfer by tree depth. Two CPUs that both have members of a
+branch still make independent decisions.
 
 A `WaitQueue` (`kernel/src/wait.rs`) is a list of threads linked through their records under the
 queue's own lock, so a wake from a handler allocates nothing. A waiter checks its condition, links

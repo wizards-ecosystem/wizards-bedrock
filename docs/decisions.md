@@ -497,6 +497,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Scheduling, locks and time
 
+- **D-857** Amend D-815. Moving work takes the inactive payer's positive lead over the
+  source floor and the lead of each inactive branch on its path. The destination adds those
+  leads after clamping its own keys. Copying the lead charged it twice. Leaving it behind
+  rewarded migration. A processor with no competing work advances its floor by at most the
+  cost of the turn, so a trip through an idle queue cannot erase a lead. Billing stays on
+  the processor that ran the work. A move takes one queue lock at a time.
+
 - **D-846** A single atomic clock word retains the greatest observed time and a revocation bit.
   An observation concurrent with revocation cannot advance the frozen clock, and a counter below
   its calibration origin revokes it at the last served reading. Wrapping that subtraction turned

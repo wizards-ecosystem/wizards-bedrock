@@ -183,6 +183,10 @@ against them. A statement changes only together with the code it governs.
 
 - **Sharing.** On one processor, local work and each runnable child subtree have equal
   weight. Thread creation inside one subtree cannot increase its weight beside its peers.
+- **Migration.** A move transfers excess service once for each inactive source branch.
+  Active siblings keep their own keys. A move neither charges the work again nor credits
+  the source for completed work. Reusing an account slot cannot inherit a prior generation's
+  local debt.
 - **Per-processor state.** In ring 0 the `GS` base names this processor's entry area, and in ring 3
   it is zero. A thread runs on at most one processor. While a thread is on a processor, no other
   processor picks it, frees its stack or reuses its switch record.

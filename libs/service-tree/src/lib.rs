@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use order_tree::{Augment, Node, Store, Tree};
-use world_tree::{NodeRef, Path};
+use world_tree::{MAX_DEPTH, NodeRef, Path};
 
 type Id = u16;
 type Key = (u64, Id);
@@ -24,6 +24,13 @@ impl Augment for Least {
     fn holds(_: (), _: ()) -> bool {
         true
     }
+}
+
+#[derive(Debug)]
+pub struct Debt {
+    node: NodeRef,
+    local: u64,
+    branches: [u64; MAX_DEPTH as usize],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -214,12 +221,25 @@ impl<const N: usize> ServiceTree<N> {
         }
     }
 
-    // The running client still competes for the floor even when off the ready queue.
-    fn advance(&mut self, id: Id, charged: u64) {
-        let floor = self
+    fn has_peer(&self, id: Id, payer: Id) -> bool {
+        let account = self.at(id);
+        (id != payer && account.ready)
+            || account.children.first().is_some_and(|first| {
+                first != payer || account.children.next::<Least, _>(self, first).is_some()
+            })
+    }
+
+    // Unopposed work advances the floor without settling a payer's outstanding debt.
+    fn advance(&mut self, id: Id, (charged, payer): Key, turn: u64) {
+        let previous = self.at(id).floor;
+        let mut floor = self
             .winner(id)
             .map_or(charged, |(service, _)| charged.min(service));
-        self.at_mut(id).floor = floor.max(self.at(id).floor);
+        let next = previous.saturating_add(turn);
+        if floor > next && !self.has_peer(id, payer) {
+            floor = next;
+        }
+        self.at_mut(id).floor = floor.max(previous);
     }
 
     // Lifetime usage includes departed descendants. Service floors never enter the bill.
@@ -232,6 +252,63 @@ impl<const N: usize> ServiceTree<N> {
         }
     }
 
+    pub fn take_debt(&mut self, node: NodeRef, path: &Path) -> Option<Debt> {
+        let account = self.at_mut(id_for(node));
+        let local = if account.generation == node.generation && !account.ready {
+            account.local.saturating_sub(account.floor)
+        } else {
+            0
+        };
+        account.local -= local;
+        let mut debt = Debt {
+            node,
+            local,
+            branches: [0; MAX_DEPTH as usize],
+        };
+        let mut child = node;
+        for distance in 0..path.depth() {
+            let Some(parent) = path.nearest(distance) else {
+                unreachable!("the parent lies inside the path");
+            };
+            let id = id_for(child);
+            let account = self.at(id);
+            let group = self.at(id_for(parent));
+            if account.generation == child.generation
+                && account.parent == Some(id_for(parent))
+                && group.generation == parent.generation
+                && !account.active()
+            {
+                let offset = account.branch.key.0.saturating_sub(group.floor);
+                self.at_mut(id).branch.key.0 -= offset;
+                debt.branches[usize::from(distance)] = offset;
+            }
+            child = parent;
+        }
+        (debt.local != 0 || debt.branches.iter().any(|&service| service != 0)).then_some(debt)
+    }
+
+    // The destination already clamped these keys against its floors on activation.
+    pub fn merge_debt(&mut self, debt: Debt) {
+        let mut id = id_for(debt.node);
+        let account = self.at_mut(id);
+        if account.generation != debt.node.generation || !account.ready {
+            return;
+        }
+        account.local = account.local.saturating_add(debt.local);
+        for offset in debt.branches {
+            let Some(parent) = self.at(id).parent else {
+                break;
+            };
+            if offset != 0 {
+                self.unlink(parent, id);
+                let key = &mut self.at_mut(id).branch.key;
+                key.0 = key.0.saturating_add(offset);
+                self.link(parent, id);
+            }
+            id = parent;
+        }
+    }
+
     pub fn charge(&mut self, node: NodeRef, path: &Path, cost: u64) {
         let turn = cost.max(1);
         let mut id = self.locate(node, path);
@@ -239,7 +316,7 @@ impl<const N: usize> ServiceTree<N> {
         account.record(cost);
         let local = account.local.max(account.floor).saturating_add(turn);
         account.local = local;
-        self.advance(id, local);
+        self.advance(id, (local, id), turn);
         while let Some(parent) = self.at(id).parent {
             let linked = self.at(id).active();
             if linked {
@@ -257,7 +334,7 @@ impl<const N: usize> ServiceTree<N> {
                 self.link(parent, id);
             }
             self.at_mut(parent).record(cost);
-            self.advance(parent, service);
+            self.advance(parent, (service, id), turn);
             id = parent;
         }
     }

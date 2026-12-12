@@ -232,7 +232,8 @@ Phase 7:
 Phase 8:
 - Each CPU selects by subtree service, then by thread deadline within the chosen world.
   Synchronous call chains and file work carry the client's CPU account (D-815, D-816).
-  Group weights and cross-processor debt remain open in section 8.
+  A move carries the debt of inactive branches (D-857). Group weights and the share of
+  simultaneously active branches across processors remain open in section 8.
 - Generic `unmap` returns an `Unmapped` token that holds the detached frames. The caller releases
   the token after unlocking, as it does for task stacks and device ranges.
 - Paired roots retain PCID pairs on processors with PCID and INVPCID. Shootdowns cover both tags
@@ -335,7 +336,7 @@ Later phases:
 | The reseed signal: which virtual device tells a copy's Linux to reseed, and how Bedrock checks the guest did (D-747) | At Phase 12 | Linux's VM generation ID and vsock paths |
 | The reference image (D-746): which small Linux, which container runtime inside it, and how a standard container image reaches the world | At Phase 12 | Image size and boot-then-clone time |
 | Cloud NICs (virtio-net, ENA, gVNIC) | At a named deployment | That deployment |
-| Service across processors | Before worlds of different owners share processors | How weights derive from budgets and how moving work carries subtree debt across CPUs |
+| Service across processors | Before worlds of different owners share processors | How weights derive from budgets and how simultaneous activity on several CPUs shares one budget |
 | Ring version 2: unsolicited records for signals and scheduler notices (D-80, D-181) | At Phase 17 | Coalescing and overflow rules |
 | A bounded runner for static Linux binaries, at most about eighty system calls, with fork, control groups, ptrace and io_uring never offered | Late, after the planned phases | Phase 12's clone measurements: whether a cloned box is too heavy for small static servers |
 | Hardware for the user-interrupt and protection-key checks | When a phase needs them | Cost at that time |

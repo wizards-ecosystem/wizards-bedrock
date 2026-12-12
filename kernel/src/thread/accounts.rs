@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::num::NonZeroU16;
 
-use service_tree::ServiceTree;
+use service_tree::{Debt, ServiceTree};
 use world_tree::{NodeRef, Path};
 use wost::mm::pool;
 
@@ -181,6 +181,14 @@ impl Accounts {
 
     pub(super) fn charge(&mut self, account: Account, path: &Path, ran: u64) {
         self.tree.charge(account, path, ran);
+    }
+
+    pub(super) fn take_debt(&mut self, account: Account, path: &Path) -> Option<Debt> {
+        self.tree.take_debt(account, path)
+    }
+
+    pub(super) fn merge_debt(&mut self, debt: Debt) {
+        self.tree.merge_debt(debt);
     }
 
     pub(super) fn consumed(&self, node: NodeRef) -> u64 {
