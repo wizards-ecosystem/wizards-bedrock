@@ -38,7 +38,7 @@ const MAX_WINDOWS: u32 = 5;
 // Each read is a bus transaction: a dead chip costs seconds, never the harness's timeout.
 const MAX_POLLS: u32 = 100_000;
 
-// A stall past the step guard cannot fake agreement within one part in this twice.
+// Require consecutive measurements within one part in this.
 const AGREEMENT_DIVISOR: u64 = 64;
 
 // Inside the PIT's unambiguous 54.9 ms span.
@@ -154,15 +154,8 @@ pub(crate) struct Calibration {
     tsc_hz: u64,
     apic_hz: u64,
     invariant: bool,
-    source: CalibrationSource,
     cpuid_tsc_hz: Option<u64>,
     cpuid_base_hz: Option<u64>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CalibrationSource {
-    Pit,
-    Cpuid,
 }
 
 impl Calibration {
@@ -194,10 +187,7 @@ impl fmt::Display for Calibration {
             if self.invariant { " (invariant)" } else { "" },
             self.apic_hz,
         )?;
-        match self.source {
-            CalibrationSource::Pit => formatter.write_str(", measured against pit")?,
-            CalibrationSource::Cpuid => formatter.write_str(", tsc from cpuid")?,
-        }
+        formatter.write_str(", measured against pit")?;
         if let Some(cpuid_hz) = self.cpuid_tsc_hz {
             write!(formatter, ", cpuid tsc {cpuid_hz} hz")?;
         }
@@ -219,14 +209,19 @@ pub(crate) fn init() -> Result<Calibration, TimeError> {
     let invariant = cpu::has_invariant_tsc();
     apic::set_timer_divide(DIVIDE);
 
-    let rated = frequency
-        .tsc_hz()
-        .filter(|_| invariant)
-        .and_then(|hz| agreeing_pair(|| measure_apic_from_tsc(hz)));
-    let Some(mut calibration) = rated.or_else(|| agreeing_pair(|| measure(&mut pit))) else {
+    let Some(mut calibration) = agreeing_pair(|| measure(&mut pit)) else {
         pit.park();
         return Err(TimeError::Implausible);
     };
+    if invariant
+        && frequency
+            .tsc_hz()
+            .is_some_and(|hz| !close(hz, calibration.tsc_hz))
+    {
+        LAST_REFUSAL.store(Refusal::Disagreed as usize, Ordering::Relaxed);
+        pit.park();
+        return Err(TimeError::Implausible);
+    }
     calibration.cpuid_tsc_hz = frequency.tsc_hz();
     calibration.cpuid_base_hz = frequency.base_hz();
     let (Some(elapsed), Some(countdown)) = (
@@ -260,22 +255,14 @@ pub(crate) fn init() -> Result<Calibration, TimeError> {
     ORIGIN.store(cpu::timestamp(), Ordering::Relaxed);
     // The conversion publishes the origin with it: a reader that sees one sees both.
     TSC_TO_NANOSECONDS.store(elapsed.to_bits(), Ordering::Release);
-    // Only a PIT that measured the clock can watch it; one that refused would revoke it.
-    let reference = match calibration.source {
-        CalibrationSource::Pit => Some(pit),
-        CalibrationSource::Cpuid => {
-            pit.park();
-            None
-        }
-    };
     *HARDWARE.lock_leaf() = ClockHardware {
-        pit: reference,
+        pit: Some(pit),
         armed: None,
     };
     Ok(calibration)
 }
 
-// A stall of exactly the wrong length can slip every guard in one window, never in two agreeing.
+// Consecutive windows reduce noise; a full-span stall can still alias both measurements.
 fn agreeing_pair(mut sample: impl FnMut() -> Option<Calibration>) -> Option<Calibration> {
     let mut candidate: Option<Calibration> = None;
     let mut measured = 0;
@@ -296,47 +283,6 @@ fn agreeing_pair(mut sample: impl FnMut() -> Option<Calibration>) -> Option<Cali
         LAST_REFUSAL.store(Refusal::Disagreed as usize, Ordering::Relaxed);
     }
     None
-}
-
-fn measure_apic_from_tsc(tsc_hz: u64) -> Option<Calibration> {
-    const WINDOW_DIVISOR: u64 = 500;
-    const MAX_TSC_POLLS: u32 = 20_000_000;
-
-    let target = tsc_hz / WINDOW_DIVISOR;
-    if target == 0 {
-        return None;
-    }
-    apic::arm_timer(u32::MAX);
-    let apic_start = apic::timer_current_count();
-    let tsc_start = cpu::timestamp();
-    for _ in 0..MAX_TSC_POLLS {
-        if cpu::timestamp().checked_sub(tsc_start)? >= target {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    let apic_end = apic::timer_current_count();
-    let tsc_counted = cpu::timestamp().checked_sub(tsc_start)?;
-    if !(target..=target.saturating_add(target / 2)).contains(&tsc_counted) {
-        LAST_REFUSAL.store(Refusal::Overshot as usize, Ordering::Relaxed);
-        return None;
-    }
-    let apic_counted = u64::from(apic_start.checked_sub(apic_end)?);
-    let apic_hz = Timebase::new(tsc_hz, tsc_counted)?.convert(apic_counted);
-    LAST_TSC_HZ.store(tsc_hz, Ordering::Relaxed);
-    LAST_APIC_HZ.store(apic_hz, Ordering::Relaxed);
-    if !BELIEVABLE_APIC_HZ.contains(&apic_hz) || !BELIEVABLE_TSC_HZ.contains(&tsc_hz) {
-        LAST_REFUSAL.store(Refusal::NotBelievable as usize, Ordering::Relaxed);
-        return None;
-    }
-    Some(Calibration {
-        tsc_hz,
-        apic_hz,
-        invariant: true,
-        source: CalibrationSource::Cpuid,
-        cpuid_tsc_hz: Some(tsc_hz),
-        cpuid_base_hz: None,
-    })
 }
 
 fn measure(pit: &mut Pit) -> Option<Calibration> {
@@ -467,7 +413,6 @@ fn measured(pit: &mut Pit) -> Result<Calibration, Refusal> {
         tsc_hz,
         apic_hz,
         invariant: cpu::has_invariant_tsc(),
-        source: CalibrationSource::Pit,
         cpuid_tsc_hz: None,
         cpuid_base_hz: None,
     })

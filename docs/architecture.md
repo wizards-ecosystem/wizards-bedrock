@@ -587,12 +587,11 @@ to serial and a panic screen to the console, and halts the machine.
 The TSC is the clock and the local APIC timer is a one-shot alarm (`kernel/src/time.rs`). The alarm
 is armed only for the next slice end, sleeper deadline or world clock refresh, so an idle kernel
 with nothing due takes no timer interrupts. Time is nanoseconds through one multiply and shift
-(`libs/timebase`). Where the TSC is invariant and CPUID leaf 0x15 reports a complete rate,
-`time::init` takes that as the TSC rate and measures only the APIC timer against it. Otherwise it
-measures both against the 8254 PIT over 20 ms windows. Two consecutive windows must agree to
-one part in 64. Calibration gives up after five measurements or five discarded windows on each
-source. Leaf 0x16 is never used as a rate. When the PIT was the source it also checks live
-APIC windows as a watchdog. Two consecutive conclusive disagreements revoke public time: `Uptime`
+(`libs/timebase`). The 8254 PIT measures both rates over 20 ms windows. Two consecutive
+measurements must agree to one part in 64. A complete CPUID leaf 0x15 rate on an invariant TSC
+must agree with the measured rate too. Leaf 0x16 is diagnostic. Calibration gives up after five
+measurements or five discarded windows. A VM pause of a whole PIT period can still alias a
+measurement. The PIT stays active as a watchdog. Two consecutive conclusive disagreements revoke public time: `Uptime`
 stays at the last trusted value and scheduling continues on a private epoch.
 
 The processor that calibrated owns the clock: only its expiries arm and judge the PIT watchdog,

@@ -507,6 +507,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
   rate. The PIT stays claimed as a watchdog only when it was the calibration source, and two
   conclusive disagreements revoke the public clock while scheduling continues on a private epoch
   (D-225, D-459).
+- **D-814** Measure both the TSC and local APIC timer against the PIT even when an invariant
+  counter has a complete CPUID rate (amends D-36). Measuring one clock only against the other
+  cannot establish their scale. Refuse an inconsistent rated TSC and keep the PIT watchdog.
 - **D-572** The processor that calibrated the clock owns it and its PIT watchdog. The conversion is
   published with Release after the origin and read with Acquire, and revocation is one
   compare-and-swap of a word that carries the last trusted reading, so no reader on any processor

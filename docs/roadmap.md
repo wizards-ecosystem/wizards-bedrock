@@ -299,9 +299,8 @@ Later phases:
   or SSBD handling (`libs/x86-cpuid`).
 - The host tool's QEMU boots are verified on Linux; on the Windows host it has only been compiled
   and unit-tested.
-- A clock rated from CPUID leaf 0x15 has no independent check: the APIC timer is measured against
-  the same counter and no watchdog runs (`kernel/src/time.rs`). No supported machine takes that
-  path yet. Where the PIT counts, one PIT window must cross-check the rate before it is trusted.
+- Calibration and the watchdog use the PIT even on systems reporting a CPUID rate (D-814).
+  A full PIT period lost to host scheduling can alias a measurement.
 - The toolchain and the `limine` 0.5.0 pin change only when a concrete need forces it.
 
 ## 8. Open decisions
