@@ -278,7 +278,7 @@ fn batches(
 
 fn exchange_failure(reason: ExchangeError<Failure>) -> Failure {
     match reason {
-        ExchangeError::Ring => Failure::Child,
+        ExchangeError::Ring(_) | ExchangeError::Payload { .. } => Failure::Child,
         ExchangeError::Signal(reason) => reason,
     }
 }

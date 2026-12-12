@@ -64,7 +64,8 @@ pub trait CompletionSignal {
 
 #[derive(Debug)]
 pub enum ExchangeError<E> {
-    Ring,
+    Ring(Error),
+    Payload { member: usize },
     Signal(E),
 }
 
@@ -90,7 +91,7 @@ impl Pair {
     ) -> Result<(), ExchangeError<T::Error>> {
         self.receive
             .receive(memory, count)
-            .map_err(|_| ExchangeError::Ring)?;
+            .map_err(ExchangeError::Ring)?;
         signal
             .notify(Direction::Receive)
             .map(|_| ())
@@ -107,7 +108,7 @@ impl Pair {
         self.post_receive(memory, frames.len(), signal)?;
         self.transmit
             .transmit(memory, frames)
-            .map_err(|_| ExchangeError::Ring)?;
+            .map_err(ExchangeError::Ring)?;
         let before = signal
             .notify(Direction::Transmit)
             .map_err(ExchangeError::Signal)?;
@@ -122,20 +123,19 @@ impl Pair {
                 transmitting = self
                     .transmit
                     .poll(memory)
-                    .map_err(|_| ExchangeError::Ring)?
+                    .map_err(ExchangeError::Ring)?
                     .is_none();
             }
             if receiving
-                && let Some(received) =
-                    self.receive.poll(memory).map_err(|_| ExchangeError::Ring)?
+                && let Some(received) = self.receive.poll(memory).map_err(ExchangeError::Ring)?
             {
                 for (member, &packet) in received.packets().iter().enumerate() {
                     let frame = self
                         .receive
                         .read_frame(memory, packet, &mut buffer)
-                        .map_err(|_| ExchangeError::Ring)?;
+                        .map_err(ExchangeError::Ring)?;
                     if !check(member, frame) {
-                        return Err(ExchangeError::Ring);
+                        return Err(ExchangeError::Payload { member });
                     }
                 }
                 receiving = false;

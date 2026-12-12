@@ -221,7 +221,14 @@ fn batches(
                 frame == network::shard_frame(round, shard, member, true)
             })
             .map_err(|reason| match reason {
-                ExchangeError::Ring => "invalid ring or payload",
+                ExchangeError::Ring(error) => {
+                    warn!("net-bench: lane {shard} round {round} ring error: {error:?}");
+                    "invalid ring"
+                }
+                ExchangeError::Payload { member } => {
+                    warn!("net-bench: lane {shard} round {round} frame {member} did not match");
+                    "invalid payload"
+                }
                 ExchangeError::Signal(reason) => reason,
             })?;
     }
