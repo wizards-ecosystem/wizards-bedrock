@@ -219,6 +219,38 @@ impl Receive {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Batch {
+    receive: u32,
+    transmit: u32,
+}
+
+impl Batch {
+    pub fn new(receive: u32, transmit: u32) -> Option<Self> {
+        (receive < DESCRIPTORS as u32 && transmit < DESCRIPTORS as u32)
+            .then_some(Self { receive, transmit })
+    }
+
+    // A tail names the first descriptor beyond the batch, including at wraparound.
+    pub fn completed(
+        self,
+        mut read: impl FnMut(usize, usize, &mut [u8]) -> bool,
+    ) -> Result<bool, Error> {
+        for (page, tail) in [(RX_RING_PAGE, self.receive), (TX_RING_PAGE, self.transmit)] {
+            let latest = Ring::advance(tail as usize, DESCRIPTORS - 1);
+            let mut status = [0];
+            if !read(page, latest * DESCRIPTOR_BYTES + 12, &mut status) {
+                return Err(Error::Memory);
+            }
+            if status[0] & DONE == 0 {
+                return Ok(false);
+            }
+        }
+        fence(Ordering::Acquire);
+        Ok(true)
+    }
+}
+
 pub trait CompletionSignal {
     type Error;
 
@@ -294,5 +326,34 @@ impl Pair {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Batch, DESCRIPTOR_BYTES, DESCRIPTORS, DONE, RX_RING_PAGE, TX_RING_PAGE};
+
+    #[test]
+    fn batched_wait_requires_both_completion_descriptors_after_wrap() {
+        let Some(batch) = Batch::new(0, 1) else {
+            panic!("valid wrapped tails were refused");
+        };
+        let done = |page, offset| {
+            (page == RX_RING_PAGE && offset == (DESCRIPTORS - 1) * DESCRIPTOR_BYTES + 12)
+                || (page == TX_RING_PAGE && offset == 12)
+        };
+        for transmit_done in [false, true] {
+            let complete = batch.completed(|page, offset, status| {
+                if done(page, offset) && (page == RX_RING_PAGE || transmit_done) {
+                    status[0] = DONE;
+                }
+                true
+            });
+            assert_eq!(
+                complete,
+                Ok(transmit_done),
+                "both posted tails must complete"
+            );
+        }
     }
 }

@@ -165,17 +165,13 @@ fn measure(cpu: usize) -> Result<u64, Failure> {
     let rx = core::array::from_fn(|index| RX_PAGES[index].load(Ordering::Relaxed));
     let mut pair = Pair::new(tx, rx).map_err(|_| Failure::Child)?;
     let mut pages = Pages;
-    let mut signal = Signal {
-        generation,
-        deadline: 0,
-    };
+    let mut signal = Signal { generation };
     let first = FENCED_START + cpu * BATCHES_PER_CPU;
     let mut exchange = |batch| {
         let frames: [_; BATCH] = core::array::from_fn(|index| frame(batch, index, false));
         let frames = frames
             .each_ref()
             .map(<[u8; network::FRAME_BYTES]>::as_slice);
-        signal.deadline = uptime().saturating_add(IO_TIMEOUT_NS);
         pair.exchange(&mut pages, &frames, &mut signal, |index, received| {
             received == frame(batch, index, true)
         })
@@ -207,25 +203,38 @@ fn uptime() -> u64 {
 
 struct Signal {
     generation: u64,
-    deadline: u64,
 }
 
 impl CompletionSignal for Signal {
     type Error = Failure;
 
     fn publish(&mut self, receive: u32, transmit: u32) -> Result<u64, Failure> {
-        answer(raw_notify(
-            self.generation,
-            u64::from(receive),
-            u64::from(transmit),
-        ))
+        answer(
+            witness_rt::call_with(
+                Call::E1000eExchange,
+                [
+                    self.generation,
+                    receive.into(),
+                    transmit.into(),
+                    IO_TIMEOUT_NS,
+                    0,
+                ],
+            )
+            .cast_signed(),
+        )
     }
 
     fn wait(&mut self, sequence: u64) -> Result<u64, Failure> {
         answer(
             witness_rt::call_with(
                 Call::E1000eWait,
-                [self.generation, sequence, self.deadline, 0, 0],
+                [
+                    self.generation,
+                    sequence,
+                    uptime().saturating_add(IO_TIMEOUT_NS),
+                    0,
+                    0,
+                ],
             )
             .cast_signed(),
         )

@@ -317,7 +317,7 @@ pub mod witness {
     pub mod e1000e {
         pub const GENERATIONS: usize = 4;
         pub const WARMUP: usize = 8;
-        pub const MEASURED: usize = 256;
+        pub const MEASURED: usize = 512;
         pub const BATCHES_PER_CPU: usize = WARMUP + MEASURED;
         pub const FENCED_START: usize = GENERATIONS * BATCHES_PER_CPU;
         pub const TOTAL_BATCHES: usize = 2 * FENCED_START;
@@ -576,6 +576,7 @@ pub enum Call {
     NvmeReadBatch,
     E1000eNotify,
     E1000eWait,
+    E1000eExchange,
     Unknown(u64),
 }
 
@@ -598,6 +599,7 @@ impl Call {
             13 => Self::NvmeReadBatch,
             16 => Self::E1000eNotify,
             17 => Self::E1000eWait,
+            18 => Self::E1000eExchange,
             other => Self::Unknown(other),
         }
     }
@@ -620,6 +622,7 @@ impl Call {
             Self::NvmeReadBatch => 13,
             Self::E1000eNotify => 16,
             Self::E1000eWait => 17,
+            Self::E1000eExchange => 18,
             Self::Unknown(other) => other,
         }
     }

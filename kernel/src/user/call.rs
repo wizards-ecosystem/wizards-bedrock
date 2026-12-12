@@ -156,6 +156,19 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
             });
             registers.set_return(device_answer(answer));
         }
+        Call::E1000eExchange => {
+            let answer = device_caller().and_then(|process| {
+                crate::e1000e::exchange(
+                    context,
+                    process,
+                    registers.rdi(),
+                    registers.rsi(),
+                    registers.rdx(),
+                    registers.r10(),
+                )
+            });
+            registers.set_return(device_answer(answer));
+        }
         Call::E1000eWait => {
             let answer = device_caller().and_then(|process| {
                 crate::e1000e::wait(

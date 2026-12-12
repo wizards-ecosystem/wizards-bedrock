@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use e1000e::{BUFFER_PAGES, DESCRIPTORS, PAGES, RX_BUFFERS, TX_BUFFERS};
+use e1000e::{BUFFER_PAGES, Batch, DESCRIPTORS, PAGES, RX_BUFFERS, TX_BUFFERS};
 use native_abi::ring::status;
 use world_tree::{NodeRef, WorldState};
 use wost::arch::current::percpu;
@@ -29,6 +29,7 @@ static DRIVER: ThreadLock<rank::Storage, Driver> = ThreadLock::new(Driver {
 static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 static WAITERS: WaitQueue = WaitQueue::new();
 const SEQUENCE_MASK: u64 = i64::MAX as u64;
+const MAX_BATCH_TIMEOUT_NS: u64 = 5_000_000_000;
 
 struct Driver {
     device: Option<Device>,
@@ -163,6 +164,10 @@ pub(crate) fn notify(
     }
     let mut driver = DRIVER.lock();
     authorize_cpu(&driver, process, generation)?;
+    publish(&mut driver, receive, transmit)
+}
+
+fn publish(driver: &mut Driver, receive: Option<u32>, transmit: Option<u32>) -> Result<u64, u32> {
     let sequence = interrupt_sequence();
     driver
         .device
@@ -218,6 +223,56 @@ pub(crate) fn wait(
             return Err(status::TIMED_OUT);
         }
         WAITERS.wait_until(context, Some(deadline), || interrupt_sequence() != after);
+    }
+}
+
+// Batch waits take a relative timeout and observe descriptor status within the active loan.
+pub(crate) fn exchange(
+    context: &mut ThreadContext,
+    process: ProcessRef,
+    generation: u64,
+    receive: u64,
+    transmit: u64,
+    timeout_ns: u64,
+) -> Result<u64, u32> {
+    if timeout_ns == 0 || timeout_ns > MAX_BATCH_TIMEOUT_NS {
+        return Err(status::DENIED);
+    }
+    if !time::is_calibrated() {
+        return Err(status::UNAVAILABLE);
+    }
+    let receive = u32::try_from(receive).map_err(|_| status::DENIED)?;
+    let transmit = u32::try_from(transmit).map_err(|_| status::DENIED)?;
+    let batch = Batch::new(receive, transmit).ok_or(status::DENIED)?;
+    let clock = registry::clock(process.world()).ok_or(status::DEAD)?;
+    let deadline = clock.to_host_ns(clock.now_ns().saturating_add(timeout_ns));
+    let mut driver = DRIVER.lock();
+    authorize_cpu(&driver, process, generation)?;
+    publish(&mut driver, Some(receive), Some(transmit))?;
+    loop {
+        let sequence = interrupt_sequence();
+        let active = driver.active.as_mut().ok_or(status::DEAD)?;
+        let pages = active.loan.segments();
+        let completed = batch
+            .completed(|page, offset, status| {
+                pages
+                    .get(page)
+                    .is_some_and(|page| page.read_at(offset, status))
+            })
+            .map_err(|_| status::IO)?;
+        if completed {
+            return Ok(sequence);
+        }
+        drop(driver);
+        if !time::is_calibrated() {
+            return Err(status::UNAVAILABLE);
+        }
+        if time::now_ns() >= deadline {
+            return Err(status::TIMED_OUT);
+        }
+        WAITERS.wait_until(context, Some(deadline), || interrupt_sequence() != sequence);
+        driver = DRIVER.lock();
+        authorize_cpu(&driver, process, generation)?;
     }
 }
 
