@@ -207,8 +207,9 @@ Phase 7:
   time: a second answers `BUSY`.
 - Each process has one fixed ring and timers expire only on kernel entry (`kernel/src/queue.rs`).
   Each world has its own clock page, precision, raw time right and random stream
-  (`kernel/src/timepage.rs`, `kernel/src/world.rs`). Time still needs the recorded mode, which
-  needs the log.
+  (`kernel/src/timepage.rs`, `kernel/src/world.rs`). The durable block writer and its replacement
+  use the sequenced replay record in `native_abi::replay` (D-883). Recording time and randomness
+  uses the stream in Phase 15.
 - Channels carry messages and moved handles between endpoints in one world or across worlds,
   re-homing a moved endpoint into its reader's world (`kernel/src/channel.rs`), and a ring
   `ChannelCall` is answered once by a single-use reply right (`kernel/src/queue/call.rs`). Registered buffers

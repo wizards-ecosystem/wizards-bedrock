@@ -1351,7 +1351,11 @@ keeps writing between three kills spaced a second apart.
 Each batch uses one queue, rotating between queues. Its payloads are flushed before its
 receipt, which is flushed before acknowledgment. The replacement receives the client's
 last acknowledged batch with its generation and memory grants. It checks the receipt and
-payload before deciding to replay. The gate cuts after posting data,
+payload before deciding to replay. The receipt contains an eight-byte digest in a replay record.
+The record starts with `WZLG`, a one-byte version, a one-byte kind, a two-byte payload length
+and an eight-byte nonzero stream sequence. Integers are little endian. The write and replay paths
+use the batch as the sequence and check every copy in the receipt sector. Replay also reads sectors
+written with the earlier receipt encoding. The gate cuts after posting data,
 after writing the receipt and after flushing it. During the interrupted boot a control sector holds the replacement
 before replay. The host kills that VM, checks the disk, clears the control sector and
 requires a fresh machine to resume at the last surviving receipt.

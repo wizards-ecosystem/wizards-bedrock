@@ -114,11 +114,9 @@ fn persist(queues: &mut [Option<Queue>], intent: &Intent, cut: Cut) -> Result<()
     }
     queue.complete(posted)?;
     flush(queue)?;
+    let bytes = receipt(intent.batch).ok_or(Failure::Child)?;
     let posted = queue.submit(
-        &[Operation::Write(
-            receipt_sector(intent.batch),
-            &receipt(intent.batch),
-        )],
+        &[Operation::Write(receipt_sector(intent.batch), &bytes)],
         true,
     )?;
     queue.complete(posted)?;
@@ -161,7 +159,9 @@ fn reconcile(queue: &mut Queue, previous: u16, pending: u16) -> Result<Recovery,
     if control != [0; SECTOR_BYTES] {
         return Err(Failure::Child);
     }
-    queue.read_data(posted, 1, &receipt(previous))?;
+    if decode_receipt(receipt_sector(previous), &queue.read_member(posted, 1)?) != Some(previous) {
+        return Err(Failure::Child);
+    }
     verify_payloads(queue, posted, DATA, previous)?;
     match decode_receipt(receipt_sector(pending), &queue.read_member(posted, 2)?) {
         Some(batch) if batch == pending => {

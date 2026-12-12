@@ -5,6 +5,7 @@
     deny(clippy::expect_used, clippy::panic, clippy::unwrap_used)
 )]
 
+pub mod replay;
 mod rights;
 pub mod ring;
 pub mod timepage;
@@ -454,6 +455,10 @@ pub mod witness {
     }
 
     pub mod block_write {
+        use core::num::NonZeroU64;
+
+        use crate::replay::{self, Kind, Record};
+
         const SAMPLE_BITS: usize = 9;
         const REPORT_SHIFT: usize = 32 + SAMPLE_BITS * RECOVERIES;
         const REPORT: u64 = 0b01101 << REPORT_SHIFT;
@@ -522,7 +527,55 @@ pub mod witness {
             FIRST_RECEIPT_SECTOR + u64::from(batch % 2)
         }
 
-        pub fn receipt(batch: u16) -> [u8; SECTOR_BYTES] {
+        const LEGACY_MAGIC: [u8; 6] = *b"WBRC01";
+        const RECORD_BYTES: usize = 32;
+        const PAYLOAD_END: usize = replay::HEADER_BYTES + size_of::<u64>();
+
+        pub fn receipt(batch: u16) -> Option<[u8; SECTOR_BYTES]> {
+            let mut record = [0; RECORD_BYTES];
+            Record {
+                kind: Kind::BlockCommit,
+                sequence: NonZeroU64::new(u64::from(batch))?,
+                payload: &digest(batch),
+            }
+            .write(&mut record[..PAYLOAD_END])?;
+            let mut bytes = [0; SECTOR_BYTES];
+            for chunk in bytes.as_chunks_mut::<RECORD_BYTES>().0 {
+                *chunk = record;
+            }
+            Some(bytes)
+        }
+
+        pub fn decode_receipt(lba: u64, bytes: &[u8; SECTOR_BYTES]) -> Option<u16> {
+            if bytes.starts_with(&LEGACY_MAGIC) {
+                let batch = u16::from_le_bytes([bytes[6], bytes[7]]);
+                let digest = digest(batch);
+                return (batch != 0
+                    && lba == receipt_sector(batch)
+                    && bytes.as_chunks::<16>().0.iter().all(|chunk| {
+                        chunk[..6] == LEGACY_MAGIC
+                            && chunk[6..8] == batch.to_le_bytes()
+                            && chunk[8..] == digest
+                    }))
+                .then_some(batch);
+            }
+            let record = Record::read(&bytes[..PAYLOAD_END])?;
+            let batch = u16::try_from(record.sequence.get()).ok()?;
+            (record.kind == Kind::BlockCommit
+                && lba == receipt_sector(batch)
+                && bytes[PAYLOAD_END..RECORD_BYTES]
+                    .iter()
+                    .all(|&byte| byte == 0)
+                && record.payload == digest(batch)
+                && bytes
+                    .as_chunks::<RECORD_BYTES>()
+                    .0
+                    .iter()
+                    .all(|chunk| chunk.as_slice() == &bytes[..RECORD_BYTES]))
+            .then_some(batch)
+        }
+
+        fn digest(batch: u16) -> [u8; size_of::<u64>()] {
             let mut digest = 0xcbf2_9ce4_8422_2325u64;
             for member in 0..BATCH {
                 for byte in sector(batch, member)
@@ -533,21 +586,7 @@ pub mod witness {
                     digest = (digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
                 }
             }
-            let mut record = [0; 16];
-            record[..6].copy_from_slice(b"WBRC01");
-            record[6..8].copy_from_slice(&batch.to_le_bytes());
-            record[8..].copy_from_slice(&digest.to_le_bytes());
-            let mut bytes = [0; SECTOR_BYTES];
-            for chunk in bytes.as_chunks_mut::<16>().0 {
-                *chunk = record;
-            }
-            bytes
-        }
-
-        pub fn decode_receipt(lba: u64, bytes: &[u8; SECTOR_BYTES]) -> Option<u16> {
-            let batch = u16::from_le_bytes([bytes[6], bytes[7]]);
-            (batch != 0 && lba == receipt_sector(batch) && *bytes == receipt(batch))
-                .then_some(batch)
+            digest.to_le_bytes()
         }
     }
 

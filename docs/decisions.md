@@ -1589,6 +1589,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   measures from the kill request to the replay FLUSH acknowledgment. The host checks the latest
   acknowledged contents of each scratch sector after the run (amends D-801).
 
+- **D-883** Durable receipts and their replay use a versioned record with a kind, a nonzero stream
+  sequence and length-delimited bytes. The scratch writer stores a block commit with the batch
+  number and payload digest. It keeps two alternating sectors, checks every copy of a receipt
+  against the sector and expected digest, and accepts the original receipt encoding on recovery.
+  The checkpoint extent, flush ordering and commit point stay as in D-820 and D-821.
+
 - **D-801** The write-recovery witness uses a fresh raw disk named by a QEMU-only PCI requester
   handoff. The writable attachment requires explicit root consent and FLUSH support. Write intents
   live in client memory shared read-only with the driver and outside the DMA mappings. The client
