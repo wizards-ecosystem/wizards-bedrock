@@ -1,8 +1,9 @@
-use std::process::Command;
+use std::fs::{self, File};
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::paths::Paths;
+use crate::paths::{Paths, reserve_directory};
 
 const MODELS: &str = "models";
 const CLEAN: &str = "Model checking completed. No error has been found.";
@@ -140,28 +141,38 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
 
 pub(crate) fn verify(paths: &Paths) -> Result<()> {
     crate::vendor::verify_listing(&paths.tla_checksums())?;
+    let run = reserve_directory(&paths.target_dir().join("model-check"))?;
+    println!(
+        "[xtask] model-check: logs and checkpoints in {}",
+        run.display()
+    );
     let mut failures = Vec::new();
     for &(model, config, violated) in RUNS {
         println!("[xtask] model-check: TLC over {MODELS}/{model} with {config}");
-        let scratch = paths.target_dir().join("model-check").join(config);
-        if scratch.exists() {
-            std::fs::remove_dir_all(&scratch)
-                .with_context(|| format!("resetting {}", scratch.display()))?;
-        }
-        std::fs::create_dir_all(&scratch)
-            .with_context(|| format!("creating {}", scratch.display()))?;
-        let output = Command::new("java")
+        let scratch = run.join(config);
+        fs::create_dir(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
+        let transcript = run.join(format!("{config}.log"));
+        let log = File::create(&transcript)
+            .with_context(|| format!("creating {}", transcript.display()))?;
+        let diagnostics = log.try_clone()?;
+        let status = Command::new("java")
             .current_dir(paths.root().join(MODELS))
             // TLC's default collector spends most of a short run in garbage collection.
             .arg("-XX:+UseParallelGC")
             .arg("-cp")
             .arg(paths.tla_jar())
-            .args(["tlc2.TLC", "-cleanup", "-noGenerateSpecTE", "-metadir"])
+            .args([
+                "tlc2.TLC", "-cleanup", "-noGenerateSpecTE", "-lncheck", "final", "-metadir",
+            ])
             .arg(&scratch)
             .args(["-config", config, model])
-            .output()
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(diagnostics))
+            .status()
             .context("could not run java; put the JVM that runs TLC on PATH")?;
-        let report = String::from_utf8_lossy(&output.stdout);
+        let bytes =
+            fs::read(&transcript).with_context(|| format!("reading {}", transcript.display()))?;
+        let report = String::from_utf8_lossy(&bytes);
         for line in report.lines() {
             let states = line.contains("distinct states found") && !line.starts_with("Progress");
             if states || line.starts_with("Finished in") {
@@ -169,19 +180,15 @@ pub(crate) fn verify(paths: &Paths) -> Result<()> {
             }
         }
         let expected = match violated {
-            None => output.status.success() && report.contains(CLEAN),
+            None => status.success() && report.contains(CLEAN),
             Some(invariant) => {
-                !output.status.success()
+                !status.success()
                     && report.contains(&format!("Error: Invariant {invariant} is violated."))
             }
         };
         if !expected {
             print!("{report}");
-            eprint!("{}", String::from_utf8_lossy(&output.stderr));
-            eprintln!(
-                "[xtask] unexpected TLC result for {config} ({})",
-                output.status
-            );
+            eprintln!("[xtask] unexpected TLC result for {config} ({status})");
             failures.push(config);
         }
     }

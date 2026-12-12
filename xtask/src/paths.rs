@@ -120,26 +120,9 @@ pub(crate) struct RunDirectory {
 }
 
 impl RunDirectory {
-    #[expect(
-        clippy::std_instead_of_core,
-        reason = "core::io::ErrorKind is unstable"
-    )]
     pub(crate) fn create(paths: &Paths) -> Result<Self> {
-        let parent = paths.target_dir.join(QEMU_RUNS);
-        std::fs::create_dir_all(&parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-        // PIDs can coincide across namespaces sharing a target directory.
-        let mut sequence = 0_u64;
-        loop {
-            let path = parent.join(format!("{}-{sequence}", std::process::id()));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => sequence += 1,
-                Err(error) => {
-                    return Err(error).with_context(|| format!("creating {}", path.display()));
-                }
-            }
-        }
+        let path = reserve_directory(&paths.target_dir.join(QEMU_RUNS))?;
+        Ok(Self { path })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -148,6 +131,26 @@ impl RunDirectory {
 
     pub(crate) fn image(&self) -> PathBuf {
         self.path.join(IMAGE_NAME)
+    }
+}
+
+#[expect(
+    clippy::std_instead_of_core,
+    reason = "core::io::ErrorKind is unstable"
+)]
+pub(crate) fn reserve_directory(parent: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    // PIDs can coincide across namespaces sharing a target directory.
+    let mut sequence = 0_u64;
+    loop {
+        let path = parent.join(format!("{}-{sequence}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => sequence += 1,
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", path.display()));
+            }
+        }
     }
 }
 

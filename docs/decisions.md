@@ -1664,6 +1664,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Build, gate and release
 
+- **D-875** Reserve a new directory for each TLC invocation of `model-check`, with separate
+  transcripts and state directories for each configuration. Preserve progress and failures
+  across retries. Run the liveness pass after exploring the complete graph to avoid repeated
+  passes over partial graphs.
+
 - **D-845** QEMU runs reserve their scratch directories by exclusive creation. A process ID
   can recur across containers sharing one target directory. Only the successful creator
   removes its directory, so another live run keeps its image and recovery evidence.

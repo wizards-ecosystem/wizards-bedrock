@@ -1633,6 +1633,8 @@ after the peer began a re-home, and every re-home and write ends.
 Each `*.cfg` named after a mutation must violate its named invariant.
 `cargo xtask model-check` runs them with the digest-pinned `tools/tla/tla2tools.jar`, including
 a two-world re-home with one move per end, and the frozen-commit and write-once mutations.
+Liveness runs after the state graph is complete. Each invocation keeps its transcripts and
+checkpoints under its own `target/model-check` directory.
 The larger re-home configurations remain separate. From `models/` run
 `java -XX:+UseParallelGC -cp ../tools/tla/tla2tools.jar tlc2.TLC -config Rehome.cfg Rehome.tla`.
 Repeat for `Rehome.bounce.cfg`, `Rehome.no-recheck.cfg`, `Rehome.tip-teardown.cfg` and
