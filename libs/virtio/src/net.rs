@@ -3,6 +3,9 @@ use core::sync::atomic::{Ordering, fence};
 use crate::split::{self, DESCRIPTOR_BYTES, Memory, USED_ELEMENT_BYTES};
 
 pub const DEPTH: u16 = 32;
+pub const CONTROL_QUEUE: u64 = 1 << 17;
+pub const MULTIQUEUE: u64 = 1 << 22;
+pub const MAX_QUEUE_PAIRS: u32 = 8;
 pub const BATCH: usize = DEPTH as usize;
 pub const AVAILABLE: usize = BATCH * DESCRIPTOR_BYTES;
 const USED_EVENT: usize = AVAILABLE + split::RING_ELEMENTS + BATCH * size_of::<u16>();
@@ -50,6 +53,103 @@ pub enum Error {
     Queue,
     Memory,
     Completion,
+}
+
+pub trait CompletionSignal {
+    type Error;
+
+    fn notify(&mut self, direction: Direction) -> Result<u64, Self::Error>;
+    fn wait(&mut self, direction: Direction, after: u64) -> Result<u64, Self::Error>;
+}
+
+#[derive(Debug)]
+pub enum ExchangeError<E> {
+    Ring,
+    Signal(E),
+}
+
+#[derive(Debug)]
+pub struct Pair {
+    receive: Queue,
+    transmit: Queue,
+}
+
+impl Pair {
+    pub const fn new(addresses: [[u64; 2]; PAIRS]) -> Self {
+        Self {
+            receive: Queue::new(Direction::Receive, addresses),
+            transmit: Queue::new(Direction::Transmit, addresses),
+        }
+    }
+
+    pub fn post_receive<T: CompletionSignal>(
+        &mut self,
+        memory: &mut impl Memory,
+        count: usize,
+        signal: &mut T,
+    ) -> Result<(), ExchangeError<T::Error>> {
+        self.receive
+            .receive(memory, count)
+            .map_err(|_| ExchangeError::Ring)?;
+        signal
+            .notify(Direction::Receive)
+            .map(|_| ())
+            .map_err(ExchangeError::Signal)
+    }
+
+    pub fn exchange<T: CompletionSignal>(
+        &mut self,
+        memory: &mut impl Memory,
+        frames: &[&[u8]],
+        signal: &mut T,
+        mut check: impl FnMut(usize, &[u8]) -> bool,
+    ) -> Result<(), ExchangeError<T::Error>> {
+        self.post_receive(memory, frames.len(), signal)?;
+        self.transmit
+            .transmit(memory, frames)
+            .map_err(|_| ExchangeError::Ring)?;
+        let before = signal
+            .notify(Direction::Transmit)
+            .map_err(ExchangeError::Signal)?;
+        let mut sequence = signal
+            .wait(Direction::Transmit, before)
+            .map_err(ExchangeError::Signal)?;
+        let mut transmitting = true;
+        let mut receiving = true;
+        let mut buffer = [0; MAX_FRAME];
+        loop {
+            if transmitting {
+                transmitting = self
+                    .transmit
+                    .poll(memory)
+                    .map_err(|_| ExchangeError::Ring)?
+                    .is_none();
+            }
+            if receiving
+                && let Some(received) =
+                    self.receive.poll(memory).map_err(|_| ExchangeError::Ring)?
+            {
+                for (member, &packet) in received.packets().iter().enumerate() {
+                    let frame = self
+                        .receive
+                        .read_frame(memory, packet, &mut buffer)
+                        .map_err(|_| ExchangeError::Ring)?;
+                    if !check(member, frame) {
+                        return Err(ExchangeError::Ring);
+                    }
+                }
+                receiving = false;
+            }
+            let pending = match (transmitting, receiving) {
+                (true, _) => Direction::Transmit,
+                (false, true) => Direction::Receive,
+                (false, false) => return Ok(()),
+            };
+            sequence = signal
+                .wait(pending, sequence)
+                .map_err(ExchangeError::Signal)?;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
