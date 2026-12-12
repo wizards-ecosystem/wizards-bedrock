@@ -9,7 +9,6 @@ const CLEAN: &str = "Model checking completed. No error has been found.";
 
 // Each configuration with the invariant TLC must report violated, or none for a correct model.
 const RUNS: &[(&str, &str, Option<&str>)] = &[
-    ("Rehome.tla", "Rehome.small.cfg", None),
     (
         "Rehome.tla",
         "Rehome.frozen-commit.cfg",
@@ -112,6 +111,17 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("Call.tla", "Call.cfg", None),
     ("Call.tla", "Call.unchecked-reply.cfg", Some("ReplyOnce")),
+    ("ProcessExit.tla", "ProcessExit.cfg", None),
+    (
+        "ProcessExit.tla",
+        "ProcessExit.early-count.cfg",
+        Some("BudgetReturned"),
+    ),
+    (
+        "ProcessExit.tla",
+        "ProcessExit.borrowed.cfg",
+        Some("NoBorrowedReuse"),
+    ),
     ("ProcessEvent.tla", "ProcessEvent.cfg", None),
     (
         "ProcessEvent.tla",
@@ -124,10 +134,13 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         "ServiceLoan.unchecked-ancestor.cfg",
         Some("NoInvalidBilling"),
     ),
+    // Run the largest temporal graph last so its resource demands cannot hide other results.
+    ("Rehome.tla", "Rehome.small.cfg", None),
 ];
 
 pub(crate) fn verify(paths: &Paths) -> Result<()> {
     crate::vendor::verify_listing(&paths.tla_checksums())?;
+    let mut failures = Vec::new();
     for &(model, config, violated) in RUNS {
         println!("[xtask] model-check: TLC over {MODELS}/{model} with {config}");
         let scratch = paths.target_dir().join("model-check").join(config);
@@ -165,12 +178,18 @@ pub(crate) fn verify(paths: &Paths) -> Result<()> {
         if !expected {
             print!("{report}");
             eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            eprintln!(
+                "[xtask] unexpected TLC result for {config} ({})",
+                output.status
+            );
+            failures.push(config);
         }
-        ensure!(
-            expected,
-            "TLC did not classify {model} with {config} as expected"
-        );
     }
+    ensure!(
+        failures.is_empty(),
+        "TLC did not classify these configurations as expected: {}",
+        failures.join(", ")
+    );
     println!("[xtask] model-check passed with every deliberate mutation caught");
     Ok(())
 }

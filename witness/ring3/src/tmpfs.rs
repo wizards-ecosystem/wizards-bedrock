@@ -218,12 +218,18 @@ fn expect(
 
 pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
     with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
-        let (process, channel) = program.spawn_connected(Child {
+        let server = Child {
             world,
             argument: witness::behaviour::TMPFS,
             stack_pages: 32,
             grants: None,
-        })?;
+        };
+        let (process, channel) = program.spawn_connected(server)?;
+        match program.spawn_connected(server) {
+            Err(Failure::Refused(Opcode::ProcessSpawn, status::LIMIT)) => {}
+            Err(failure) => return Err(failure),
+            Ok(_) => return Err(Failure::Child),
+        }
         let reply = expect(program, channel, CREATE, 0, 0, b"file", (4, OK))?;
         let file = word(&reply, TOKEN_AT);
         let mut aliases = [0; HANDLES - 1];
@@ -420,16 +426,14 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         if program.wait(process)? != (wait::EXITED, witness::AGREED) {
             return Err(Failure::Child);
         }
-        let (disconnected, channel) = program.spawn_connected(Child {
-            world,
-            argument: witness::behaviour::TMPFS,
-            stack_pages: 32,
-            grants: None,
-        })?;
-        expect(program, channel, CREATE, 0, 0, b"abandoned", (9, OK))?;
-        program.handle(Opcode::Close, channel)?;
-        if program.wait(disconnected)? != (wait::EXITED, witness::AGREED) {
-            return Err(Failure::Child);
+        // Each Wait must make the world's one thread slot available without a retry.
+        for _ in 0..3 {
+            let (disconnected, channel) = program.spawn_connected(server)?;
+            expect(program, channel, CREATE, 0, 0, b"abandoned", (9, OK))?;
+            program.handle(Opcode::Close, channel)?;
+            if program.wait(disconnected)? != (wait::EXITED, witness::AGREED) {
+                return Err(Failure::Child);
+            }
         }
         Ok(())
     })

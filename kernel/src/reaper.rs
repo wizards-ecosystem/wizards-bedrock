@@ -4,6 +4,7 @@ use world_tree::{NodeRef, Progress, WorldStep};
 use wost::mm::pool;
 use wost::sync::SpinLock;
 
+use crate::process::ProcessRef;
 use crate::rank;
 use crate::thread::{self, ThreadContext, ThreadRef};
 use crate::time::{self, NANOSECONDS_PER_MS};
@@ -23,12 +24,53 @@ enum Work {
     Spaces(NodeRef),
 }
 
+// A pending teardown lives on the record that still needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exited {
+    Thread(ThreadRef),
+    Process(ProcessRef),
+}
+
+impl Exited {
+    fn link(self, next: Option<Self>) -> Option<Self> {
+        match self {
+            Self::Thread(thread) => thread::link_reap(thread, next),
+            Self::Process(process) => process.link_reap(next),
+        }
+    }
+
+    fn step(self, context: &mut ThreadContext) -> Option<Self> {
+        let owner = match self {
+            Self::Thread(thread) => {
+                if !thread::is_off_cpu(thread) {
+                    return Some(self);
+                }
+                let Some(owner) = thread::owner(thread) else {
+                    return (!thread::release(context, thread)).then_some(self);
+                };
+                if !owner.unbind(thread) {
+                    return Some(self);
+                }
+                let status = thread::exit_status(thread);
+                if !thread::release(context, thread) {
+                    return Some(self);
+                }
+                if !owner.depart(status) {
+                    return None;
+                }
+                owner
+            }
+            Self::Process(owner) => owner,
+        };
+        (!owner.finish(context)).then_some(Self::Process(owner))
+    }
+}
+
 #[derive(Debug)]
 struct Pending {
-    // Exited threads, linked through their own records, so the list costs nothing to grow.
-    first: Option<ThreadRef>,
-    last: Option<ThreadRef>,
-    threads: usize,
+    first: Option<Exited>,
+    last: Option<Exited>,
+    exits: usize,
     entries: [Option<Work>; DEPTH],
     head: usize,
     len: usize,
@@ -42,7 +84,7 @@ static WORKER: WaitQueue = WaitQueue::new();
 static PENDING: SpinLock<rank::Reap, Pending> = SpinLock::new(Pending {
     first: None,
     last: None,
-    threads: 0,
+    exits: 0,
     entries: [None; DEPTH],
     head: 0,
     len: 0,
@@ -50,23 +92,27 @@ static PENDING: SpinLock<rank::Reap, Pending> = SpinLock::new(Pending {
 });
 
 impl Pending {
-    fn push_thread(&mut self, exited: ThreadRef) {
-        thread::link_reap(exited, None);
+    fn push_exit(&mut self, exited: Exited) {
         match self.last {
-            Some(last) => thread::link_reap(last, Some(exited)),
+            Some(last) => {
+                assert!(
+                    last.link(Some(exited)).is_none(),
+                    "the reaper tail already had a successor"
+                );
+            }
             None => self.first = Some(exited),
         }
         self.last = Some(exited);
-        self.threads += 1;
+        self.exits += 1;
     }
 
-    fn pop_thread(&mut self) -> Option<ThreadRef> {
+    fn pop_exit(&mut self) -> Option<Exited> {
         let first = self.first?;
-        self.first = thread::reap_next(first);
+        self.first = first.link(None);
         if self.first.is_none() {
             self.last = None;
         }
-        self.threads -= 1;
+        self.exits -= 1;
         self.stepping += 1;
         Some(first)
     }
@@ -95,7 +141,7 @@ impl Pending {
 
 // From the exiting thread, interrupts off, before it leaves its processor.
 pub(crate) fn submit(context: &mut ThreadContext, exited: ThreadRef) {
-    PENDING.lock(context).push_thread(exited);
+    PENDING.lock(context).push_exit(Exited::Thread(exited));
     request();
 }
 
@@ -160,21 +206,21 @@ fn work_forever(context: &mut ThreadContext, _: usize) {
     }
 }
 
-// One round in submission order: each thread is reaped and each world steps until it must wait,
+// One round in submission order: each exit is reaped and each world steps until it must wait,
 // or it rejoins the tail for the next.
 fn run(context: &mut ThreadContext) -> (bool, bool) {
     let mut progressed = false;
-    let round = PENDING.lock(context).threads;
+    let round = PENDING.lock(context).exits;
     for _ in 0..round {
-        let Some(exited) = PENDING.lock(context).pop_thread() else {
+        let Some(exited) = PENDING.lock(context).pop_exit() else {
             break;
         };
-        let done = reap(context, exited);
-        progressed |= done;
+        let retry = exited.step(context);
+        progressed |= retry != Some(exited);
         let mut pending = PENDING.lock(context);
         pending.stepping -= 1;
-        if !done {
-            pending.push_thread(exited);
+        if let Some(retry) = retry {
+            pending.push_exit(retry);
         }
     }
     let round = PENDING.lock(context).len;
@@ -214,24 +260,11 @@ fn run(context: &mut ThreadContext) -> (bool, bool) {
         }
     }
     let pending = PENDING.lock(context);
-    (pending.threads + pending.len > 0, progressed)
-}
-
-// Off its processor first, then its departure from its process, then its own record and stack.
-fn reap(context: &mut ThreadContext, exited: ThreadRef) -> bool {
-    if !thread::is_off_cpu(exited) {
-        return false;
-    }
-    if let Some(owner) = thread::owner(exited)
-        && !owner.depart(context, exited)
-    {
-        return false;
-    }
-    thread::release(context, exited)
+    (pending.exits + pending.len > 0, progressed)
 }
 
 #[cfg(any(feature = "selftest", feature = "ipc-bench"))]
 pub(crate) fn is_idle() -> bool {
     let pending = PENDING.lock_leaf();
-    pending.threads == 0 && pending.len == 0 && pending.stepping == 0
+    pending.exits == 0 && pending.len == 0 && pending.stepping == 0
 }

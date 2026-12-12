@@ -166,8 +166,7 @@ fn clear(context: &mut ThreadContext, world: &World, process: &Process) -> Progr
     }
 }
 
-// P5: the process is released and its ending becomes a boot record, once; the reaper then frees
-// the thread.
+// P5: the process is released and its ending becomes a boot record, once.
 fn release(process: &Process) -> Progress {
     let ending = {
         let mut life = process.life.lock_leaf();

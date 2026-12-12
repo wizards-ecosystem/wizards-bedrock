@@ -1128,7 +1128,9 @@ reaper, and a dying world clears all of its staged spaces at `ClearSpaces`.
 with its status, faulted with its vector, or killed. It answers at once for a process that has
 ended; otherwise it registers in one of `limits::OBSERVERS` (4) slots of the observation under the
 lock its status is written under, and the teardown's P0 answers every registered wait once its pin
-is released. A pending wait holds its own reference to the observation, so closing the last
+is released. By then every thread slot the process occupied has returned to its world. The
+world may spend those slots again before the observer runs. Table and address-space cleanup
+can still be pending. A pending wait holds its own reference to the observation, so closing the last
 process handle leaves it registered; the one path that settles it (the answer, a cancel or the
 ring's abandon) gives back its slot and that reference.
 
@@ -1211,16 +1213,17 @@ worker with unfinished cleanup arms a one-millisecond retry. New work can wake i
 Every exiting thread joins the reaper's list (`kernel/src/reaper.rs`), which it
 serves alongside the world teardowns, so no path running on that stack frees or reuses it. The
 reaper waits until the thread is dead and `on_cpu` is clear, then gives the thread's binding back
-to its process's space and counts the thread out (`ProcessRef::depart`). For the process's last
+to its process's space. It removes the thread record, credits the slot and releases the stack
+before counting the thread out (`ProcessRef::depart`). A borrow delays removal without returning
+the binding twice. For the process's last
 thread, if nothing ended the process before, its own `ThreadExit` status becomes the process's
 ending, and the reaper runs the teardown steps of `kernel/src/process/teardown.rs` in order: P0
 fixes the status and writes it to the observation; P1 confirms every thread is counted out; P2 ends
 every queued operation with `CANCELLED` and waits for a running one; P3, in a dying world only once
 that world's objects are mapped in no other world, releases the registered buffers and returns the
 table and ring to the world's pools, the table releasing every object its entries held; P4 clears and reclaims the address space; P5 releases the process and writes the
-ending as an `exit` or `fault` boot record, once. Then the reaper frees the thread's record and
-stack, as it does at once for a kernel thread. A step that must wait leaves the thread at
-the tail and the reaper moves to the next one, so one stuck teardown never delays another.
+ending as an `exit` or `fault` boot record, once. A step that must wait rejoins the tail through
+the surviving thread or process record. The reaper continues with the next entry.
 
 ## 8. DMA isolation and PCI
 
@@ -1595,6 +1598,10 @@ taking pins. `models/Call.tla` checks the `libs/channel-state` call cell over tw
 cell, racing reply, close of the reply right, cancel, timeout and the death of either side: each
 call has exactly one outcome, a reply right succeeds at most once and only on the call it names, a
 received call is never peer closed, and each moved handle is in exactly one place.
+`models/ProcessExit.tla` checks two exiting threads with independently borrowed records and
+a waiter arriving before or after publication. Counting at unbind lets the observer wake with
+a slot still charged. Ignoring a borrow releases a record too early. Progress assumes that
+borrows end and the reaper runs.
 `models/ProcessEvent.tla` separates publication from wakeup and covers overlapping
 notifications to two waiters. Removing the final count check strands a sleeper.
 

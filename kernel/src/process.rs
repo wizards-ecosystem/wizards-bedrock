@@ -18,7 +18,7 @@ use crate::arena::Local;
 use crate::handle::TableRef;
 use crate::queue::QueueRef;
 use crate::space::Space;
-use crate::thread::{self, SpawnError, Start, ThreadContext, ThreadRef, Unbinding};
+use crate::thread::{self, SpawnError, Start, ThreadContext, ThreadRef};
 use crate::user::Launch;
 use crate::world::{World, registry};
 
@@ -64,7 +64,8 @@ struct Life {
     // Set by the thread that ends the process, or by the reaper for its last thread; the teardown
     // turns it into the status.
     ending: Option<Record>,
-    // Threads whose binding the reaper has not yet taken back; the teardown runs at zero.
+    reap_next: Option<crate::reaper::Exited>,
+    // Threads whose record the reaper has not yet released.
     threads: u32,
     // The first entry of its table, placed as its first thread was admitted.
     bootstrap: u64,
@@ -109,6 +110,7 @@ impl Process {
                 step: ProcessStep::Exit,
                 ending: None,
                 threads: 0,
+                reap_next: None,
                 bootstrap: 0,
                 #[cfg(feature = "selftest")]
                 rites: None,
@@ -366,32 +368,43 @@ impl ProcessRef {
         self.hold().is_none_or(|(_, process)| process.is_ending())
     }
 
-    // The reaper's step for one exited thread: its binding goes back, and the last thread's leaving
-    // runs the teardown, with its own `ThreadExit` status unless something ended the process first.
-    // `false` while that must wait.
-    pub(crate) fn depart(self, context: &mut ThreadContext, exited: ThreadRef) -> bool {
+    fn reaping(self) -> Hold<Process> {
         let Some((_, process)) = self.hold() else {
-            return true;
+            panic!("the reaper lost a process before its teardown");
         };
-        match thread::unbind(exited, |released| process.give_back(released)) {
-            Unbinding::Waiting => return false,
-            Unbinding::Already => {}
-            Unbinding::Done => {
-                let status = thread::exit_status(exited);
-                let mut life = process.life.lock_leaf();
-                life.threads -= 1;
-                if life.threads == 0
-                    && life.ending.is_none()
-                    && let Some(status) = status
-                {
-                    process.set_ending(&mut life, Record::Exit(Exit { status }));
-                }
-            }
+        process
+    }
+
+    pub(crate) fn unbind(self, exited: ThreadRef) -> bool {
+        let process = self.reaping();
+        thread::unbind(exited, |released| process.give_back(released))
+    }
+
+    // Only the successful removal of a thread record counts it out, even on a retry.
+    pub(crate) fn depart(self, status: Option<u64>) -> bool {
+        let process = self.reaping();
+        let mut life = process.life.lock_leaf();
+        life.threads -= 1;
+        if life.threads != 0 {
+            return false;
         }
-        if process.life.lock_leaf().threads > 0 {
-            return true;
+        if life.ending.is_none()
+            && let Some(status) = status
+        {
+            process.set_ending(&mut life, Record::Exit(Exit { status }));
         }
-        drop(process);
+        true
+    }
+
+    pub(crate) fn link_reap(
+        self,
+        next: Option<crate::reaper::Exited>,
+    ) -> Option<crate::reaper::Exited> {
+        let process = self.reaping();
+        core::mem::replace(&mut process.life.lock_leaf().reap_next, next)
+    }
+
+    pub(crate) fn finish(self, context: &mut ThreadContext) -> bool {
         teardown::finish(self, context)
     }
 

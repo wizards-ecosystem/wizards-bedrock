@@ -1222,6 +1222,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   world is released. A pending wait holds its own strong reference, so closing the last process
   handle leaves it registered and it is answered exactly once; whichever of the answer, a cancel
   or the ring's abandon settles it gives back its slot and that reference.
+- **D-866** The reaper counts a thread out after its record and stack have gone. Counting
+  at unbind let a parent observe exit and immediately hit the child's one-thread limit on
+  replacement. A borrowed record rejoins the queue as a thread. Once the last record goes,
+  an unfinished teardown rejoins through the process itself. This keeps the charge until
+  removal (D-754) and keeps publication at the start of process teardown (D-771).
 - **D-772** A code quota handle names a world's quota weakly, with `TRANSFER MODIFY`, and enters
   only that world or an ancestor, as a world handle does. `MemorySeal` with flag bit 1 seals for
   execution against the quota in `second`.

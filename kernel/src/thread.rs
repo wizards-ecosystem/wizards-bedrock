@@ -121,14 +121,6 @@ struct Program {
     status: Option<u64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Unbinding {
-    Done,
-    Already,
-    // The space is out for another thread's operation; the reaper comes back.
-    Waiting,
-}
-
 pub(crate) type Entry = fn(&mut ThreadContext, usize);
 
 // Names a thread by its world and its place in that world's arena.
@@ -292,7 +284,7 @@ struct Sched {
     sleeping_on: Option<usize>,
     sleeper_previous: Option<Resolved>,
     sleeper_next: Option<Resolved>,
-    reap_next: Option<ThreadRef>,
+    reap_next: Option<crate::reaper::Exited>,
     member_previous: Option<Local<Thread>>,
     member_next: Option<Local<Thread>>,
     // The synchronous call handed to this thread and the root of its chain, which pays for its
@@ -1656,12 +1648,12 @@ pub(crate) fn exit_status(thread: ThreadRef) -> Option<u64> {
 pub(crate) fn unbind(
     thread: ThreadRef,
     give: impl FnOnce(Released) -> Result<(), Released>,
-) -> Unbinding {
+) -> bool {
     let Some(held) = thread.hold() else {
-        return Unbinding::Already;
+        return true;
     };
     let Some(authority) = held.program.lock_leaf().authority.take() else {
-        return Unbinding::Already;
+        return true;
     };
     let released = match authority {
         Authority::Released(released) => released,
@@ -1669,15 +1661,15 @@ pub(crate) fn unbind(
             Ok(released) => released,
             Err(bound) => {
                 held.program.lock_leaf().authority = Some(Authority::Bound(bound));
-                return Unbinding::Waiting;
+                return false;
             }
         },
     };
     match give(released) {
-        Ok(()) => Unbinding::Done,
+        Ok(()) => true,
         Err(released) => {
             held.program.lock_leaf().authority = Some(Authority::Released(released));
-            Unbinding::Waiting
+            false
         }
     }
 }
@@ -2346,12 +2338,13 @@ pub(crate) fn owner(thread: ThreadRef) -> Option<ProcessRef> {
     thread.hold().and_then(|held| held.owner)
 }
 
-pub(crate) fn reap_next(thread: ThreadRef) -> Option<ThreadRef> {
-    sched_of(thread, |sched| sched.reap_next)
-}
-
-pub(crate) fn link_reap(thread: ThreadRef, next: Option<ThreadRef>) {
-    sched_of(thread, |sched| sched.reap_next = next);
+pub(crate) fn link_reap(
+    thread: ThreadRef,
+    next: Option<crate::reaper::Exited>,
+) -> Option<crate::reaper::Exited> {
+    sched_of(thread, |sched| {
+        core::mem::replace(&mut sched.reap_next, next)
+    })
 }
 
 // The record leaves its pool, then the stack is unmapped and its frames wait for their flush.

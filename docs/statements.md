@@ -118,7 +118,8 @@ against them. A statement changes only together with the code it governs.
 ## Processes
 
 - **Life.** A process is running, then exited with one status, then released. The status is written
-  once, before any observer wakes, and every accepted wait completes once with it. Its threads,
+  once, after every thread slot has returned to the world and before any observer wakes.
+  Every accepted wait completes once with it. Its threads,
   address space and handle table are each released exactly once, by steps that cannot refuse.
 
 ## Handles
