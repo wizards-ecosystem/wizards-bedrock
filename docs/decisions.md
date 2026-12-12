@@ -1515,6 +1515,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-874** In the four-pair comparison, verify reply identity by lane, round and member.
   Each batch still requires every frame exactly once, with every byte checked. The order
   in which receive descriptors complete does not determine frame identity.
+- **D-878** Poll both VirtIO network used rings after publishing the transmit tail. Wait
+  on the prepublication sequence only while a ring is incomplete. A completed batch
+  needs no interrupt wait.
 
 - **D-839** The VirtIO block witness submits address queries for all attached shards as one
   stream of ring batches. Each query retains the same process and generation checks; filling the

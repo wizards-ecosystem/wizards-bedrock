@@ -109,11 +109,8 @@ impl Pair {
         self.transmit
             .transmit(memory, frames)
             .map_err(ExchangeError::Ring)?;
-        let before = signal
-            .notify(Direction::Transmit)
-            .map_err(ExchangeError::Signal)?;
         let mut sequence = signal
-            .wait(Direction::Transmit, before)
+            .notify(Direction::Transmit)
             .map_err(ExchangeError::Signal)?;
         let mut transmitting = true;
         let mut receiving = true;
