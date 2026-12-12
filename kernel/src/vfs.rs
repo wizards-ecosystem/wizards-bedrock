@@ -174,6 +174,7 @@ pub(crate) const fn tmp_root() -> Directory {
 
 #[derive(Debug)]
 pub(crate) struct Resolve {
+    origin: Directory,
     directory: Directory,
     path: [u8; PATH_BYTES],
     lengths: [u8; PATH_DEPTH],
@@ -204,6 +205,7 @@ impl Resolve {
             lengths[index] = name.len() as u8;
         }
         Ok(Self {
+            origin: directory,
             directory,
             path: owned,
             lengths,
@@ -254,6 +256,9 @@ impl Resolve {
             Directory::Dev => Node::Device(crate::devfs::lookup(name).ok_or(Error::NotFound)?),
         };
         if last {
+            if node == Node::Directory(self.origin) {
+                return Err(Error::Path(PathError::Empty));
+            }
             return Ok(Some(node));
         }
         let Node::Directory(directory) = node else {
