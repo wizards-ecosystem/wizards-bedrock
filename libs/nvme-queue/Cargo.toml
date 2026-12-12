@@ -1,0 +1,17 @@
+[package]
+name = "nvme-queue"
+description = "NVM Express queue geometry and completion tracking"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vstd.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.verus]
+verify = true

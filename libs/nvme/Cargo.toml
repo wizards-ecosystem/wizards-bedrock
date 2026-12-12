@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+nvme-queue.workspace = true
 timebase.workspace = true
 
 [lints]

@@ -1244,6 +1244,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Storage
 
+- **D-856** The controller and its fenced lanes share the queue arithmetic and completion
+  decoder in `nvme-queue`. Keeping register access and command construction outside that unit
+  lets Verus check the executable transitions without a model of the controller.
+
 - **D-848** Keep the selected NVMe requester's PCI command lease after verifying its
   installed word. A new root grant may recover a timed-out read-only controller only
   after verified quiescence and revocation of every old lane. Fence the requester,

@@ -23,6 +23,7 @@ members = [
     "libs/mmio-range",
     "libs/native-abi",
     "libs/nvme",
+    "libs/nvme-queue",
     "libs/object-pool",
     "libs/order-tree",
     "libs/panic-record",
@@ -77,6 +78,7 @@ default-members = [
     "libs/mmio-range",
     "libs/native-abi",
     "libs/nvme",
+    "libs/nvme-queue",
     "libs/object-pool",
     "libs/order-tree",
     "libs/panic-record",
@@ -134,6 +136,7 @@ memory-object = { path = "libs/memory-object" }
 mmio-range = { path = "libs/mmio-range" }
 native-abi = { path = "libs/native-abi" }
 nvme = { path = "libs/nvme" }
+nvme-queue = { path = "libs/nvme-queue" }
 object-pool = { path = "libs/object-pool" }
 order-tree = { path = "libs/order-tree" }
 panic-record = { path = "libs/panic-record" }

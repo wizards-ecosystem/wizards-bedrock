@@ -1384,6 +1384,10 @@ The root grants a child a range and 32 client pages. The kernel checks the range
 processor, generation and bound process, builds the commands and rings the doorbell.
 The device may only write the client pages. Completions can arrive out of order.
 Each command identifier must appear exactly once before the queue can be lent again.
+Verus checks the production `nvme-queue` decoder, wrap arithmetic and batch transitions.
+A rejected completion leaves the pending set and submission progress unchanged. The proof
+assumes the words the caller supplied. Phase publication, DMA ordering and controller
+shutdown still depend on the device and its driver.
 Controller failure stops the other lanes too. A healthy pair keeps its queue memory
 across reconnect while the old payload mappings are drained. The kernel validates every
 old mapping before it clears any and waits for one VT-d drain for the whole loan.

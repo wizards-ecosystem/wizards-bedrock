@@ -79,22 +79,18 @@ fn extended_namespace_format_selects_its_own_block_size() {
 fn a_batch_accepts_out_of_order_completions_once_across_wrap() {
     let start = u16::MAX - 3;
     let mut batch = ReadBatch::new(Capacity::new(33).unwrap(), 32, start, 5).unwrap();
-    let mut entry = Completion {
-        result: 0,
-        submission_head: 31,
-        submission_queue: 5,
-        id: start.wrapping_add(31),
-        phase: true,
-        status: 0,
-    };
-    assert!(!batch.accept(Completion {
-        submission_head: 32,
-        ..entry
-    }));
-    assert!(!batch.accept(Completion {
-        submission_queue: 4,
-        ..entry
-    }));
+    let mut bytes = [0; COMPLETION_ENTRY_BYTES];
+    bytes[8..10].copy_from_slice(&31_u16.to_le_bytes());
+    bytes[10..12].copy_from_slice(&5_u16.to_le_bytes());
+    bytes[12..14].copy_from_slice(&start.wrapping_add(31).to_le_bytes());
+    bytes[14] = 1;
+    let mut entry = Completion::from_bytes(bytes);
+    let mut wrong_head = entry;
+    wrong_head.submission_head = 32;
+    assert!(!batch.accept(wrong_head));
+    let mut wrong_queue = entry;
+    wrong_queue.submission_queue = 4;
+    assert!(!batch.accept(wrong_queue));
     assert!(batch.accept(entry));
     assert!(!batch.accept(entry));
     assert!(!batch.complete());

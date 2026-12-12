@@ -206,3 +206,10 @@ against them. A statement changes only together with the code it governs.
   a stop and never resumes. If one does not answer in bounded time, no lock is forced.
 - **Clock publication.** One processor owns the clock. A reader on any processor sees a rate and
   origin that were published together.
+
+## Devices
+
+- **NVMe completion.** For a batch of 32 reads, an accepted completion names its queue and
+  one still-pending command. The submission head can only advance through submitted entries,
+  including across wrap. It must have passed the named command. Rejection changes no batch
+  state. Retirement requires all 32 commands.

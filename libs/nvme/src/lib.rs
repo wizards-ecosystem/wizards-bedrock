@@ -5,18 +5,15 @@
     deny(clippy::expect_used, clippy::panic, clippy::unwrap_used)
 )]
 
+pub use nvme_queue::{
+    COMPLETION_ENTRY_BYTES, Capacity, Completion, READ_BATCH, ReadBatch, SUBMISSION_ENTRY_BYTES,
+};
 pub use timebase::PollLimit;
 
 mod partition;
 pub use partition::{STORE_SCRATCH_BYTES, STORE_SCRATCH_SERIAL, StorePartition, StoreStep};
-mod batch;
-pub use batch::{READ_BATCH, ReadBatch};
 
 use core::fmt;
-
-pub const SUBMISSION_ENTRY_BYTES: usize = 64;
-
-pub const COMPLETION_ENTRY_BYTES: usize = 16;
 
 pub const IOSQES: u32 = 6;
 
@@ -237,62 +234,6 @@ impl Capabilities {
     // `CAP` bit 37 is `CSS` bit 0, the NVM command set.
     pub const fn supports_nvm_command_set(self) -> bool {
         self.bits & (1 << 37) != 0
-    }
-}
-
-// One entry always stays unused because equal head and tail means empty.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Capacity {
-    entries: u32,
-}
-
-impl Capacity {
-    const MIN_ENTRIES: u32 = 2;
-
-    const MAX_ENTRIES: u32 = 65536;
-
-    pub const fn new(entries: u32) -> Option<Self> {
-        if entries < Self::MIN_ENTRIES || entries > Self::MAX_ENTRIES {
-            return None;
-        }
-        Some(Self { entries })
-    }
-
-    pub const fn entries(self) -> u32 {
-        self.entries
-    }
-
-    pub const fn as_zero_based(self) -> u32 {
-        self.entries - 1
-    }
-
-    pub const fn submission_bytes(self) -> u64 {
-        self.entries as u64 * SUBMISSION_ENTRY_BYTES as u64
-    }
-
-    pub const fn completion_bytes(self) -> u64 {
-        self.entries as u64 * COMPLETION_ENTRY_BYTES as u64
-    }
-
-    pub const fn next(self, index: u32) -> Option<u32> {
-        if index >= self.entries {
-            return None;
-        }
-        if index + 1 == self.entries {
-            Some(0)
-        } else {
-            Some(index + 1)
-        }
-    }
-
-    pub const fn has_room(self, head: u32, tail: u32) -> Option<bool> {
-        if head >= self.entries {
-            return None;
-        }
-        match Self::next(self, tail) {
-            Some(next) => Some(next != head),
-            None => None,
-        }
     }
 }
 
@@ -528,58 +469,6 @@ impl Command {
             bytes[index * 4 + 3] = word[3];
         }
         bytes
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Completion {
-    result: u32,
-    pub submission_head: u16,
-    pub submission_queue: u16,
-    pub id: u16,
-    pub phase: bool,
-    pub status: u16,
-}
-
-impl Completion {
-    pub const fn from_bytes(bytes: [u8; COMPLETION_ENTRY_BYTES]) -> Self {
-        let dword2 = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        let dword3 = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-        Self {
-            result: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            submission_head: dword2 as u16,
-            submission_queue: (dword2 >> 16) as u16,
-            id: dword3 as u16,
-            phase: (dword3 >> 16) & 1 != 0,
-            status: (dword3 >> 17) as u16,
-        }
-    }
-
-    pub const fn matches_submission(
-        self,
-        queue: u16,
-        command: u16,
-        published_tail: u32,
-        capacity: Capacity,
-    ) -> bool {
-        self.submission_queue == queue
-            && self.id == command
-            && (self.submission_head as u32) < capacity.entries()
-            && self.submission_head as u32 == published_tail
-    }
-
-    pub const fn is_success(self) -> bool {
-        self.status == 0
-    }
-
-    pub const fn allocated_queue_pairs(self) -> u32 {
-        let submission = (self.result & u16::MAX as u32) + 1;
-        let completion = (self.result >> 16) + 1;
-        if submission < completion {
-            submission
-        } else {
-            completion
-        }
     }
 }
 
