@@ -21,9 +21,15 @@ pub(super) const SELFTEST_REQUIRED: &[Record] = &[
 
 // An unreadable record fails the boot, so no record the gate does not know passes unread.
 pub(crate) fn read_record(line: &str) -> Result<Option<Record>> {
-    Record::parse(line)
+    let record = Record::parse(line)
         .transpose()
-        .with_context(|| format!("reading the boot record {line:?}"))
+        .with_context(|| format!("reading the boot record {line:?}"))?;
+    if let Some(Record::Exit(exit)) = record
+        && let Some(detail) = native_abi::witness::failed_loader(exit.status)
+    {
+        anyhow::bail!("the ring 3 loader rejected the boot workload (detail {detail:#x})");
+    }
+    Ok(record)
 }
 
 pub(super) fn require_no_panic(line: &str, kernel: &str) -> Result<()> {
@@ -170,4 +176,24 @@ pub(super) fn escaped(line: &[u8]) -> String {
         }
     }
     escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Record, read_record};
+    use boot_record::Exit;
+    use native_abi::witness;
+
+    #[test]
+    fn a_loader_failure_ends_the_boot_even_when_the_kernel_settled() {
+        let child = Record::Exit(Exit { status: 5 });
+        assert_eq!(
+            read_record(&format!("[info ] {child}")).ok(),
+            Some(Some(child))
+        );
+        let failed = Record::Exit(Exit {
+            status: witness::loader_failure(5),
+        });
+        assert!(read_record(&format!("[info ] {failed}")).is_err());
+    }
 }

@@ -257,6 +257,15 @@ pub mod entry {
 pub mod witness {
     pub const AGREED: u64 = 0;
     pub const LOADER_AGREED: u64 = 0x4c4f_4144;
+    const LOADER_ERROR: u64 = 0x4c46;
+
+    pub const fn loader_failure(detail: u64) -> u64 {
+        (LOADER_ERROR << 48) | (detail & ((1 << 48) - 1))
+    }
+
+    pub fn failed_loader(status: u64) -> Option<u64> {
+        (status >> 48 == LOADER_ERROR).then_some(status & ((1 << 48) - 1))
+    }
     pub const SUPERVISOR_AGREED: u64 = 0x5355_5052;
     pub const SUPERVISOR_BLOCK_RESTART_AGREED: u64 = 0x5355_424c;
     pub const SUPERVISOR_NO_DIRECTORY: u64 = 0x5355_504e;

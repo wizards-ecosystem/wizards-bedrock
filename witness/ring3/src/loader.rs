@@ -14,7 +14,7 @@ witness_rt::entry!(start);
 fn start(entry: &Entry) -> u64 {
     match launch(entry) {
         Ok(()) => witness::LOADER_AGREED,
-        Err(failure) => failure.exit_status(),
+        Err(failure) => witness::loader_failure(failure.exit_status()),
     }
 }
 
