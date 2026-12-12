@@ -21,4 +21,7 @@ elf64.workspace = true
 fatfs.workspace = true
 fscommon.workspace = true
 native-abi.workspace = true
+nvme.workspace = true
+image-store.workspace = true
+
 panic-record.workspace = true

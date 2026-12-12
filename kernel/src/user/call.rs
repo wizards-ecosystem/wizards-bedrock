@@ -139,6 +139,35 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
             });
             registers.set_return(device_answer(answer));
         }
+        Call::NvmeReadBatch => {
+            let answer = device_caller().and_then(|process| {
+                crate::nvme_driver::read(
+                    process,
+                    registers.rdi(),
+                    registers.rsi() as usize,
+                    registers.rdx(),
+                )
+            });
+            registers.set_return(device_answer(answer));
+        }
+        Call::E1000eNotify => {
+            let answer = device_caller().and_then(|process| {
+                crate::e1000e::notify(process, registers.rdi(), registers.rsi(), registers.rdx())
+            });
+            registers.set_return(device_answer(answer));
+        }
+        Call::E1000eWait => {
+            let answer = device_caller().and_then(|process| {
+                crate::e1000e::wait(
+                    context,
+                    process,
+                    registers.rdi(),
+                    registers.rsi(),
+                    registers.rdx(),
+                )
+            });
+            registers.set_return(device_answer(answer));
+        }
         Call::ThreadBase => {
             // Refused, not faulted: `wrmsr` of a non-canonical base is a `#GP` in kernel context.
             let answer = if task::set_thread_base(registers.rdi()) {

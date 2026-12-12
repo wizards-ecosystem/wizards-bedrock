@@ -1,6 +1,7 @@
 use wost::sync::{Level, impl_lock_after};
 
 // Thread locks rank below every spin lock, because none is taken while a spin lock is held.
+pub(crate) enum Device {}
 pub(crate) enum Storage {}
 pub(crate) enum Iommu {}
 pub(crate) enum Console {}
@@ -16,28 +17,32 @@ pub(crate) enum Reap {}
 pub(crate) enum Wait {}
 pub(crate) enum RunQueue {}
 
-impl Level for Storage {
+impl Level for Device {
     const RANK: u8 = 1;
 }
 
-impl Level for Iommu {
+impl Level for Storage {
     const RANK: u8 = 2;
 }
 
-impl Level for Console {
+impl Level for Iommu {
     const RANK: u8 = 3;
 }
 
-impl Level for Serial {
+impl Level for Console {
     const RANK: u8 = 4;
 }
 
-impl Level for Pin {
+impl Level for Serial {
     const RANK: u8 = 5;
 }
 
-impl Level for Object {
+impl Level for Pin {
     const RANK: u8 = 6;
+}
+
+impl Level for Object {
+    const RANK: u8 = 7;
 }
 
 impl Level for Space {
@@ -56,7 +61,8 @@ impl Level for RunQueue {
     const RANK: u8 = 11;
 }
 
-impl_lock_after!(Unlocked => Storage);
+impl_lock_after!(Unlocked => Device);
+impl_lock_after!(Device => Storage);
 impl_lock_after!(Storage => Iommu);
 impl_lock_after!(Iommu => Console);
 impl_lock_after!(Console => Serial);

@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use nvme::{Capabilities, Capacity, configuration, register};
 use wost::arch::current::pci::MappedBar;
 use wost::mm::{self, DmaSegment};
@@ -50,7 +51,11 @@ pub(crate) fn prepare(
         capabilities,
         admin,
         io: None,
+        lane_capacity: None,
+        available_lanes: Vec::new(),
+        leased_lanes: 0,
         data: TransferBuffer::new(data),
+        write_data: None,
         prp_list,
         next_id: 1,
         dma: DmaState::idle(),
@@ -61,6 +66,7 @@ pub(crate) fn prepare(
         blocks: 0,
         block_bytes: 0,
         transfer_bytes: 0,
+        store_serial: false,
     };
 
     PrepareOutcome::Prepared(DisabledController {

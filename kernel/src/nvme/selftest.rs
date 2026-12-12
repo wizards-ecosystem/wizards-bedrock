@@ -4,7 +4,9 @@ use pci_config::Address;
 use wost::mm::{self, DmaSegment};
 use x86_paging::PAGE_SIZE;
 
-use super::{BringUpError, CONTROLLER};
+use nvme::{READ_BATCH, TransferError};
+
+use super::{BringUpError, CONTROLLER, open_lane};
 
 pub(crate) fn read_block_probe_for_test(lba: u64) -> Option<(usize, [u8; 8], [u8; 8])> {
     let mut held = CONTROLLER.lock();
@@ -50,11 +52,122 @@ pub(crate) fn queue_entries_for_test() -> Option<u32> {
 }
 
 pub(crate) fn timeout_quiesces_for_test() -> bool {
+    if CONTROLLER
+        .lock()
+        .as_ref()
+        .is_some_and(|controller| controller.lane_capacity.is_some())
+    {
+        return lanes_reconnect_and_quiesce().unwrap_or(false);
+    }
+    time_out_primary()
+}
+
+fn time_out_primary() -> bool {
     let mut held = CONTROLLER.lock();
     let Some(controller) = held.as_mut() else {
         return false;
     };
     controller.a_timeout_quiesces_before_dma_returns()
+}
+
+fn lanes_reconnect_and_quiesce() -> Option<bool> {
+    let width = READ_BATCH as u64;
+    let grant = 1..(1 + 2 * width);
+    let mut pages = lane_pages()?;
+    if !matches!(
+        open_lane(0, &mut pages, (u64::MAX - width)..u64::MAX),
+        Err(BringUpError::InvalidTransfer(
+            TransferError::OutsideNamespace
+        ))
+    ) || !unmapped(&pages)
+    {
+        return Some(false);
+    }
+
+    let mut initial = open_lane(0, &mut pages, grant.clone()).ok()?;
+    let geometry = initial.block_bytes();
+    let mut replacement = lane_pages()?;
+    if !matches!(
+        open_lane(0, &mut replacement, grant.clone()),
+        Err(BringUpError::LaneBusy)
+    ) || !unmapped(&replacement)
+        || !matches!(
+            initial.read_batch(grant.end - width + 1),
+            Err(BringUpError::InvalidTransfer(
+                TransferError::OutsideNamespace
+            ))
+        )
+    {
+        return Some(false);
+    }
+    for first in [1, 1 + width, 1] {
+        initial.read_batch(first).ok()?;
+        if !lane_data_matches(&pages, first, geometry) {
+            return Some(false);
+        }
+    }
+    initial.close(&mut pages).ok()?;
+    if !unmapped(&pages) {
+        return Some(false);
+    }
+
+    let mut reconnected = open_lane(0, &mut replacement, grant.clone()).ok()?;
+    reconnected.read_batch(1 + width).ok()?;
+    if !lane_data_matches(&replacement, 1 + width, geometry)
+        || !lane_data_matches(&pages, 1, geometry)
+    {
+        return Some(false);
+    }
+
+    let mut peer_pages = lane_pages()?;
+    let mut peer = open_lane(1, &mut peer_pages, grant.clone()).ok()?;
+    peer.read_batch(1).ok()?;
+    let timed_out = if geometry == 512 {
+        matches!(reconnected.time_out(1), Err(BringUpError::Timeout))
+    } else {
+        time_out_primary()
+    };
+    let revoked = timed_out
+        && matches!(peer.read_batch(1), Err(BringUpError::NotReady))
+        && matches!(
+            super::read_sector(0, &mut [0; fat32::SECTOR_BYTES]),
+            Err(())
+        )
+        && reconnected.close(&mut replacement).is_ok()
+        && peer.close(&mut peer_pages).is_ok()
+        && unmapped(&replacement)
+        && unmapped(&peer_pages)
+        && matches!(
+            open_lane(0, &mut replacement, grant),
+            Err(BringUpError::NotReady)
+        );
+    crate::info!(
+        "nvme: {geometry}-byte batch grant, wrap, reconnect, and timeout fencing: {revoked}"
+    );
+    Some(revoked)
+}
+
+fn lane_pages() -> Option<Vec<DmaSegment>> {
+    let mut pages = Vec::new();
+    pages.try_reserve_exact(READ_BATCH).ok()?;
+    for _ in 0..READ_BATCH {
+        pages.push(DmaSegment::zeroed(mm::allocate_contiguous(1, 1)?)?);
+    }
+    Some(pages)
+}
+
+fn unmapped(pages: &[DmaSegment]) -> bool {
+    pages
+        .iter()
+        .all(|page| !page.has_mapping() && !page.is_retained())
+}
+
+fn lane_data_matches(pages: &[DmaSegment], first: u64, geometry: u32) -> bool {
+    pages.iter().zip(first..).all(|(page, lba)| {
+        let mut bytes = [0; size_of::<u64>()];
+        let sector = lba * (u64::from(geometry) / fat32::SECTOR_BYTES as u64);
+        page.read_at(0, &mut bytes) && u64::from_le_bytes(bytes) == 0x5749_5A44_0000_0000 | sector
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

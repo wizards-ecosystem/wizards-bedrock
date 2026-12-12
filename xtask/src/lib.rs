@@ -54,6 +54,7 @@ pub fn run(task: Task) -> Result<()> {
             image::build(&paths, cargo::Profile::Release, kernel, &run.image(), None)?;
             qemu::run(&run, &qemu_args)
         }
+        Task::RecoveryCheck => exercise(&paths, Kernel::Shipped, qemu::recovery_check),
         Task::BlockBench => {
             let run = RunDirectory::create(&paths)?;
             image::build(
@@ -65,17 +66,11 @@ pub fn run(task: Task) -> Result<()> {
             )?;
             qemu::block_bench(&paths, &run.image())
         }
-        Task::NetCheck => {
-            let run = RunDirectory::create(&paths)?;
-            image::build(
-                &paths,
-                cargo::Profile::Release,
-                Kernel::NetworkWitness,
-                &run.image(),
-                None,
-            )?;
-            qemu::network::exercise(&run)
-        }
+        Task::StoreCheck => tasks::store_check(&paths),
+        Task::E1000eCheck => exercise(&paths, Kernel::E1000eWitness, qemu::e1000e::exercise),
+        Task::NetBench => exercise(&paths, Kernel::NetBench, qemu::network::bench),
+        Task::NvmeBench => exercise(&paths, Kernel::NvmeBench, qemu::nvme::bench),
+        Task::NetCheck => exercise(&paths, Kernel::NetworkWitness, qemu::network::exercise),
         Task::QualifyVmware { kernel } => vmware::qualify(&paths, kernel),
         Task::Check { message_format } => tasks::check(&paths, message_format.as_deref()),
         Task::Clippy => tasks::clippy(&paths),
@@ -92,4 +87,10 @@ pub fn run(task: Task) -> Result<()> {
         Task::Ci => tasks::ci(&paths),
         Task::Clean(scope) => tasks::clean(&paths, scope),
     }
+}
+
+fn exercise(paths: &Paths, kernel: Kernel, check: fn(&RunDirectory) -> Result<()>) -> Result<()> {
+    let run = RunDirectory::create(paths)?;
+    image::build(paths, cargo::Profile::Release, kernel, &run.image(), None)?;
+    check(&run)
 }

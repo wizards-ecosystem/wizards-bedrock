@@ -15,6 +15,7 @@ workspace = true
 selftest = []
 
 [dependencies]
+e1000e.workspace = true
 address.workspace = true
 frame-space.workspace = true
 memory-map.workspace = true

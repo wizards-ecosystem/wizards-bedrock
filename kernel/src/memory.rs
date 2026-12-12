@@ -493,7 +493,7 @@ impl DmaLoan {
         loan.segments.is_some().then_some(loan)
     }
 
-    pub(crate) fn segments(&mut self) -> &mut [DmaSegment] {
+    pub(crate) fn segments(&mut self) -> &mut Vec<DmaSegment> {
         let Some(segments) = self.segments.as_mut() else {
             panic!("a live DMA loan lost its pages");
         };

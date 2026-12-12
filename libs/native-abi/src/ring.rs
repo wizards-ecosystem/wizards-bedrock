@@ -90,6 +90,8 @@ pub mod flags {
     pub const SHAREABLE: u64 = 1 << 0;
     pub const BLOCK_QUEUE: u64 = 1 << 1;
     pub const NETWORK_QUEUE: u64 = 1 << 2;
+    pub const NVME_QUEUE: u64 = 1 << 4;
+    pub const E1000E_QUEUE: u64 = 1 << 3;
     pub const BLOCK_WRITE: u64 = 1 << 0;
     // `MemorySeal`: sealed read-only, or executable against the code quota in `second`.
     pub const SEAL_READ: u64 = 1 << 0;
@@ -102,6 +104,10 @@ pub mod flags {
     pub const DIRECTORY_RESUME: u64 = 1;
     // WorldInspect reports subtree CPU nanoseconds and file reads in 512-byte units.
     pub const WORLD_SERVICE: u64 = 1;
+    // ThreadCreate takes the bound device generation in handle and its shard in length.
+    pub const NVME_SHARD: u64 = 2;
+    pub const NETWORK_SHARD: u64 = 1;
+    pub const E1000E_SHARD: u64 = 1 << 2;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -143,6 +149,9 @@ pub enum Opcode {
     VirtioBlockInterrupt,
     VirtioNetworkAttach,
     VirtioNetworkQueue,
+    NvmeAttach,
+    E1000eAttach,
+    E1000eQueue,
     Unknown(u32),
 }
 
@@ -186,6 +195,9 @@ impl Opcode {
             35 => Self::VirtioBlockInterrupt,
             36 => Self::VirtioNetworkAttach,
             37 => Self::VirtioNetworkQueue,
+            40 => Self::NvmeAttach,
+            45 => Self::E1000eAttach,
+            46 => Self::E1000eQueue,
             other => Self::Unknown(other),
         }
     }
@@ -229,6 +241,9 @@ impl Opcode {
             Self::VirtioBlockInterrupt => 35,
             Self::VirtioNetworkAttach => 36,
             Self::VirtioNetworkQueue => 37,
+            Self::NvmeAttach => 40,
+            Self::E1000eAttach => 45,
+            Self::E1000eQueue => 46,
             Self::Unknown(other) => other,
         }
     }

@@ -228,17 +228,44 @@ struct Donation {
     root: Served,
     handed: Served,
     account: NodeRef,
+    depth: u8,
 }
+
+const MAX_LOAN_DEPTH: u8 = 16;
 
 impl Donation {
     fn delivered(self) -> Option<bool> {
         if registry::state(self.account) != Some(WorldState::Live) {
             return None;
         }
-        let delivered = self.handed.delivered()?;
-        let root_delivered = self.root == self.handed || self.root.delivered()?;
-        Some(delivered && root_delivered)
+        let mut loan = self;
+        let mut delivered = true;
+        loop {
+            if loan.depth == 0 || loan.depth > MAX_LOAN_DEPTH {
+                return None;
+            }
+            delivered &= loan.handed.delivered()?;
+            if loan.depth == 1 {
+                return (loan.handed == loan.root).then_some(delivered);
+            }
+            let source = loan.handed.caller.hold()?;
+            let previous = sched(&source, |sched| sched.charge_to)?;
+            if previous.root != loan.root
+                || previous.account != loan.account
+                || previous.depth != loan.depth - 1
+            {
+                return None;
+            }
+            loan = previous;
+        }
     }
+}
+
+pub(crate) fn may_nest_call() -> bool {
+    current().and_then(ThreadRef::hold).is_none_or(|thread| {
+        sched(&thread, |sched| sched.charge_to)
+            .is_none_or(|loan| loan.depth < MAX_LOAN_DEPTH || loan.delivered().is_none())
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -272,7 +299,6 @@ struct Sched {
     charge_to: Option<Donation>,
     lent: Option<Hold<World>>,
     service: Option<Hold<World>>,
-    #[cfg(feature = "selftest")]
     pinned: bool,
 }
 
@@ -298,7 +324,6 @@ impl Sched {
             charge_to: None,
             lent: None,
             service: None,
-            #[cfg(feature = "selftest")]
             pinned: false,
         }
     }
@@ -583,11 +608,15 @@ impl RunQueue {
             }
         }
         self.revisit = true;
-        // A leaving CPU must dispatch, even if the next alarm needs to reconsider that choice.
         if mode == Mode::Leave {
-            let next = self.pick(mode)?;
-            self.expire_queued_loan(&next);
-            Some(next)
+            if !time::is_calibrated() {
+                while let Some(next) = self.pick(mode) {
+                    if !self.expire_queued_loan(&next) {
+                        return Some(next);
+                    }
+                }
+            }
+            self.idle.clone()
         } else {
             None
         }
@@ -708,7 +737,10 @@ impl RunQueue {
                 Some(now)
             }
         });
-        earliest(earliest(slice_end, earliest_sleeper), clock_refresh)
+        earliest(
+            earliest(earliest(slice_end, earliest_sleeper), clock_refresh),
+            time::recovery_deadline(now),
+        )
     }
 
     // The slice runs from here, so a decision slower than what is left of it never bills the
@@ -913,12 +945,8 @@ impl RunQueue {
     }
 }
 
-fn can_steal(_thread: &Resolved) -> bool {
-    #[cfg(feature = "selftest")]
-    if sched(_thread, |sched| sched.pinned) {
-        return false;
-    }
-    true
+fn can_steal(thread: &Resolved) -> bool {
+    !sched(thread, |sched| sched.pinned)
 }
 
 fn sleeper_deadline(thread: &Resolved) -> Option<u64> {
@@ -1218,6 +1246,18 @@ pub(crate) fn current_process() -> Option<ProcessRef> {
     current()?.hold()?.owner
 }
 
+pub(crate) fn service_payer() -> Option<Hold<World>> {
+    let thread = current()?.hold()?;
+    let (loan, payer) = sched(&thread, |sched| {
+        (sched.charge_to, sched.world(&thread._world).clone())
+    });
+    if loan.is_some_and(|loan| loan.delivered() != Some(true)) {
+        Some(thread._world.clone())
+    } else {
+        Some(payer)
+    }
+}
+
 pub(crate) fn is_available() -> bool {
     QUEUES[0].lock_leaf().current.is_some()
 }
@@ -1472,6 +1512,31 @@ pub(crate) fn spawn(
     entry: Entry,
     argument: usize,
 ) -> Result<ThreadRef, SpawnError> {
+    spawn_placed(context, name, entry, argument, None)
+}
+
+#[cfg(any(
+    feature = "net-bench",
+    feature = "e1000e-witness",
+    feature = "nvme-bench"
+))]
+pub(crate) fn spawn_on(
+    context: &mut ThreadContext,
+    name: &'static str,
+    entry: Entry,
+    argument: usize,
+    cpu: usize,
+) -> Result<ThreadRef, SpawnError> {
+    spawn_placed(context, name, entry, argument, Some(cpu))
+}
+
+fn spawn_placed(
+    context: &mut ThreadContext,
+    name: &'static str,
+    entry: Entry,
+    argument: usize,
+    cpu: Option<usize>,
+) -> Result<ThreadRef, SpawnError> {
     let root = world::root().ok_or(SpawnError::Unavailable)?;
     if !is_available() {
         return Err(SpawnError::Unavailable);
@@ -1486,7 +1551,7 @@ pub(crate) fn spawn(
             start: None,
         },
     )?;
-    mark_runnable(thread);
+    mark_runnable_on(thread, cpu);
     Ok(thread)
 }
 
@@ -1497,7 +1562,7 @@ pub(crate) fn spawn_in_space(
     name: &'static str,
     entry: Entry,
     binding: Binding,
-    (owner, start): (ProcessRef, Option<Start>),
+    (owner, start, cpu): (ProcessRef, Option<Start>, Option<usize>),
     arrange: impl FnOnce(&mut ThreadContext) -> bool,
 ) -> Result<ThreadRef, SpaceSpawnError> {
     let refused = |reason, binding| SpaceSpawnError {
@@ -1543,7 +1608,7 @@ pub(crate) fn spawn_in_space(
         });
     }
     drop(held);
-    mark_runnable(thread);
+    mark_runnable_on(thread, cpu);
     Ok(thread)
 }
 
@@ -1607,11 +1672,6 @@ fn discard(context: &mut ThreadContext, thread: ThreadRef) {
     );
 }
 
-// Arms though nothing switches: a second runnable thread makes the running slice matter.
-fn mark_runnable(thread: ThreadRef) {
-    mark_runnable_on(thread, None);
-}
-
 fn mark_runnable_on(thread: ThreadRef, selected: Option<usize>) {
     let saved = interrupt::disable();
     let now = time::scheduler_now_ns();
@@ -1626,7 +1686,10 @@ fn mark_runnable_on(thread: ThreadRef, selected: Option<usize>) {
         {
             queue.charge_current(&current, now);
         }
-        sched(&held, |sched| sched.cpu = cpu);
+        sched(&held, |sched| {
+            sched.cpu = cpu;
+            sched.pinned |= selected.is_some();
+        });
         queue.place(&held);
         (cpu == me && queue.current.is_some()).then(|| queue.next_event(now))
     };
@@ -1678,17 +1741,21 @@ pub(crate) fn received_call(context: &mut ThreadContext, call: Option<(ThreadRef
     drop(me);
     let loan = served.and_then(|handed| {
         let source = handed.caller.hold()?;
-        let (root, account) = sched(&source, |s| s.charge_to)
+        let (root, account, depth) = sched(&source, |s| s.charge_to)
             .filter(|loan| loan.delivered() == Some(true))
-            .map_or((handed, handed.caller.world()), |loan| {
-                (loan.root, loan.account)
+            .map_or((handed, handed.caller.world(), 1), |loan| {
+                (loan.root, loan.account, loan.depth + 1)
             });
+        if depth > MAX_LOAN_DEPTH {
+            return None;
+        }
         let payer = registry::hold(account)?;
         Some((
             Donation {
                 root,
                 handed,
                 account,
+                depth,
             },
             payer,
         ))
@@ -1924,14 +1991,17 @@ pub(crate) fn wait_handing(
     saved.restore();
 }
 
-// Interrupts are off and the word is at Parking; it returns once the wait has ended. A thread
-// handed the processor runs in the blocking thread's place: it takes its entity, so it continues
-// its position in time here, and bills the root of its call chain while that call is served.
+// Interrupts are off and the word is at Parking; it returns once the wait has ended.
 fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Option<Sleeper>) {
+    let cpu = this_processor();
     // Claimed and off its last processor before this queue's lock, since that processor may still
     // be switching away from it.
     let handed = to.and_then(|to| {
         let held = to.thread.hold()?;
+        if sched(&held, |sched| sched.pinned && sched.cpu != cpu) {
+            to.wake();
+            return None;
+        }
         if claim(&held, to.sequence) != Some(Wake::Waking) {
             return None;
         }
@@ -1941,7 +2011,6 @@ fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Opt
         Some(held)
     });
     let now = time::scheduler_now_ns();
-    let cpu = this_processor();
     let mut queue = QUEUES[cpu].lock(context);
     let Some(held) = queue.current.clone().filter(|current| current.at == me) else {
         panic!("a thread blocked while another ran");
@@ -1963,11 +2032,11 @@ fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Opt
         }
         return;
     }
-    let (entity, donation, payer) = sched(&held, |sched| {
+    let (entity, lag, donation, payer) = sched(&held, |sched| {
         sched.lag = sched.entity.lag(average.unwrap_or(0));
         let payer = handed.as_ref().map(|_| sched.world(&held._world).clone());
         sched.lent = None;
-        (sched.entity, sched.charge_to, payer)
+        (sched.entity, sched.lag, sched.charge_to, payer)
     });
     let call = Served {
         caller: me,
@@ -1977,7 +2046,7 @@ fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Opt
         queue.sleep(cpu, &held, deadline);
     }
     queue.leave_current();
-    let immediate = handed.and_then(|next| {
+    if let Some(next) = handed {
         assert!(
             advance(&next, Event::Place).is_some(),
             "a handed thread could not be placed"
@@ -1987,21 +2056,21 @@ fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Opt
                 root: donation.map_or(call, |donation| donation.root),
                 handed: call,
                 account: payer.node(),
+                depth: donation.map_or(1, |donation| donation.depth + 1),
             };
             if loan.delivered().is_some() {
                 sched(&next, |sched| {
                     sched.lent = Some(payer);
                     sched.entity = entity;
+                    sched.lag = lag;
                     sched.charge_to = Some(loan);
                 });
-                return Some(next);
             }
         }
         queue.place(&next);
-        None
-    });
-    let next = immediate
-        .or_else(|| queue.choose(Mode::Leave))
+    }
+    let next = queue
+        .choose(Mode::Leave)
         .unwrap_or_else(|| panic!("processor {cpu} schedules without an idle thread"));
     drop(held);
     let claimed = queue.switch_in(cpu, next, now);
@@ -2075,7 +2144,12 @@ fn place_woken(held: &Resolved) {
     while held.task.is_on_cpu() {
         core::hint::spin_loop();
     }
-    let cpu = target_for(sched(held, |sched| sched.cpu));
+    let (previous, pinned) = sched(held, |sched| (sched.cpu, sched.pinned));
+    let cpu = if pinned {
+        previous
+    } else {
+        target_for(previous)
+    };
     sched(held, |sched| sched.cpu = cpu);
     let mut queue = QUEUES[cpu].lock_ranked();
     queue.place(held);

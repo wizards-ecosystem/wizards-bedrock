@@ -3,12 +3,52 @@ use core::sync::atomic::Ordering;
 use crate::{devfs, fs, info, interrupts, iommu, nvme, pci, thread, tmpfs, vfs, warn};
 use boot_record::{Fact, Record};
 
+#[derive(Debug)]
+pub(crate) struct StoreProvision {
+    address: pci_config::Address,
+    step: ::nvme::StoreStep,
+}
+
+impl StoreProvision {
+    pub(crate) fn step(&self) -> ::nvme::StoreStep {
+        self.step
+    }
+
+    pub(crate) fn address(&self) -> pci_config::Address {
+        self.address
+    }
+
+    fn from_firmware(rsdp: u64) -> Option<Self> {
+        use acpi_tables::Sdt;
+        use wost::arch::current::cpu::{self, DmaHandoffPlatform};
+
+        if cpu::dma_handoff_platform() != Some(DmaHandoffPlatform::QemuTcg) {
+            return None;
+        }
+        let bytes = crate::acpi::find_unique_table(rsdp, Sdt::NVME_SCRATCH).ok()?;
+        let [bus, device, function, step] = *bytes.get(Sdt::LEN..)? else {
+            return None;
+        };
+        if bytes[8] != 1 {
+            return None;
+        }
+        let step = match step {
+            1 => ::nvme::StoreStep::Publish,
+            2 => ::nvme::StoreStep::Reassign,
+            3 => ::nvme::StoreStep::Reopen,
+            _ => return None,
+        };
+        let address = pci_config::Address::new(bus, device, function, 0)?;
+        Some(Self { address, step })
+    }
+}
+
 pub(crate) fn survey_the_bus(
     context: &mut thread::ThreadContext,
     rsdp: Option<u64>,
     dma_non_requester: Option<pci_config::QualifiedNonRequester>,
     dma_quiesced: Option<pci_config::QuiescedIsaRequester>,
-) {
+) -> Option<StoreProvision> {
     let dma_ready = iommu::establish_fabric_boundary(context);
     if !dma_ready {
         warn!("iommu: no early default-deny PCI boundary; storage and interrupts stay closed");
@@ -43,7 +83,7 @@ pub(crate) fn survey_the_bus(
 
     let Some(survey) = surveyed else {
         warn!("pci: configuration space did not answer");
-        return;
+        return None;
     };
     info!(
         "pci: {} functions across {} bus(es), {} bridge(s), highest {:#04x}, {storage} nvme",
@@ -57,13 +97,22 @@ pub(crate) fn survey_the_bus(
             rsdp,
         );
     }
+    if dma_ready && !matches!(selection, Selection::Halted) {
+        crate::e1000e::discover(context);
+    }
     let interrupt_boundary = iommu::is_interrupt_boundary_active();
     if !interrupt_boundary {
         warn!("iommu: PCI interrupt isolation is incomplete; maskable interrupts stay off");
     }
 
+    interrupts::PCI_INTERRUPT_BOUNDARY.store(interrupt_boundary, Ordering::Release);
     match selection {
-        Selection::Selected => mount_the_volume(),
+        Selection::Selected => {
+            if let Some(provision) = rsdp.and_then(StoreProvision::from_firmware) {
+                return Some(provision);
+            }
+            mount_the_volume();
+        }
         Selection::Seeking if storage == 0 => {
             info!("pci: no nvme controller; nothing to claim");
         }
@@ -75,7 +124,7 @@ pub(crate) fn survey_the_bus(
             warn!("nvme: selection stopped because a candidate could not be retired");
         }
     }
-    interrupts::PCI_INTERRUPT_BOUNDARY.store(interrupt_boundary, Ordering::Release);
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

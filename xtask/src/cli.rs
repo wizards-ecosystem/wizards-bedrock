@@ -24,15 +24,20 @@ CHECK TASKS:
     test              run the host test suite
     test-boot         boot a self-test kernel in QEMU and require its verdict
     boot-check        boot the shipped kernel and require it to settle
+    store-check       publish, reassign and reopen an image on raw QEMU NVMe
     degraded-check    boot without x2apic, then without an IOMMU; require every refusal
     supply-chain      verify lock sources, licenses and the inventory
     verify-vendor     check vendored binaries against their CHECKSUMS files
     ci                fmt --check, clippy, test, supply-chain, verify-vendor,
-                      test-boot --release, test-boot --debug, boot-check, degraded-check
+                      test-boot --release, test-boot --debug, boot-check, degraded-check, store-check
 
 NOT IN CI:
     ipc-bench         generate a channel throughput machine, or run it in QEMU with --
+    recovery-check    require all six durable driver recoveries in under 50 ms
     block-bench       compare kernel and fenced VirtIO block reads on four QEMU processors
+    e1000e-check      compare kernel and fenced 82574L on four CPUs
+    net-bench         compare kernel and fenced multiqueue VirtIO network drivers
+    nvme-bench        compare four kernel and fenced NVMe hardware queues
     net-check         exchange Ethernet frames with two fenced VirtIO driver generations
     model-check       run TLC over the models (needs java)
     verify            run Verus over the proven crates (needs verus)
@@ -75,8 +80,13 @@ pub enum Task {
         kernel: Kernel,
         qemu_args: Option<Vec<OsString>>,
     },
+    RecoveryCheck,
     BlockBench,
+    E1000eCheck,
+    NetBench,
+    NvmeBench,
     NetCheck,
+    StoreCheck,
     Vmware {
         kernel: Kernel,
     },
@@ -215,8 +225,13 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
             kernel: Kernel::IpcBench(options.pins.unwrap_or_default()),
             qemu_args: options.passthrough,
         },
+        "recovery-check" => Task::RecoveryCheck,
         "block-bench" => Task::BlockBench,
+        "e1000e-check" => Task::E1000eCheck,
+        "net-bench" => Task::NetBench,
+        "nvme-bench" => Task::NvmeBench,
         "net-check" => Task::NetCheck,
+        "store-check" => Task::StoreCheck,
         "vmware" => Task::Vmware { kernel },
         "qualify-vmware" => Task::QualifyVmware { kernel },
         "check" => Task::Check {

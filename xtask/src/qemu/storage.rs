@@ -232,3 +232,20 @@ pub(crate) fn write_namespace(path: &Path) -> Result<()> {
     })();
     written.with_context(|| format!("writing the NVMe namespace {}", path.display()))
 }
+
+pub(super) fn write_nvme_bench_namespace(path: &Path, native_4k: bool) -> Result<()> {
+    const START: u64 = 124;
+    const END: u64 = 256;
+    let bytes = if native_4k { 4096 } else { BLOCK_BYTES };
+    write_namespace(path)?;
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.seek(SeekFrom::Start(START * bytes))?;
+    let mut block = [0; 4096];
+    let block = &mut block[..bytes as usize];
+    for lba in START..END {
+        block[0] = lba as u8;
+        block[bytes as usize - 1] = lba as u8;
+        file.write_all(block)?;
+    }
+    Ok(())
+}

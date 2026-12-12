@@ -1,8 +1,11 @@
 mod boot;
+pub(crate) mod e1000e;
 pub(crate) mod network;
+pub(crate) mod nvme;
 mod selftest;
 mod serial;
 pub(crate) mod storage;
+pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 
@@ -20,7 +23,7 @@ use anyhow::{Context, Result, ensure};
 use crate::paths::{self, Paths, RunDirectory};
 use crate::qmp::Qmp;
 
-pub(crate) use self::boot::{boot_check, degraded_check};
+pub(crate) use self::boot::{boot_check, degraded_check, recovery_check};
 pub(crate) use self::selftest::run_selftest;
 pub(crate) use self::serial::read_record;
 
@@ -50,6 +53,14 @@ enum Remapping {
 enum BlockFixture {
     ReadOnly,
     Scratch,
+    Store(u8),
+    NvmeBench,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Nic {
+    Virtio,
+    E1000e,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -122,6 +133,18 @@ impl Installation {
         block: BlockFixture,
         network: &str,
     ) -> Result<Command> {
+        self.command_with_nic(run, remapping, processors, block, network, Nic::Virtio)
+    }
+
+    fn command_with_nic(
+        &self,
+        run: &RunDirectory,
+        remapping: Remapping,
+        processors: Processors,
+        block: BlockFixture,
+        network: &str,
+        nic: Nic,
+    ) -> Result<Command> {
         std::fs::copy(&self.vars_firmware, run.path().join(VARS_NAME))
             .with_context(|| format!("copying {}", self.vars_firmware.display()))?;
         std::fs::write(
@@ -130,12 +153,23 @@ impl Installation {
         )
         .context("writing the DMA handoff table")?;
         let namespace = run.path().join(paths::NVME_IMAGE_NAME);
-        storage::write_namespace(&namespace)?;
-        let device = if self.native_4k {
-            "nvme,serial=wizard0,drive=wizardnvm,logical_block_size=4096,physical_block_size=4096"
-        } else {
-            "nvme,serial=wizard0,drive=wizardnvm"
+        let serial = match block {
+            BlockFixture::Store(_) => ::nvme::STORE_SCRATCH_SERIAL,
+            BlockFixture::NvmeBench => {
+                storage::write_nvme_bench_namespace(&namespace, self.native_4k)?;
+                "wizard0"
+            }
+            BlockFixture::ReadOnly | BlockFixture::Scratch => {
+                storage::write_namespace(&namespace)?;
+                "wizard0"
+            }
         };
+        let geometry = if self.native_4k {
+            ",logical_block_size=4096,physical_block_size=4096"
+        } else {
+            ""
+        };
+        let device = format!("nvme,serial={serial},drive=wizardnvm{geometry}");
 
         let code = self.code_firmware.to_string_lossy().replace(',', ",,");
         let mut command = Command::new(&self.emulator);
@@ -175,14 +209,25 @@ impl Installation {
                 "-drive",
                 &format!("if=none,id=wizardnvm,format=raw,file={}", paths::NVME_IMAGE_NAME),
             ])
-            .args(["-device", device])
+            .args(["-device", &device])
             .args(["-netdev", network])
-            .args(["-device", "virtio-net-pci,netdev=wizardnet,disable-legacy=on,romfile="]);
-        if remapping == Remapping::Present {
+            .args(["-device", match nic {
+                Nic::Virtio => "virtio-net-pci,netdev=wizardnet,disable-legacy=on,romfile=",
+                Nic::E1000e => "e1000e,netdev=wizardnet,romfile=",
+            }]);
+        if remapping == Remapping::Present && nic == Nic::Virtio {
             command.args(["-global", "virtio-net-pci.iommu_platform=on"]);
         }
         match block {
-            BlockFixture::ReadOnly => {
+            BlockFixture::ReadOnly | BlockFixture::Store(_) | BlockFixture::NvmeBench => {
+                if let BlockFixture::Store(step) = block {
+                    std::fs::write(
+                        run.path().join("nvme-scratch.bin"),
+                        crate::platform_acpi::nvme_scratch_table(step),
+                    )
+                    .context("provisioning the NVMe scratch handoff")?;
+                    command.args(["-acpitable", "file=nvme-scratch.bin"]);
+                }
                 command.args([
                     "-blockdev",
                     "driver=null-co,node-name=wizardblk,size=1048576,read-only=on,read-zeroes=on",

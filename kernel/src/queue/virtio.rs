@@ -1,42 +1,24 @@
-use native_abi::Rights;
 use native_abi::ring::{Completion, Submission, flags, status};
 
-use super::{PendingKind, Process, Queue, answer, memory, refuse, world};
+use super::{PendingKind, Process, Queue, answer, device, refuse};
 use crate::process::ProcessRef;
 use crate::{thread, virtio_pci::driver};
 
 pub(super) fn attach(
     service: &'static driver::Service,
-    mut process: Process<'_, '_>,
+    process: Process<'_, '_>,
     submission: Submission,
 ) -> Completion {
-    let token = submission.token;
-    let owner = process.here.world;
-    if crate::world::root() != Some(owner) {
-        return refuse(token, status::DENIED);
-    }
-    let child = match world::resolve(&mut process, submission.handle, Rights::KILL) {
-        Ok(child) if child != owner => child,
-        Ok(_) => return refuse(token, status::DENIED),
-        Err(code) => return refuse(token, code),
-    };
-    let rights = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
-    let local = match memory::resolve(&mut process, submission.second, rights) {
-        Ok(local) => local,
-        Err(code) => return refuse(token, code),
-    };
-    match service.attach(
-        owner,
-        child,
-        local,
-        submission.flags & flags::BLOCK_WRITE != 0,
-    ) {
-        Ok((generation, count)) => Completion {
-            extra: count as u64,
-            ..answer(token, generation)
-        },
-        Err(code) => refuse(token, code),
-    }
+    device::attach(process, submission, |grant| {
+        service
+            .attach(
+                grant.owner,
+                grant.target,
+                grant.memory,
+                submission.flags & flags::BLOCK_WRITE != 0,
+            )
+            .map(|(generation, count)| (generation, count as u64))
+    })
 }
 
 pub(super) fn queue(

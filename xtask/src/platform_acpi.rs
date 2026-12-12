@@ -13,6 +13,10 @@ pub(crate) fn block_scratch_table() -> [u8; Sdt::LEN + 4] {
     table(Sdt::BLOCK_SCRATCH, [2, 0, 0, 0])
 }
 
+pub(crate) fn nvme_scratch_table(step: u8) -> [u8; Sdt::LEN + 4] {
+    table(Sdt::NVME_SCRATCH, [0, 5, 0, step])
+}
+
 fn table<const N: usize>(signature: [u8; 4], body: [u8; 4]) -> [u8; N] {
     let mut table = [0u8; N];
     table[0..4].copy_from_slice(&signature);

@@ -36,6 +36,9 @@ pub enum Kernel {
     SelfTest,
     IpcBench(PinMode),
     BlockBench,
+    E1000eWitness,
+    NetBench,
+    NvmeBench,
     NetworkWitness,
 }
 
@@ -48,6 +51,9 @@ impl Kernel {
             Self::IpcBench(PinMode::PerCpu) => &["ipc-bench"],
             Self::IpcBench(PinMode::Quiescent) => &["ipc-quiescent-pins"],
             Self::BlockBench => &["block-bench"],
+            Self::E1000eWitness => &["e1000e-witness"],
+            Self::NetBench => &["net-bench"],
+            Self::NvmeBench => &["nvme-bench"],
             Self::NetworkWitness => &["network-witness"],
         }
     }
@@ -62,6 +68,9 @@ impl Kernel {
             ),
             (SELFTEST_IMAGE_MARKER, Self::SelfTest),
             (BLOCK_BENCH_IMAGE_MARKER, Self::BlockBench),
+            ("e1000e-witness: image marker v1", Self::E1000eWitness),
+            ("net-bench: image marker v1", Self::NetBench),
+            ("nvme-bench: image marker v1", Self::NvmeBench),
             (NETWORK_WITNESS_IMAGE_MARKER, Self::NetworkWitness),
         ] {
             let marker = marker.as_bytes();
@@ -80,6 +89,9 @@ impl Kernel {
             Self::IpcBench(PinMode::PerCpu) => "ipc-bench-per-cpu",
             Self::IpcBench(PinMode::Quiescent) => "ipc-bench-quiescent",
             Self::BlockBench => "block-bench",
+            Self::E1000eWitness => "e1000e-witness",
+            Self::NetBench => "net-bench",
+            Self::NvmeBench => "nvme-bench",
             Self::NetworkWitness => "network-witness",
         }
     }
@@ -134,7 +146,7 @@ fn assemble(
         .unmount()
         .context("flushing the EFI system partition")?;
 
-    let carried = read_kernel(&mut *disk, partition)?;
+    let carried = read_boot_file(&mut *disk, partition, paths::KERNEL_ON_ESP)?;
     if carried != kernel {
         bail!("the kernel read back from the image differs from the verified artifact");
     }
@@ -161,16 +173,29 @@ fn esp_volume<D: ReadWriteSeek>(
     Ok(BufStream::new(slice))
 }
 
-fn read_kernel<D: ReadWriteSeek>(disk: D, partition: mbr::PartitionEntry) -> Result<Vec<u8>> {
+pub(crate) fn read_loader(image: &Path) -> Result<Vec<u8>> {
+    let disk = File::open(image)?;
+    let partition = mbr::PartitionEntry::efi_system(
+        paths::PART_START_LBA,
+        disk.metadata()?.len() / paths::SECTOR_SIZE,
+    )?;
+    read_boot_file(disk, partition, paths::LOADER_ON_ESP)
+}
+
+fn read_boot_file<D: ReadWriteSeek>(
+    disk: D,
+    partition: mbr::PartitionEntry,
+    name: &str,
+) -> Result<Vec<u8>> {
     let filesystem = FileSystem::new(esp_volume(disk, partition)?, FsOptions::new())
         .context("mounting the EFI system partition to read it back")?;
     let mut bytes = Vec::new();
     filesystem
         .root_dir()
         .open_dir("boot")
-        .and_then(|boot| boot.open_file(paths::KERNEL_ON_ESP))
-        .and_then(|mut kernel| kernel.read_to_end(&mut bytes))
-        .context("reading the kernel back from the image")?;
+        .and_then(|boot| boot.open_file(name))
+        .and_then(|mut file| file.read_to_end(&mut bytes))
+        .with_context(|| format!("reading {name} back from the image"))?;
     filesystem
         .unmount()
         .context("unmounting the read-back EFI system partition")?;

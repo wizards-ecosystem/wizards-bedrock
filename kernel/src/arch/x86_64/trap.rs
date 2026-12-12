@@ -102,6 +102,12 @@ fn on_trap(frame: &TrapFrame) -> TrapExit {
             TrapExit::resume()
         }
 
+        TrapCause::Interrupt(raw) if raw == vector::E1000E.get() => {
+            dismiss(claim_eoi(frame, vector::E1000E));
+            crate::e1000e::on_interrupt();
+            TrapExit::resume()
+        }
+
         // A spurious interrupt sets no in-service bit, so an EOI would retire a real one beneath.
         TrapCause::Interrupt(raw) if raw == vector::SPURIOUS.get() => TrapExit::resume(),
 

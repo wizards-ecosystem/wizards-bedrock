@@ -6,10 +6,14 @@
 mod block_driver;
 mod boot_directory;
 mod boot_program;
+mod e1000e;
 mod handoff;
+mod nested_ipc;
 mod network;
+mod nvme_driver;
 mod supervisor;
 mod terminal;
+mod tmpfs;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -111,6 +115,24 @@ fn behave(entry: &Entry) -> u64 {
             Err(failure) => failure.exit_status(),
         };
     }
+    if entry.argument() == witness::behaviour::TMPFS {
+        return match tmpfs::run(entry) {
+            Ok(()) => AGREED,
+            Err(failure) => failure.exit_status(),
+        };
+    }
+    if entry.argument() == witness::behaviour::NVME_DRIVER {
+        return match nvme_driver::run(entry) {
+            Ok(status) => status,
+            Err(failure) => failure.exit_status(),
+        };
+    }
+    if entry.argument() == witness::behaviour::E1000E {
+        return match e1000e::run(entry) {
+            Ok(status) => status,
+            Err(failure) => failure.exit_status(),
+        };
+    }
     if entry.argument() == witness::behaviour::NETWORK {
         return match network::run(entry) {
             Ok(status) => status,
@@ -127,7 +149,10 @@ fn behave(entry: &Entry) -> u64 {
         entry.argument(),
         witness::behaviour::SUPERVISOR
             | witness::behaviour::SUPERVISOR_BLOCK_BENCH
+            | witness::behaviour::SUPERVISOR_E1000E
+            | witness::behaviour::SUPERVISOR_NVME
             | witness::behaviour::SUPERVISOR_NETWORK
+            | witness::behaviour::SUPERVISOR_NET_BENCH
     ) {
         return match supervisor::run(entry) {
             Ok(code) => code,
@@ -278,6 +303,38 @@ fn memory(entry: &Entry) -> Result<(), Failure> {
     let mut ring = Session::open(entry)?;
     let sealable = ring.expect(create(0), status::OK)?.value;
     let shareable = ring.expect(create(flags::SHAREABLE), status::OK)?.value;
+    ring.expect(map(shareable, flags::MAP_WRITE), status::OK)?;
+    let mut mapped_data = Data::mapped(MAPPED_AT);
+    for base in (0..1024).step_by(64) {
+        let pattern: [u8; 64] = core::array::from_fn(|index| (base + index) as u8);
+        mapped_data.write(base, &pattern);
+    }
+    let overlapping = Submission {
+        handle: shareable,
+        second: shareable,
+        argument: 0,
+        offset: 1,
+        length: 1024,
+        ..Submission::simple(Opcode::MemoryCopy, TOKEN, 0)
+    };
+    ring.expect(overlapping, status::OK)?;
+    check_overlap(&mapped_data, 1)?;
+    ring.expect(
+        Submission {
+            argument: 1,
+            offset: 0,
+            ..overlapping
+        },
+        status::OK,
+    )?;
+    check_overlap(&mapped_data, 0)?;
+    ring.expect(
+        Submission {
+            length: 1,
+            ..Submission::about(Opcode::Unmap, TOKEN, 0, MAPPED_AT)
+        },
+        status::OK,
+    )?;
     let copy = Submission {
         second: shareable,
         argument: 8,
@@ -333,6 +390,21 @@ fn memory(entry: &Entry) -> Result<(), Failure> {
         )?;
     }
     ring.expect(seal(mapped), status::OK)?;
+    Ok(())
+}
+
+fn check_overlap(data: &Data, offset: usize) -> Result<(), Failure> {
+    for base in (0..1024).step_by(64) {
+        let mut observed = [0; 64];
+        data.read(offset + base, &mut observed);
+        if observed
+            .iter()
+            .enumerate()
+            .any(|(index, &byte)| byte != (base + index) as u8)
+        {
+            return Err(Failure::MemoryAnswer);
+        }
+    }
     Ok(())
 }
 
@@ -638,6 +710,18 @@ fn echo_server(ring: &mut Session, entry: &Entry) -> Result<(), Failure> {
     let mut data = Data::mapped(SHARED_AT);
     let stack = ring.expect(create(0), status::OK)?.value;
     ring.expect(map_at(stack, STACK_AT), status::OK)?;
+    let nested_stack = ring.expect(create(0), status::OK)?.value;
+    ring.expect(map_at(nested_stack, STACK_TOP), status::OK)?;
+    let (nested_send, nested_receive) = pair(ring)?;
+    nested_ipc::setup(nested_send, nested_receive, entry.buffer());
+    ring.expect(
+        Submission {
+            offset: STACK_TOP + 4096,
+            second: nested_ipc::THREAD,
+            ..Submission::about(Opcode::ThreadCreate, TOKEN, 0, thread_entry())
+        },
+        status::OK,
+    )?;
     SYNC_ENDPOINT.store(birth, Ordering::Release);
     SYNC_DATA.store(entry.buffer(), Ordering::Release);
     let start = Submission {
@@ -703,6 +787,23 @@ fn map_lent(ring: &mut Session, data: &mut Data, served: u64) -> Result<(), Fail
 // The second thread: each call it receives is answered with its own descriptor, which echoes its
 // bytes and moves its handle back. A wrong answer ends the whole process, so the client sees it.
 fn serve_synchronously(argument: u64) -> u64 {
+    let nic =
+        witness::e1000e::WORKER..witness::e1000e::WORKER + witness::e1000e::GENERATIONS as u64;
+    if nic.contains(&argument) {
+        return e1000e::thread((argument - nic.start) as usize);
+    }
+    let nvme = witness::nvme::WORKER..witness::nvme::WORKER + witness::nvme::LANES as u64;
+    if nvme.contains(&argument) {
+        return nvme_driver::thread((argument - nvme.start) as usize);
+    }
+    let network =
+        witness::network::WORKER..witness::network::WORKER + witness::network::LANES as u64;
+    if network.contains(&argument) {
+        return network::thread((argument - network.start) as usize);
+    }
+    if argument == nested_ipc::THREAD {
+        return nested_ipc::thread();
+    }
     if argument != 0 {
         return block_driver::bench::thread(argument);
     }
@@ -718,6 +819,10 @@ fn serve_synchronously(argument: u64) -> u64 {
         }
         if answer != u64::from(status::OK) {
             witness_rt::exit(Failure::ChannelAnswer as u64);
+        }
+        let nested = nested_ipc::call(&mut data);
+        if nested != 0 {
+            witness_rt::exit(nested);
         }
         let right = reply_right(&data);
         answer = witness_rt::call_with(Call::ReplyReceive, [right, endpoint, 0, at, u64::MAX]);

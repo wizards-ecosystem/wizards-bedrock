@@ -248,6 +248,10 @@ pub struct NvmeBusMasterAuthority<'bar> {
 #[must_use = "VirtIO reset authority is consumed by DMA admission"]
 pub struct VirtioReset<'bar>(&'bar MappedBar);
 
+#[derive(Debug)]
+#[must_use = "82574L reset authority is consumed by DMA admission"]
+pub struct E1000eReset<'bar>(&'bar MappedBar);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NvmeObservationError {
     WrongBar(usize),
@@ -364,6 +368,23 @@ impl MappedBar {
             .common
             .offset_for(virtio::common::DEVICE_STATUS as u32, 1)?;
         (self.read_u8(status).ok()? == 0).then_some(VirtioReset(self))
+    }
+
+    pub fn observe_e1000e_reset(&self, function: &FunctionClaim) -> Option<E1000eReset<'_>> {
+        use e1000e::register as r;
+
+        if function.identity() != e1000e::PCI_ID
+            || self.authority.index() != 0
+            || !self.authority.belongs_to(&function.authority)
+            || self.read_u32(r::CTRL).ok()? & r::CTRL_RESET != 0
+            || self.read_u32(r::RCTL).ok()? & r::ENABLE != 0
+            || self.read_u32(r::TCTL).ok()? & r::ENABLE != 0
+            || self.read_u32(r::EECD).ok()? & r::EEPROM_AUTO_READ == 0
+            || self.read_u32(r::IMS).ok()? != 0
+        {
+            return None;
+        }
+        Some(E1000eReset(self))
     }
 
     pub fn into_releasable(self) -> ReleasableBar {
@@ -529,6 +550,15 @@ pub fn admit_bus_master(
 
 pub fn admit_virtio_bus_master(
     authority: VirtioReset<'_>,
+    domain: DmaDomain<'_>,
+    interrupts: InterruptIsolation<'_>,
+    state: &mut CommandState,
+) -> Result<(), EnableError> {
+    admit_reset_device(authority.0, domain, interrupts, state)
+}
+
+pub fn admit_e1000e_bus_master(
+    authority: E1000eReset<'_>,
     domain: DmaDomain<'_>,
     interrupts: InterruptIsolation<'_>,
     state: &mut CommandState,

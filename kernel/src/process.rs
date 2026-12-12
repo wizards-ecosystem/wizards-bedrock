@@ -3,6 +3,8 @@ mod observation;
 mod spawn;
 mod teardown;
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use boot_record::{Exit, Record};
 use world_tree::{NodeRef, ProcessState, ProcessStep, Status};
 use wost::arch::current::task::Released;
@@ -75,6 +77,7 @@ pub(crate) struct Process {
     observer: Observer,
     objects: Objects,
     life: SpinLock<Leaf, Life>,
+    ending: AtomicBool,
     // The address space and everything mapped in it, until the teardown clears it.
     space: SpinLock<Leaf, Seat>,
 }
@@ -94,6 +97,7 @@ impl Process {
             launch,
             observer,
             objects,
+            ending: AtomicBool::new(false),
             life: SpinLock::new(Life {
                 state: ProcessState::Running,
                 step: ProcessStep::Exit,
@@ -209,10 +213,19 @@ impl Process {
         }
     }
 
+    fn set_ending(&self, life: &mut Life, ending: Record) {
+        life.ending = Some(ending);
+        self.ending.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_ending(&self) -> bool {
+        self.ending.load(Ordering::Acquire)
+    }
+
     pub(crate) fn record_ending(&self, ending: Record) {
         let mut life = self.life.lock_leaf();
         if life.ending.is_none() {
-            life.ending = Some(ending);
+            self.set_ending(&mut life, ending);
         }
     }
 }
@@ -258,6 +271,7 @@ impl ProcessRef {
         self,
         context: &mut ThreadContext,
         start: Start,
+        cpu: Option<usize>,
     ) -> Result<(), ThreadRefusal> {
         let (world, process) = self.hold().ok_or(ThreadRefusal::Ended)?;
         let binding = process
@@ -275,7 +289,7 @@ impl ProcessRef {
             "thread",
             crate::user::begin,
             binding,
-            (self, Some(start)),
+            (self, Some(start), cpu),
             |_| process.join(),
         );
         let Err(failure) = spawned else {
@@ -296,8 +310,7 @@ impl ProcessRef {
     }
 
     pub(crate) fn is_ending(self) -> bool {
-        self.hold()
-            .is_none_or(|(_, process)| process.life.lock_leaf().ending.is_some())
+        self.hold().is_none_or(|(_, process)| process.is_ending())
     }
 
     // The reaper's step for one exited thread: its binding goes back, and the last thread's leaving
@@ -318,7 +331,7 @@ impl ProcessRef {
                     && life.ending.is_none()
                     && let Some(status) = status
                 {
-                    life.ending = Some(Record::Exit(Exit { status }));
+                    process.set_ending(&mut life, Record::Exit(Exit { status }));
                 }
             }
         }

@@ -27,8 +27,6 @@ pub const TDT: usize = 0x3818;
 pub const TXDCTL: usize = 0x3828;
 pub const TXDCTL1: usize = 0x3928;
 pub const RXCSUM: usize = 0x5000;
-pub const RAL: usize = 0x5400;
-pub const RAH: usize = 0x5404;
 
 pub const CTRL_RESET: u32 = 1 << 26;
 pub const CTRL_SET_LINK_UP: u32 = 1 << 6;
@@ -49,4 +47,3 @@ pub const INTERRUPT_RX_QUEUE: u32 = 1 << 20;
 pub const INTERRUPT_TX_QUEUE: u32 = 1 << 22;
 pub const INTERRUPT_QUEUES: u32 = INTERRUPT_RX_QUEUE | INTERRUPT_TX_QUEUE;
 pub const IVAR_PAIR: u32 = (1 << 3) | (1 << 11) | (1 << 31);
-pub const RAH_VALID: u32 = 1 << 31;

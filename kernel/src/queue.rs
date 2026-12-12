@@ -29,6 +29,8 @@ use crate::world::{QueuePool, World, registry};
 
 mod call;
 mod channel;
+mod device;
+mod e1000e;
 mod memory;
 mod process;
 mod ring;
@@ -44,7 +46,7 @@ pub(crate) use selftest::TestQueue;
 
 pub(crate) use call::{CallCell, CallSlot, Caller, abandon, close_call};
 use ring::write_u32;
-pub(crate) use work::{FileQueue, request_reports, start_worker, worker_is_ready};
+pub(crate) use work::{FileQueue, charge_read, request_reports, start_worker, worker_is_ready};
 
 const PUBLICATION_WORDS: usize = 4;
 
@@ -499,6 +501,25 @@ impl Queue {
             }
             Opcode::VirtioBlockNotify => virtio::notify(process, submission),
             Opcode::VirtioBlockInterrupt => return virtio::wait(self, process, submission),
+            Opcode::NvmeAttach => device::attach(process, submission, |grant| {
+                crate::nvme_driver::attach(
+                    grant.owner,
+                    grant.target,
+                    grant.memory,
+                    submission.length as usize,
+                    submission.argument..submission.offset,
+                )
+            }),
+            Opcode::E1000eAttach => device::attach(process, submission, |grant| {
+                crate::e1000e::attach(
+                    grant.owner,
+                    grant.target,
+                    grant.memory,
+                    submission.length as usize,
+                )
+                .map(|generation| (generation, 0))
+            }),
+            Opcode::E1000eQueue => e1000e::queue(process, submission),
             Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
         })
     }
@@ -543,12 +564,40 @@ impl Queue {
         let Some(owner) = thread::current_process() else {
             return refuse(token, status::DEAD);
         };
+        let cpu = if submission.flags == flags::NETWORK_SHARD {
+            match crate::virtio_pci::driver::NETWORK.processor(
+                owner,
+                submission.handle,
+                submission.length as usize,
+            ) {
+                Ok(cpu) => Some(cpu),
+                Err(code) => return refuse(token, code),
+            }
+        } else if submission.flags == flags::NVME_SHARD {
+            match crate::nvme_driver::processor(
+                owner,
+                submission.handle,
+                submission.length as usize,
+            ) {
+                Ok(cpu) => Some(cpu),
+                Err(code) => return refuse(token, code),
+            }
+        } else if submission.flags == flags::E1000E_SHARD && submission.length == 0 {
+            match crate::e1000e::processor(owner, submission.handle) {
+                Ok(cpu) => Some(cpu),
+                Err(code) => return refuse(token, code),
+            }
+        } else if submission.flags == 0 && submission.handle == 0 && submission.length == 0 {
+            None
+        } else {
+            return refuse(token, status::DENIED);
+        };
         let start = Start {
             entry: submission.argument,
             stack: submission.offset,
             argument: submission.second,
         };
-        match owner.spawn_thread(process.context, start) {
+        match owner.spawn_thread(process.context, start, cpu) {
             Ok(()) => answer(token, 0),
             Err(ThreadRefusal::Denied) => refuse(token, status::DENIED),
             Err(ThreadRefusal::Busy) => refuse(token, status::BUSY),
@@ -912,6 +961,11 @@ impl Fields {
                 offset: true,
                 ..none
             },
+            Opcode::E1000eQueue => Self {
+                argument: true,
+                offset: true,
+                ..none
+            },
             Opcode::VirtioBlockNotify => Self {
                 argument: true,
                 length: true,
@@ -922,6 +976,20 @@ impl Fields {
                 handle: true,
                 second: true,
                 flags: flags::BLOCK_WRITE,
+                ..none
+            },
+            Opcode::NvmeAttach => Self {
+                handle: true,
+                second: true,
+                argument: true,
+                offset: true,
+                length: true,
+                ..none
+            },
+            Opcode::E1000eAttach => Self {
+                handle: true,
+                second: true,
+                length: true,
                 ..none
             },
             Opcode::VirtioNetworkAttach => Self {
@@ -978,7 +1046,11 @@ impl Fields {
             Opcode::MemoryCreate => Self {
                 second: true,
                 argument: true,
-                flags: flags::SHAREABLE | flags::BLOCK_QUEUE | flags::NETWORK_QUEUE,
+                flags: flags::SHAREABLE
+                    | flags::BLOCK_QUEUE
+                    | flags::NETWORK_QUEUE
+                    | flags::E1000E_QUEUE
+                    | flags::NVME_QUEUE,
                 ..none
             },
             Opcode::MemoryCopy => Self {
@@ -1022,9 +1094,12 @@ impl Fields {
                 ..none
             },
             Opcode::ThreadCreate => Self {
+                handle: true,
                 second: true,
                 offset: true,
                 argument: true,
+                length: true,
+                flags: flags::NETWORK_SHARD | flags::NVME_SHARD | flags::E1000E_SHARD,
                 ..none
             },
             Opcode::ChannelWrite | Opcode::ChannelRead | Opcode::Reply => Self {

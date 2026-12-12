@@ -16,8 +16,17 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     if entry.argument() == witness::behaviour::SUPERVISOR_BLOCK_BENCH {
         return block_driver::exercise_bench(&mut program);
     }
+    if entry.argument() == witness::behaviour::SUPERVISOR_E1000E {
+        return crate::e1000e::exercise(&mut program);
+    }
+    if entry.argument() == witness::behaviour::SUPERVISOR_NVME {
+        return crate::nvme_driver::exercise(&mut program);
+    }
     if entry.argument() == witness::behaviour::SUPERVISOR_NETWORK {
-        return crate::network::exercise(&mut program);
+        return crate::network::exercise(&mut program, false);
+    }
+    if entry.argument() == witness::behaviour::SUPERVISOR_NET_BENCH {
+        return crate::network::exercise(&mut program, true);
     }
     with_world(&mut program, CHILD_FRAMES_PER_COLOUR, |program, sibling| {
         with_world(program, SMALL_FRAMES_PER_COLOUR, |program, constrained| {
@@ -39,6 +48,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         CHILD_FRAMES_PER_COLOUR,
         |program, successor| handoff::give(program, successor, endpoints),
     )?;
+    crate::tmpfs::exercise(&mut program)?;
     let block = block_driver::exercise(&mut program)?;
     let verdict = if let Some(handle) = program.grants.directory {
         let before = service(&mut program, 0)?;
@@ -137,7 +147,7 @@ fn refuse_overfill(
     Ok(())
 }
 
-fn service(program: &mut BootProgram, handle: u64) -> Result<(u64, u64), Failure> {
+pub(super) fn service(program: &mut BootProgram, handle: u64) -> Result<(u64, u64), Failure> {
     let inspected = program.session.submit(Submission {
         handle,
         flags: flags::WORLD_SERVICE,

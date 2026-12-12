@@ -219,17 +219,10 @@ impl Receive {
     }
 }
 
-#[repr(u64)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Direction {
-    Transmit,
-    Receive,
-}
-
 pub trait CompletionSignal {
     type Error;
 
-    fn notify(&mut self, direction: Direction, tail: u32) -> Result<u64, Self::Error>;
+    fn publish(&mut self, receive: u32, transmit: u32) -> Result<u64, Self::Error>;
     fn wait(&mut self, sequence: u64) -> Result<u64, Self::Error>;
 }
 
@@ -272,13 +265,9 @@ impl Pair {
             .receive
             .post(memory, frames.len())
             .map_err(ExchangeError::Ring)?;
-        signal
-            .notify(Direction::Receive, receive)
+        let mut sequence = signal
+            .publish(receive, tail)
             .map_err(ExchangeError::Signal)?;
-        let sequence = signal
-            .notify(Direction::Transmit, tail)
-            .map_err(ExchangeError::Signal)?;
-        let mut sequence = signal.wait(sequence).map_err(ExchangeError::Signal)?;
         for _ in frames {
             while !self
                 .transmit

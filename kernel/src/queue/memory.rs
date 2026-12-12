@@ -27,6 +27,18 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
     let (kind, dma) = match submission.flags {
         0 => (Kind::Sealable, None),
         flags::SHAREABLE => (Kind::Shareable, None),
+        flags::NVME_QUEUE
+            if crate::world::root() == Some(process.here.world)
+                && submission.argument == nvme::READ_BATCH as u64 =>
+        {
+            (Kind::Shareable, Some(false))
+        }
+        flags::E1000E_QUEUE if crate::world::root() == Some(process.here.world) => {
+            match crate::e1000e::queue_memory(submission.argument) {
+                Ok(writable) => (Kind::Shareable, Some(writable)),
+                Err(code) => return refuse(token, code),
+            }
+        }
         flags::BLOCK_QUEUE | flags::NETWORK_QUEUE
             if crate::world::root() == Some(process.here.world) =>
         {
@@ -104,6 +116,7 @@ pub(super) fn copy(mut process: Process<'_, '_>, submission: Submission) -> Comp
         Ok(source) => source,
         Err(status) => return refuse(token, status),
     };
+    let same_object = target == source;
     let (Some(target), Some(source)) = (
         Held::take(process.world, target),
         Held::take(process.world, source),
@@ -124,16 +137,18 @@ pub(super) fn copy(mut process: Process<'_, '_>, submission: Submission) -> Comp
         Err(StateRefusal::Saturated) => return refuse(token, status::BUSY),
         Err(_) => return refuse(token, status::DENIED),
     }
+    let backward = same_object && into > from && into < from + len as u64;
     let mut chunk = [0u8; COPY_CHUNK];
     let mut done = 0;
     while done < len {
-        let run = &mut chunk[..COPY_CHUNK.min(len - done)];
-        let offset = done as u64;
+        let count = COPY_CHUNK.min(len - done);
+        let offset = if backward { len - done - count } else { done } as u64;
+        let run = &mut chunk[..count];
         assert!(
             source.read(from + offset, run) && target.write(into + offset, run),
             "a copy inside both objects' bounds was refused"
         );
-        done += run.len();
+        done += count;
     }
     target.release_writer();
     answer(token, 0)

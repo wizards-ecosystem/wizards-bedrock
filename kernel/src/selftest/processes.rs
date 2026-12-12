@@ -220,7 +220,7 @@ pub(super) fn memory_refusals_name_their_rule(context: &mut ThreadContext) -> bo
         return false;
     };
     let rites = last_rites_for(&spawned);
-    agreed(&rites) && rites.served == 16 + 2 * witness::FRESH_MAPS as usize && rites.handles == 5
+    agreed(&rites) && rites.served == 20 + 2 * witness::FRESH_MAPS as usize && rites.handles == 5
 }
 
 // Handles a refused write named stay, committed messages are read once in order, and a writer and
@@ -363,7 +363,7 @@ pub(super) fn calls_echo_on_both_paths(context: &mut ThreadContext) -> bool {
         return false;
     };
     // The server's ring read for its peer's close follows its check of the lent word.
-    let lent = yields_until(context, || {
+    let lent = super::runs_until(2000, || {
         memory::mapped_abroad(client_world)
             && registry::pin(server_world, Admission::Live)
                 .is_some_and(|world| channel::ring_reading(&world))

@@ -650,14 +650,16 @@ impl Queue {
 
 impl Queue {
     // A synchronous call: admitted as a ring call is, its cell in the calling thread's record. The
-    // caller hands the processor to a server thread blocked in `Receive` on the endpoint, then
-    // waits for an outcome until its deadline; a kill cancels it.
+    // caller wakes a server blocked in `Receive`, then waits until its deadline or a kill.
     pub(crate) fn call_and_wait(
         &self,
         context: &mut ThreadContext,
         (here, table): (QueueRef, TableRef),
         exchange: Exchange,
     ) -> u32 {
+        if !thread::may_nest_call() {
+            return status::LIMIT;
+        }
         let Ok(buffer) = u32::try_from(exchange.buffer) else {
             return status::BAD_BUFFER;
         };

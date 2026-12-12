@@ -1,0 +1,266 @@
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use e1000e::{BUFFER_PAGES, DESCRIPTORS, PAGES, RX_BUFFERS, TX_BUFFERS};
+use native_abi::ring::status;
+use world_tree::{NodeRef, WorldState};
+use wost::arch::current::percpu;
+use wost::sync::ThreadLock;
+
+use crate::arena::Local;
+use crate::memory::{DmaLoan, MemoryObject};
+use crate::process::ProcessRef;
+use crate::thread::ThreadContext;
+use crate::wait::WaitQueue;
+use crate::world::registry;
+use crate::{info, pci, rank, time, warn};
+
+mod device;
+
+#[cfg(feature = "e1000e-witness")]
+pub(crate) mod bench;
+
+use device::Device;
+
+static DRIVER: ThreadLock<rank::Storage, Driver> = ThreadLock::new(Driver {
+    device: None,
+    active: None,
+    generation: 0,
+});
+static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+static WAITERS: WaitQueue = WaitQueue::new();
+const SEQUENCE_MASK: u64 = i64::MAX as u64;
+
+struct Driver {
+    device: Option<Device>,
+    active: Option<Connection>,
+    generation: u64,
+}
+
+struct Connection {
+    owner: NodeRef,
+    target: NodeRef,
+    process: Option<ProcessRef>,
+    generation: u64,
+    cpu: usize,
+    loan: DmaLoan,
+}
+
+impl Connection {
+    fn authorizes(&self, process: ProcessRef, generation: u64) -> Result<(), u32> {
+        if process.world() != self.target
+            || generation != self.generation
+            || self.process.is_some_and(|bound| process != bound)
+        {
+            return Err(status::DENIED);
+        }
+        if registry::state(self.target) != Some(WorldState::Live) || process.is_ending() {
+            return Err(status::DEAD);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn discover(context: &mut ThreadContext) {
+    let mut admitted = None;
+    let _survey = pci::enumerate(|function| {
+        if admitted.is_none() && function.identity() == e1000e::PCI_ID {
+            admitted = Device::claim(context, function);
+        }
+    });
+    if let Some(device) = admitted {
+        info!("e1000e: {} Intel 82574L with fenced DMA", device.at());
+        DRIVER.lock().device = Some(device);
+    }
+}
+
+pub(crate) fn queue_memory(pages: u64) -> Result<bool, u32> {
+    if pages != PAGES as u64 {
+        return Err(status::DENIED);
+    }
+    if DRIVER.lock().device.is_none() {
+        return Err(status::UNAVAILABLE);
+    }
+    Ok(false)
+}
+
+pub(crate) fn attach(
+    owner: NodeRef,
+    target: NodeRef,
+    local: Local<MemoryObject>,
+    processor: usize,
+) -> Result<u64, u32> {
+    let (cpu, destination) = percpu::online_targets()
+        .nth(processor)
+        .ok_or(status::BAD_HANDLE)?;
+    let mut driver = DRIVER.lock();
+    if driver.active.is_some() {
+        return Err(status::BUSY);
+    }
+    if registry::state(target) != Some(WorldState::Live) {
+        return Err(status::DEAD);
+    }
+    let generation = driver.generation.checked_add(1).ok_or(status::LIMIT)?;
+    let device = driver.device.as_mut().ok_or(status::UNAVAILABLE)?;
+    let mut loan = DmaLoan::take(owner, local).ok_or(status::BAD_HANDLE)?;
+    if loan.segments().len() != PAGES {
+        return Err(status::DENIED);
+    }
+    if let Err(error) = device.start(loan.segments(), destination) {
+        warn!(
+            "e1000e: {} generation {generation} admission refused: {error}",
+            device.at()
+        );
+        if !device.stop(loan.segments()) {
+            quarantine(&mut driver);
+        }
+        return Err(status::IO);
+    }
+    info!("e1000e: {} generation {generation} admitted", device.at());
+    driver.generation = generation;
+    driver.active = Some(Connection {
+        owner,
+        target,
+        process: None,
+        generation,
+        cpu,
+        loan,
+    });
+    Ok(generation)
+}
+
+pub(crate) fn addresses(
+    process: ProcessRef,
+    generation: u64,
+    pair: usize,
+) -> Result<(u64, u64), u32> {
+    let mut driver = DRIVER.lock();
+    let active = driver.active.as_mut().ok_or(status::DEAD)?;
+    active.authorizes(process, generation)?;
+    if pair >= BUFFER_PAGES {
+        return Err(status::BAD_HANDLE);
+    }
+    let pages = active.loan.segments();
+    let tx = pages[TX_BUFFERS + pair].address().ok_or(status::IO)?;
+    let rx = pages[RX_BUFFERS + pair].address().ok_or(status::IO)?;
+    active.process = Some(process);
+    Ok((tx.get(), rx.get()))
+}
+
+pub(crate) fn notify(
+    process: ProcessRef,
+    generation: u64,
+    receive: u64,
+    transmit: u64,
+) -> Result<u64, u32> {
+    let tail = |value| match value {
+        u64::MAX => Ok(None),
+        value if value < DESCRIPTORS as u64 => Ok(Some(value as u32)),
+        _ => Err(status::DENIED),
+    };
+    let (receive, transmit) = (tail(receive)?, tail(transmit)?);
+    if receive.is_none() && transmit.is_none() {
+        return Err(status::DENIED);
+    }
+    let mut driver = DRIVER.lock();
+    authorize_cpu(&driver, process, generation)?;
+    let sequence = interrupt_sequence();
+    driver
+        .device
+        .as_mut()
+        .ok_or(status::DEAD)?
+        .publish(receive, transmit)
+        .map_err(|_| status::IO)?;
+    Ok(sequence)
+}
+
+fn authorize(driver: &Driver, process: ProcessRef, generation: u64) -> Result<usize, u32> {
+    let active = driver.active.as_ref().ok_or(status::DEAD)?;
+    active.authorizes(process, generation)?;
+    if active.process != Some(process) {
+        return Err(status::DENIED);
+    }
+    Ok(active.cpu)
+}
+
+fn authorize_cpu(driver: &Driver, process: ProcessRef, generation: u64) -> Result<(), u32> {
+    let cpu = authorize(driver, process, generation)?;
+    (cpu == percpu::processor())
+        .then_some(())
+        .ok_or(status::DENIED)
+}
+
+pub(crate) fn processor(process: ProcessRef, generation: u64) -> Result<usize, u32> {
+    authorize(&DRIVER.lock(), process, generation)
+}
+
+pub(crate) fn wait(
+    context: &mut ThreadContext,
+    process: ProcessRef,
+    generation: u64,
+    after: u64,
+    world_deadline: u64,
+) -> Result<u64, u32> {
+    let clock = registry::clock(process.world()).ok_or(status::DEAD)?;
+    let deadline = clock.to_host_ns(world_deadline);
+    loop {
+        let seen = {
+            let driver = DRIVER.lock();
+            authorize_cpu(&driver, process, generation)?;
+            interrupt_sequence()
+        };
+        if seen != after {
+            return Ok(seen);
+        }
+        if !time::is_calibrated() {
+            return Err(status::UNAVAILABLE);
+        }
+        if time::now_ns() >= deadline {
+            return Err(status::TIMED_OUT);
+        }
+        WAITERS.wait_until(context, Some(deadline), || interrupt_sequence() != after);
+    }
+}
+
+fn interrupt_sequence() -> u64 {
+    INTERRUPTS.load(Ordering::Acquire) & SEQUENCE_MASK
+}
+
+pub(crate) fn on_interrupt() {
+    INTERRUPTS.fetch_add(1, Ordering::Release);
+    let _woken = WAITERS.wake_all();
+}
+
+pub(crate) fn stop_world(world: NodeRef) {
+    stop(|active| active.target == world || active.owner == world);
+}
+
+pub(crate) fn stop_process(process: ProcessRef) {
+    stop(|active| active.process == Some(process));
+}
+
+fn stop(matches: impl FnOnce(&Connection) -> bool) {
+    let mut driver = DRIVER.lock();
+    let Some(mut active) = driver.active.take_if(|active| matches(active)) else {
+        return;
+    };
+    let Some(device) = driver.device.as_mut() else {
+        panic!("an active e1000e connection lost its PCI device");
+    };
+    INTERRUPTS.fetch_add(1, Ordering::Release);
+    let _woken = WAITERS.wake_all();
+    if device.stop(active.loan.segments()) {
+        info!(
+            "e1000e: {} generation {} retired",
+            device.at(),
+            active.generation
+        );
+    } else {
+        quarantine(&mut driver);
+    }
+}
+
+fn quarantine(driver: &mut Driver) {
+    if let Some(device) = driver.device.take() {
+        device.quarantine();
+    }
+}

@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::fmt;
 
 use boot_record::{Fact, Record};
@@ -13,12 +14,16 @@ use crate::thread::ThreadContext;
 use crate::{info, rank};
 
 mod io;
+mod lane;
 mod preparation;
 mod queues;
 #[cfg(feature = "selftest")]
 mod selftest;
+mod store;
+mod store_check;
 
 use io::TransferBuffer;
+pub(crate) use lane::{LANES, Lane, open_lane};
 pub(crate) use preparation::prepare;
 use queues::QueuePair;
 #[cfg(feature = "selftest")]
@@ -26,6 +31,7 @@ pub(crate) use selftest::{
     queue_entries_for_test, read_block_probe_for_test, read_commands_for_test,
     read_limits_for_test, timeout_quiesces_for_test, unmapped_write_is_fenced_for_test,
 };
+pub(crate) use store_check::exercise_store;
 
 // One polled command is outstanding at a time; clamped to `CAP.MQES`, which may be less.
 const WANTED_ENTRIES: u32 = 8;
@@ -56,7 +62,11 @@ pub(crate) struct Controller {
     capabilities: Capabilities,
     admin: QueuePair,
     io: Option<QueuePair>,
+    lane_capacity: Option<Capacity>,
+    available_lanes: Vec<Option<QueuePair>>,
+    leased_lanes: u8,
     data: TransferBuffer,
+    write_data: Option<DmaSegment>,
     prp_list: DmaSegment,
     // Wrapping is safe while one command is outstanding at a time.
     next_id: u16,
@@ -68,6 +78,7 @@ pub(crate) struct Controller {
     blocks: u64,
     block_bytes: u32,
     transfer_bytes: u64,
+    store_serial: bool,
 }
 
 #[derive(Debug)]
@@ -213,6 +224,7 @@ pub(crate) enum BringUpError {
     NoCommandSet,
     PageSize,
     QueueSize,
+    LaneBusy,
     NoMemory,
     NotReady,
     Command(u16),
@@ -235,7 +247,10 @@ impl fmt::Display for BringUpError {
             Self::PageSize => {
                 formatter.write_str("this kernel's page size is outside mpsmin..mpsmax")
             }
-            Self::QueueSize => formatter.write_str("the reported queue size holds nothing"),
+            Self::QueueSize => {
+                formatter.write_str("the controller did not grant the required queue capacity")
+            }
+            Self::LaneBusy => formatter.write_str("the queue is already lent to an I/O lane"),
             Self::NoMemory => formatter.write_str("no memory for the queues"),
             Self::NotReady => formatter.write_str("the controller never became ready"),
             Self::Command(status) => write!(formatter, "a command was refused: status {status:#x}"),

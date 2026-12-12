@@ -302,7 +302,14 @@ fn build(
         held.commit(space, handle);
         true
     };
-    let spawned = thread::spawn_in_space(context, name, cross, binding, (process, None), arrange);
+    let spawned = thread::spawn_in_space(
+        context,
+        name,
+        cross,
+        binding,
+        (process, None, None),
+        arrange,
+    );
     let thread = match spawned {
         Ok(thread) => thread.id(),
         Err(failure) => {

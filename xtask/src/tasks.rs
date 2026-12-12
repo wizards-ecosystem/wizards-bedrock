@@ -42,6 +42,26 @@ const CARGO_PASSES: &[CargoPass] = &[
         features: Some(paths::SELFTEST_FEATURE_SPEC),
     },
     CargoPass {
+        name: "kernel network-witness",
+        packages: Packages::Kernel,
+        features: Some("wizard-kernel/network-witness"),
+    },
+    CargoPass {
+        name: "kernel e1000e-witness",
+        packages: Packages::Kernel,
+        features: Some("wizard-kernel/e1000e-witness"),
+    },
+    CargoPass {
+        name: "kernel net-bench",
+        packages: Packages::Kernel,
+        features: Some("wizard-kernel/net-bench"),
+    },
+    CargoPass {
+        name: "kernel nvme-bench",
+        packages: Packages::Kernel,
+        features: Some("wizard-kernel/nvme-bench"),
+    },
+    CargoPass {
         name: "kernel VirtIO block benchmark",
         packages: Packages::Kernel,
         features: Some("wizard-kernel/block-bench"),
@@ -73,6 +93,7 @@ pub(crate) fn ci(paths: &Paths) -> Result<()> {
     test_boot(paths, Profile::Dev)?;
     boot_check(paths, Profile::Release)?;
     degraded_check(paths, Profile::Release)?;
+    store_check(paths)?;
     println!("[xtask] ci passed");
     Ok(())
 }
@@ -118,6 +139,12 @@ pub(crate) fn boot_check(paths: &Paths, profile: Profile) -> Result<()> {
     let run = RunDirectory::create(paths)?;
     image::build(paths, profile, Kernel::Shipped, &run.image(), None)?;
     qemu::boot_check(&run)
+}
+
+pub(crate) fn store_check(paths: &Paths) -> Result<()> {
+    let run = RunDirectory::create(paths)?;
+    image::build(paths, Profile::Release, Kernel::Shipped, &run.image(), None)?;
+    qemu::store::exercise(&run)
 }
 
 pub(crate) fn degraded_check(paths: &Paths, profile: Profile) -> Result<()> {

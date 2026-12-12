@@ -23,7 +23,10 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
     let grants = program.grants;
     let argument = match entry.operand() {
         selected @ (witness::behaviour::SUPERVISOR_BLOCK_BENCH
-        | witness::behaviour::SUPERVISOR_NETWORK) => selected,
+        | witness::behaviour::SUPERVISOR_E1000E
+        | witness::behaviour::SUPERVISOR_NVME
+        | witness::behaviour::SUPERVISOR_NETWORK
+        | witness::behaviour::SUPERVISOR_NET_BENCH) => selected,
         _ => witness::behaviour::SUPERVISOR,
     };
     let supervisor = program.spawn(Child {
@@ -33,8 +36,19 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
         grants: Some(grants),
     })?;
     let (kind, code) = program.wait(supervisor)?;
+    if argument == witness::behaviour::SUPERVISOR_E1000E {
+        return (kind == wait::EXITED
+            && witness::e1000e::decode_sample(code).is_some_and(|(cpu, _)| cpu == 0))
+        .then_some(())
+        .ok_or(Failure::Child);
+    }
     if argument == witness::behaviour::SUPERVISOR_NETWORK {
         return (kind == wait::EXITED && code == witness::network::SUPERVISOR_AGREED)
+            .then_some(())
+            .ok_or(Failure::Child);
+    }
+    if argument == witness::behaviour::SUPERVISOR_NET_BENCH {
+        return (kind == wait::EXITED && witness::network::decode_sample(code).is_some())
             .then_some(())
             .ok_or(Failure::Child);
     }
@@ -45,8 +59,10 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
                 | witness::SUPERVISOR_BLOCK_RESTART_AGREED
                 | witness::SUPERVISOR_NO_DIRECTORY
         ) || witness::block_write::Recovery::decode(code).is_some()
-            || (argument == witness::behaviour::SUPERVISOR_BLOCK_BENCH
-                && witness::block_bench::decode(code).is_some()))
+            || (matches!(
+                argument,
+                witness::behaviour::SUPERVISOR_BLOCK_BENCH | witness::behaviour::SUPERVISOR_NVME
+            ) && witness::block_bench::decode(code).is_some()))
     {
         return Err(Failure::Child);
     }

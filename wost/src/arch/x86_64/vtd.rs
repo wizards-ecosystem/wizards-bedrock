@@ -458,15 +458,15 @@ impl Vtd {
         &mut self,
         slot: usize,
         segments: &mut [DmaSegment],
-        device_reads: impl Fn(usize) -> bool,
+        access: impl Fn(usize) -> DmaAccess,
     ) -> Result<(), SegmentChangeError> {
         self.verify_idle_queue()
             .map_err(SegmentChangeError::Refused)?;
         for (index, segment) in segments.iter_mut().enumerate() {
-            let staged = if device_reads(index) {
-                self.stage_segment::<true, false>(slot, segment)
-            } else {
-                self.stage_segment::<false, true>(slot, segment)
+            let staged = match access(index) {
+                DmaAccess::Read => self.stage_segment::<true, false>(slot, segment),
+                DmaAccess::Write => self.stage_segment::<false, true>(slot, segment),
+                DmaAccess::ReadWrite => self.stage_segment::<true, true>(slot, segment),
             };
             if let Err(error) = staged {
                 // The refused segment can already be mapped. Undo only our prefix.
@@ -1238,14 +1238,20 @@ impl Vtd {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DmaAccess {
+    Read,
+    Write,
+    ReadWrite,
+}
+
 impl DmaSpace<'_> {
     #[must_use = "an unmapped segment cannot be reached by the device"]
     pub fn map_segment_for_device_read(
         &mut self,
         segment: &mut DmaSegment,
     ) -> Result<(), SegmentChangeError> {
-        self.unit
-            .map_segments(self.slot, core::slice::from_mut(segment), |_| true)
+        self.map_segments(core::slice::from_mut(segment), |_| DmaAccess::Read)
     }
 
     #[must_use = "an unmapped segment cannot be reached by the device"]
@@ -1253,8 +1259,7 @@ impl DmaSpace<'_> {
         &mut self,
         segment: &mut DmaSegment,
     ) -> Result<(), SegmentChangeError> {
-        self.unit
-            .map_segments(self.slot, core::slice::from_mut(segment), |_| false)
+        self.map_segments(core::slice::from_mut(segment), |_| DmaAccess::Write)
     }
 
     #[must_use = "the device must wait for all queue mappings"]
@@ -1265,10 +1270,22 @@ impl DmaSpace<'_> {
         if pairs.is_empty() {
             return Err(SegmentChangeError::Refused(Error::InvalidRange));
         }
-        self.unit
-            .map_segments(self.slot, pairs.as_flattened_mut(), |index| {
-                index.is_multiple_of(2)
-            })
+        self.map_segments(pairs.as_flattened_mut(), |index| {
+            if index.is_multiple_of(2) {
+                DmaAccess::Read
+            } else {
+                DmaAccess::Write
+            }
+        })
+    }
+
+    #[must_use = "the device must wait for all segment mappings"]
+    pub fn map_segments(
+        &mut self,
+        segments: &mut [DmaSegment],
+        access: impl Fn(usize) -> DmaAccess,
+    ) -> Result<(), SegmentChangeError> {
+        self.unit.map_segments(self.slot, segments, access)
     }
 
     #[must_use = "a still-mapped segment is still reachable by the device"]

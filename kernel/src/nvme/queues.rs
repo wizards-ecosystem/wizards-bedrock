@@ -1,7 +1,11 @@
-use nvme::Capacity;
+use core::sync::atomic::{Ordering, fence};
+
+use nvme::{Capacity, Command, Completion};
 use wost::arch::current::vtd::{DmaSpace, SegmentChangeError};
 use wost::mm::{self, DmaSegment};
 use x86_paging::PAGE_SIZE;
+
+use super::BringUpError;
 
 #[derive(Debug)]
 pub(super) struct QueuePair {
@@ -40,6 +44,53 @@ impl QueuePair {
             completion_head: 0,
             phase: true,
         })
+    }
+
+    pub(super) fn addresses(&self) -> Result<(u64, u64), BringUpError> {
+        self.submission
+            .address()
+            .zip(self.completion.address())
+            .map(|(submission, completion)| (submission.get(), completion.get()))
+            .ok_or(BringUpError::NoMemory)
+    }
+
+    pub(super) fn stage(&mut self, index: u32, command: &Command) -> Result<(), BringUpError> {
+        if index >= self.capacity.entries() {
+            return Err(BringUpError::NotReady);
+        }
+        let offset = index as usize * nvme::SUBMISSION_ENTRY_BYTES;
+        if !self.submission.write_at(offset, &command.to_bytes()) {
+            return Err(BringUpError::NoMemory);
+        }
+        Ok(())
+    }
+
+    pub(super) fn poll(&self) -> Result<Option<Completion>, BringUpError> {
+        let at = self.completion_head as usize * nvme::COMPLETION_ENTRY_BYTES;
+        let mut bytes = [0u8; nvme::COMPLETION_ENTRY_BYTES];
+        if !self.completion.read_at(at, &mut bytes) {
+            return Err(BringUpError::NoMemory);
+        }
+        if Completion::from_bytes(bytes).phase != self.phase {
+            return Ok(None);
+        }
+        fence(Ordering::Acquire);
+        if !self.completion.read_at(at, &mut bytes) {
+            return Err(BringUpError::NoMemory);
+        }
+        Ok(Some(Completion::from_bytes(bytes)))
+    }
+
+    pub(super) fn advance_completion(&mut self) -> Result<(), BringUpError> {
+        let head = self
+            .capacity
+            .next(self.completion_head)
+            .ok_or(BringUpError::NotReady)?;
+        if head == 0 {
+            self.phase = !self.phase;
+        }
+        self.completion_head = head;
+        Ok(())
     }
 
     pub(super) fn retain(&mut self) {

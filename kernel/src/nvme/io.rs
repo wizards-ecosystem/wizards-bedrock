@@ -3,14 +3,14 @@ use core::sync::atomic::{Ordering, fence};
 
 use fat32::SECTOR_BYTES;
 use nvme::{
-    CONTROLLER_IDENTIFY_BYTES, Capabilities, Capacity, Command, Completion,
-    NAMESPACE_IDENTIFY_BYTES, Namespace, PollLimit, ReadTransfer, TransferError,
+    BlockTransfer, CONTROLLER_IDENTIFY_BYTES, Capabilities, Capacity, Command, Completion,
+    NAMESPACE_IDENTIFY_BYTES, Namespace, PollLimit, TransferError,
 };
 use wost::mm::DmaSegment;
 use x86_paging::PAGE_SIZE;
 
 use super::{
-    BringUpError, COMMAND_TIMEOUT_MS, Controller, ControllerRetirement, IO_QUEUE, NAMESPACE,
+    BringUpError, COMMAND_TIMEOUT_MS, Controller, ControllerRetirement, IO_QUEUE, LANES, NAMESPACE,
     POLL_ATTEMPTS, QueuePair, clock_ns, quarantine_controller, stop_controller, write,
     write_submission,
 };
@@ -40,7 +40,7 @@ impl TransferBuffer {
         &mut self.segment
     }
 
-    fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         self.cached_sectors = None;
     }
 
@@ -76,6 +76,7 @@ impl Controller {
         if !self.data.segment().read_at(0, &mut identify) {
             return Err(BringUpError::NoMemory);
         }
+        self.store_serial = nvme::is_store_controller(&identify);
         let data_bytes = self.data.segment().len().ok_or(BringUpError::NoMemory)?;
         self.transfer_bytes = self.capabilities.transfer_limit(&identify).min(data_bytes);
         self.identify_namespace(address, capacity)
@@ -106,9 +107,15 @@ impl Controller {
     }
 
     fn create_io_queues(&mut self, capacity: Capacity) -> Result<(), BringUpError> {
-        let negotiation =
-            Command::number_of_queues(self.take_id(), 1, 1).ok_or(BringUpError::QueueSize)?;
-        self.submit_admin(negotiation)?;
+        let max_depth = self.capabilities.max_queue_entries().min(64);
+        let lanes = max_depth > nvme::READ_BATCH as u32;
+        let wanted = if lanes { 1 + LANES as u16 } else { 1 };
+        let negotiation = Command::number_of_queues(self.take_id(), wanted, wanted)
+            .ok_or(BringUpError::QueueSize)?;
+        let granted = self.submit_admin(negotiation)?.allocated_queue_pairs();
+        if lanes && granted >= u32::from(wanted) {
+            self.lane_capacity = Capacity::new(max_depth);
+        }
 
         let pair = QueuePair::new(IO_QUEUE, capacity).ok_or(BringUpError::NoMemory)?;
         // Owned before the first fallible domain transition, so retirement sees a partial map.
@@ -124,21 +131,25 @@ impl Controller {
                 return Err(BringUpError::Isolation);
             }
         }
-        let pair = self.io.as_ref().ok_or(BringUpError::Isolation)?;
-        let completion_address = pair
-            .completion
-            .address()
-            .ok_or(BringUpError::NoMemory)?
-            .get();
-        let submission_address = pair
-            .submission
-            .address()
-            .ok_or(BringUpError::NoMemory)?
-            .get();
+        let (submission, completion) = self
+            .io
+            .as_ref()
+            .ok_or(BringUpError::Isolation)?
+            .addresses()?;
+        self.program_io_pair(IO_QUEUE, capacity, submission, completion)
+    }
+
+    pub(super) fn program_io_pair(
+        &mut self,
+        queue: u16,
+        capacity: Capacity,
+        submission_address: u64,
+        completion_address: u64,
+    ) -> Result<(), BringUpError> {
         // The completion queue first since the submission queue names it; clear `IEN` polls it.
         let completion = Command::create_completion_queue(
             self.take_id(),
-            IO_QUEUE,
+            queue,
             capacity,
             completion_address,
             PAGE_SIZE,
@@ -148,8 +159,8 @@ impl Controller {
 
         let submission = Command::create_submission_queue(
             self.take_id(),
-            IO_QUEUE,
-            IO_QUEUE,
+            queue,
+            queue,
             capacity,
             submission_address,
             PAGE_SIZE,
@@ -230,9 +241,9 @@ impl Controller {
         Ok(())
     }
 
-    fn validate_read(&self, lba: u64, blocks: u32) -> Result<ReadTransfer, BringUpError> {
+    fn validate_read(&self, lba: u64, blocks: u32) -> Result<BlockTransfer, BringUpError> {
         let buffer_bytes = self.data.segment().len().ok_or(BringUpError::NotReady)?;
-        ReadTransfer::new(
+        BlockTransfer::new(
             lba,
             blocks,
             self.blocks,
@@ -243,7 +254,7 @@ impl Controller {
         .map_err(BringUpError::InvalidTransfer)
     }
 
-    fn submit_read(&mut self, request: ReadTransfer) -> Result<(), BringUpError> {
+    fn submit_read(&mut self, request: BlockTransfer) -> Result<(), BringUpError> {
         self.data.invalidate();
         let address = self
             .data
@@ -259,7 +270,7 @@ impl Controller {
             .map(|_| ())
     }
 
-    fn take_id(&mut self) -> u16 {
+    pub(super) fn take_id(&mut self) -> u16 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         id
@@ -269,7 +280,7 @@ impl Controller {
         self.submit_on(0, command, 0)
     }
 
-    fn submit_on(
+    pub(super) fn submit_on(
         &mut self,
         queue_id: u16,
         command: Command,
@@ -363,10 +374,7 @@ impl Controller {
 
     fn stage_submission(&mut self, queue_id: u16, command: &Command) -> Result<u32, BringUpError> {
         let queue = self.queue_mut(queue_id).ok_or(BringUpError::NotReady)?;
-        let at = queue.tail as usize * nvme::SUBMISSION_ENTRY_BYTES;
-        if !queue.submission.write_at(at, &command.to_bytes()) {
-            return Err(BringUpError::NoMemory);
-        }
+        queue.stage(queue.tail, command)?;
         queue.tail = queue
             .capacity
             .next(queue.tail)
@@ -375,20 +383,9 @@ impl Controller {
     }
 
     fn poll_completion(&mut self, queue_id: u16) -> Result<Option<Completion>, BringUpError> {
-        let queue = self.queue_mut(queue_id).ok_or(BringUpError::NotReady)?;
-        let at = queue.completion_head as usize * nvme::COMPLETION_ENTRY_BYTES;
-        let mut bytes = [0u8; nvme::COMPLETION_ENTRY_BYTES];
-        if !queue.completion.read_at(at, &mut bytes) {
-            return Err(BringUpError::NoMemory);
-        }
-        if Completion::from_bytes(bytes).phase != queue.phase {
-            return Ok(None);
-        }
-        fence(Ordering::Acquire);
-        if !queue.completion.read_at(at, &mut bytes) {
-            return Err(BringUpError::NoMemory);
-        }
-        Ok(Some(Completion::from_bytes(bytes)))
+        self.queue_mut(queue_id)
+            .ok_or(BringUpError::NotReady)?
+            .poll()
     }
 
     fn accept_completion(
@@ -410,15 +407,7 @@ impl Controller {
         }
         let queue = self.queue_mut(queue_id).ok_or(BringUpError::NotReady)?;
         queue.submission_head = u32::from(entry.submission_head);
-        let completion_head = queue
-            .capacity
-            .next(queue.completion_head)
-            .ok_or(BringUpError::NotReady)?;
-        if completion_head == 0 {
-            queue.phase = !queue.phase;
-        }
-        queue.completion_head = completion_head;
-        Ok(())
+        queue.advance_completion()
     }
 
     fn acknowledge_completion(&mut self, queue_id: u16) -> Result<(), BringUpError> {
@@ -434,7 +423,7 @@ impl Controller {
             .and_then(|registers| write(registers, doorbell, head))
     }
 
-    fn fail_controller<T>(&mut self, error: BringUpError) -> Result<T, BringUpError> {
+    pub(super) fn fail_controller<T>(&mut self, error: BringUpError) -> Result<T, BringUpError> {
         warn!("nvme: {error}; the controller is stopped for the rest of the boot");
         self.stop_dma();
         if self.dma.is_quiesced() && !self.revoke_dma() {
@@ -446,6 +435,9 @@ impl Controller {
     pub(super) fn stop_dma(&mut self) {
         self.data.invalidate();
         if !self.dma.is_settled() {
+            if self.leased_lanes != 0 {
+                super::lane::QUIESCING.store(true, Ordering::Release);
+            }
             match stop_controller(self) {
                 Ok(stopped) => stopped.quiesce(),
                 Err(_) => self.dma.retain_unquiesced(),
@@ -457,7 +449,13 @@ impl Controller {
             if let Some(queue) = self.io.as_mut() {
                 queue.retain();
             }
+            for queue in self.available_lanes.iter_mut().flatten() {
+                queue.retain();
+            }
             self.data.segment_mut().retain();
+            if let Some(data) = self.write_data.as_mut() {
+                data.retain();
+            }
             self.prp_list.retain();
         }
     }
@@ -465,11 +463,20 @@ impl Controller {
     fn has_dma_mappings(&self) -> bool {
         self.admin.has_mappings()
             || self.io.as_ref().is_some_and(QueuePair::has_mappings)
+            || self
+                .available_lanes
+                .iter()
+                .flatten()
+                .any(QueuePair::has_mappings)
             || self.data.segment().has_mapping()
+            || self
+                .write_data
+                .as_ref()
+                .is_some_and(DmaSegment::has_mapping)
             || self.prp_list.has_mapping()
     }
 
-    fn revoke_dma(&mut self) -> bool {
+    pub(super) fn revoke_dma(&mut self) -> bool {
         assert!(
             self.dma.is_quiesced(),
             "the controller must stop before revoking its DMA mappings"
@@ -486,11 +493,19 @@ impl Controller {
             .io
             .as_mut()
             .is_none_or(|queue| queue.unmap_from(&mut isolation));
+        let mut lanes = true;
+        for queue in self.available_lanes.iter_mut().flatten() {
+            lanes &= queue.unmap_from(&mut isolation);
+        }
         let data = !self.data.segment().has_mapping()
             || isolation.unmap_segment(self.data.segment_mut()).is_ok();
+        let write_data = self
+            .write_data
+            .as_mut()
+            .is_none_or(|data| !data.has_mapping() || isolation.unmap_segment(data).is_ok());
         let list =
             !self.prp_list.has_mapping() || isolation.unmap_segment(&mut self.prp_list).is_ok();
-        admin && io && data && list
+        admin && io && lanes && data && write_data && list
     }
 
     pub(crate) fn retire(

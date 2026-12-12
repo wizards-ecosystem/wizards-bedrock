@@ -252,6 +252,7 @@ impl Sdt {
 
     pub const DMA_HANDOFF: [u8; 4] = *b"WZDH";
     pub const BLOCK_SCRATCH: [u8; 4] = *b"WZBS";
+    pub const NVME_SCRATCH: [u8; 4] = *b"WZNS";
 
     pub fn parse_length(bytes: &[u8], limit: usize) -> Result<usize, AcpiError> {
         let head = bytes.get(..Self::LEN).ok_or(AcpiError::TooShort {

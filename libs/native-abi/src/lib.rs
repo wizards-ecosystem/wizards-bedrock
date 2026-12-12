@@ -267,6 +267,14 @@ pub mod witness {
         pub const ROUNDS: usize = 2;
         pub const BATCH: usize = 32;
         pub const FRAME_BYTES: usize = 64;
+        pub const LANES: usize = 4;
+        pub const WARMUP: usize = 16;
+        pub const SAMPLES: usize = 256;
+        pub const FENCED_START: usize = WARMUP + SAMPLES;
+        pub const RECONNECT: usize = FENCED_START * 2;
+        pub const WORKER: u64 = 0x4e00;
+        const TAG: u64 = 0x4e42;
+        const TIME_MASK: u64 = (1 << 48) - 1;
         const ETHERTYPE: [u8; 2] = [0x88, 0xb5];
 
         pub fn is_witness_frame(frame: &[u8]) -> bool {
@@ -282,6 +290,88 @@ pub mod witness {
             bytes[14] = round as u8;
             bytes[15] = member as u8;
             bytes
+        }
+
+        pub fn shard_frame(
+            round: usize,
+            shard: usize,
+            member: usize,
+            reply: bool,
+        ) -> [u8; FRAME_BYTES] {
+            let mut bytes = frame(round, member, reply);
+            bytes[16] = shard as u8;
+            bytes[17..21].copy_from_slice(&(round as u32).to_le_bytes());
+            bytes
+        }
+
+        pub fn encode_sample(elapsed: u64) -> Option<u64> {
+            (elapsed > 0 && elapsed <= TIME_MASK).then_some((TAG << 48) | elapsed)
+        }
+
+        pub fn decode_sample(code: u64) -> Option<u64> {
+            let elapsed = code & TIME_MASK;
+            (code >> 48 == TAG && elapsed > 0).then_some(elapsed)
+        }
+    }
+
+    pub mod e1000e {
+        pub const GENERATIONS: usize = 4;
+        pub const WARMUP: usize = 8;
+        pub const MEASURED: usize = 256;
+        pub const BATCHES_PER_CPU: usize = WARMUP + MEASURED;
+        pub const FENCED_START: usize = GENERATIONS * BATCHES_PER_CPU;
+        pub const TOTAL_BATCHES: usize = 2 * FENCED_START;
+        pub const WORKER: u64 = 0x4531_3030_3045_0000;
+        const SAMPLE_TAG: u64 = 0x45;
+        const NANOS_MASK: u64 = (1 << 48) - 1;
+
+        pub fn frame(
+            batch: usize,
+            member: usize,
+            reply: bool,
+        ) -> [u8; super::network::FRAME_BYTES] {
+            let mut frame = super::network::frame(batch, member, reply);
+            frame[16..18].copy_from_slice(&(batch as u16).to_le_bytes());
+            frame
+        }
+
+        pub fn encode_sample(cpu: usize, elapsed_ns: u64) -> Option<u64> {
+            (cpu < GENERATIONS && elapsed_ns > 0 && elapsed_ns <= NANOS_MASK)
+                .then_some(SAMPLE_TAG << 56 | (cpu as u64) << 48 | elapsed_ns)
+        }
+
+        pub fn decode_sample(status: u64) -> Option<(usize, u64)> {
+            let cpu = ((status >> 48) & 0xff) as usize;
+            let elapsed = status & NANOS_MASK;
+            (status >> 56 == SAMPLE_TAG && cpu < GENERATIONS && elapsed != 0)
+                .then_some((cpu, elapsed))
+        }
+    }
+
+    pub mod nvme {
+        pub const DRIVER_AGREED: u64 = 0x4e56_4d44;
+        pub const WORKER: u64 = 0x5600;
+        pub const LANES: usize = 4;
+        pub const BATCH: usize = 32;
+        pub const WARMUP_ROUNDS: usize = 128;
+        pub const ROUNDS: usize = 2048;
+
+        pub const fn start(lane: usize) -> u64 {
+            124 + (lane * (BATCH + 1)) as u64
+        }
+
+        pub fn verify(
+            first: u64,
+            bytes: u32,
+            mut read: impl FnMut(usize, usize, &mut [u8]) -> bool,
+        ) -> bool {
+            matches!(bytes, 512 | 4096)
+                && (0..BATCH).all(|i| {
+                    let mut ends = [0; 2];
+                    read(i, 0, &mut ends[..1])
+                        && read(i, bytes as usize - 1, &mut ends[1..])
+                        && ends == [(first + i as u64) as u8; 2]
+                })
         }
     }
 
@@ -437,7 +527,13 @@ pub mod witness {
         pub const SUPERVISOR_BLOCK_BENCH: u64 = 25;
         pub const BLOCK_BENCH: u64 = 26;
         pub const SUPERVISOR_NETWORK: u64 = 27;
+        pub const SUPERVISOR_NET_BENCH: u64 = 47;
         pub const NETWORK: u64 = 28;
+        pub const TMPFS: u64 = 42;
+        pub const SUPERVISOR_NVME: u64 = 48;
+        pub const NVME_DRIVER: u64 = 49;
+        pub const SUPERVISOR_E1000E: u64 = 43;
+        pub const E1000E: u64 = 44;
     }
 
     // `SERVED` exits with its draw and this bit, so no failure status can pass for one.
@@ -477,6 +573,9 @@ pub enum Call {
     BlockWait,
     NetworkNotify,
     NetworkWait,
+    NvmeReadBatch,
+    E1000eNotify,
+    E1000eWait,
     Unknown(u64),
 }
 
@@ -496,6 +595,9 @@ impl Call {
             10 => Self::BlockWait,
             11 => Self::NetworkNotify,
             12 => Self::NetworkWait,
+            13 => Self::NvmeReadBatch,
+            16 => Self::E1000eNotify,
+            17 => Self::E1000eWait,
             other => Self::Unknown(other),
         }
     }
@@ -515,6 +617,9 @@ impl Call {
             Self::BlockWait => 10,
             Self::NetworkNotify => 11,
             Self::NetworkWait => 12,
+            Self::NvmeReadBatch => 13,
+            Self::E1000eNotify => 16,
+            Self::E1000eWait => 17,
             Self::Unknown(other) => other,
         }
     }
@@ -522,3 +627,26 @@ impl Call {
 
 #[cfg(test)]
 mod tests;
+
+pub mod tmpfs {
+    pub const VERSION: u64 = 1;
+    pub const VERSION_SHIFT: u32 = 32;
+    pub const PACKET: usize = 64;
+    pub const PAYLOAD: usize = 32;
+    pub const COMMAND_AT: usize = 0;
+    pub const TOKEN_AT: usize = 8;
+    pub const OFFSET_AT: usize = 16;
+    pub const LENGTH_AT: usize = 24;
+    pub const RESPONSE_LENGTH_AT: usize = 16;
+    pub const DATA_AT: usize = 32;
+    pub const CREATE: u64 = 1;
+    pub const LOOKUP: u64 = 2;
+    pub const READ: u64 = 3;
+    pub const WRITE: u64 = 4;
+    pub const TRUNCATE: u64 = 5;
+    pub const UNLINK: u64 = 6;
+    pub const SHUTDOWN: u64 = 7;
+    pub const CLOSE: u64 = 8;
+    pub const OK: u64 = 0;
+    pub const REFUSED: u64 = 1;
+}

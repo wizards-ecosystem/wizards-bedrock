@@ -2,7 +2,7 @@ use core::fmt;
 use core::sync::atomic::{Ordering, fence};
 
 use pci_config::EnableError;
-use virtio::{Notification, block, common};
+use virtio::{Notification, block, common, net};
 use wost::arch::current::pci::{DoorbellRefusal, MappedBar};
 use wost::arch::current::vtd;
 use wost::mm::DmaSegment;
@@ -40,14 +40,14 @@ impl Profile {
     const fn pages(self) -> usize {
         match self {
             Self::Block { .. } => block::queue::PAGES,
-            Self::Network => virtio::net::PAGES,
+            Self::Network => net::PAGES,
         }
     }
 
     pub(super) const fn depth(self) -> u16 {
         match self {
             Self::Block { .. } => block::queue::DEPTH,
-            Self::Network => virtio::net::DEPTH,
+            Self::Network => net::DEPTH,
         }
     }
 
@@ -61,7 +61,21 @@ impl Profile {
     const fn available(self) -> usize {
         match self {
             Self::Block { .. } => block::queue::AVAILABLE,
-            Self::Network => virtio::net::AVAILABLE,
+            Self::Network => net::AVAILABLE,
+        }
+    }
+
+    const fn multiqueue_features(self) -> u64 {
+        match self {
+            Self::Block { .. } => block::MULTIQUEUE,
+            Self::Network => net::MULTIQUEUE | net::CONTROL_QUEUE,
+        }
+    }
+
+    const fn configured_queues_offset(self) -> u32 {
+        match self {
+            Self::Block { .. } => block::NUM_QUEUES,
+            Self::Network => net::MAX_QUEUE_PAIRS,
         }
     }
 }
@@ -94,6 +108,7 @@ fn admit(
     device: &mut pci::Device,
     mapping: &MappedBar,
     pages: &mut [DmaSegment],
+    control: Option<&mut [DmaSegment; 2]>,
 ) -> Result<(), Error> {
     let mut installed = iommu::installed();
     let mut isolation = installed.space(device.at()).ok_or(Error::Isolation)?;
@@ -104,6 +119,11 @@ fn admit(
     isolation
         .map_queue_pairs(pairs)
         .map_err(|_| Error::Isolation)?;
+    if let Some(control) = control {
+        isolation
+            .map_queue_pairs(core::slice::from_mut(control))
+            .map_err(|_| Error::Isolation)?;
+    }
     let domain = isolation.domain().ok_or(Error::Isolation)?;
     let interrupts = isolation.interrupt_isolation().ok_or(Error::Isolation)?;
     iommu::admit_upstream_bus_master(&domain, &interrupts).map_err(Error::Admission)?;

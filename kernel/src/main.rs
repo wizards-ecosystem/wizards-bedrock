@@ -14,6 +14,7 @@ mod channel;
 mod console;
 mod dev;
 mod devfs;
+mod e1000e;
 mod fs;
 mod handle;
 mod input;
@@ -25,6 +26,7 @@ mod log;
 mod mem;
 mod memory;
 mod nvme;
+mod nvme_driver;
 mod object;
 mod panic;
 mod pci;
@@ -259,7 +261,20 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     dev::attach_back_buffer();
     let masked = routing::mask_external_controllers(context, interrupts);
 
-    storage::survey_the_bus(context, rsdp, dma_non_requester, dma_quiesced);
+    let provision = storage::survey_the_bus(context, rsdp, dma_non_requester, dma_quiesced);
+    let restored = match (provision, loader) {
+        (Some(provision), Ok(bytes)) => {
+            let step = provision.step();
+            match nvme::exercise_store(provision, bytes) {
+                Ok(restored) => Ok(restored),
+                Err(reason) => {
+                    warn!("nvme-store: {step:?} refused: {reason:?}");
+                    Err(())
+                }
+            }
+        }
+        _ => Ok(None),
+    };
     storage::survey_the_filesystems();
     interrupts::start(masked.as_ref());
     match random::seed() {
@@ -294,13 +309,29 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     #[cfg(feature = "ipc-bench")]
     ipc_bench::run(context);
 
+    #[cfg(feature = "nvme-bench")]
+    nvme_driver::bench::run(context);
+
     #[cfg(feature = "block-bench")]
     virtio_pci::driver::bench::run(context);
+
+    #[cfg(feature = "net-bench")]
+    virtio_pci::driver::net_bench::run(context);
+
+    #[cfg(feature = "e1000e-witness")]
+    e1000e::bench::run(context);
 
     #[cfg(feature = "selftest")]
     selftest::run(context);
 
-    user::boot(context, loader, witness);
+    match restored {
+        Ok(Some(bytes)) => {
+            info!("nvme-store: starting the verified loader from NVMe");
+            user::boot(context, Ok(&bytes), witness);
+        }
+        Ok(None) => user::boot(context, loader, witness),
+        Err(()) => warn!("nvme-store: image admission failed; ring 3 stays closed"),
+    }
     info!(
         "kernel: reading the keyboard, uptime {} ms",
         time::uptime_ms()

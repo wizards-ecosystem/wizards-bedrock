@@ -18,6 +18,8 @@ pub(super) fn finish(here: ProcessRef, context: &mut ThreadContext) -> bool {
             ProcessStep::Exit => {
                 crate::virtio_pci::driver::BLOCK.stop_process(here);
                 crate::virtio_pci::driver::NETWORK.stop_process(here);
+                crate::e1000e::stop_process(here);
+                crate::nvme_driver::stop_process(here);
                 exit(&process)
             }
             ProcessStep::Quiesce => quiesce(&process),

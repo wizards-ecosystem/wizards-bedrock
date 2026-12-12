@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use boot_record::{Fact, Record};
 use native_abi::ring::status;
 use pci_config::{BARS, Msix, MsixControl};
-use virtio::{Transport, block, common};
+use virtio::{Transport, common};
 use world_tree::{NodeRef, WorldState};
 use wost::arch::current::{
     pci::{Doorbell, DoorbellBank, DoorbellLoan, MappedBar},
@@ -24,7 +24,7 @@ use crate::pci::{self, MemoryBarAdmission};
 use crate::process::ProcessRef;
 use crate::processors::MAX_PROCESSORS;
 use crate::queue::QueueRef;
-use crate::thread::ThreadContext;
+use crate::thread::{self, ThreadContext};
 use crate::virtio_pci::Queues;
 use crate::wait::WaitQueue;
 use crate::world::registry;
@@ -32,6 +32,11 @@ use crate::{info, iommu, rank, time, warn};
 
 #[cfg(feature = "block-bench")]
 pub(crate) mod bench;
+
+#[cfg(feature = "net-bench")]
+pub(crate) mod net_bench;
+
+mod network;
 
 pub(crate) static BLOCK: Service = Service::new(virtio::Device::Block);
 pub(crate) static NETWORK: Service = Service::new(virtio::Device::Network);
@@ -58,6 +63,7 @@ impl Service {
             interrupts: [const {
                 CompletionSignal {
                     sequence: AtomicU64::new(0),
+                    producer: AtomicU64::new(0),
                     target: SpinLock::new(None),
                     waiters: WaitQueue::new(),
                     #[cfg(feature = "block-bench")]
@@ -71,6 +77,7 @@ impl Service {
 #[repr(align(64))]
 struct CompletionSignal {
     sequence: AtomicU64,
+    producer: AtomicU64,
     target: SpinLock<Leaf, Option<QueueRef>>,
     waiters: WaitQueue,
     #[cfg(feature = "block-bench")]
@@ -160,10 +167,12 @@ impl Service {
         bars[common_bar] = Some(common);
         let notify_bar = usize::from(transport.notify.region.bar());
         let table_bar = usize::from(msix.table().bar());
+        let multiqueue = profile.multiqueue_features();
         let config = transport.device.filter(|region| {
-            matches!(profile, Profile::Block { .. })
-                && queues.features & block::MULTIQUEUE != 0
-                && region.offset_for(block::NUM_QUEUES, 2).is_some()
+            queues.features & multiqueue == multiqueue
+                && region
+                    .offset_for(profile.configured_queues_offset(), 2)
+                    .is_some()
         });
         for bar in [notify_bar, table_bar]
             .into_iter()
@@ -198,20 +207,22 @@ impl Service {
         if config.is_some()
             && let Ok(count) = device.configured_queues()
         {
-            device.queue_limit = usize::from(count.min(queues.count).min(msix.vectors())).max(1);
+            let count = match profile {
+                Profile::Block { .. } => count.min(queues.count),
+                Profile::Network => count,
+            };
+            device.queue_limit = usize::from(count.min(msix.vectors())).max(1);
         }
         driver.device = Some(device);
     }
 
     pub(crate) fn queue_memory(&self, pages: u64) -> Result<bool, u32> {
-        let valid = match self.kind {
-            virtio::Device::Block => {
-                let stride = block::queue::PAGES as u64;
-                pages > 0 && pages.is_multiple_of(stride) && pages <= stride * MAX_PROCESSORS as u64
-            }
-            virtio::Device::Network => pages == virtio::net::PAGES as u64,
+        let stride = match self.kind {
+            virtio::Device::Block => virtio::block::queue::PAGES,
+            virtio::Device::Network => virtio::net::PAGES,
         };
-        if !valid {
+        let stride = stride as u64;
+        if pages == 0 || !pages.is_multiple_of(stride) || pages > stride * MAX_PROCESSORS as u64 {
             return Err(status::DENIED);
         }
         let driver = self.state.lock();
@@ -308,8 +319,10 @@ impl Service {
         };
         if active.connection.process.is_none() {
             active.connection.process = Some(process);
-            for &cpu in &active.connection.processors[..active.count] {
-                *self.interrupts[cpu].target.lock_leaf() = Some(queue);
+            if self.kind == virtio::Device::Block {
+                for &cpu in &active.connection.processors[..active.count] {
+                    *self.interrupts[cpu].target.lock_leaf() = Some(queue);
+                }
             }
             active.doorbells.set(active.connection);
         }
@@ -323,6 +336,9 @@ impl Service {
         index: usize,
     ) -> Result<u64, u32> {
         self.access_queue(process, generation, index, |cpu, doorbell| {
+            if self.kind == virtio::Device::Network {
+                self.claim_producer(cpu)?;
+            }
             #[cfg(feature = "block-bench")]
             if self.kind == virtio::Device::Block {
                 self.interrupts[cpu]
@@ -331,8 +347,37 @@ impl Service {
             }
             let before = self.interrupt_sequence(cpu);
             doorbell.ring();
-            before
-        })
+            Ok(before)
+        })?
+    }
+
+    pub(crate) fn processor(
+        &self,
+        process: ProcessRef,
+        generation: u64,
+        shard: usize,
+    ) -> Result<usize, u32> {
+        let index = shard.checked_mul(2).ok_or(status::BAD_HANDLE)?;
+        self.access_queue(process, generation, index, |cpu, _| cpu)
+    }
+
+    fn claim_producer(&self, cpu: usize) -> Result<(), u32> {
+        let producer = thread::current_id();
+        if producer == 0 || percpu::processor() != cpu {
+            return Err(status::DENIED);
+        }
+        let current = &self.interrupts[cpu].producer;
+        let owner = current.load(Ordering::Relaxed);
+        if owner == producer
+            || (owner == 0
+                && current
+                    .compare_exchange(0, producer, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok())
+        {
+            Ok(())
+        } else {
+            Err(status::DENIED)
+        }
     }
 
     pub(crate) fn on_interrupt(&self) {
@@ -380,7 +425,16 @@ impl Service {
             if process.is_ending() {
                 return Err(status::DEAD);
             }
-            let (cpu, sequence) = self.authorized_sequence(process, generation, shard)?;
+            let (cpu, sequence) = self.access_queue(process, generation, shard, |cpu, _| {
+                if self.kind == virtio::Device::Network
+                    && (percpu::processor() != cpu
+                        || self.interrupts[cpu].producer.load(Ordering::Relaxed)
+                            != thread::current_id())
+                {
+                    return Err(status::DENIED);
+                }
+                Ok((cpu, self.interrupt_sequence(cpu)))
+            })??;
             let sequence = sequence & SEQUENCE_MASK;
             if sequence != after {
                 self.interrupts[cpu].waiters.wake_one();
@@ -448,8 +502,16 @@ impl Service {
         device.return_notify_bar(doorbells.reclaim());
         #[cfg(feature = "block-bench")]
         let mut producers = 0;
+        #[cfg(feature = "net-bench")]
+        let mut network_processors = 0;
         for &cpu in &connection.processors[..count] {
             let signal = &self.interrupts[cpu];
+            let producer = signal.producer.swap(0, Ordering::Relaxed);
+            #[cfg(feature = "net-bench")]
+            if producer != 0 {
+                network_processors |= 1u64 << cpu;
+            }
+            let _ = producer;
             #[cfg(feature = "block-bench")]
             {
                 producers |= signal.producers.swap(0, Ordering::Relaxed);
@@ -462,6 +524,17 @@ impl Service {
             }
         }
         let stopped = device.stop(loan.segments());
+        #[cfg(feature = "net-bench")]
+        if self.kind == virtio::Device::Network {
+            let generation = connection.generation;
+            if stopped {
+                info!(
+                    "net-bench: fenced generation={generation} processors={network_processors:#x}"
+                );
+            } else {
+                warn!("net-bench: failed fenced device retirement");
+            }
+        }
         #[cfg(feature = "block-bench")]
         if self.kind == virtio::Device::Block {
             if stopped {
@@ -484,7 +557,7 @@ impl Device {
     fn configured_queues(&mut self) -> Result<u16, Error> {
         let config = self.transport.device.ok_or(Error::Queue)?;
         let offset = config
-            .offset_for(block::NUM_QUEUES, 2)
+            .offset_for(self.profile.configured_queues_offset(), 2)
             .ok_or(Error::Queue)?;
         let common = usize::from(self.transport.common.bar());
         let generation_offset = self.base + common::CONFIG_GENERATION;
@@ -506,7 +579,7 @@ impl Device {
         Ok(count)
     }
 
-    fn start(&mut self, segments: &mut [DmaSegment]) -> Result<Vec<Shard>, Error> {
+    fn start(&mut self, segments: &mut Vec<DmaSegment>) -> Result<Vec<Shard>, Error> {
         let pages = self.profile.pages();
         if !segments.len().is_multiple_of(pages) {
             return Err(Error::Memory);
@@ -531,7 +604,15 @@ impl Device {
         if shards.is_empty() {
             return Err(Error::Queue);
         }
+        let multiqueue = shards.len() > 1;
+        let network_control = self.profile == Profile::Network && multiqueue;
+        let client_pages = segments.len();
+        if network_control {
+            network::allocate_control(segments)?;
+        }
+        let (segments, control) = segments.split_at_mut(client_pages);
         let segments = &mut segments[..shards.len() * pages];
+        let mut control: Option<&mut [DmaSegment; 2]> = control.try_into().ok();
         if !segments.iter_mut().all(DmaSegment::zero) {
             return Err(Error::Memory);
         }
@@ -546,11 +627,14 @@ impl Device {
         }
         let common_bar = usize::from(self.transport.common.bar());
         let mapping = self.bars[common_bar].as_ref().ok_or(Error::Queue)?;
-        admit(&mut self.lease, mapping, segments)?;
+        admit(&mut self.lease, mapping, segments, control.as_deref_mut())?;
         self.program_interrupts(&destinations[..shards.len()])?;
-        let multiqueue = matches!(self.profile, Profile::Block { .. }) && shards.len() > 1;
-        let required =
-            self.profile.required_features() | if multiqueue { block::MULTIQUEUE } else { 0 };
+        let required = self.profile.required_features()
+            | if multiqueue {
+                self.profile.multiqueue_features()
+            } else {
+                0
+            };
         let mapping = self.bars[common_bar].as_mut().ok_or(Error::Queue)?;
         let offered = Common {
             mapping,
@@ -561,10 +645,17 @@ impl Device {
             return Err(Error::Probe(super::ProbeError::Features(required)));
         }
         let count = mapping.read_u16(self.base + common::NUM_QUEUES)?;
-        let count = if multiqueue {
-            count.min(self.configured_queues()?)
-        } else {
-            count
+        let (count, control_index) = match self.profile {
+            Profile::Block { .. } if multiqueue => (count.min(self.configured_queues()?), None),
+            Profile::Network if multiqueue => {
+                let configured = self.configured_queues()?;
+                let index = configured.checked_mul(2).ok_or(Error::Queue)?;
+                if usize::from(configured) < shards.len() || index >= count {
+                    return Err(Error::Queue);
+                }
+                (count, Some(index))
+            }
+            _ => (count, None),
         };
         let queues_per_shard = self.profile.queues();
         if usize::from(count) < shards.len() * queues_per_shard {
@@ -598,7 +689,24 @@ impl Device {
                 )?;
             }
         }
+        let control = if let (Some(index), Some(pages)) = (control_index, control) {
+            let doorbell = configure_queue(
+                &mut registers,
+                self.transport.notify,
+                count,
+                Profile::Network,
+                index,
+                common::NO_VECTOR,
+                pages,
+            )?;
+            Some((index, doorbell, pages))
+        } else {
+            None
+        };
         activate(&mut registers)?;
+        if let Some((index, doorbell, pages)) = control {
+            self.enable_network_pairs(index, doorbell, pages, shards.len() as u16)?;
+        }
         self.lease
             .set_msix(self.msix, MsixControl::Enabled)
             .ok_or(Error::Interrupt)?;
@@ -689,7 +797,7 @@ impl Device {
         Ok(())
     }
 
-    fn stop(&mut self, segments: &mut [DmaSegment]) -> bool {
+    fn stop(&mut self, segments: &mut Vec<DmaSegment>) -> bool {
         let masked = self
             .lease
             .set_msix(self.msix, MsixControl::Disabled)
@@ -700,14 +808,19 @@ impl Device {
                 self.lease.at()
             );
         }
-        let Some(mapping) = self.bars[usize::from(self.transport.common.bar())].as_mut() else {
-            return false;
-        };
-        let mut registers = Common {
-            mapping,
-            base: self.base,
-        };
-        retire(&mut self.lease, &mut registers, segments) && masked
+        let retired = self.bars[usize::from(self.transport.common.bar())]
+            .as_mut()
+            .is_some_and(|mapping| {
+                let mut registers = Common {
+                    mapping,
+                    base: self.base,
+                };
+                retire(&mut self.lease, &mut registers, segments)
+            });
+        if self.profile == Profile::Network && segments.len() % virtio::net::PAGES == 2 {
+            segments.truncate(segments.len() - 2);
+        }
+        retired && masked
     }
 }
 

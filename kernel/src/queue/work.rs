@@ -4,8 +4,10 @@ use native_abi::limits::{PATH_BYTES, READ_BYTES};
 use native_abi::ring::{Completion, Submission, flags, status};
 use native_abi::{CONSOLE_BYTES, Rights, directory};
 use service_tree::ServiceTree;
+use world_tree::NodeRef;
+use wost::arch::current::interrupt;
 use wost::mm::pool::{self, FrameKind};
-use wost::mm::slab::{Blank, ObjectPage};
+use wost::mm::slab::{Blank, Hold, ObjectPage};
 use wost::sync::{Leaf, SpinLock};
 
 use super::ring::buffer_bounds;
@@ -64,6 +66,7 @@ struct WorkKey {
     queue: QueueRef,
     pending: usize,
     id: u64,
+    payer: Hold<World>,
 }
 
 #[derive(Debug)]
@@ -139,10 +142,16 @@ impl FileQueue {
         payload: WorkPayload,
     ) -> Option<Completion> {
         let mut spare = None;
+        let mut payer = None;
+        let mut saved: Option<interrupt::InterruptState> = None;
         loop {
             let mut page = self.0.lock_ranked();
             if page.is_none() && spare.is_none() {
                 drop(page);
+                payer = None;
+                if let Some(saved) = saved.take() {
+                    saved.restore();
+                }
                 let Some(frame) = pool::earmark(process.context, process.world.arena(), 1)
                     .ok()
                     .and_then(|mut frames| frames.take(FrameKind::ArenaObject))
@@ -157,14 +166,33 @@ impl FileQueue {
                 spare = Some(fresh);
                 continue;
             }
+            if payer.is_none() {
+                drop(page);
+                let off = interrupt::disable();
+                payer = crate::thread::service_payer();
+                if payer.is_none() {
+                    off.restore();
+                    return Some(refuse(token, status::DEAD));
+                }
+                saved = Some(off);
+                continue;
+            }
             if page.as_mut().is_some_and(|p| contents(p).len == WORK_DEPTH) {
+                drop(page);
+                if let Some(saved) = saved.take() {
+                    saved.restore();
+                }
                 return Some(refuse(token, status::NO_ROOM));
             }
-            let Some((pending, expected)) = queue
+            let inserted = queue
                 .pending
                 .lock_leaf()
-                .insert(token, PendingKind::FileWork(WorkPhase::Queued))
-            else {
+                .insert(token, PendingKind::FileWork(WorkPhase::Queued));
+            let Some((pending, expected)) = inserted else {
+                drop(page);
+                if let Some(saved) = saved.take() {
+                    saved.restore();
+                }
                 return Some(refuse(token, status::NO_ROOM));
             };
             if page.is_none() {
@@ -179,15 +207,27 @@ impl FileQueue {
                     queue: process.here,
                     pending,
                     id: expected.id,
+                    payer: payer.unwrap_or_else(|| unreachable!()),
                 },
                 payload,
             });
             if state.len == 1 {
+                let front = state.slots[state.head]
+                    .as_ref()
+                    .unwrap_or_else(|| unreachable!());
                 READY
                     .lock_leaf()
-                    .activate(process.world.node(), &process.world.scheduler_path());
+                    .join(process.world.node(), &front.key.payer);
                 drop(page);
+                if let Some(saved) = saved.take() {
+                    saved.restore();
+                }
                 WORKER.wake_one();
+            } else {
+                drop(page);
+                if let Some(saved) = saved.take() {
+                    saved.restore();
+                }
             }
             return None;
         }
@@ -203,24 +243,122 @@ impl FileQueue {
         };
         let work = state.slots[state.index(offset)].take();
         state.release(offset);
-        let empty = if state.len == 0 {
-            READY.lock_leaf().deactivate(world.node());
-            page.take()
-        } else {
-            None
-        };
+        if offset == 0 {
+            let mut ready = READY.lock_leaf();
+            ready.leave(world.node());
+            if let Some(front) = state.slots[state.head].as_ref() {
+                ready.join(world.node(), &front.key.payer);
+            }
+        }
+        let empty = if state.len == 0 { page.take() } else { None };
         drop(page);
         drop(empty);
         drop(work);
     }
 }
 
-static READY: SpinLock<Leaf, ServiceTree<{ pool::capacity() as usize }>> =
-    SpinLock::new(ServiceTree::EMPTY);
+const CAPACITY: usize = pool::capacity() as usize;
+
+#[derive(Clone, Copy)]
+struct Owners {
+    first: Option<NodeRef>,
+    last: Option<NodeRef>,
+}
+
+#[derive(Clone, Copy)]
+struct Owner {
+    payer: Option<NodeRef>,
+    previous: Option<NodeRef>,
+    next: Option<NodeRef>,
+}
+
+struct Ready {
+    tree: ServiceTree<CAPACITY>,
+    groups: [Owners; CAPACITY],
+    owners: [Owner; CAPACITY],
+}
+
+impl Ready {
+    fn join(&mut self, owner: NodeRef, payer: &World) {
+        let account = payer.node();
+        let group = self.groups[account.node as usize];
+        let entry = &mut self.owners[owner.node as usize];
+        assert!(entry.payer.is_none(), "file owner already ready");
+        *entry = Owner {
+            payer: Some(account),
+            previous: group.last,
+            next: None,
+        };
+        if let Some(last) = group.last {
+            self.owners[last.node as usize].next = Some(owner);
+        } else {
+            self.groups[account.node as usize].first = Some(owner);
+            self.tree.activate(account, &payer.scheduler_path());
+        }
+        self.groups[account.node as usize].last = Some(owner);
+    }
+
+    fn leave(&mut self, owner: NodeRef) {
+        let entry = &mut self.owners[owner.node as usize];
+        let Some(payer) = entry.payer.take() else {
+            panic!("file owner was not ready");
+        };
+        let (previous, next) = (entry.previous.take(), entry.next.take());
+        if let Some(previous) = previous {
+            self.owners[previous.node as usize].next = next;
+        } else {
+            self.groups[payer.node as usize].first = next;
+        }
+        if let Some(next) = next {
+            self.owners[next.node as usize].previous = previous;
+        } else {
+            self.groups[payer.node as usize].last = previous;
+        }
+        if self.groups[payer.node as usize].first.is_none() {
+            self.tree.deactivate(payer);
+        }
+    }
+
+    fn next(&mut self) -> Option<(NodeRef, NodeRef)> {
+        let payer = self.tree.next()?;
+        let group = self.groups[payer.node as usize];
+        let owner = group.first?;
+        if let Some(next) = self.owners[owner.node as usize].next {
+            self.groups[payer.node as usize].first = Some(next);
+            self.owners[next.node as usize].previous = None;
+            let last = group.last.unwrap_or_else(|| unreachable!());
+            self.owners[last.node as usize].next = Some(owner);
+            self.owners[owner.node as usize].previous = Some(last);
+            self.owners[owner.node as usize].next = None;
+            self.groups[payer.node as usize].last = Some(owner);
+        }
+        Some((payer, owner))
+    }
+}
+
+static READY: SpinLock<Leaf, Ready> = SpinLock::new(Ready {
+    tree: ServiceTree::EMPTY,
+    groups: [Owners {
+        first: None,
+        last: None,
+    }; CAPACITY],
+    owners: [Owner {
+        payer: None,
+        previous: None,
+        next: None,
+    }; CAPACITY],
+});
 static WORKER: WaitQueue = WaitQueue::new();
 
-pub(super) fn consumed(node: world_tree::NodeRef) -> u64 {
-    READY.lock_leaf().consumed(node)
+pub(crate) fn charge_read(payer: &World, sectors: u64) {
+    READY
+        .lock_leaf()
+        .tree
+        .charge(payer.node(), &payer.scheduler_path(), sectors);
+}
+
+pub(super) fn consumed(node: NodeRef) -> u64 {
+    READY.lock_leaf().tree.consumed(node)
 }
 
 pub(super) fn cancel(queue: QueueRef, pending: usize, id: u64) {
@@ -236,10 +374,13 @@ pub(super) fn cancel(queue: QueueRef, pending: usize, id: u64) {
 }
 
 // The running turn owns the empty head slot until it completes or puts a continuation back.
-fn take(world: &World) -> Option<(wost::mm::slab::Hold<Queue>, Work)> {
+fn take(world: &World, payer: NodeRef) -> Option<(Hold<Queue>, Work)> {
     let mut page = world.files.0.lock_ranked();
     let state = contents(page.as_mut()?);
     let front = &state.slots[state.head].as_ref()?.key;
+    if front.payer.node() != payer {
+        return None;
+    }
     let queue = world.queues.hold(front.queue.queue)?;
     let mut pending = queue.pending.lock_leaf();
     let entry = pending.slots.get_mut(front.pending)?.as_mut()?;
@@ -482,11 +623,12 @@ fn work_forever(context: &mut ThreadContext, _: usize) {
     loop {
         crate::thread::report();
         let next = READY.lock_leaf().next();
-        if let Some(node) = next {
-            if let Some(world) = registry::hold(node)
-                && let Some((queue, work)) = take(&world)
+        if let Some((payer, owner)) = next {
+            if let Some(world) = registry::hold(owner)
+                && let Some((queue, work)) = take(&world, payer)
             {
-                crate::thread::serve_world(context, &world, |context| {
+                let payer = work.key.payer.clone();
+                crate::thread::serve_world(context, &payer, |context| {
                     service(context, &world, &queue, work);
                 });
             } else {
@@ -495,7 +637,7 @@ fn work_forever(context: &mut ThreadContext, _: usize) {
             continue;
         }
         WORKER.wait_unless(context, || {
-            READY.lock_leaf().next().is_some() || crate::thread::reports_pending()
+            READY.lock_leaf().tree.next().is_some() || crate::thread::reports_pending()
         });
     }
 }
@@ -505,9 +647,7 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
     // Account once, before either continuation or completion becomes visible to another CPU.
     let charged = || {
         let sectors = crate::thread::read_sectors().wrapping_sub(before);
-        READY
-            .lock_leaf()
-            .charge(world.node(), &world.scheduler_path(), sectors);
+        charge_read(&key.payer, sectors);
         key
     };
     let (status, value) = match payload {

@@ -392,8 +392,10 @@ version = "0.5.0"
 dependencies = [
  "bedrock-sha256",
  "checkpoint",
+ "e1000e",
  "elf64",
  "native-abi",
+ "tmpfs",
  "virtio",
  "witness-rt",
 ]
@@ -650,13 +652,16 @@ name = "wizard-kernel"
 version = "0.5.0"
 dependencies = [
  "acpi-tables",
+ "bedrock-sha256",
  "boot-record",
  "channel-state",
+ "e1000e",
  "eevdf",
  "elf64",
  "entropy",
  "fat32",
  "handle-space",
+ "image-store",
  "memory-object",
  "native-abi",
  "noto-sans-mono-bitmap",
@@ -693,6 +698,7 @@ name = "wost"
 version = "0.5.0"
 dependencies = [
  "address",
+ "e1000e",
  "frame-space",
  "limine",
  "lock-order",
@@ -756,7 +762,9 @@ dependencies = [
  "elf64",
  "fatfs",
  "fscommon",
+ "image-store",
  "native-abi",
+ "nvme",
  "panic-record",
 ]
 

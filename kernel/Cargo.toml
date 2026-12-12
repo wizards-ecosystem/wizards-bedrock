@@ -18,18 +18,24 @@ ipc-bench = []
 ipc-counted-pins = ["ipc-bench"]
 ipc-quiescent-pins = ["ipc-bench"]
 block-bench = []
+nvme-bench = []
 network-witness = []
+net-bench = []
+e1000e-witness = []
 
 [dependencies]
+e1000e.workspace = true
 noto-sans-mono-bitmap.workspace = true
 acpi-tables.workspace = true
 boot-record.workspace = true
+bedrock-sha256.workspace = true
 channel-state.workspace = true
 eevdf.workspace = true
 elf64.workspace = true
 entropy.workspace = true
 fat32.workspace = true
 handle-space.workspace = true
+image-store.workspace = true
 memory-object.workspace = true
 native-abi.workspace = true
 nvme.workspace = true

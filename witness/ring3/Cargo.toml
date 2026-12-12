@@ -23,9 +23,11 @@ test = false
 bench = false
 
 [dependencies]
+e1000e.workspace = true
 bedrock-sha256.workspace = true
 checkpoint.workspace = true
 elf64.workspace = true
 native-abi.workspace = true
+tmpfs.workspace = true
 virtio.workspace = true
 witness-rt.workspace = true

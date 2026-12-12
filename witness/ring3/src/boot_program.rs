@@ -179,29 +179,37 @@ fn prepare(
 
     let elf = Elf::parse(prefix).map_err(|_| Failure::Image)?;
     let space = session.simple(Opcode::SpaceCreate, 0)?.value;
-    let mut contains_entry = false;
-    for segment in elf.segments() {
-        match segment.kind() {
-            SegmentKind::Load => {
-                stage(session, space, boot, segment, guard)?;
-                contains_entry |= segment.is_executable()
-                    && elf.entry() >= segment.address()
-                    && elf.entry() - segment.address() < segment.memory_size();
+    let result = (|| {
+        let mut contains_entry = false;
+        for segment in elf.segments() {
+            match segment.kind() {
+                SegmentKind::Load => {
+                    stage(session, space, boot, segment, guard)?;
+                    contains_entry |= segment.is_executable()
+                        && elf.entry() >= segment.address()
+                        && elf.entry() - segment.address() < segment.memory_size();
+                }
+                SegmentKind::Interpreter | SegmentKind::Dynamic | SegmentKind::ThreadLocal => {
+                    return Err(Failure::Image);
+                }
+                _ => {}
             }
-            SegmentKind::Interpreter | SegmentKind::Dynamic | SegmentKind::ThreadLocal => {
-                return Err(Failure::Image);
-            }
-            _ => {}
         }
+        if !contains_entry {
+            return Err(Failure::Image);
+        }
+        session.reserve(space, guard, 1)?;
+        let stack = session.memory(stack_pages)?;
+        let mapped = session.map(space, stack, stack_base, stack_pages, flags::MAP_WRITE);
+        let closed = session.simple(Opcode::Close, stack);
+        mapped?;
+        closed?;
+        Ok((space, elf.entry()))
+    })();
+    if result.is_err() {
+        let _ = session.simple(Opcode::Close, space);
     }
-    if !contains_entry {
-        return Err(Failure::Image);
-    }
-    session.reserve(space, guard, 1)?;
-    let stack = session.memory(stack_pages)?;
-    session.map(space, stack, stack_base, stack_pages, flags::MAP_WRITE)?;
-    session.simple(Opcode::Close, stack)?;
-    Ok((space, elf.entry()))
+    result
 }
 
 fn stage(
@@ -227,40 +235,45 @@ fn stage(
         return Err(Failure::Image);
     }
     let mut object = session.memory(pages)?;
-    if segment.file_size() != 0 {
-        session.submit(Submission {
-            handle: object,
-            second: boot.image,
-            argument: segment.offset(),
-            length: u32::try_from(segment.file_size()).map_err(|_| Failure::Image)?,
-            ..Submission::simple(Opcode::MemoryCopy, 0, 0)
-        })?;
-    }
-    let access = if segment.is_writable() {
-        flags::MAP_WRITE
-    } else {
-        let executable = segment.is_executable();
-        object = session
-            .submit(Submission {
+    let result = (|| {
+        if segment.file_size() != 0 {
+            session.submit(Submission {
                 handle: object,
-                flags: if executable {
-                    flags::SEAL_EXECUTE
-                } else {
-                    flags::SEAL_READ
-                },
-                second: if executable { boot.quota } else { 0 },
-                ..Submission::simple(Opcode::MemorySeal, 0, 0)
-            })?
-            .value;
-        if executable {
-            session.reserve(space, address, pages)?;
-            flags::MAP_EXECUTE
-        } else {
-            0
+                second: boot.image,
+                argument: segment.offset(),
+                length: u32::try_from(segment.file_size()).map_err(|_| Failure::Image)?,
+                ..Submission::simple(Opcode::MemoryCopy, 0, 0)
+            })?;
         }
-    };
-    session.map(space, object, address, pages, access)?;
-    session.simple(Opcode::Close, object)?;
+        let access = if segment.is_writable() {
+            flags::MAP_WRITE
+        } else {
+            let executable = segment.is_executable();
+            object = session
+                .submit(Submission {
+                    handle: object,
+                    flags: if executable {
+                        flags::SEAL_EXECUTE
+                    } else {
+                        flags::SEAL_READ
+                    },
+                    second: if executable { boot.quota } else { 0 },
+                    ..Submission::simple(Opcode::MemorySeal, 0, 0)
+                })?
+                .value;
+            if executable {
+                session.reserve(space, address, pages)?;
+                flags::MAP_EXECUTE
+            } else {
+                0
+            }
+        };
+        session.map(space, object, address, pages, access)?;
+        Ok(())
+    })();
+    let closed = session.simple(Opcode::Close, object);
+    result?;
+    closed?;
     Ok(())
 }
 
@@ -473,7 +486,7 @@ impl Session {
             && requests.iter().any(|request| {
                 !matches!(
                     request.opcode,
-                    Opcode::VirtioBlockQueue | Opcode::VirtioNetworkQueue
+                    Opcode::VirtioBlockQueue | Opcode::VirtioNetworkQueue | Opcode::E1000eQueue
                 )
             })
         {

@@ -182,8 +182,25 @@ impl Boot {
 }
 
 pub(crate) fn boot_check(run: &RunDirectory) -> Result<()> {
+    run_recovery(run).map(drop)
+}
+
+pub(crate) fn recovery_check(run: &RunDirectory) -> Result<()> {
+    let boots = run_recovery(run)?;
+    for recovery in boots {
+        ensure!(
+            recovery.milliseconds.iter().all(|&sample| sample < 50),
+            "VirtIO recovery must finish in under 50 ms on every kill: {:?} ms",
+            recovery.milliseconds
+        );
+    }
+    Ok(())
+}
+
+fn run_recovery(run: &RunDirectory) -> Result<[Recovery; 2]> {
     let seed = storage::create_scratch(run)?;
-    let first = shipped(run, seed, 0)?;
+    let initial = shipped(run, seed, 0)?;
+    let first = initial.batches;
     storage::pause_replacement(run, true)?;
     let command = Installation::locate()?.command(
         run,
@@ -206,11 +223,11 @@ pub(crate) fn boot_check(run: &RunDirectory) -> Result<()> {
     println!(
         "[xtask] killed the VM during driver replacement, checkpoint {first}, last receipt {latest}"
     );
-    shipped(run, seed, latest)?;
-    Ok(())
+    let resumed = shipped(run, seed, latest)?;
+    Ok([initial, resumed])
 }
 
-fn shipped(run: &RunDirectory, seed: [u8; 32], expected: u16) -> Result<u16> {
+fn shipped(run: &RunDirectory, seed: [u8; 32], expected: u16) -> Result<Recovery> {
     let mut installation = Installation::locate()?;
     installation.native_4k = expected != 0;
     let command = installation.command(
@@ -273,7 +290,7 @@ fn shipped(run: &RunDirectory, seed: [u8; 32], expected: u16) -> Result<u16> {
         "the shipped kernel never consumed the injected key"
     );
     println!("[xtask] shipped kernel falls back, boots, responds, and settles");
-    Ok(recovery.batches)
+    Ok(recovery)
 }
 
 pub(crate) fn degraded_check(run: &RunDirectory) -> Result<()> {
