@@ -1194,9 +1194,8 @@ so a ring view always names the kernel's ring, and `_start` and the start functi
 unsafe. `call` refuses a user-half `ThreadBase`, which `set_thread_base` sets only to a
 `&'static u64`, so `thread_word` reads only an immutable word.
 
-`xtask` builds the loader and witness in release, in `target/witness`, using the pinned sysroot's
-code model so link-time optimization can specialize DMA access across crates. The linker script
-keeps both binaries in the low signed 32-bit range. `xtask` packs the loader loads at `0x200000`
+`xtask` builds the loader and witness in release, in `target/witness`, with `-C code-model=small`
+appended to the kernel target's flags and no LTO. It packs the read-only loader loads at `0x200000`
 as a flat image. The witness links as a static `ET_EXEC` at `0x400000` through
 `witness/ring3/link.ld`. Its text, read-only and writable loads are page aligned, and program
 header 0 is the text load. `xtask/src/image/witness.rs` refuses an image with a dynamic section or
@@ -1444,9 +1443,9 @@ The boot check restores the loader by SHA-256 and compares it byte for byte agai
 the trusted boot module before executing it. It also checks a one-chunk clone, which
 never runs. The writable path ends with a flush, normal shutdown and DMA revocation.
 
-The separate `Serve` boot fixes the reassigned root read-only and uses the trusted loader
-module. Bootstrap 1.2 adds optional roles 8 (store) and 9 (image). Readers still accept 1.1.
-The boot world can open a digest, then delegate its image without granting the namespace.
+The separate `Serve` boot verifies the active index root, mounts it read-only and uses the trusted
+loader module. Bootstrap 1.2 adds optional roles 8 (store) and 9 (image). Readers still accept 1.1.
+The boot world can open a digest and verify its manifest root before delegating the image.
 The full digest fits a 40-byte transit record because an immutable image needs no origin
 count. A namespace sent through a child bootstrap arrives dead. The storage lock holds
 the mount alongside the selected controller. Raw reads, grants and controller readmission

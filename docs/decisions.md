@@ -1284,6 +1284,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   and carries all 32 digest bytes in the existing transit slot because no origin count
   is needed. Image operations use the existing charged file worker. The same controller
   refuses raw queue grants while it holds this view.
+- **D-872** A read-only mount authenticates the active index root before issuing a store
+  grant. An image open authenticates its manifest root before issuing an image handle.
+  Both checks are bounded to their respective root blocks. Range reads verify each
+  manifest branch and payload chunk as they use it.
 - **D-864** The mutable tmpfs client and server share a typed codec for the existing
   packet format. Validate a request before changing the namespace and interpret each
   reply against its request. The connection owns the instance.
