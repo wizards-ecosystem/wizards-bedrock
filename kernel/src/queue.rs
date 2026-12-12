@@ -941,11 +941,12 @@ impl Fields {
                 argument: true,
                 ..none
             },
-            Opcode::Close
-            | Opcode::WorldKill
-            | Opcode::WorldInspect
-            | Opcode::Wait
-            | Opcode::ReadInput => Self {
+            Opcode::WorldInspect => Self {
+                handle: true,
+                flags: flags::WORLD_SERVICE,
+                ..none
+            },
+            Opcode::Close | Opcode::WorldKill | Opcode::Wait | Opcode::ReadInput => Self {
                 handle: true,
                 ..none
             },

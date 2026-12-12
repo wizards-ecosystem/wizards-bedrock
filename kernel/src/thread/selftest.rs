@@ -1,5 +1,5 @@
 use core::hint::spin_loop;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use world_tree::{Limits, NodeRef};
 use wost::arch::current::cpu::CounterAccess;
@@ -22,13 +22,10 @@ pub(crate) fn retirements() -> usize {
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
-static SERVICE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-
-pub(super) fn sample_time(index: usize, elapsed: u64) {
-    SERVICE[index].fetch_add(elapsed, Ordering::Relaxed);
-}
+static STARTED: AtomicUsize = AtomicUsize::new(0);
 
 fn spinner(_: &mut ThreadContext, _: usize) {
+    STARTED.fetch_add(1, Ordering::Release);
     while !STOP.load(Ordering::Acquire) {
         spin_loop();
     }
@@ -55,7 +52,7 @@ fn child(context: &mut ThreadContext, parent: NodeRef, branches: u32) -> Option<
     .ok()
 }
 
-fn start(context: &mut ThreadContext, world: NodeRef, index: usize) -> bool {
+fn start(context: &mut ThreadContext, world: NodeRef) -> bool {
     let Ok(thread) = create(
         context,
         world,
@@ -68,26 +65,15 @@ fn start(context: &mut ThreadContext, world: NodeRef, index: usize) -> bool {
     ) else {
         return false;
     };
-    sched(&resolved(thread), |sched| sched.sample = Some(index));
+    sched(&resolved(thread), |sched| sched.pinned = true);
     mark_runnable_on(thread, Some(0));
     true
-}
-
-fn read_service() -> (u64, u64) {
-    let single = SERVICE[0].load(Ordering::Relaxed);
-    let branch = SERVICE[1..]
-        .iter()
-        .map(|sample| sample.load(Ordering::Relaxed))
-        .sum();
-    (single, branch)
 }
 
 pub(crate) fn subtree_service_is_independent_of_population(context: &mut ThreadContext) -> bool {
     const WINDOW_NS: u64 = 120_000_000;
     STOP.store(false, Ordering::Release);
-    for sample in &SERVICE {
-        sample.store(0, Ordering::Relaxed);
-    }
+    STARTED.store(0, Ordering::Release);
     let Some(root) = world::root() else {
         return false;
     };
@@ -98,30 +84,29 @@ pub(crate) fn subtree_service_is_independent_of_population(context: &mut ThreadC
         let branch = branch?;
         let first = child(context, branch, 0)?;
         let second = child(context, branch, 0)?;
-        for (index, world) in [single, branch, branch, first, second]
-            .into_iter()
-            .enumerate()
-        {
-            if !start(context, world, index) {
+        for world in [single, branch, branch, first, second] {
+            if !start(context, world) {
                 return None;
             }
         }
+        if !runs_until(2000, || STARTED.load(Ordering::Acquire) == 5) {
+            return None;
+        }
+        let single_start = super::service_ns(single);
+        let branch_start = super::service_ns(branch);
+        let service = || {
+            (
+                super::service_ns(single) - single_start,
+                super::service_ns(branch) - branch_start,
+            )
+        };
         if !runs_until(2000, || {
-            SERVICE
-                .iter()
-                .all(|sample| sample.load(Ordering::Relaxed) > 0)
+            let (single, branch) = service();
+            single + branch >= WINDOW_NS
         }) {
             return None;
         }
-        let (single_start, branch_start) = read_service();
-        if !runs_until(2000, || {
-            let (single, branch) = read_service();
-            (single - single_start) + (branch - branch_start) >= WINDOW_NS
-        }) {
-            return None;
-        }
-        let (single_end, branch_end) = read_service();
-        Some((single_end - single_start, branch_end - branch_start))
+        Some(service())
     })();
     STOP.store(true, Ordering::Release);
     let nodes = [single, branch];

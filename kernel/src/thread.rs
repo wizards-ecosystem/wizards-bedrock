@@ -272,7 +272,7 @@ struct Sched {
     lent: Option<Hold<World>>,
     service: Option<Hold<World>>,
     #[cfg(feature = "selftest")]
-    sample: Option<usize>,
+    pinned: bool,
 }
 
 impl Sched {
@@ -297,7 +297,7 @@ impl Sched {
             lent: None,
             service: None,
             #[cfg(feature = "selftest")]
-            sample: None,
+            pinned: false,
         }
     }
 }
@@ -900,7 +900,7 @@ impl RunQueue {
 
 fn can_steal(_thread: &Resolved) -> bool {
     #[cfg(feature = "selftest")]
-    if sched(_thread, |sched| sched.sample.is_some()) {
+    if sched(_thread, |sched| sched.pinned) {
         return false;
     }
     true
@@ -971,10 +971,6 @@ fn charge(thread: &Thread, now: u64) -> (u64, bool) {
     let (ran, units, donor) = sched(thread, |sched| {
         let before = sched.entity.vruntime();
         let ran = now.saturating_sub(sched.started);
-        #[cfg(feature = "selftest")]
-        if let Some(sample) = sched.sample {
-            selftest::sample_time(sample, ran);
-        }
         sched.entity.charge(ran);
         sched.started = now;
         if sched.entity.slice_is_spent() {
@@ -1181,6 +1177,18 @@ pub(crate) fn current() -> Option<ThreadRef> {
 
 pub(crate) fn current_id() -> u64 {
     current().map_or(0, ThreadRef::id)
+}
+
+// One lock at a time. Each processor contributes intervals already closed on that processor.
+pub(crate) fn service_ns(node: NodeRef) -> u64 {
+    let online = SCHEDULING.load(Ordering::Acquire);
+    let mut ns = 0_u64;
+    for (index, queue) in QUEUES.iter().enumerate() {
+        if online & (1 << index) != 0 {
+            ns = ns.saturating_add(queue.lock_ranked().accounts.consumed(node));
+        }
+    }
+    ns
 }
 
 pub(crate) fn account_read(sectors: u64) {

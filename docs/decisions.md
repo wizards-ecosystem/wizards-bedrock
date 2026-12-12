@@ -663,6 +663,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Native ABI, handles and rings
 
+- **D-822** Expose cumulative subtree service through the existing inspection right.
+  Store actual work separately from the scheduling floor, so waking up cannot mint a bill.
+  Inspect samples one queue at a time. There is no shared counter on the dispatch path.
 - **D-06** Every kernel object is reached through a process-local handle with rights bits, and the
   data path is shared-memory submission and completion rings beside a small synchronous call set,
   for batching and structural asynchrony. Ring structures carry versions, there are no privileged

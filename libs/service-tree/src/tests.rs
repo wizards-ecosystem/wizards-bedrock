@@ -45,6 +45,12 @@ fn splitting_and_reopening_queues_cannot_multiply_a_parents_service() -> Result<
         "a local queue starved"
     );
 
+    assert_eq!(
+        tree.consumed(world(1)),
+        service[1] + service[3..].iter().sum::<u64>()
+    );
+    let total = service.iter().sum::<u64>();
+    assert_eq!(tree.consumed(world(0)), total);
     for id in 1..67 {
         tree.deactivate(world(id));
     }
@@ -59,6 +65,11 @@ fn splitting_and_reopening_queues_cannot_multiply_a_parents_service() -> Result<
     };
     tree.activate(fresh, &peers);
     tree.deactivate(other);
+    assert_eq!(tree.consumed(fresh), 0);
+    assert_eq!(tree.consumed(other), 0);
+    tree.charge(fresh, &peers, 0);
+    assert_eq!(tree.consumed(fresh), 0);
+    assert_eq!(tree.consumed(world(0)), total);
     assert_eq!(
         tree.next(),
         Some(fresh),

@@ -183,6 +183,10 @@ impl Accounts {
         self.tree.charge(account, path, ran);
     }
 
+    pub(super) fn consumed(&self, node: NodeRef) -> u64 {
+        self.tree.consumed(node)
+    }
+
     pub(super) fn select(&self) -> Option<Account> {
         self.tree.next()
     }

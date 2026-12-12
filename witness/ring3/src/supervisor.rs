@@ -1,4 +1,4 @@
-use native_abi::ring::{Opcode, status};
+use native_abi::ring::{Opcode, Submission, flags, status};
 use native_abi::witness::behaviour::{ECHO, FAULT};
 use native_abi::{wait, witness, world};
 use witness_rt::Entry;
@@ -41,12 +41,17 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     )?;
     let block = block_driver::exercise(&mut program)?;
     let verdict = if let Some(handle) = program.grants.directory {
+        let before = service(&mut program, 0)?;
         boot_directory::list(
             &mut program.session,
             &mut program.data,
             handle,
             |_, _, _, _| Ok(()),
         )?;
+        let after = service(&mut program, 0)?;
+        if after.0 < before.0 || after.1 <= before.1 {
+            return Err(Failure::Child);
+        }
         match block {
             block_driver::Outcome::Unavailable => witness::SUPERVISOR_AGREED,
             block_driver::Outcome::ReadRestart => witness::SUPERVISOR_BLOCK_RESTART_AGREED,
@@ -132,6 +137,15 @@ fn refuse_overfill(
     Ok(())
 }
 
+fn service(program: &mut BootProgram, handle: u64) -> Result<(u64, u64), Failure> {
+    let inspected = program.session.submit(Submission {
+        handle,
+        flags: flags::WORLD_SERVICE,
+        ..Submission::simple(Opcode::WorldInspect, 0, 0)
+    })?;
+    Ok((inspected.value, inspected.extra))
+}
+
 fn usage(program: &mut BootProgram, world: u64) -> Result<(u64, u64), Failure> {
     let inspected = program.handle(Opcode::WorldInspect, world)?;
     Ok((inspected.value, inspected.extra))
@@ -143,6 +157,9 @@ fn observe(
     argument: u64,
     expected: (u64, u64),
 ) -> Result<(), Failure> {
+    if service(program, world)? != (0, 0) {
+        return Err(Failure::Child);
+    }
     let child = program.spawn(Child {
         world,
         argument,

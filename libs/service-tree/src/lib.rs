@@ -34,6 +34,7 @@ struct Account {
     children: Tree<Id>,
     floor: u64,
     local: u64,
+    consumed: u64,
     ready: bool,
 }
 
@@ -52,8 +53,13 @@ impl Account {
         children: Tree::EMPTY,
         floor: 0,
         local: 0,
+        consumed: 0,
         ready: false,
     };
+
+    fn record(&mut self, cost: u64) {
+        self.consumed = self.consumed.saturating_add(cost);
+    }
 
     fn active(&self) -> bool {
         self.ready || self.children.first().is_some()
@@ -216,10 +222,22 @@ impl<const N: usize> ServiceTree<N> {
         self.at_mut(id).floor = floor.max(self.at(id).floor);
     }
 
+    // Lifetime usage includes departed descendants. Service floors never enter the bill.
+    pub fn consumed(&self, node: NodeRef) -> u64 {
+        let account = self.at(id_for(node));
+        if account.generation == node.generation {
+            account.consumed
+        } else {
+            0
+        }
+    }
+
     pub fn charge(&mut self, node: NodeRef, path: &Path, cost: u64) {
+        let turn = cost.max(1);
         let mut id = self.locate(node, path);
         let account = self.at_mut(id);
-        let local = account.local.max(account.floor).saturating_add(cost);
+        account.record(cost);
+        let local = account.local.max(account.floor).saturating_add(turn);
         account.local = local;
         self.advance(id, local);
         while let Some(parent) = self.at(id).parent {
@@ -233,11 +251,12 @@ impl<const N: usize> ServiceTree<N> {
                 .key
                 .0
                 .max(self.at(parent).floor)
-                .saturating_add(cost);
+                .saturating_add(turn);
             self.at_mut(id).branch.key = (service, id);
             if linked {
                 self.link(parent, id);
             }
+            self.at_mut(parent).record(cost);
             self.advance(parent, service);
             id = parent;
         }

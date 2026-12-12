@@ -219,6 +219,10 @@ static READY: SpinLock<Leaf, ServiceTree<{ pool::capacity() as usize }>> =
     SpinLock::new(ServiceTree::EMPTY);
 static WORKER: WaitQueue = WaitQueue::new();
 
+pub(super) fn consumed(node: world_tree::NodeRef) -> u64 {
+    READY.lock_leaf().consumed(node)
+}
+
 pub(super) fn cancel(queue: QueueRef, pending: usize, id: u64) {
     if let Some(world) = registry::hold(queue.world) {
         world.files.release(&world, |state| {
@@ -483,12 +487,7 @@ fn work_forever(context: &mut ThreadContext, _: usize) {
                 && let Some((queue, work)) = take(&world)
             {
                 crate::thread::serve_world(context, &world, |context| {
-                    let before = crate::thread::read_sectors();
                     service(context, &world, &queue, work);
-                    let sectors = crate::thread::read_sectors().wrapping_sub(before);
-                    READY
-                        .lock_leaf()
-                        .charge(node, &world.scheduler_path(), sectors.max(1));
                 });
             } else {
                 crate::thread::yield_now(context);
@@ -502,11 +501,20 @@ fn work_forever(context: &mut ThreadContext, _: usize) {
 }
 
 fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key, payload }: Work) {
+    let before = crate::thread::read_sectors();
+    // Account once, before either continuation or completion becomes visible to another CPU.
+    let charged = || {
+        let sectors = crate::thread::read_sectors().wrapping_sub(before);
+        READY
+            .lock_leaf()
+            .charge(world.node(), &world.scheduler_path(), sectors);
+        key
+    };
     let (status, value) = match payload {
         WorkPayload::Read(mut request) => {
             let mut scratch = [0u8; READ_BYTES];
             match request.read.step(&mut scratch[..request.wanted]) {
-                Ok(None) => return key.resume(world, queue, WorkPayload::Read(request)),
+                Ok(None) => return charged().resume(world, queue, WorkPayload::Read(request)),
                 Ok(Some(read)) => {
                     assert!(
                         queue.write_data(request.at, &scratch[..read]),
@@ -534,7 +542,7 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
                 .and_then(vfs::Resolve::step);
             let node = match step {
                 Ok(Some(node)) => node,
-                Ok(None) => return key.resume(world, queue, WorkPayload::OpenAt(request)),
+                Ok(None) => return charged().resume(world, queue, WorkPayload::OpenAt(request)),
                 Err(error) => {
                     drop(request);
                     let status = match error {
@@ -542,7 +550,7 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
                         vfs::Error::NotADirectory | vfs::Error::NotFound => status::NO_ENTRY,
                         vfs::Error::Backend(_) | vfs::Error::NoVolume => status::IO,
                     };
-                    return key.finish(world, queue, status, 0);
+                    return charged().finish(world, queue, status, 0);
                 }
             };
             let OpenRequest {
@@ -556,7 +564,7 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
                 vfs::Node::Directory(directory) => (crate::object::directory(directory), held),
                 vfs::Node::Device(_) => {
                     drop(reservation);
-                    return key.finish(world, queue, status::DENIED, 0);
+                    return charged().finish(world, queue, status::DENIED, 0);
                 }
             };
             match reservation.install(context, produced, offered, offered) {
@@ -566,7 +574,7 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
         }
     };
 
-    key.finish(world, queue, status, value);
+    charged().finish(world, queue, status, value);
 }
 
 fn read_cookie(

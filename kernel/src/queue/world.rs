@@ -71,7 +71,7 @@ pub(super) fn create(
     }
 }
 
-// Completes once the world is gone and its frames are its heir's; its descendants end on their own.
+// Descendants detach before the parent can surrender its scheduling index.
 pub(super) fn kill(
     queue: &Queue,
     mut process: Process<'_, '_>,
@@ -110,6 +110,24 @@ pub(super) fn inspect(mut process: Process<'_, '_>, submission: Submission) -> C
             Err(status) => return refuse(token, status),
         },
     };
+    if submission.flags == native_abi::ring::flags::WORLD_SERVICE {
+        use crate::world::registry;
+        let Some(world) = registry::hold(node) else {
+            return refuse(token, status::DEAD);
+        };
+        if registry::state(node) != Some(world_tree::WorldState::Live) {
+            return refuse(token, status::DEAD);
+        }
+        let Some(clock) = registry::clock(process.here.world) else {
+            return refuse(token, status::DEAD);
+        };
+        let quantum = clock.precision_ns().max(1);
+        let ns = crate::thread::service_ns(world.node());
+        return Completion {
+            extra: super::work::consumed(world.node()),
+            ..answer(token, ns - ns % quantum)
+        };
+    }
     match crate::world::inspect(node) {
         Some((reserved, used)) => Completion {
             extra: used as u64,
