@@ -202,7 +202,7 @@ impl Space {
     pub(crate) fn reserve_at(&mut self, at: u64, pages: u64) -> bool {
         if !pages
             .checked_mul(PAGE_SIZE)
-            .is_some_and(|length| x86_paging::user_mapping_fits(at, length))
+            .is_some_and(|length| user_mapping_fits(at, length))
         {
             return false;
         }
