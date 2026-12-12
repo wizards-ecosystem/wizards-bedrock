@@ -1249,6 +1249,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   translations, enables writing and drains again. The space operation serializes first writes and
   unmap. A shared page releases its source after the old translations have drained. This extends
   D-770 for the loader's initializer. Whole-world snapshot and clone enter in Phase 11.
+- **D-886** Keep the descendant barrier before the ancestor's forced memory-object drain.
+  A private mapping names its ancestor and initializer by generation and retains a logical
+  reference. A descendant leaves the ancestor's set after clearing its spaces, so the ancestor
+  keeps its initializer through the last leaf and shootdown without retaining slab addresses in
+  the child's arena. The same barrier protects the ancestor's scheduling account through
+  descendant teardown before the later close-pins step (amends D-885).
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's

@@ -1,12 +1,12 @@
+use world_tree::NodeRef;
 use wost::arch::current::paging::{AddressSpace, Flush, FrameRef, MapError, UserAccess};
 use wost::mm::pool::{self, ArenaFrame, ArenaId, Earmark, FrameKind, SealedFrame};
-use wost::mm::slab::Hold;
 use x86_paging::PAGE_SIZE;
 
 use crate::arena::Local;
 use crate::memory::{self, MemoryObject};
 use crate::thread::ThreadContext;
-use crate::world::World;
+use crate::world::{World, registry};
 
 #[derive(Debug)]
 pub(super) enum PrivatePage {
@@ -16,36 +16,21 @@ pub(super) enum PrivatePage {
 
 #[derive(Debug)]
 pub(super) struct Source {
-    owner: Hold<World>,
+    owner: NodeRef,
     memory: Local<MemoryObject>,
-    object: Option<Hold<MemoryObject>>,
 }
 
 impl Source {
-    pub(super) fn acquire(owner: &Hold<World>, memory: Local<MemoryObject>) -> Option<Self> {
+    pub(super) fn acquire(owner: &World, memory: Local<MemoryObject>) -> Option<Self> {
         owner.memories.acquire(memory).ok()?;
-        let Some(object) = owner.memories.hold(memory) else {
-            memory::release(owner, memory);
-            return None;
-        };
         Some(Self {
-            owner: owner.clone(),
+            owner: owner.node(),
             memory,
-            object: Some(object),
         })
     }
 
-    fn object(&self) -> &MemoryObject {
-        self.object
-            .as_deref()
-            .unwrap_or_else(|| panic!("a private page lost its sealed source"))
-    }
-
     pub(super) fn shares_colour(&self, context: &mut ThreadContext, target: ArenaId) -> bool {
-        let address = self
-            .object()
-            .initializer(context, SealedFrame::address)
-            .unwrap_or_else(|| panic!("a private source was not sealed"));
+        let address = self.with_frame(context, SealedFrame::address);
         let colour = address.get() / PAGE_SIZE % u64::from(pool::colours());
         pool::usage(target).is_some_and(|usage| usage.reserved_in(colour as usize) > 0)
     }
@@ -55,7 +40,13 @@ impl Source {
         context: &mut ThreadContext,
         use_frame: impl FnOnce(&SealedFrame) -> R,
     ) -> R {
-        self.object()
+        let world = registry::hold(self.owner)
+            .unwrap_or_else(|| panic!("a private page outlived its source world"));
+        let object = world
+            .memories
+            .hold(self.memory)
+            .unwrap_or_else(|| panic!("a private page lost its sealed source"));
+        object
             .initializer(context, use_frame)
             .unwrap_or_else(|| panic!("a private source was not sealed"))
     }
@@ -63,8 +54,9 @@ impl Source {
 
 impl Drop for Source {
     fn drop(&mut self) {
-        drop(self.object.take());
-        memory::release(&self.owner, self.memory);
+        let world = registry::hold(self.owner)
+            .unwrap_or_else(|| panic!("a private page outlived its source world"));
+        memory::release(&world, self.memory);
     }
 }
 
@@ -115,16 +107,17 @@ impl PrivatePage {
         let mut frame = spare
             .take(FrameKind::ArenaData)
             .unwrap_or_else(|| panic!("a private page lost its earmark"));
-        let object = source.object();
-        let mut bytes = [0; 512];
-        for offset in (0..PAGE_SIZE as usize).step_by(bytes.len()) {
-            assert!(
-                object.read(offset as u64, &mut bytes) && frame.write_at(offset, &bytes),
-                "a private initializer and its destination must contain a full page"
-            );
-        }
         source
-            .with_frame(context, |old| address.replace_read_only(at, old, &frame))
+            .with_frame(context, |old| {
+                let mut bytes = [0; 512];
+                for offset in (0..PAGE_SIZE as usize).step_by(bytes.len()) {
+                    assert!(
+                        old.read_at(offset, &mut bytes) && frame.write_at(offset, &bytes),
+                        "a private initializer and its destination must contain a full page"
+                    );
+                }
+                address.replace_read_only(at, old, &frame)
+            })
             .unwrap_or_else(|reason| panic!("a private source leaf refused replacement: {reason}"))
             .wait(context);
         address

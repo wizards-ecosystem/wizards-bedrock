@@ -1125,10 +1125,11 @@ original was charged to, and rebuilds every record at its address.
 The image loader keeps one sealed initializer for the first file-backed writable page and uses
 it in successive descendant launches. A private template requires a descendant. The child's
 private mapping starts with a read-only leaf over that source. A colour mismatch or an ordinary
-alias in the staged space makes the private
-copy at launch. The source stays referenced until the child replaces or unmaps the leaf and both
-roots' stale translations drain. A user write-protection fault on the shared page copies it into
-the prepaid child frame under the process's exclusive space operation. It first replaces the leaf
+alias in the staged space makes the private copy at launch. The child names the source by
+generation and releases it after replacing or unmapping the leaf and draining stale translations.
+Ancestor teardown waits for descendants to detach before draining memory-object references.
+A user write-protection fault on the shared page copies it into the prepaid child frame under the
+process's exclusive space operation. It first replaces the leaf
 read-only and waits for shootdown, then grants write access and waits again before returning to the
 faulting instruction. Concurrent faults recheck when the space is available.
 

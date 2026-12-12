@@ -86,10 +86,18 @@ pub(crate) fn step(context: &mut ThreadContext, node: NodeRef, step: WorldStep) 
             }
             Progress::Done
         }
-        // What these release is held only by the world's processes, whose teardowns ran in Quiesce.
-        WorldStep::RevokeMappers => {
-            registry::hold(node).map_or(Progress::Done, |world| memory::end_all(context, &world))
-        }
+        WorldStep::RevokeMappers => registry::hold(node).map_or(Progress::Done, |world| {
+            // Descendants can still map a sealed initializer from this arena.
+            let has_descendants = {
+                let life = world.life.lock_leaf();
+                (0..WORDS).any(|i| life.descendants.word(i) != 0)
+            };
+            if has_descendants {
+                Progress::Pending
+            } else {
+                memory::end_all(context, &world)
+            }
+        }),
         // The staged spaces' records hold the world's objects, which the next step ends.
         WorldStep::ClearSpaces => registry::hold(node).map_or(Progress::Done, |world| {
             space::staged::end_all(context, &world)
@@ -98,13 +106,6 @@ pub(crate) fn step(context: &mut ThreadContext, node: NodeRef, step: WorldStep) 
             Progress::Done
         }
         WorldStep::ClosePins => {
-            // A queued descendant can still charge this generation's scheduling account.
-            if registry::hold(node).is_some_and(|world| {
-                let life = world.life.lock_leaf();
-                (0..WORDS).any(|i| life.descendants.word(i) != 0)
-            }) {
-                return Progress::Pending;
-            }
             if registry::close(node) == 0 {
                 Progress::Done
             } else {

@@ -6,7 +6,7 @@ use world_tree::NodeRef;
 use wost::arch::current::paging::{AddressSpace, Flush, MapError, UserAccess};
 use wost::mm::SharedFrame;
 use wost::mm::pool::Earmark;
-use wost::mm::slab::{Blank, Hold};
+use wost::mm::slab::Blank;
 use x86_paging::{PAGE_SIZE, user_mapping_fits};
 
 use crate::arena::{Local, Pages};
@@ -647,25 +647,27 @@ impl Space {
     pub(crate) fn plan_copy(
         &mut self,
         context: &mut ThreadContext,
-        (from, to): (&Hold<World>, &World),
+        (from, to): (&World, &World),
     ) -> Option<CopyPlan> {
         let template = self.template();
         let records = self.records();
-        let private = template.and_then(|(at, memory)| {
-            let aliased = (0..records.count()).any(|position| {
-                records.get(position).is_some_and(|record| {
-                    matches!(record.value.target,
+        let private = template
+            .filter(|_| to.scheduler_path().contains(from.node()))
+            .and_then(|(at, memory)| {
+                let aliased = (0..records.count()).any(|position| {
+                    records.get(position).is_some_and(|record| {
+                        matches!(record.value.target,
                     Target::Object { memory: other, .. } if other == memory)
-                })
+                    })
+                });
+                if aliased {
+                    return None;
+                }
+                let source = Source::acquire(from, memory)?;
+                source
+                    .shares_colour(context, to.arena())
+                    .then_some((at, source))
             });
-            if aliased {
-                return None;
-            }
-            let source = Source::acquire(from, memory)?;
-            source
-                .shares_colour(context, to.arena())
-                .then_some((at, source))
-        });
         let mut plan = CopyPlan {
             frames: 0,
             states: [None; memory_object::RECORDS],
