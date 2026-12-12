@@ -92,6 +92,12 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("Call.tla", "Call.cfg", None),
     ("Call.tla", "Call.unchecked-reply.cfg", Some("ReplyOnce")),
+    ("ServiceLoan.tla", "ServiceLoan.cfg", None),
+    (
+        "ServiceLoan.tla",
+        "ServiceLoan.unchecked-ancestor.cfg",
+        Some("NoInvalidBilling"),
+    ),
 ];
 
 pub(crate) fn verify(paths: &Paths) -> Result<()> {
