@@ -493,6 +493,15 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Scheduling, locks and time
 
+- **D-815** A processor picks the least served branch at each level, then uses EEVDF within
+  the chosen world. Local work competes as one sibling. Flat selection let four threads take
+  four times a peer's service. Empty branches retain debt and earn no idle credit. Each CPU
+  owns its index so a dispatch never locks a remote tree. Migration carries thread lag only.
+  Group storage is allocated before a processor joins.
+- **D-816** Charge synchronous service to the live root caller. A handoff starts a loan,
+  and a receive reconciles it with the call actually dequeued. A different reader may win
+  the message. Validate generations on dispatch and charge. File service switches accounts
+  explicitly around a turn. A separate reaper keeps cleanup independent of the file queue.
 - **D-15** Scheduling is EEVDF-style virtual deadlines with tickless idle: the policy is pure
   arithmetic in `libs/eevdf` and `kernel/src/thread.rs` is the mechanism (D-53). The idle thread
   sits outside the policy and runs only when nothing else can (D-60), and if the policy ever returns
@@ -733,6 +742,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Processes
 
+- **D-817** A world stays Dying until its descendant set empties. An early detach could
+  recycle an index still named on a child's scheduling path. The reaper defers closure and
+  continues other work. This adds a downward dependency to closure, bounded by tree depth.
 - **D-808** The root can delegate every other arena slot. A descendant costs one bit in each
   ancestor's record. The life lock protects membership through the registry generation read.
   Detach clears the bit before slot reuse, and a closed ancestor stops answering membership
@@ -1177,6 +1189,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Storage
 
+- **D-818** A file turn costs the number of 512-byte sectors submitted to hardware, at least
+  one for cached or metadata work. Charge the entire ancestry in a device index separate
+  from CPU time. One directory sector or component bounds each lookup turn. Equal turns
+  alone rewarded long seeks and creating more queues.
+- **D-819** Translate the FAT sector view to 512-byte or 4 KiB NVMe blocks. Bound commands
+  by Identify Controller and the 128 KiB transfer buffer. Retain the last completed range
+  on this read-only namespace, so eight adjacent sectors can share a native read.
 - **D-08** WizFS is copy-on-write, checksummed and snapshotting, designed once behind the VFS with
   snapshot ids in the key, checksums beside pointers, one ordered journal and designed-in scrub and
   repair, its format in a host-tested `no_std` crate. It is built on the object store, with crash

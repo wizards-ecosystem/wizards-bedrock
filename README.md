@@ -132,6 +132,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `ps2-keys` | PS/2 scancode sets 1 and 2 and the US layout |
 | `register-bits` | register width conversions |
 | `ring-proto` | ring index arithmetic and shared layout |
+| `service-tree` | hierarchical CPU and device service across worlds |
 | `slab-layout` | heap size classes |
 | `stack-layout` | guarded stack geometry |
 | `timebase` | ticks to nanoseconds by multiply and shift |

@@ -2,7 +2,7 @@ use core::fmt;
 
 use fat32::FatError;
 use native_abi::directory as page;
-use native_abi::limits::PATH_DEPTH;
+use native_abi::limits::{PATH_BYTES, PATH_DEPTH};
 use path_walk::PathError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -172,75 +172,108 @@ pub(crate) const fn tmp_root() -> Directory {
     }
 }
 
-// Each step uses the node it judged and never looks a name up twice.
-pub(crate) fn resolve(at: Directory, path: &[u8]) -> Result<Node, Error> {
-    let mut components = [b"".as_slice(); PATH_DEPTH];
-    let depth = path_walk::split(path, &mut components)?;
+#[derive(Debug)]
+pub(crate) struct Resolve {
+    directory: Directory,
+    path: [u8; PATH_BYTES],
+    lengths: [u8; PATH_DEPTH],
+    offset: usize,
+    depth: usize,
+    index: usize,
+    volume: Option<crate::fs::Mounted>,
+    cursor: Option<fat32::DirectoryCursor>,
+}
 
-    // `.` and `a/..` name the starting directory, which only a rights-checked duplicate may copy.
-    if depth == 0 {
-        return Err(Error::Path(PathError::Empty));
+impl Resolve {
+    pub(crate) fn new(directory: Directory, path: &[u8]) -> Result<Self, Error> {
+        let mut components = [b"".as_slice(); PATH_DEPTH];
+        let depth = path_walk::split(path, &mut components)?;
+        if depth == 0 {
+            return Err(Error::Path(PathError::Empty));
+        }
+        let mut owned = [0; PATH_BYTES];
+        let mut lengths = [0; PATH_DEPTH];
+        let mut end = 0;
+        for (index, name) in components[..depth].iter().enumerate() {
+            let start = end;
+            end += name.len();
+            let Some(destination) = owned.get_mut(start..end) else {
+                return Err(Error::Path(PathError::NameTooLong));
+            };
+            destination.copy_from_slice(name);
+            lengths[index] = name.len() as u8;
+        }
+        Ok(Self {
+            directory,
+            path: owned,
+            lengths,
+            offset: 0,
+            depth,
+            index: 0,
+            volume: None,
+            cursor: None,
+        })
     }
 
-    match at {
-        Directory::Fat { cluster } => resolve_in_fat(cluster, &components[..depth]),
-        Directory::Tmp { index } => resolve_in_tmp(index, &components[..depth]),
-        Directory::Dev => resolve_in_dev(&components[..depth]),
+    pub(crate) fn step(&mut self) -> Result<Option<Node>, Error> {
+        let start = self.offset;
+        let end = start + usize::from(self.lengths[self.index]);
+        let name = &self.path[start..end];
+        let last = self.index + 1 == self.depth;
+        let node = match self.directory {
+            Directory::Fat { cluster } => {
+                let volume = match &mut self.volume {
+                    Some(volume) => volume,
+                    None => self
+                        .volume
+                        .insert(crate::fs::mount().ok_or(Error::NoVolume)??),
+                };
+                let cursor = self
+                    .cursor
+                    .get_or_insert_with(|| fat32::DirectoryCursor::new(cluster));
+                let Some(entry) = volume.lookup_step(cursor, name)? else {
+                    return Ok(None);
+                };
+                if entry.is_directory() {
+                    Node::Directory(Directory::Fat {
+                        cluster: entry.cluster,
+                    })
+                } else {
+                    Node::File(File::Fat {
+                        cluster: entry.cluster,
+                        size: entry.size,
+                    })
+                }
+            }
+            Directory::Tmp { index } => match crate::tmpfs::lookup(index, name)
+                .ok_or(Error::NotFound)?
+            {
+                crate::tmpfs::Found::Directory(index) => Node::Directory(Directory::Tmp { index }),
+                crate::tmpfs::Found::File { at, len } => Node::File(File::Tmp { at, len }),
+            },
+            Directory::Dev => Node::Device(crate::devfs::lookup(name).ok_or(Error::NotFound)?),
+        };
+        if last {
+            return Ok(Some(node));
+        }
+        let Node::Directory(directory) = node else {
+            return Err(Error::NotADirectory);
+        };
+        self.directory = directory;
+        self.offset = end;
+        self.index += 1;
+        self.cursor = None;
+        Ok(None)
     }
 }
 
-fn resolve_in_tmp(from: usize, components: &[&[u8]]) -> Result<Node, Error> {
-    let mut directory = from;
-
-    for (index, name) in components.iter().enumerate() {
-        let found = crate::tmpfs::lookup(directory, name).ok_or(Error::NotFound)?;
-        let is_last = index + 1 == components.len();
-
-        match found {
-            crate::tmpfs::Found::Directory(next) => {
-                if is_last {
-                    return Ok(Node::Directory(Directory::Tmp { index: next }));
-                }
-                directory = next;
-            }
-            crate::tmpfs::Found::File { at, len } => {
-                if !is_last {
-                    // A file walked through would be answered from whatever its bytes say.
-                    return Err(Error::NotADirectory);
-                }
-                return Ok(Node::File(File::Tmp { at, len }));
-            }
+pub(crate) fn resolve(at: Directory, path: &[u8]) -> Result<Node, Error> {
+    let mut resolve = Resolve::new(at, path)?;
+    loop {
+        if let Some(node) = resolve.step()? {
+            return Ok(node);
         }
     }
-
-    Err(Error::NotFound)
-}
-
-fn resolve_in_dev(components: &[&[u8]]) -> Result<Node, Error> {
-    let (first, rest) = components.split_first().ok_or(Error::NotFound)?;
-    let device = crate::devfs::lookup(first).ok_or(Error::NotFound)?;
-    if rest.is_empty() {
-        Ok(Node::Device(device))
-    } else {
-        Err(Error::NotADirectory)
-    }
-}
-
-fn resolve_in_fat(from: u32, components: &[&[u8]]) -> Result<Node, Error> {
-    let mut volume = crate::fs::mount()
-        .ok_or(Error::NoVolume)?
-        .map_err(Error::from)?;
-    let entry = volume.resolve(from, components).map_err(Error::from)?;
-    Ok(if entry.is_directory() {
-        Node::Directory(Directory::Fat {
-            cluster: entry.cluster,
-        })
-    } else {
-        Node::File(File::Fat {
-            cluster: entry.cluster,
-            size: entry.size,
-        })
-    })
 }
 
 #[derive(Debug)]

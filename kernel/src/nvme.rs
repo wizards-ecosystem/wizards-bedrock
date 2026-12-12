@@ -18,12 +18,13 @@ mod queues;
 #[cfg(feature = "selftest")]
 mod selftest;
 
+use io::TransferBuffer;
 pub(crate) use preparation::prepare;
 use queues::QueuePair;
 #[cfg(feature = "selftest")]
 pub(crate) use selftest::{
-    queue_entries_for_test, read_block_probe_for_test, timeout_quiesces_for_test,
-    unmapped_write_is_fenced_for_test,
+    queue_entries_for_test, read_block_probe_for_test, read_commands_for_test,
+    read_limits_for_test, timeout_quiesces_for_test, unmapped_write_is_fenced_for_test,
 };
 
 // One polled command is outstanding at a time; clamped to `CAP.MQES`, which may be less.
@@ -33,6 +34,8 @@ const IO_QUEUE: u16 = 1;
 
 // The first namespace, the only one QEMU presents; none is enumerated.
 const NAMESPACE: u32 = 1;
+
+const TRANSFER_PAGES: usize = 32;
 
 // Completion polls allowed before the clock is calibrated, so bring-up stays finite.
 const POLL_ATTEMPTS: u32 = 5_000_000;
@@ -53,14 +56,18 @@ pub(crate) struct Controller {
     capabilities: Capabilities,
     admin: QueuePair,
     io: Option<QueuePair>,
-    data: DmaSegment,
+    data: TransferBuffer,
+    prp_list: DmaSegment,
     // Wrapping is safe while one command is outstanding at a time.
     next_id: u16,
     dma: DmaState,
     #[cfg(feature = "selftest")]
     force_timeout: bool,
+    #[cfg(feature = "selftest")]
+    read_commands: u64,
     blocks: u64,
     block_bytes: u32,
+    transfer_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -179,7 +186,7 @@ impl fmt::Display for BusMasterAdmissionError {
                 formatter.write_str("the admin queues could not enter the DMA domain")
             }
             Self::TransferUnreachable => {
-                formatter.write_str("the transfer page could not enter the DMA domain")
+                formatter.write_str("the transfer buffers could not enter the DMA domain")
             }
             Self::NotMapped => formatter.write_str("register BAR is absent"),
             Self::Observation(reason) => write!(formatter, "controller observation: {reason}"),
@@ -469,16 +476,17 @@ pub(crate) fn start(
         let retirement = controller.retire(device, context);
         return Err(StartFailure { reason, retirement });
     }
-    if let Err(reason) = controller.identify_namespace(capacity) {
+    if let Err(reason) = controller.identify(capacity) {
         let retirement = controller.retire(device, context);
         return Err(StartFailure { reason, retirement });
     }
 
     info!(
-        "nvme: up — {} entries a queue, {} blocks of {} bytes, doorbells {} apart",
+        "nvme: up — {} entries a queue, {} blocks of {} bytes, {} bytes per transfer, doorbells {} apart",
         controller.queue_entries(),
         controller.blocks,
         controller.block_bytes,
+        controller.transfer_bytes,
         controller.capabilities().doorbell_bytes()
     );
     info!("{}", Record::Fact(Fact::NvmeUp));
@@ -496,7 +504,10 @@ impl DisabledController {
             return Err(BusMasterAdmissionError::QueuesUnreachable);
         }
         isolation
-            .map_segment_for_device_write(&mut self.controller.data)
+            .map_segment_for_device_write(self.controller.data.segment_mut())
+            .map_err(|_| BusMasterAdmissionError::TransferUnreachable)?;
+        isolation
+            .map_segment_for_device_read(&mut self.controller.prp_list)
             .map_err(|_| BusMasterAdmissionError::TransferUnreachable)?;
         let domain = isolation
             .domain()
@@ -623,19 +634,16 @@ fn quarantine_controller(controller: Controller) -> ControllerRetirement {
     ControllerRetirement::Quarantined(ControllerQuarantine { _private: () })
 }
 
-pub(crate) fn namespace_blocks() -> Option<u64> {
-    CONTROLLER
-        .lock()
-        .as_ref()
-        .map(|controller| controller.blocks)
+pub(crate) fn namespace_sectors() -> Option<u64> {
+    CONTROLLER.lock().as_ref()?.sector_count()
 }
 
 pub(crate) fn read_sector(sector: u64, into: &mut [u8; fat32::SECTOR_BYTES]) -> Result<(), ()> {
+    read_sectors(sector, into)
+}
+
+pub(crate) fn read_sectors(first: u64, into: &mut [u8]) -> Result<(), ()> {
     let mut held = CONTROLLER.lock();
     let controller = held.as_mut().ok_or(())?;
-    if controller.block_bytes as usize != fat32::SECTOR_BYTES {
-        return Err(());
-    }
-    controller.read_blocks(sector, 1).map_err(|_| ())?;
-    controller.data.read_at(0, into).then_some(()).ok_or(())
+    controller.read_sectors(first, into).map_err(|_| ())
 }

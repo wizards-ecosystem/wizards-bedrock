@@ -1,9 +1,12 @@
+use core::ops::Range;
 use core::sync::atomic::{Ordering, fence};
 
+use fat32::SECTOR_BYTES;
 use nvme::{
-    Capabilities, Capacity, Command, Completion, NAMESPACE_IDENTIFY_BYTES, Namespace, PollLimit,
-    ReadTransfer,
+    CONTROLLER_IDENTIFY_BYTES, Capabilities, Capacity, Command, Completion,
+    NAMESPACE_IDENTIFY_BYTES, Namespace, PollLimit, ReadTransfer, TransferError,
 };
+use wost::mm::DmaSegment;
 use x86_paging::PAGE_SIZE;
 
 use super::{
@@ -14,6 +17,41 @@ use super::{
 use crate::thread::ThreadContext;
 use crate::{mem, warn};
 
+#[derive(Debug)]
+pub(super) struct TransferBuffer {
+    segment: DmaSegment,
+    cached_sectors: Option<Range<u64>>,
+}
+
+impl TransferBuffer {
+    pub(super) const fn new(segment: DmaSegment) -> Self {
+        Self {
+            segment,
+            cached_sectors: None,
+        }
+    }
+
+    pub(super) const fn segment(&self) -> &DmaSegment {
+        &self.segment
+    }
+
+    pub(super) fn segment_mut(&mut self) -> &mut DmaSegment {
+        self.invalidate();
+        &mut self.segment
+    }
+
+    fn invalidate(&mut self) {
+        self.cached_sectors = None;
+    }
+
+    fn cached_span(&self, first: u64) -> Option<(u64, u64)> {
+        let sectors = self.cached_sectors.as_ref()?;
+        sectors
+            .contains(&first)
+            .then(|| (first - sectors.start, sectors.end - first))
+    }
+}
+
 impl Controller {
     pub(crate) const fn capabilities(&self) -> Capabilities {
         self.capabilities
@@ -23,15 +61,33 @@ impl Controller {
         self.admin.capacity.entries()
     }
 
-    pub(super) fn identify_namespace(&mut self, capacity: Capacity) -> Result<(), BringUpError> {
-        let address = self.data.address().ok_or(BringUpError::NoMemory)?.get();
+    pub(super) fn identify(&mut self, capacity: Capacity) -> Result<(), BringUpError> {
+        self.data.invalidate();
+        let address = self
+            .data
+            .segment()
+            .address()
+            .ok_or(BringUpError::NoMemory)?
+            .get();
+        let command = Command::identify_controller(self.take_id(), address, PAGE_SIZE)
+            .ok_or(BringUpError::NotReady)?;
+        self.submit_admin(command)?;
+        let mut identify = [0u8; CONTROLLER_IDENTIFY_BYTES];
+        if !self.data.segment().read_at(0, &mut identify) {
+            return Err(BringUpError::NoMemory);
+        }
+        let data_bytes = self.data.segment().len().ok_or(BringUpError::NoMemory)?;
+        self.transfer_bytes = self.capabilities.transfer_limit(&identify).min(data_bytes);
+        self.identify_namespace(address, capacity)
+    }
 
+    fn identify_namespace(&mut self, address: u64, capacity: Capacity) -> Result<(), BringUpError> {
         let command = Command::identify_namespace(self.take_id(), NAMESPACE, address, PAGE_SIZE)
             .ok_or(BringUpError::NotReady)?;
         self.submit_admin(command)?;
 
         let mut identify = [0u8; NAMESPACE_IDENTIFY_BYTES];
-        if !self.data.read_at(0, &mut identify) {
+        if !self.data.segment().read_at(0, &mut identify) {
             return Err(BringUpError::NoMemory);
         }
         self.configure_namespace(&identify, capacity)
@@ -105,15 +161,77 @@ impl Controller {
     }
 
     pub(crate) fn read_blocks(&mut self, lba: u64, blocks: u32) -> Result<(), BringUpError> {
-        if !self.data.has_mapping() {
+        if !self.data.segment().has_mapping() {
             return Err(BringUpError::NotReady);
         }
         let request = self.validate_read(lba, blocks)?;
         self.submit_read(request)
     }
 
+    pub(super) fn sector_count(&self) -> Option<u64> {
+        self.blocks.checked_mul(self.sectors_per_block())
+    }
+
+    fn sectors_per_block(&self) -> u64 {
+        u64::from(self.block_bytes) / SECTOR_BYTES as u64
+    }
+
+    pub(super) fn read_sectors(
+        &mut self,
+        first: u64,
+        mut into: &mut [u8],
+    ) -> Result<(), BringUpError> {
+        if self.dma.is_settled() || !self.data.segment().has_mapping() {
+            return Err(BringUpError::NotReady);
+        }
+        if !into.len().is_multiple_of(SECTOR_BYTES) {
+            return Err(BringUpError::InvalidTransfer(TransferError::BlockSize));
+        }
+        let sectors = (into.len() / SECTOR_BYTES) as u64;
+        if !first
+            .checked_add(sectors)
+            .zip(self.sector_count())
+            .is_some_and(|(end, capacity)| end <= capacity)
+        {
+            return Err(BringUpError::InvalidTransfer(
+                TransferError::OutsideNamespace,
+            ));
+        }
+        let sectors_per_block = self.sectors_per_block();
+        let max_sectors = self.transfer_bytes / SECTOR_BYTES as u64;
+        let mut sector = first;
+        while !into.is_empty() {
+            let want = (into.len() / SECTOR_BYTES) as u64;
+            let (skip, available) = match self.data.cached_span(sector) {
+                Some(hit) => hit,
+                None => {
+                    let skip = sector % sectors_per_block;
+                    let copied = want.min(max_sectors - skip);
+                    let blocks = (skip + copied).div_ceil(sectors_per_block);
+                    self.read_blocks(sector / sectors_per_block, blocks as u32)?;
+                    let start = sector - skip;
+                    let end = start + blocks * sectors_per_block;
+                    self.data.cached_sectors = Some(start..end);
+                    (skip, copied)
+                }
+            };
+            let copied = want.min(available);
+            let (chunk, rest) = into.split_at_mut(copied as usize * SECTOR_BYTES);
+            if !self
+                .data
+                .segment()
+                .read_at(skip as usize * SECTOR_BYTES, chunk)
+            {
+                return Err(BringUpError::NoMemory);
+            }
+            sector += copied;
+            into = rest;
+        }
+        Ok(())
+    }
+
     fn validate_read(&self, lba: u64, blocks: u32) -> Result<ReadTransfer, BringUpError> {
-        let buffer_bytes = self.data.len().ok_or(BringUpError::NotReady)?;
+        let buffer_bytes = self.data.segment().len().ok_or(BringUpError::NotReady)?;
         ReadTransfer::new(
             lba,
             blocks,
@@ -121,16 +239,24 @@ impl Controller {
             u64::from(self.block_bytes),
             buffer_bytes,
         )
-        .and_then(|request| request.within_limit(PAGE_SIZE))
+        .and_then(|request| request.within_limit(self.transfer_bytes))
         .map_err(BringUpError::InvalidTransfer)
     }
 
     fn submit_read(&mut self, request: ReadTransfer) -> Result<(), BringUpError> {
-        let address = self.data.address().ok_or(BringUpError::NotReady)?.get();
-        let command = Command::read(self.take_id(), NAMESPACE, address, PAGE_SIZE, request)
+        self.data.invalidate();
+        let address = self
+            .data
+            .segment()
+            .address()
+            .ok_or(BringUpError::NotReady)?
+            .get();
+        let list = self.prp_list.address().map(wost::mm::PhysicalAddress::get);
+        let command = Command::read(self.take_id(), NAMESPACE, address, PAGE_SIZE, request, list)
             .ok_or(BringUpError::NotReady)?;
 
-        self.submit_on(IO_QUEUE, command).map(|_| ())
+        self.submit_on(IO_QUEUE, command, request.bytes() / SECTOR_BYTES as u64)
+            .map(|_| ())
     }
 
     fn take_id(&mut self) -> u16 {
@@ -140,10 +266,15 @@ impl Controller {
     }
 
     fn submit_admin(&mut self, command: Command) -> Result<Completion, BringUpError> {
-        self.submit_on(0, command)
+        self.submit_on(0, command, 0)
     }
 
-    fn submit_on(&mut self, queue_id: u16, command: Command) -> Result<Completion, BringUpError> {
+    fn submit_on(
+        &mut self,
+        queue_id: u16,
+        command: Command,
+        read_sectors: u64,
+    ) -> Result<Completion, BringUpError> {
         let expected = command.id();
         let capabilities = self.capabilities;
         let submission_doorbell =
@@ -188,6 +319,13 @@ impl Controller {
         };
         if let Err(error) = rung {
             return self.fail_controller(error);
+        }
+        if read_sectors != 0 {
+            crate::thread::account_read(read_sectors);
+            #[cfg(feature = "selftest")]
+            {
+                self.read_commands += 1;
+            }
         }
         let mut limit = PollLimit::after_ms(clock_ns(), COMMAND_TIMEOUT_MS, POLL_ATTEMPTS);
         #[cfg(feature = "selftest")]
@@ -306,6 +444,7 @@ impl Controller {
     }
 
     pub(super) fn stop_dma(&mut self) {
+        self.data.invalidate();
         if !self.dma.is_settled() {
             match stop_controller(self) {
                 Ok(stopped) => stopped.quiesce(),
@@ -318,14 +457,16 @@ impl Controller {
             if let Some(queue) = self.io.as_mut() {
                 queue.retain();
             }
-            self.data.retain();
+            self.data.segment_mut().retain();
+            self.prp_list.retain();
         }
     }
 
     fn has_dma_mappings(&self) -> bool {
         self.admin.has_mappings()
             || self.io.as_ref().is_some_and(QueuePair::has_mappings)
-            || self.data.has_mapping()
+            || self.data.segment().has_mapping()
+            || self.prp_list.has_mapping()
     }
 
     fn revoke_dma(&mut self) -> bool {
@@ -345,8 +486,11 @@ impl Controller {
             .io
             .as_mut()
             .is_none_or(|queue| queue.unmap_from(&mut isolation));
-        let data = !self.data.has_mapping() || isolation.unmap_segment(&mut self.data).is_ok();
-        admin && io && data
+        let data = !self.data.segment().has_mapping()
+            || isolation.unmap_segment(self.data.segment_mut()).is_ok();
+        let list =
+            !self.prp_list.has_mapping() || isolation.unmap_segment(&mut self.prp_list).is_ok();
+        admin && io && data && list
     }
 
     pub(crate) fn retire(
@@ -382,6 +526,10 @@ impl Controller {
 
     #[cfg(feature = "selftest")]
     pub(super) fn a_timeout_quiesces_before_dma_returns(&mut self) -> bool {
+        let mut sector = [0; SECTOR_BYTES];
+        if self.read_sectors(0, &mut sector).is_err() {
+            return false;
+        }
         self.force_timeout = true;
         let result = self.read_blocks(0, 1);
         self.force_timeout = false;
@@ -389,13 +537,18 @@ impl Controller {
         matches!(result, Err(BringUpError::Timeout))
             && self.dma.is_quiesced()
             && !self.has_dma_mappings()
-            && !self.data.is_retained()
+            && !self.data.segment().is_retained()
+            && self.data.cached_sectors.is_none()
+            && matches!(
+                self.read_sectors(0, &mut sector),
+                Err(BringUpError::NotReady)
+            )
     }
 
     #[cfg(feature = "selftest")]
     pub(super) fn read_unmapped_for_test(&mut self) -> Result<(), BringUpError> {
         assert!(
-            !self.data.has_mapping(),
+            !self.data.segment().has_mapping(),
             "the isolation witness requires a revoked transfer page"
         );
         let request = self.validate_read(0, 1)?;

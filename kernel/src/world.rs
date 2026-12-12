@@ -159,6 +159,10 @@ impl World {
         }
     }
 
+    pub(crate) const fn scheduler_path(&self) -> Path {
+        self.path
+    }
+
     pub(crate) const fn arena(&self) -> ArenaId {
         self.arena
     }

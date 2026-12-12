@@ -10,15 +10,36 @@ pub(crate) fn read_block_probe_for_test(lba: u64) -> Option<(usize, [u8; 8], [u8
     let mut held = CONTROLLER.lock();
     let controller = held.as_mut()?;
     let block = controller.block_bytes as usize;
-    if !controller.data.fill(0) || controller.read_blocks(lba, 1).is_err() {
+    let data = controller.data.segment_mut();
+    if !data.write_at(0, &[0; 8])
+        || !data.write_at(block, &[0; 8])
+        || controller.read_blocks(lba, 1).is_err()
+    {
         return None;
     }
     let mut head = [0u8; 8];
     let mut beyond = [0u8; 8];
-    if !controller.data.read_at(0, &mut head) || !controller.data.read_at(block, &mut beyond) {
+    let data = controller.data.segment();
+    if !data.read_at(0, &mut head) || !data.read_at(block, &mut beyond) {
         return None;
     }
     Some((block, head, beyond))
+}
+
+pub(crate) fn read_limits_for_test() -> Option<(usize, usize)> {
+    let mut locked = CONTROLLER.lock();
+    let controller = locked.as_mut()?;
+    controller.data.segment_mut().fill(0xA5).then_some((
+        controller.block_bytes as usize,
+        controller.transfer_bytes as usize,
+    ))
+}
+
+pub(crate) fn read_commands_for_test() -> Option<u64> {
+    CONTROLLER
+        .lock()
+        .as_ref()
+        .map(|controller| controller.read_commands)
 }
 
 pub(crate) fn queue_entries_for_test() -> Option<u32> {
@@ -66,17 +87,17 @@ pub(crate) fn unmapped_write_is_fenced_for_test() -> Option<FenceWitness> {
     let controller = held.as_mut()?;
     cycle_dma_windows(controller.function)?;
     controller.read_blocks(0, 1).ok()?;
-    if !controller.data.fill(PATTERN) {
+    if !controller.data.segment_mut().fill(PATTERN) {
         return None;
     }
-    let page = controller.data.address()?.get() & !(PAGE_SIZE - 1);
+    let page = controller.data.segment().address()?.get() & !(PAGE_SIZE - 1);
     let source = {
         let mut installed = crate::iommu::installed();
         let function = controller.function;
         installed.drain_requester_faults(function, |_| {})?;
         installed
             .space(function)?
-            .unmap_segment(&mut controller.data)
+            .unmap_segment(controller.data.segment_mut())
             .ok()?;
         (u16::from(function.bus()) << 8)
             | (u16::from(function.device()) << 3)
@@ -85,7 +106,7 @@ pub(crate) fn unmapped_write_is_fenced_for_test() -> Option<FenceWitness> {
     let result = controller.read_unmapped_for_test();
 
     let mut bytes = alloc::vec![0u8; controller.block_bytes as usize];
-    if !controller.data.read_at(0, &mut bytes) {
+    if !controller.data.segment().read_at(0, &mut bytes) {
         return None;
     }
     let mut faulted = false;
@@ -97,7 +118,7 @@ pub(crate) fn unmapped_write_is_fenced_for_test() -> Option<FenceWitness> {
         if !controller.dma.is_settled() {
             installed
                 .space(controller.function)?
-                .map_segment_for_device_write(&mut controller.data)
+                .map_segment_for_device_write(controller.data.segment_mut())
                 .ok()?;
         }
     }

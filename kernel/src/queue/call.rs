@@ -188,11 +188,16 @@ impl CallSlot {
         self.cell.load().generation()
     }
 
-    // The server received the call of this generation and has not finished its reply.
-    pub(crate) fn is_served(&self, generation: u64) -> bool {
+    pub(crate) fn donation(&self, generation: u64) -> Option<bool> {
         let cell = self.cell.load();
-        cell.generation() == generation
-            && matches!(cell.state(), CallState::Delivered | CallState::Replying)
+        if cell.generation() != generation {
+            return None;
+        }
+        match cell.state() {
+            CallState::Queued => Some(false),
+            CallState::Delivered | CallState::Replying => Some(true),
+            _ => None,
+        }
     }
 }
 
@@ -779,7 +784,8 @@ impl Queue {
                 table_ref: table,
                 here,
             };
-            if let Some(read) = attempt(self, &mut process, 0, &submission) {
+            let mut delivered = None;
+            if let Some(read) = attempt(self, &mut process, &submission, &mut delivered) {
                 if read.status != status::OK
                     && woken
                     && let Ok(endpoint) = endpoint(&mut process, exchange.endpoint, Rights::READ)
@@ -789,6 +795,13 @@ impl Queue {
                 if read.status == status::TOO_SMALL {
                     self.describe_size(buffer, exchange.at, read);
                 }
+                let call = delivered.and_then(|caller| match caller.home {
+                    Home::Thread(thread) => Some((thread, caller.generation)),
+                    Home::Ring { .. } => None,
+                });
+                drop(held);
+                drop(world);
+                thread::received_call(context, call);
                 return read.status;
             }
             if world::current_is_dying() {

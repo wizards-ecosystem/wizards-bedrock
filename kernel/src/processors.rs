@@ -43,7 +43,11 @@ pub(crate) fn bring_up(
     processors: Result<Processors, HandoffError>,
     table: Option<acpi::ProcessorTable>,
 ) {
-    start_others(context, processors, table);
+    if thread::prepare_processor(context, 0) {
+        start_others(context, processors, table);
+    } else {
+        warn!("threads: no run-queue storage for the boot processor; it runs alone");
+    }
     let online = percpu::online_count();
     info!("cpu: {online} processors online");
     info!("{}", Record::Processors(Online { online }));
@@ -143,10 +147,17 @@ fn start_others(
             );
             continue;
         }
+        if !thread::prepare_processor(context, index) {
+            stage.store(REFUSED, Ordering::Release);
+            warn!("cpu: processor {index} has no run-queue storage; it is not online");
+            continue;
+        }
         if percpu::admit(joining) {
             stage.store(ADMITTED, Ordering::Release);
             info!("cpu: processor {index} (apic {apic_id:#x}) is online and parked");
         } else {
+            thread::discard_processor(context, index);
+            stage.store(REFUSED, Ordering::Release);
             warn!("cpu: processor {apic_id:#x} came after the first user root; it is not online");
         }
     }
@@ -178,8 +189,12 @@ fn application(index: usize) -> ! {
         cpu::halt_forever();
     }
     // Only the boot processor knows whether it was admitted; until then nothing may reach it.
-    while STAGES[index].load(Ordering::Acquire) != ADMITTED {
-        core::hint::spin_loop();
+    loop {
+        match STAGES[index].load(Ordering::Acquire) {
+            ADMITTED => break,
+            REFUSED => cpu::halt_forever(),
+            _ => core::hint::spin_loop(),
+        }
     }
     if let Err(reason) = time::join_timer() {
         panic!("processor {index} could not arm its own timer: {reason}");

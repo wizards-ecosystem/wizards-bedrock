@@ -35,19 +35,12 @@ impl Mounted {
         self.volume.bpb().root_cluster()
     }
 
-    pub(crate) fn resolve(&mut self, from: u32, components: &[&[u8]]) -> Result<Entry, FatError> {
-        let mut directory = from;
-        for (index, name) in components.iter().enumerate() {
-            let entry = self.volume.lookup(directory, name)?;
-            if index + 1 == components.len() {
-                return Ok(entry);
-            }
-            if !entry.is_directory() {
-                return Err(FatError::WrongKind);
-            }
-            directory = entry.cluster;
-        }
-        Err(FatError::NotFound)
+    pub(crate) fn lookup_step(
+        &mut self,
+        cursor: &mut DirectoryCursor,
+        name: &[u8],
+    ) -> Result<Option<Entry>, FatError> {
+        self.volume.lookup_step(cursor, name)
     }
 
     pub(crate) fn read_step(
@@ -67,7 +60,7 @@ impl Mounted {
 }
 
 pub(crate) fn mount() -> Option<Result<Mounted, FatError>> {
-    let blocks = crate::nvme::namespace_blocks()?;
+    let blocks = crate::nvme::namespace_sectors()?;
     Some(
         Volume::mount(Blocks, VOLUME_SECTOR, blocks.saturating_sub(VOLUME_SECTOR))
             .map(|volume| Mounted { volume }),

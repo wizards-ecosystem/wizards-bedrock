@@ -261,7 +261,7 @@ pub(super) fn read(
     submission: Submission,
 ) -> Option<Completion> {
     let token = submission.token;
-    if let Some(completion) = attempt(queue, &mut process, token, &submission) {
+    if let Some(completion) = attempt(queue, &mut process, &submission, &mut None) {
         return Some(completion);
     }
     let endpoint = match endpoint(&mut process, submission.handle, Rights::READ) {
@@ -324,7 +324,7 @@ fn settle(queue: &Queue, mut process: Process<'_, '_>, index: usize, entry: Pend
         )
     };
     let completion = loop {
-        if let Some(completion) = attempt(queue, &mut process, entry.token, &submission) {
+        if let Some(completion) = attempt(queue, &mut process, &submission, &mut None) {
             break completion;
         }
         let reader = Reader::Ring {
@@ -353,9 +353,10 @@ fn settle(queue: &Queue, mut process: Process<'_, '_>, index: usize, entry: Pend
 pub(super) fn attempt(
     queue: &Queue,
     process: &mut Process<'_, '_>,
-    token: u32,
     submission: &Submission,
+    delivered: &mut Option<Caller>,
 ) -> Option<Completion> {
+    let token = submission.token;
     let at = submission.at;
     let Some(buffer) = queue.buffer(submission.buffer) else {
         return Some(refuse(token, status::BAD_BUFFER));
@@ -431,6 +432,7 @@ pub(super) fn attempt(
         ) {
             return Some(refuse(token, status::BAD_BUFFER));
         }
+        *delivered = caller;
         return Some(Completion {
             token,
             status: status::OK,

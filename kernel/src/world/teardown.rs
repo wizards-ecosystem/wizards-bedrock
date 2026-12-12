@@ -96,6 +96,13 @@ pub(crate) fn step(context: &mut ThreadContext, node: NodeRef, step: WorldStep) 
             Progress::Done
         }
         WorldStep::ClosePins => {
+            // A queued descendant can still charge this generation's scheduling account.
+            if registry::hold(node).is_some_and(|world| {
+                let life = world.life.lock_leaf();
+                (0..WORDS).any(|i| life.descendants.word(i) != 0)
+            }) {
+                return Progress::Pending;
+            }
             if registry::close(node) == 0 {
                 Progress::Done
             } else {

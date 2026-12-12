@@ -230,9 +230,9 @@ Phase 7:
   `ls`.
 
 Phase 8:
-- The scheduler selects threads. Its ready list preserves equal-deadline order and can stop
-  at the first eligible thread when ordered (D-810, D-812). A busy subtree can still win
-  more turns by starting more threads. Group weights and lag remain open in section 8.
+- Each CPU selects by subtree service, then by thread deadline within the chosen world.
+  Synchronous call chains and file work carry the client's CPU account (D-815, D-816).
+  Group weights and cross-processor debt remain open in section 8.
 - Generic `unmap` returns an `Unmapped` token that holds the detached frames. The caller releases
   the token after unlocking, as it does for task stacks and device ranges.
 - Paired roots retain PCID pairs on processors with PCID and INVPCID. Shootdowns cover both tags
@@ -276,19 +276,16 @@ Phase 9:
   a stop. A fenced driver needs per-core queues and a bring-up it can rerun after reset.
 
 Phase 10:
-- The NVMe path is read-only: no Identify Controller, PRP lists, Write, Flush, shutdown
-  notification, status decoding or 4096-byte blocks (`libs/nvme`, `kernel/src/nvme/io.rs`).
-- The kernel parses FAT32 one sector per command at a fixed sector 2048 with no partition table, and
-  walks a file's chain from its first cluster on every read (`libs/fat32`, `kernel/src/fs.rs`).
-  File seeks yield after at most twelve table reads per turn (D-811). A path lookup can still
-  hold the worker across a whole directory scan.
+- The read-only NVMe path identifies controller limits, splits reads and uses PRP lists
+  for 512-byte and 4 KiB blocks (D-819). Writes, flush and shutdown remain open.
+- FAT32 starts at sector 2048. File seeks yield after at most twelve table reads per turn
+  (D-811). A lookup yields between components and directory sectors (D-818).
   The object store needs a partition table, a bounded block-range capability and extents over
   buffers mapped once.
 - The VFS, tmpfs, devfs and file worker run in the kernel (`kernel/src/vfs.rs`,
   `kernel/src/queue/work.rs`). They are replaced, not extended.
-- Each world funds eight file-work slots. The worker gives each ready world one request per
-  pass (D-809). Request costs vary and a subtree can have many ready worlds. The object store
-  needs budgets for device work across the subtree.
+- Each world funds eight file-work slots. A shared worker charges native read sizes across
+  the whole ancestry. Explicit bandwidth reservations remain open.
 
 Later phases:
 - The platform is two hypervisors gated by a private `WZDH` table and their CPUID identity, with one
@@ -318,7 +315,7 @@ Later phases:
 | The reseed signal: which virtual device tells a copy's Linux to reseed, and how Bedrock checks the guest did (D-747) | At Phase 12 | Linux's VM generation ID and vsock paths |
 | The reference image (D-746): which small Linux, which container runtime inside it, and how a standard container image reaches the world | At Phase 12 | Image size and boot-then-clone time |
 | Cloud NICs (virtio-net, ENA, gVNIC) | At a named deployment | That deployment |
-| Per-world groups in each processor's run queue, so one world's thread count cannot take processor time or sleeper turns from another | Before worlds of different owners share a processor | How group weights derive from world budgets, and the lag rule when a group empties and refills |
+| Service across processors | Before worlds of different owners share processors | How weights derive from budgets and how moving work carries subtree debt across CPUs |
 | Ring version 2: unsolicited records for signals and scheduler notices (D-80, D-181) | At Phase 17 | Coalescing and overflow rules |
 | A bounded runner for static Linux binaries, at most about eighty system calls, with fork, control groups, ptrace and io_uring never offered | Late, after the planned phases | Phase 12's clone measurements: whether a cloned box is too heavy for small static servers |
 | Hardware for the user-interrupt and protection-key checks | When a phase needs them | Cost at that time |

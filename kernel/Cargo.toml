@@ -38,6 +38,7 @@ panic-record.workspace = true
 path-walk.workspace = true
 pci-config.workspace = true
 ps2-keys.workspace = true
+service-tree.workspace = true
 stack-layout.workspace = true
 timebase.workspace = true
 trap-cause.workspace = true

@@ -6,7 +6,7 @@ use boot_record::{Ran, Record};
 use eevdf::{BASE_WEIGHT, Entity, Load, Pick};
 use stack_layout::StackLayout;
 use wake_state::{Event, State as Wake, Word};
-use world_tree::NodeRef;
+use world_tree::{NodeRef, Path, WorldState};
 use wost::arch::current::interrupt::{self, TrapFrame};
 use wost::arch::current::paging::{Binding, MapError};
 use wost::arch::current::task::{self, Bound, Claimed, Released, STACK_FRAMES, Task, TaskError};
@@ -26,13 +26,16 @@ use crate::wait::WaitQueue;
 use crate::world::{self, ThreadPool, World, registry};
 use crate::{mem, rank};
 
+mod accounts;
+use accounts::{Account, Accounts, Groups};
+
 #[cfg(feature = "selftest")]
 mod selftest;
 
 #[cfg(feature = "selftest")]
 use selftest::{LIVE, RETIREMENTS};
 #[cfg(feature = "selftest")]
-pub(crate) use selftest::{live, retirements};
+pub(crate) use selftest::{live, retirements, subtree_service_is_independent_of_population};
 
 const BOOT_STACK_BYTES: u64 = 32 * 1024;
 
@@ -215,10 +218,8 @@ struct Served {
 }
 
 impl Served {
-    fn is_served(self) -> bool {
-        self.caller
-            .hold()
-            .is_some_and(|held| held.call.is_served(self.generation))
+    fn delivered(self) -> Option<bool> {
+        self.caller.hold()?.call.donation(self.generation)
     }
 }
 
@@ -226,12 +227,17 @@ impl Served {
 struct Donation {
     root: Served,
     handed: Served,
+    account: NodeRef,
 }
 
 impl Donation {
-    fn payer(self) -> Option<ThreadRef> {
-        (self.handed.is_served() && (self.root == self.handed || self.root.is_served()))
-            .then_some(self.root.caller)
+    fn delivered(self) -> Option<bool> {
+        if registry::state(self.account) != Some(WorldState::Live) {
+            return None;
+        }
+        let delivered = self.handed.delivered()?;
+        let root_delivered = self.root == self.handed || self.root.delivered()?;
+        Some(delivered && root_delivered)
     }
 }
 
@@ -263,6 +269,10 @@ struct Sched {
     // The synchronous call handed to this thread and the root of its chain, which pays for its
     // running time while both calls are served.
     charge_to: Option<Donation>,
+    lent: Option<Hold<World>>,
+    service: Option<Hold<World>>,
+    #[cfg(feature = "selftest")]
+    sample: Option<usize>,
 }
 
 impl Sched {
@@ -284,7 +294,22 @@ impl Sched {
             member_previous: None,
             member_next: None,
             charge_to: None,
+            lent: None,
+            service: None,
+            #[cfg(feature = "selftest")]
+            sample: None,
         }
+    }
+}
+
+impl Sched {
+    fn end_loan(&mut self) {
+        self.lent = None;
+        self.charge_to = None;
+    }
+
+    fn world<'a>(&'a self, home: &'a Hold<World>) -> &'a Hold<World> {
+        self.lent.as_ref().or(self.service.as_ref()).unwrap_or(home)
     }
 }
 
@@ -295,6 +320,7 @@ pub(crate) struct Thread {
     name: &'static str,
     entry: Option<(Entry, usize)>,
     owner: Option<ProcessRef>,
+    read_sectors: AtomicU64,
     wake: AtomicU64,
     sched: SpinLock<Leaf, Sched>,
     program: SpinLock<Leaf, Program>,
@@ -364,38 +390,20 @@ enum Mode {
 }
 
 #[derive(Debug)]
-struct RunQueue {
+struct Ready {
     first: Option<Resolved>,
     last: Option<Resolved>,
-    ready: usize,
-    // Adjacent pairs whose deadlines go backwards in list order.
     inversions: usize,
-    // The queued threads' entities, which stay fixed while they are queued.
     load: Load,
-    // Threads blocked on this processor with a deadline, which its alarm ends, earliest first.
-    sleepers: Option<Resolved>,
-    last_sleeper: Option<Resolved>,
-    current: Option<Resolved>,
-    // Never queued: any weight, however small, would win it the processor now and then.
-    idle: Option<Resolved>,
 }
 
-impl RunQueue {
+impl Ready {
     const EMPTY: Self = Self {
         first: None,
         last: None,
-        ready: 0,
         inversions: 0,
         load: Load::EMPTY,
-        sleepers: None,
-        last_sleeper: None,
-        current: None,
-        idle: None,
     };
-
-    fn is_idle(&self, thread: ThreadRef) -> bool {
-        self.idle.as_ref().is_some_and(|idle| idle.at == thread)
-    }
 
     fn push(&mut self, thread: &Resolved) {
         self.insert_after(
@@ -439,17 +447,16 @@ impl RunQueue {
             sched.previous = previous;
             sched.next = next;
         });
-        self.ready += 1;
     }
 
     // A thread on no queue has no previous and is not first, so removing it changes nothing.
-    fn remove(&mut self, thread: &Resolved) {
+    fn remove(&mut self, thread: &Resolved) -> bool {
         let first = self.first.as_ref().map(|first| first.at);
         let Some((previous, next, entity)) = sched(thread, |sched| {
             (sched.previous.is_some() || first == Some(thread.at))
                 .then(|| (sched.previous.take(), sched.next.take(), sched.entity))
         }) else {
-            return;
+            return false;
         };
         self.load.remove(&entity);
         let following = match &next {
@@ -473,32 +480,13 @@ impl RunQueue {
             }),
             None => self.first = next,
         }
-        self.ready -= 1;
+        true
     }
 
-    fn normal_current(&self) -> Option<&Resolved> {
-        self.current
-            .as_ref()
-            .filter(|current| !self.is_idle(current.at))
-    }
-
-    fn average(&self, with_current: bool) -> Option<u64> {
-        let current = with_current
-            .then(|| self.normal_current())
-            .flatten()
-            .map(|current| sched(current, |sched| sched.entity));
-        self.load.average(current.as_ref())
-    }
-
-    fn choose(&self, mode: Mode) -> Option<Resolved> {
-        // The idle thread answers only when there is no other, never replacing a normal thread.
-        let Some(average) = self.average(mode != Mode::Leave) else {
-            let current = self.current.as_ref().map(|current| current.at);
-            return self.idle.clone().filter(|idle| Some(idle.at) != current);
-        };
-        let current = (mode == Mode::Preempt)
-            .then(|| self.normal_current())
-            .flatten();
+    fn choose(&self, mode: Mode, running: Option<&Resolved>) -> Option<Resolved> {
+        let entity = running.map(|thread| sched(thread, |sched| sched.entity));
+        let average = self.load.average(entity.as_ref())?;
+        let current = running.filter(|_| mode == Mode::Preempt);
         let mut pick = Pick::new(average);
         let mut best = None;
         let mut cursor = self.first.clone();
@@ -529,12 +517,177 @@ impl RunQueue {
             None => self.first.clone().or_else(|| current.cloned()),
         }
     }
+}
+
+#[derive(Debug)]
+struct RunQueue {
+    accounts: Accounts,
+    ready: usize,
+    sleepers: Option<Resolved>,
+    last_sleeper: Option<Resolved>,
+    current: Option<Resolved>,
+    active: Option<Account>,
+    revisit: bool,
+    idle: Option<Resolved>,
+}
+
+impl RunQueue {
+    const EMPTY: Self = Self {
+        accounts: Accounts::EMPTY,
+        ready: 0,
+        sleepers: None,
+        last_sleeper: None,
+        current: None,
+        active: None,
+        revisit: false,
+        idle: None,
+    };
+
+    fn is_idle(&self, thread: ThreadRef) -> bool {
+        self.idle.as_ref().is_some_and(|idle| idle.at == thread)
+    }
+
+    fn account(thread: &Resolved) -> (Account, Path) {
+        sched(thread, |sched| {
+            let world = sched.world(&thread._world);
+            (world.node(), world.scheduler_path())
+        })
+    }
+
+    fn current_in(&self, account: Account) -> Option<&Resolved> {
+        self.current
+            .as_ref()
+            .filter(|_| self.active == Some(account))
+    }
+
+    fn average(&self, account: Account) -> Option<u64> {
+        let running = self
+            .current_in(account)
+            .map(|thread| sched(thread, |sched| sched.entity));
+        self.accounts.ready(account).load.average(running.as_ref())
+    }
+
+    fn choose(&mut self, mode: Mode) -> Option<Resolved> {
+        self.revisit = false;
+        for _ in 0..BATCH {
+            let next = self.pick(mode)?;
+            if !self.expire_queued_loan(&next) {
+                return Some(next);
+            }
+        }
+        self.revisit = true;
+        // A leaving CPU must dispatch, even if the next alarm needs to reconsider that choice.
+        if mode == Mode::Leave {
+            let next = self.pick(mode)?;
+            self.expire_queued_loan(&next);
+            Some(next)
+        } else {
+            None
+        }
+    }
+
+    fn expire_queued_loan(&mut self, next: &Resolved) -> bool {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.at == next.at)
+        {
+            return false;
+        }
+        let loan = sched(next, |sched| sched.charge_to);
+        if loan.is_none_or(|loan| loan.delivered().is_some()) {
+            return false;
+        }
+        let (account, _) = Self::account(next);
+        assert!(self.take_ready(account, next), "an expired loan is queued");
+        sched(next, |sched| {
+            sched.end_loan();
+            sched.lag = 0;
+        });
+        self.place(next);
+        true
+    }
+
+    fn pick(&mut self, mode: Mode) -> Option<Resolved> {
+        let mut account = self.accounts.select();
+        if mode == Mode::Yield
+            && let Some(active) = account
+            && let Some(current) = self.current_in(active)
+        {
+            if let Some(next) = self.accounts.ready(active).choose(mode, Some(current)) {
+                return Some(next);
+            }
+            let (_, path) = Self::account(current);
+            account = self.accounts.select_without(active, &path);
+        }
+        let Some(account) = account else {
+            let current = self.current.as_ref().map(|current| current.at);
+            return (mode != Mode::Yield || self.active.is_none())
+                .then(|| self.idle.clone().filter(|idle| Some(idle.at) != current))
+                .flatten();
+        };
+        let current = self.current_in(account);
+        let mode = if current.is_some() { mode } else { Mode::Leave };
+        self.accounts.ready(account).choose(mode, current)
+    }
+
+    fn requeue(&mut self, thread: &Resolved) {
+        let Some(account) = self.active else {
+            panic!("a returning thread has no account");
+        };
+        self.accounts.ready_mut(account).requeue(thread);
+        self.ready += 1;
+    }
+
+    fn leave_current(&mut self) {
+        if let Some(account) = self.active.take()
+            && self.accounts.ready(account).first.is_none()
+        {
+            self.accounts.deactivate(account);
+        }
+    }
+
+    fn charge_current(&mut self, thread: &Resolved, now: u64) {
+        let (ran, expired) = charge(thread, now);
+        if let Some(account) = self.active
+            && ran != 0
+        {
+            let (_, path) = Self::account(thread);
+            self.accounts.charge(account, &path, ran);
+        }
+        if expired {
+            sched(thread, Sched::end_loan);
+            self.account_current(thread);
+        }
+    }
+
+    fn account_current(&mut self, thread: &Resolved) {
+        if self.is_idle(thread.at) {
+            return;
+        }
+        let (account, path) = Self::account(thread);
+        if self.active == Some(account) {
+            return;
+        }
+        self.leave_current();
+        let average = self.average(account);
+        sched(thread, |sched| {
+            sched.entity.place(average.unwrap_or(0), 0, SLICE_NS);
+        });
+        self.accounts.activate(account, &path);
+        self.active = Some(account);
+    }
 
     fn next_event(&self, now: u64) -> Option<u64> {
         let running = self.current.as_ref()?;
+        if self.revisit {
+            return Some(now);
+        }
         let runnable = self.ready + usize::from(!self.is_idle(running.at));
-        let remaining = sched(running, |sched| sched.entity.remaining_slice());
-        let slice_end = (runnable > 1).then(|| now.saturating_add(remaining));
+        let (remaining, lending) = sched(running, |sched| {
+            (sched.entity.remaining_slice(), sched.lent.is_some())
+        });
+        let slice_end = (runnable > 1 || lending).then(|| now.saturating_add(remaining));
         // Only while a program's thread runs, so an idle kernel still takes no alarm.
         let clock_refresh = running
             .owner
@@ -563,12 +716,32 @@ impl RunQueue {
 
     // The arriving thread's processor is this one, and it may not yet be off its last one.
     fn place(&mut self, thread: &Resolved) {
-        let average = self.average(true);
+        let donation = sched(thread, |sched| {
+            sched.charge_to.filter(|_| sched.lent.is_none())
+        });
+        if let Some(donation) = donation {
+            let payer = donation
+                .delivered()
+                .is_some()
+                .then(|| registry::hold(donation.account))
+                .flatten();
+            sched(thread, |sched| {
+                if payer.is_none() {
+                    sched.charge_to = None;
+                    sched.lag = 0;
+                }
+                sched.lent = payer;
+            });
+        }
+        let (account, path) = Self::account(thread);
+        let average = self.average(account);
         sched(thread, |sched| {
             let average = average.unwrap_or(sched.entity.vruntime());
             sched.entity.place(average, sched.lag, SLICE_NS);
         });
-        self.push(thread);
+        self.accounts.ready_mut(account).push(thread);
+        self.accounts.activate(account, &path);
+        self.ready += 1;
     }
 
     // After every sleeper due no later than `deadline`, so equal deadlines wake in order.
@@ -652,27 +825,59 @@ impl RunQueue {
         }
     }
 
+    fn take_ready(&mut self, account: Account, thread: &Resolved) -> bool {
+        if !self.accounts.ready_mut(account).remove(thread) {
+            return false;
+        }
+        self.ready -= 1;
+        if self.active != Some(account) && self.accounts.ready(account).first.is_none() {
+            self.accounts.deactivate(account);
+        }
+        true
+    }
+
     // The first ready thread off every processor leaves, carrying its lag from this queue's average.
     fn take_off_cpu(&mut self, thief: usize) -> Option<Resolved> {
-        let average = self.average(true);
-        let mut cursor = self.first.clone();
-        while let Some(at) = cursor {
-            if !at.task.is_on_cpu() {
-                self.remove(&at);
-                sched(&at, |sched| {
-                    sched.lag = sched.entity.lag(average.unwrap_or(sched.entity.vruntime()));
-                    sched.cpu = thief;
-                });
-                return Some(at);
+        let mut account = self.accounts.first();
+        while let Some(group) = account {
+            let mut cursor = self.accounts.ready(group).first.clone();
+            while let Some(at) = cursor {
+                if !at.task.is_on_cpu() && can_steal(&at) {
+                    let average = self.average(group);
+                    assert!(self.take_ready(group, &at), "a stolen thread is queued");
+                    let loan = sched(&at, |sched| sched.charge_to);
+                    let expired = loan.is_some_and(|loan| loan.delivered().is_none());
+                    sched(&at, |sched| {
+                        if expired {
+                            sched.end_loan();
+                            sched.lag = 0;
+                        } else {
+                            sched.lag =
+                                sched.entity.lag(average.unwrap_or(sched.entity.vruntime()));
+                        }
+                        sched.cpu = thief;
+                    });
+                    return Some(at);
+                }
+                cursor = sched(&at, |sched| sched.next.clone());
             }
-            cursor = sched(&at, |sched| sched.next.clone());
+            account = self.accounts.next(group);
         }
         None
     }
 
     // `next` leaves the queue and is claimed, so no other processor can pick it or free it.
     fn switch_in(&mut self, cpu: usize, next: Resolved, now: u64) -> Claimed {
-        self.remove(&next);
+        self.active = if self.is_idle(next.at) {
+            None
+        } else {
+            let (account, path) = Self::account(&next);
+            if self.accounts.ready_mut(account).remove(&next) {
+                self.ready -= 1;
+            }
+            self.accounts.activate(account, &path);
+            Some(account)
+        };
         sched(&next, |sched| {
             sched.started = now;
             sched.cpu = cpu;
@@ -691,6 +896,14 @@ impl RunQueue {
         self.current = Some(next);
         claimed
     }
+}
+
+fn can_steal(_thread: &Resolved) -> bool {
+    #[cfg(feature = "selftest")]
+    if sched(_thread, |sched| sched.sample.is_some()) {
+        return false;
+    }
+    true
 }
 
 fn sleeper_deadline(thread: &Resolved) -> Option<u64> {
@@ -754,23 +967,36 @@ pub(crate) fn report_processors() {
 
 // A thread serving a synchronous call also debits its blocked caller's lag by the same virtual
 // time, so the caller pays for it when it is placed again.
-fn charge(thread: &Thread, now: u64) {
-    let (units, donor) = sched(thread, |sched| {
+fn charge(thread: &Thread, now: u64) -> (u64, bool) {
+    let (ran, units, donor) = sched(thread, |sched| {
         let before = sched.entity.vruntime();
-        sched.entity.charge(now.saturating_sub(sched.started));
+        let ran = now.saturating_sub(sched.started);
+        #[cfg(feature = "selftest")]
+        if let Some(sample) = sched.sample {
+            selftest::sample_time(sample, ran);
+        }
+        sched.entity.charge(ran);
         sched.started = now;
         if sched.entity.slice_is_spent() {
             sched.entity.renew_deadline(SLICE_NS);
         }
         (
+            ran,
             sched.entity.vruntime().wrapping_sub(before),
             sched.charge_to,
         )
     });
-    if let Some(donor) = donor.and_then(Donation::payer).and_then(ThreadRef::hold) {
+    let Some(donation) = donor else {
+        return (ran, false);
+    };
+    let Some(delivered) = donation.delivered() else {
+        return (ran, true);
+    };
+    if delivered && let Some(donor) = donation.root.caller.hold() {
         let units = i64::try_from(units).unwrap_or(i64::MAX);
         sched(&donor, |sched| sched.lag = sched.lag.saturating_sub(units));
     }
+    (ran, false)
 }
 
 #[derive(Debug)]
@@ -957,6 +1183,18 @@ pub(crate) fn current_id() -> u64 {
     current().map_or(0, ThreadRef::id)
 }
 
+pub(crate) fn account_read(sectors: u64) {
+    if let Some(thread) = current().and_then(ThreadRef::hold) {
+        thread.read_sectors.fetch_add(sectors, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn read_sectors() -> u64 {
+    current()
+        .and_then(ThreadRef::hold)
+        .map_or(0, |thread| thread.read_sectors.load(Ordering::Relaxed))
+}
+
 pub(crate) fn current_process() -> Option<ProcessRef> {
     current()?.hold()?.owner
 }
@@ -1023,6 +1261,7 @@ fn create(
         name: prepared.name,
         entry: Some(prepared.entry),
         owner: prepared.owner,
+        read_sectors: AtomicU64::new(0),
         wake: AtomicU64::new(Word::default().bits()),
         sched: SpinLock::new(Sched::new(this_processor())),
         program: SpinLock::new(program(prepared.start)),
@@ -1040,8 +1279,24 @@ fn create(
     Ok(thread)
 }
 
+pub(crate) fn prepare_processor(context: &mut ThreadContext, processor: usize) -> bool {
+    let Some(groups) = Groups::prepare() else {
+        return false;
+    };
+    QUEUES[processor].lock(context).accounts.install(groups);
+    true
+}
+
+pub(crate) fn discard_processor(context: &mut ThreadContext, processor: usize) {
+    let groups = QUEUES[processor].lock(context).accounts.discard();
+    drop(groups);
+}
+
 // The boot thread becomes a thread of the root world, so the scheduler can name it.
 pub(crate) fn adopt_boot(context: &mut ThreadContext) {
+    if !QUEUES[0].lock(context).accounts.prepared() {
+        return;
+    }
     let Some(root) = world::root() else {
         crate::warn!("threads: no root world; the boot thread runs alone");
         return;
@@ -1067,6 +1322,7 @@ pub(crate) fn adopt_boot(context: &mut ThreadContext) {
         name: "boot",
         entry: None,
         owner: None,
+        read_sectors: AtomicU64::new(0),
         wake: AtomicU64::new(Word::default().bits()),
         sched: SpinLock::new(first),
         program: SpinLock::new(program(None)),
@@ -1082,7 +1338,13 @@ pub(crate) fn adopt_boot(context: &mut ThreadContext) {
     let held = resolved(thread);
     held.task.name(thread.tag());
     *NAMES[0].lock_leaf() = "boot";
-    QUEUES[0].lock(context).current = Some(held);
+    {
+        let mut queue = QUEUES[0].lock(context);
+        let (account, path) = RunQueue::account(&held);
+        queue.accounts.activate(account, &path);
+        queue.active = Some(account);
+        queue.current = Some(held);
+    }
     // Every processor that schedules has an idle thread, so a decision there always finds one.
     if let Err(reason) = make_idle(context, root, 0) {
         panic!("threads: no idle thread for the boot processor: {reason}");
@@ -1328,25 +1590,25 @@ fn discard(context: &mut ThreadContext, thread: ThreadRef) {
 
 // Arms though nothing switches: a second runnable thread makes the running slice matter.
 fn mark_runnable(thread: ThreadRef) {
+    mark_runnable_on(thread, None);
+}
+
+fn mark_runnable_on(thread: ThreadRef, selected: Option<usize>) {
     let saved = interrupt::disable();
     let now = time::scheduler_now_ns();
     let me = this_processor();
-    let cpu = target_for(me);
+    let cpu = selected.unwrap_or_else(|| target_for(me));
     let held = resolved(thread);
     let event = {
         let mut queue = QUEUES[cpu].lock_ranked();
         // Charged first, so the alarm below ends the running slice where it really ends.
         if cpu == me
-            && let Some(current) = &queue.current
+            && let Some(current) = queue.current.clone()
         {
-            charge(current, now);
+            queue.charge_current(&current, now);
         }
-        let average = queue.average(true).unwrap_or(0);
-        sched(&held, |sched| {
-            sched.entity.place(average, 0, SLICE_NS);
-            sched.cpu = cpu;
-        });
-        queue.push(&held);
+        sched(&held, |sched| sched.cpu = cpu);
+        queue.place(&held);
         (cpu == me && queue.current.is_some()).then(|| queue.next_event(now))
     };
     drop(held);
@@ -1361,27 +1623,94 @@ fn mark_runnable(thread: ThreadRef) {
 }
 
 pub(crate) fn yield_now(context: &mut ThreadContext) {
-    give_way(context, Mode::Yield);
+    give_way(context, Mode::Yield, |_, _| ());
 }
 
-// A ring 3 thread is preempted here, in its own handoff, rather than from the trap.
+// The reader which takes a call can differ from the reader woken by its sender.
+pub(crate) fn received_call(context: &mut ThreadContext, call: Option<(ThreadRef, u64)>) {
+    let served = call.map(|(caller, generation)| Served { caller, generation });
+    let Some(me) = current().and_then(ThreadRef::hold) else {
+        return;
+    };
+    if sched(&me, |s| s.charge_to.map(|loan| loan.handed)) == served {
+        return;
+    }
+    drop(me);
+    let loan = served.and_then(|handed| {
+        let source = handed.caller.hold()?;
+        let root = sched(&source, |s| s.charge_to)
+            .filter(|loan| loan.delivered() == Some(true))
+            .map_or(handed, |loan| loan.root);
+        let account = root.caller.world();
+        let payer = registry::hold(account)?;
+        Some((
+            Donation {
+                root,
+                handed,
+                account,
+            },
+            payer,
+        ))
+    });
+    give_way(context, Mode::Preempt, |queue, current| {
+        let valid = loan.filter(|(loan, _)| loan.delivered() == Some(true));
+        sched(current, |s| {
+            s.end_loan();
+            if let Some((charge, payer)) = valid {
+                s.lent = Some(payer);
+                s.charge_to = Some(charge);
+            }
+        });
+        queue.account_current(current);
+    });
+}
+
+pub(crate) fn serve_world<R>(
+    context: &mut ThreadContext,
+    world: &Hold<World>,
+    serve: impl FnOnce(&mut ThreadContext) -> R,
+) -> R {
+    let previous = service_account(context, Some(world.clone()));
+    let result = serve(context);
+    service_account(context, previous);
+    result
+}
+
+fn service_account(context: &mut ThreadContext, payer: Option<Hold<World>>) -> Option<Hold<World>> {
+    let Some(previous) = give_way(context, Mode::Preempt, |queue, current| {
+        let previous = sched(current, |sched| {
+            core::mem::replace(&mut sched.service, payer)
+        });
+        queue.account_current(current);
+        previous
+    }) else {
+        panic!("file service has no thread");
+    };
+    previous
+}
+
 pub(crate) fn preempt(context: &mut ThreadContext) {
-    give_way(context, Mode::Preempt);
+    give_way(context, Mode::Preempt, |_, _| ());
 }
 
-fn give_way(context: &mut ThreadContext, mode: Mode) {
+fn give_way<R>(
+    context: &mut ThreadContext,
+    mode: Mode,
+    update: impl FnOnce(&mut RunQueue, &Resolved) -> R,
+) -> Option<R> {
     // Interrupts off from decision to switch, or an expiry could act on a half-made decision.
     let saved = interrupt::disable();
     let now = time::scheduler_now_ns();
     let cpu = this_processor();
-    let (next, event) = {
+    let (next, event, result) = {
         let mut queue = QUEUES[cpu].lock(context);
         let Some(current) = queue.current.clone() else {
             drop(queue);
             saved.restore();
-            return;
+            return None;
         };
-        charge(&current, now);
+        queue.charge_current(&current, now);
+        let result = update(&mut queue, &current);
         queue.wake_due(now);
         let next = queue
             .choose(mode)
@@ -1392,7 +1721,7 @@ fn give_way(context: &mut ThreadContext, mode: Mode) {
                 }
                 queue.switch_in(cpu, next, now)
             });
-        (next, queue.hand_over())
+        (next, queue.hand_over(), result)
     };
 
     reschedule_timer(event);
@@ -1402,6 +1731,7 @@ fn give_way(context: &mut ThreadContext, mode: Mode) {
         panic!("a switch was refused: {reason}");
     }
     saved.restore();
+    Some(result)
 }
 
 pub(crate) fn sleep_ms(context: &mut ThreadContext, milliseconds: u64) {
@@ -1575,9 +1905,9 @@ fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Opt
     let Some(held) = queue.current.clone().filter(|current| current.at == me) else {
         panic!("a thread blocked while another ran");
     };
-    charge(&held, now);
+    queue.charge_current(&held, now);
     queue.wake_due(now);
-    let average = queue.average(true);
+    let average = queue.active.and_then(|account| queue.average(account));
     if advance(&held, Event::Block).is_none() {
         // A waker claimed the wait after it registered: it is over before it blocked.
         assert!(
@@ -1592,9 +1922,11 @@ fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Opt
         }
         return;
     }
-    let (entity, donation) = sched(&held, |sched| {
+    let (entity, donation, payer) = sched(&held, |sched| {
         sched.lag = sched.entity.lag(average.unwrap_or(0));
-        (sched.entity, sched.charge_to)
+        let payer = handed.as_ref().map(|_| sched.world(&held._world).clone());
+        sched.lent = None;
+        (sched.entity, sched.charge_to, payer)
     });
     let call = Served {
         caller: me,
@@ -1603,26 +1935,34 @@ fn block(context: &mut ThreadContext, me: ThreadRef, until: Option<u64>, to: Opt
     if let Some(deadline) = until {
         queue.sleep(cpu, &held, deadline);
     }
-    drop(held);
-    let next = match handed {
-        Some(next) => {
-            let root = donation
-                .filter(|donation| donation.payer().is_some())
-                .map_or(call, |donation| donation.root);
-            sched(&next, |sched| {
-                sched.entity = entity;
-                sched.charge_to = Some(Donation { root, handed: call });
-            });
-            assert!(
-                advance(&next, Event::Place).is_some(),
-                "a handed thread could not be placed"
-            );
-            next
+    queue.leave_current();
+    let immediate = handed.and_then(|next| {
+        assert!(
+            advance(&next, Event::Place).is_some(),
+            "a handed thread could not be placed"
+        );
+        if let Some(payer) = payer {
+            let loan = Donation {
+                root: donation.map_or(call, |donation| donation.root),
+                handed: call,
+                account: payer.node(),
+            };
+            if loan.delivered().is_some() {
+                sched(&next, |sched| {
+                    sched.lent = Some(payer);
+                    sched.entity = entity;
+                    sched.charge_to = Some(loan);
+                });
+                return Some(next);
+            }
         }
-        None => queue
-            .choose(Mode::Leave)
-            .unwrap_or_else(|| panic!("processor {cpu} schedules without an idle thread")),
-    };
+        queue.place(&next);
+        None
+    });
+    let next = immediate
+        .or_else(|| queue.choose(Mode::Leave))
+        .unwrap_or_else(|| panic!("processor {cpu} schedules without an idle thread"));
+    drop(held);
     let claimed = queue.switch_in(cpu, next, now);
     let event = queue.hand_over();
     drop(queue);
@@ -1753,7 +2093,7 @@ pub(crate) fn reschedule(frame: &TrapFrame) -> interrupt::TrapExit {
         let Some(current) = queue.current.clone() else {
             return interrupt::TrapExit::resume();
         };
-        charge(&current, now);
+        queue.charge_current(&current, now);
         queue.wake_due(now);
         let next = switchable
             .then(|| queue.choose(Mode::Preempt))
@@ -1807,13 +2147,18 @@ fn depart(context: &mut ThreadContext, retiring: bool) -> ! {
     let cpu = this_processor();
     let mut queue = QUEUES[cpu].lock(context);
     // Charged before it leaves, so the last slice is accounted like every other.
-    charge(&held, now);
+    queue.charge_current(&held, now);
     queue.wake_due(now);
     assert!(
         advance(&held, Event::Exit).is_some(),
         "an exiting thread was not running"
     );
     // This stack never unwinds, and the reaper frees the record only once no hold borrows it.
+    queue.leave_current();
+    sched(&held, |sched| {
+        sched.end_loan();
+        sched.service = None;
+    });
     drop(held);
     let Some(next) = queue.choose(Mode::Leave) else {
         panic!("nothing is runnable after a thread exited");

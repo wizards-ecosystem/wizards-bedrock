@@ -9,9 +9,8 @@ use native_abi::witness::block_write;
 use crate::image::corpus;
 use crate::paths::RunDirectory;
 
-// The kernel reads the block size from Identify, and QEMU's raw format is 512-byte blocks.
+// The FAT and VirtIO fixtures are sector addressed for either native NVMe block size.
 const BLOCK_BYTES: u64 = 512;
-const SIGNED_BLOCKS: u64 = 8;
 // The FAT32 volume starts where a partition table would put it, so the reader takes a base.
 const VOLUME_SECTOR: u64 = 2048;
 pub(crate) const NAMESPACE_BYTES: u64 = VOLUME_SECTOR * BLOCK_BYTES + corpus::VOLUME_BYTES as u64;
@@ -58,7 +57,7 @@ pub(crate) fn write_namespace(path: &Path) -> Result<()> {
     let written = (|| -> Result<()> {
         let mut file = crate::paths::create_read_write(path)?;
         file.set_len(NAMESPACE_BYTES)?;
-        for lba in 0..SIGNED_BLOCKS {
+        for lba in 0..VOLUME_SECTOR {
             file.seek(SeekFrom::Start(lba * BLOCK_BYTES))?;
             file.write_all(&signature(lba).to_le_bytes())?;
         }

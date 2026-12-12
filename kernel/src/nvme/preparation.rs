@@ -5,7 +5,7 @@ use x86_paging::PAGE_SIZE;
 
 use super::{
     BringUpError, Controller, DisabledController, DmaState, PrepareFailure, PrepareOutcome,
-    QueuePair, WANTED_ENTRIES, disable, read, write,
+    QueuePair, TRANSFER_PAGES, TransferBuffer, WANTED_ENTRIES, disable, read, write,
 };
 use crate::mem;
 use crate::thread::ThreadContext;
@@ -29,7 +29,7 @@ pub(crate) fn prepare(
         Ok(allocated) => allocated,
         Err(reason) => return PrepareOutcome::Failed(retire_disabled(context, registers, reason)),
     };
-    let Some(data) = mm::allocate_contiguous(1, 1).and_then(DmaSegment::zeroed) else {
+    let Some((data, prp_list)) = allocate_transfer() else {
         return PrepareOutcome::Failed(retire_disabled(context, registers, BringUpError::NoMemory));
     };
     if let Err(reason) = program_admin_registers(&mut registers, &admin, capacity) {
@@ -50,13 +50,17 @@ pub(crate) fn prepare(
         capabilities,
         admin,
         io: None,
-        data,
+        data: TransferBuffer::new(data),
+        prp_list,
         next_id: 1,
         dma: DmaState::idle(),
         #[cfg(feature = "selftest")]
         force_timeout: false,
+        #[cfg(feature = "selftest")]
+        read_commands: 0,
         blocks: 0,
         block_bytes: 0,
+        transfer_bytes: 0,
     };
 
     PrepareOutcome::Prepared(DisabledController {
@@ -64,6 +68,20 @@ pub(crate) fn prepare(
         configuration: cc,
         capacity,
     })
+}
+
+fn allocate_transfer() -> Option<(DmaSegment, DmaSegment)> {
+    let data = DmaSegment::zeroed(mm::allocate_contiguous(TRANSFER_PAGES, 1)?)?;
+    let mut list = DmaSegment::zeroed(mm::allocate_contiguous(1, 1)?)?;
+    let start = data.address()?.get();
+    // PRP1 points to the first data page; the list begins at the second page.
+    for page in 1..TRANSFER_PAGES {
+        let address = start.checked_add(page as u64 * PAGE_SIZE)?;
+        if !list.write_at((page - 1) * size_of::<u64>(), &address.to_le_bytes()) {
+            return None;
+        }
+    }
+    Some((data, list))
 }
 
 fn read_capabilities(registers: &MappedBar) -> Result<Capabilities, BringUpError> {

@@ -182,6 +182,10 @@ const CHECKS: &[Check] = &[
         "a world past its reservation is refused alone",
         worlds::a_world_past_its_reservation_is_refused_alone,
     ),
+    (
+        "threads and descendants share their subtree's processor service",
+        crate::thread::subtree_service_is_independent_of_population,
+    ),
     ("the clock never runs backwards", |_| {
         clocks::the_clock_never_runs_backwards()
     }),
@@ -194,7 +198,7 @@ const CHECKS: &[Check] = &[
     }),
 ];
 
-fn runs_until(ms: u64, done: impl Fn() -> bool) -> bool {
+pub(crate) fn runs_until(ms: u64, done: impl Fn() -> bool) -> bool {
     if !threads::the_clock_is_running() {
         return false;
     }

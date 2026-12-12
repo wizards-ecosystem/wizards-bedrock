@@ -19,15 +19,13 @@ pub const IOCQES: u32 = 4;
 
 const MAX_TRANSFER_BLOCKS: u32 = u16::MAX as u32 + 1;
 
-const SUPPORTED_BLOCK_BYTES: u32 = 512;
-
 const NAMESPACE_SIZE_BYTES: usize = 8;
 const LBA_FORMAT_BYTES: usize = 4;
-const MAX_LBA_FORMATS: u8 = 16;
-const SUPPORTED_BLOCK_SHIFT: u8 = 9;
+const MAX_LBA_FORMATS: u8 = 64;
 const IDENTIFY_TRANSFER_BYTES: u64 = 4096;
 
 mod identify {
+    pub(super) const MDTS: usize = 77;
     pub(super) const FORMAT_COUNT: usize = 25;
     pub(super) const FORMATTED: usize = 26;
     pub(super) const PROTECTION_SETTINGS: usize = 29;
@@ -36,6 +34,8 @@ mod identify {
 
 pub const NAMESPACE_IDENTIFY_BYTES: usize =
     identify::LBA_FORMATS + MAX_LBA_FORMATS as usize * LBA_FORMAT_BYTES;
+
+pub const CONTROLLER_IDENTIFY_BYTES: usize = identify::MDTS + 1;
 
 // `close` frees no DMA memory; only a completion or verified quiescence returns it.
 #[derive(PartialEq, Eq, Debug)]
@@ -204,6 +204,16 @@ impl Capabilities {
         bytes.is_power_of_two() && shift >= self.min_page_shift() && shift <= self.max_page_shift()
     }
 
+    pub const fn transfer_limit(self, identify: &[u8; CONTROLLER_IDENTIFY_BYTES]) -> u64 {
+        let exponent = identify[identify::MDTS] as u32;
+        let shift = self.min_page_shift() + exponent;
+        if exponent == 0 || shift >= u64::BITS {
+            u64::MAX
+        } else {
+            1 << shift
+        }
+    }
+
     // `CAP` bit 37 is `CSS` bit 0, the NVM command set.
     pub const fn supports_nvm_command_set(self) -> bool {
         self.bits & (1 << 37) != 0
@@ -319,13 +329,30 @@ impl Command {
         address: u64,
         page_size: u64,
     ) -> Option<Self> {
-        if namespace == 0 || !Self::contiguous_extent(address, IDENTIFY_TRANSFER_BYTES, page_size) {
+        if namespace == 0 {
+            return None;
+        }
+        Self::identify(id, namespace, address, page_size, 0)
+    }
+
+    pub const fn identify_controller(id: u16, address: u64, page_size: u64) -> Option<Self> {
+        Self::identify(id, 0, address, page_size, 1)
+    }
+
+    const fn identify(
+        id: u16,
+        namespace: u32,
+        address: u64,
+        page_size: u64,
+        kind: u32,
+    ) -> Option<Self> {
+        if !Self::contiguous_extent(address, IDENTIFY_TRANSFER_BYTES, page_size) {
             return None;
         }
         let mut command = Self::empty(admin::IDENTIFY, id)
             .with_namespace(namespace)
             .with_buffer(address);
-        command.words[10] = 0;
+        command.words[10] = kind;
         Some(command)
     }
 
@@ -344,7 +371,6 @@ impl Command {
         self
     }
 
-    // Every transfer is one contiguous extent, so PRP2 stays the zero `empty` wrote.
     const fn with_buffer(mut self, address: u64) -> Self {
         self.words[6] = address as u32;
         self.words[7] = (address >> 32) as u32;
@@ -401,17 +427,27 @@ impl Command {
         address: u64,
         page_size: u64,
         transfer: ReadTransfer,
+        list: Option<u64>,
     ) -> Option<Self> {
-        if namespace == 0
-            || transfer.bytes() > page_size
-            || !Self::contiguous_extent(address, transfer.bytes(), page_size)
-        {
+        if namespace == 0 || !Self::contiguous_extent(address, transfer.bytes(), page_size) {
             return None;
         }
         let lba = transfer.lba();
         let mut command = Self::empty(nvm::READ, id)
             .with_namespace(namespace)
             .with_buffer(address);
+        let pages = transfer.bytes().div_ceil(page_size);
+        let second = match pages {
+            1 => 0,
+            2 => address + page_size,
+            pages if pages - 1 <= page_size / size_of::<u64>() as u64 => match list {
+                Some(list) if Self::contiguous_extent(list, page_size, page_size) => list,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        command.words[8] = second as u32;
+        command.words[9] = (second >> 32) as u32;
         command.words[10] = lba as u32;
         command.words[11] = (lba >> 32) as u32;
         command.words[12] = transfer.zero_based_blocks() as u32;
@@ -478,6 +514,7 @@ impl Completion {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Namespace {
     blocks: u64,
+    block_shift: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -554,7 +591,7 @@ impl Namespace {
         if formatted & 0x80 != 0 {
             return Err(NamespaceError::ReservedFormatBits(formatted));
         }
-        let selected = formatted & 0x0f;
+        let selected = (formatted & 0x0f) | ((formatted & 0x60) >> 1);
         if selected > last_format {
             return Err(NamespaceError::FormatOutsideList {
                 selected,
@@ -576,11 +613,14 @@ impl Namespace {
         if protection != 0 {
             return Err(NamespaceError::Protection(protection));
         }
-        if block_shift != SUPPORTED_BLOCK_SHIFT {
+        if !matches!(block_shift, 9 | 12) {
             return Err(NamespaceError::BlockSize(block_shift));
         }
 
-        Ok(Self { blocks })
+        Ok(Self {
+            blocks,
+            block_shift,
+        })
     }
 
     pub const fn blocks(self) -> u64 {
@@ -588,7 +628,7 @@ impl Namespace {
     }
 
     pub const fn block_bytes(self) -> u32 {
-        SUPPORTED_BLOCK_BYTES
+        1 << self.block_shift
     }
 }
 

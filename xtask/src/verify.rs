@@ -1,8 +1,9 @@
 use std::process::Command;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
-use crate::paths::{self, Paths};
+use crate::json::{JsonValue, parse_json};
+use crate::paths::Paths;
 
 const PIN: &str = "tools/verus/VERSION";
 
@@ -36,9 +37,11 @@ pub(crate) fn verify(paths: &Paths) -> Result<()> {
     );
 
     println!("[xtask] verify: Verus {verus} over every crate with verify = true");
-    let mut args = vec!["verus", "verify", "--locked", "--workspace"];
-    for name in paths::TARGET_PACKAGES {
-        args.extend(["--exclude", name]);
+    let roots = proof_roots(paths)?;
+    println!("[xtask] verify: {}", roots.join(", "));
+    let mut args = vec!["verus", "verify", "--locked"];
+    for name in &roots {
+        args.extend(["--package", name]);
     }
     // Roots only: vstd is checked with `--is-vstd`, which `--no-cheating` refuses.
     args.extend([
@@ -61,4 +64,47 @@ pub(crate) fn verify(paths: &Paths) -> Result<()> {
     );
     println!("[xtask] verify passed");
     Ok(())
+}
+
+// Plain rustc consumers cannot implement the ghost members of a verified dependency's traits.
+fn proof_roots(paths: &Paths) -> Result<Vec<String>> {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(paths.root())
+        .args(["metadata", "--format-version=1", "--no-deps", "--locked"])
+        .output()
+        .context("reading workspace verification settings")?;
+    ensure!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let JsonValue::Object(mut workspace) = parse_json(&output.stdout, "Cargo metadata")? else {
+        bail!("missing Cargo workspace");
+    };
+    let Some(JsonValue::Array(packages)) = workspace.remove("packages") else {
+        bail!("missing Cargo packages");
+    };
+    let mut roots = Vec::new();
+    for package in packages {
+        let JsonValue::Object(mut package) = package else {
+            bail!("invalid Cargo package")
+        };
+        let Some(JsonValue::String(name)) = package.remove("name") else {
+            bail!("unnamed Cargo package")
+        };
+        let Some(JsonValue::Object(metadata)) = package.get("metadata") else {
+            continue;
+        };
+        match metadata.get("verus") {
+            None => {}
+            Some(JsonValue::Object(config)) => match config.get("verify") {
+                Some(JsonValue::Bool(true)) => roots.push(name),
+                Some(JsonValue::Bool(false)) => {}
+                _ => bail!("invalid Verus verify setting for {name}"),
+            },
+            Some(_) => bail!("invalid Verus configuration for {name}"),
+        }
+    }
+    ensure!(!roots.is_empty(), "no Verus roots in Cargo metadata");
+    Ok(roots)
 }

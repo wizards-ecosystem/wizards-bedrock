@@ -91,11 +91,10 @@ against them. A statement changes only together with the code it governs.
   descendant set holds exactly the worlds whose path contains it. Creating a world enters it into
   every ancestor's set or into none. Once a world is dying nothing joins its descendants, and every
   descendant is dying before the world is dead.
-- **Kill.** Killing a world takes a number of steps bounded by what that world holds, whatever any
-  other world does. No step can refuse, and one teardown never waits on another. Each frame returns
-  once, zeroed, to the nearest live ancestor.
+- **Kill.** A dying world closes after its descendants detach. The reaper processes other
+  work while it waits. Every frame returns once, zeroed, to the nearest live ancestor.
 - **File work.** Each world's queued and running requests fit its own FIFO. Only the matching
-  operation can claim a turn. It keeps its slot across a partial seek, and a cancelled turn
+  operation can claim a turn. It keeps its slot across a partial lookup or seek, and a cancelled turn
   cannot complete against a reused pending slot. The frame returns after the last turn leaves.
 
 ## Arenas
@@ -173,11 +172,14 @@ against them. A statement changes only together with the code it governs.
 - **Cost.** An inbox is paid for by its holder when the endpoint is made, and a send to a full
   inbox is refused and changes nothing. An endpoint moved in a message stays in its sender's arena
   until the receiver reads it into its own.
-- **Donation.** While a server serves a synchronous call, its running time is charged to the
-  caller.
+- **Donation.** A synchronous receive charges the caller whose message it took. A nested
+  loan names the root and immediate call generations. An expired loan cannot be renewed
+  by reusing a thread slot.
 
 ## Processors
 
+- **Sharing.** On one processor, local work and each runnable child subtree have equal
+  weight. Thread creation inside one subtree cannot increase its weight beside its peers.
 - **Per-processor state.** In ring 0 the `GS` base names this processor's entry area, and in ring 3
   it is zero. A thread runs on at most one processor. While a thread is on a processor, no other
   processor picks it, frees its stack or reuses its switch record.

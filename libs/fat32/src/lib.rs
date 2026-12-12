@@ -689,17 +689,26 @@ impl<S: Sectors> Volume<S> {
         Ok(chunk)
     }
 
+    pub fn lookup_step(
+        &mut self,
+        cursor: &mut DirectoryCursor,
+        name: &[u8],
+    ) -> Result<Option<Entry>, FatError> {
+        let chunk = self.directory_chunk(cursor)?;
+        if let Some(entry) = chunk.entries().iter().find(|entry| entry.is_named(name)) {
+            return Ok(Some(*entry));
+        }
+        if cursor.is_done() {
+            return Err(FatError::NotFound);
+        }
+        Ok(None)
+    }
+
     pub fn lookup(&mut self, cluster: u32, name: &[u8]) -> Result<Entry, FatError> {
         let mut cursor = DirectoryCursor::new(cluster);
         loop {
-            let chunk = self.directory_chunk(&mut cursor)?;
-            for entry in chunk.entries() {
-                if entry.is_named(name) {
-                    return Ok(*entry);
-                }
-            }
-            if cursor.is_done() {
-                return Err(FatError::NotFound);
+            if let Some(entry) = self.lookup_step(&mut cursor, name)? {
+                return Ok(entry);
             }
         }
     }

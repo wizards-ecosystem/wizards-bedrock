@@ -77,6 +77,7 @@ enum Control {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Installation {
+    native_4k: bool,
     emulator: PathBuf,
     code_firmware: PathBuf,
     vars_firmware: PathBuf,
@@ -89,6 +90,7 @@ impl Installation {
             .parent()
             .with_context(|| format!("{} has no parent directory", emulator.display()))?;
         Ok(Self {
+            native_4k: false,
             code_firmware: firmware("QEMU_FIRMWARE_CODE", directory, CODE_FIRMWARE)?,
             vars_firmware: firmware("QEMU_FIRMWARE_VARS", directory, VARS_FIRMWARE)?,
             emulator,
@@ -127,7 +129,13 @@ impl Installation {
             crate::platform_acpi::dma_handoff_table(),
         )
         .context("writing the DMA handoff table")?;
-        storage::write_namespace(&run.path().join(paths::NVME_IMAGE_NAME))?;
+        let namespace = run.path().join(paths::NVME_IMAGE_NAME);
+        storage::write_namespace(&namespace)?;
+        let device = if self.native_4k {
+            "nvme,serial=wizard0,drive=wizardnvm,logical_block_size=4096,physical_block_size=4096"
+        } else {
+            "nvme,serial=wizard0,drive=wizardnvm"
+        };
 
         let code = self.code_firmware.to_string_lossy().replace(',', ",,");
         let mut command = Command::new(&self.emulator);
@@ -167,7 +175,7 @@ impl Installation {
                 "-drive",
                 &format!("if=none,id=wizardnvm,format=raw,file={}", paths::NVME_IMAGE_NAME),
             ])
-            .args(["-device", "nvme,serial=wizard0,drive=wizardnvm"])
+            .args(["-device", device])
             .args(["-netdev", network])
             .args(["-device", "virtio-net-pci,netdev=wizardnet,disable-legacy=on,romfile="]);
         if remapping == Remapping::Present {

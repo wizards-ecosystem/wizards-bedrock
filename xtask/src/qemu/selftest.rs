@@ -16,12 +16,10 @@ pub(crate) fn run_selftest(
     quiet: Duration,
     processors: Processors,
 ) -> Result<()> {
-    let mut command = Installation::locate()?.command(
-        run,
-        Remapping::Present,
-        processors,
-        BlockFixture::ReadOnly,
-    )?;
+    let mut installation = Installation::locate()?;
+    installation.native_4k = processors == Processors::Two;
+    let mut command =
+        installation.command(run, Remapping::Present, processors, BlockFixture::ReadOnly)?;
     command.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
     println!("[xtask] booting the self-test kernel");
     let mut machine = Machine::launch(command, Control::Qmp)?;

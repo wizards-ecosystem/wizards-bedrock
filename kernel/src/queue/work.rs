@@ -1,17 +1,17 @@
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use native_abi::limits::{PATH_BYTES, READ_BYTES};
 use native_abi::ring::{Completion, Submission, flags, status};
 use native_abi::{CONSOLE_BYTES, Rights, directory};
+use service_tree::ServiceTree;
 use wost::mm::pool::{self, FrameKind};
 use wost::mm::slab::{Blank, ObjectPage};
-use wost::sync::SpinLock;
+use wost::sync::{Leaf, SpinLock};
 
 use super::ring::buffer_bounds;
 use super::{PendingKind, Process, Queue, QueueRef, WorkPhase, refuse, unresolved};
 use crate::handle::SlotReservation;
 use crate::thread::ThreadContext;
-use crate::time::{self, NANOSECONDS_PER_MS};
 use crate::wait::WaitQueue;
 use crate::world::{World, registry};
 use crate::{rank, vfs};
@@ -26,10 +26,8 @@ struct Work {
 
 #[derive(Debug)]
 struct OpenRequest {
-    directory: vfs::Directory,
+    resolve: Result<vfs::Resolve, vfs::Error>,
     held: Rights,
-    path: [u8; PATH_BYTES],
-    len: usize,
     reservation: SlotReservation,
 }
 
@@ -185,8 +183,9 @@ impl FileQueue {
                 payload,
             });
             if state.len == 1 {
-                let (word, bit) = ready_bit(process.world);
-                word.fetch_or(bit, Ordering::Release);
+                READY
+                    .lock_leaf()
+                    .activate(process.world.node(), &process.world.scheduler_path());
                 drop(page);
                 WORKER.wake_one();
             }
@@ -205,8 +204,7 @@ impl FileQueue {
         let work = state.slots[state.index(offset)].take();
         state.release(offset);
         let empty = if state.len == 0 {
-            let (word, bit) = ready_bit(world);
-            word.fetch_and(!bit, Ordering::Release);
+            READY.lock_leaf().deactivate(world.node());
             page.take()
         } else {
             None
@@ -217,28 +215,9 @@ impl FileQueue {
     }
 }
 
-const WORDS: usize = pool::capacity().div_ceil(u64::BITS) as usize;
-static READY: [AtomicU64; WORDS] = [const { AtomicU64::new(0) }; WORDS];
+static READY: SpinLock<Leaf, ServiceTree<{ pool::capacity() as usize }>> =
+    SpinLock::new(ServiceTree::EMPTY);
 static WORKER: WaitQueue = WaitQueue::new();
-
-fn ready_bit(world: &World) -> (&'static AtomicU64, u64) {
-    let slot = world.node().node as usize;
-    (&READY[slot / 64], 1 << (slot % 64))
-}
-
-fn ready_worlds() -> impl Iterator<Item = usize> {
-    READY.iter().enumerate().flat_map(|(group, word)| {
-        let mut bits = word.load(Ordering::Acquire);
-        core::iter::from_fn(move || {
-            if bits == 0 {
-                return None;
-            }
-            let bit = bits.trailing_zeros();
-            bits &= bits - 1;
-            Some(group * 64 + bit as usize)
-        })
-    })
-}
 
 pub(super) fn cancel(queue: QueueRef, pending: usize, id: u64) {
     if let Some(world) = registry::hold(queue.world) {
@@ -270,8 +249,6 @@ fn take(world: &World) -> Option<(wost::mm::slab::Hold<Queue>, Work)> {
 
 static WORKER_READY: AtomicBool = AtomicBool::new(false);
 
-static REAP_REQUESTED: AtomicBool = AtomicBool::new(false);
-
 impl WorkKey {
     fn running<'a>(&self, pending: &'a mut super::PendingTable) -> &'a mut super::Pending {
         let Some(entry) = pending.slots.get_mut(self.pending).and_then(Option::as_mut) else {
@@ -286,7 +263,7 @@ impl WorkKey {
         entry
     }
 
-    fn resume(self, world: &World, queue: &Queue, request: ReadRequest) {
+    fn resume(self, world: &World, queue: &Queue, payload: WorkPayload) {
         let mut page = world.files.0.lock_ranked();
         let state = contents(
             page.as_mut()
@@ -298,10 +275,7 @@ impl WorkKey {
             state.slots[state.head].is_none(),
             "running file work lost its turn"
         );
-        state.slots[state.head] = Some(Work {
-            key: self,
-            payload: WorkPayload::Read(request),
-        });
+        state.slots[state.head] = Some(Work { key: self, payload });
     }
 
     fn finish(self, world: &World, queue: &Queue, status: u32, value: u64) {
@@ -351,15 +325,14 @@ impl Queue {
             return Some(refuse(token, status::DENIED));
         }
 
+        let resolve = vfs::Resolve::new(directory, &path[..len]);
         process.world.files.submit(
             process,
             self,
             token,
             WorkPayload::OpenAt(OpenRequest {
-                directory,
+                resolve,
                 held,
-                path,
-                len,
                 reservation,
             }),
         )
@@ -479,6 +452,9 @@ impl Queue {
 }
 
 pub(crate) fn start_worker(context: &mut ThreadContext) {
+    if !crate::reaper::start(context) {
+        return;
+    }
     match crate::thread::spawn(context, "service-worker", work_forever, 0) {
         Ok(_) => {
             WORKER_READY.store(true, Ordering::Release);
@@ -494,50 +470,33 @@ pub(crate) fn worker_is_ready() -> bool {
     WORKER_READY.load(Ordering::Acquire)
 }
 
-pub(crate) fn request_reap() {
-    if !REAP_REQUESTED.swap(true, Ordering::Release) {
-        WORKER.wake_one();
-    }
-}
-
 pub(crate) fn request_reports() {
     WORKER.wake_one();
 }
 
 fn work_forever(context: &mut ThreadContext, _: usize) {
-    let mut retry_reap = false;
     loop {
         crate::thread::report();
-        if REAP_REQUESTED.swap(false, Ordering::Acquire) || retry_reap {
-            retry_reap = crate::reaper::run(context);
-        }
-        let mut progress = false;
-        for slot in ready_worlds() {
-            if let Some(world) = registry::hold(registry::occupant(slot))
+        let next = READY.lock_leaf().next();
+        if let Some(node) = next {
+            if let Some(world) = registry::hold(node)
                 && let Some((queue, work)) = take(&world)
             {
-                service(context, &world, &queue, work);
-                progress = true;
-            }
-            if REAP_REQUESTED.swap(false, Ordering::Acquire) {
-                retry_reap = crate::reaper::run(context);
-            }
-        }
-        if ready_worlds().next().is_some() {
-            if !progress {
+                crate::thread::serve_world(context, &world, |context| {
+                    let before = crate::thread::read_sectors();
+                    service(context, &world, &queue, work);
+                    let sectors = crate::thread::read_sectors().wrapping_sub(before);
+                    READY
+                        .lock_leaf()
+                        .charge(node, &world.scheduler_path(), sectors.max(1));
+                });
+            } else {
                 crate::thread::yield_now(context);
             }
             continue;
         }
-        if retry_reap && !time::is_calibrated() {
-            crate::thread::yield_now(context);
-            continue;
-        }
-        let until = retry_reap.then(|| time::now_ns().saturating_add(NANOSECONDS_PER_MS));
-        WORKER.wait_until(context, until, || {
-            ready_worlds().next().is_some()
-                || REAP_REQUESTED.load(Ordering::Acquire)
-                || crate::thread::reports_pending()
+        WORKER.wait_unless(context, || {
+            READY.lock_leaf().next().is_some() || crate::thread::reports_pending()
         });
     }
 }
@@ -547,7 +506,7 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
         WorkPayload::Read(mut request) => {
             let mut scratch = [0u8; READ_BYTES];
             match request.read.step(&mut scratch[..request.wanted]) {
-                Ok(None) => return key.resume(world, queue, request),
+                Ok(None) => return key.resume(world, queue, WorkPayload::Read(request)),
                 Ok(Some(read)) => {
                     assert!(
                         queue.write_data(request.at, &scratch[..read]),
@@ -567,17 +526,17 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
             }
         }
 
-        WorkPayload::OpenAt(OpenRequest {
-            directory,
-            held,
-            path,
-            len,
-            reservation,
-        }) => {
-            let node = match vfs::resolve(directory, &path[..len]) {
-                Ok(node) => node,
+        WorkPayload::OpenAt(mut request) => {
+            let step = request
+                .resolve
+                .as_mut()
+                .map_err(|error| *error)
+                .and_then(vfs::Resolve::step);
+            let node = match step {
+                Ok(Some(node)) => node,
+                Ok(None) => return key.resume(world, queue, WorkPayload::OpenAt(request)),
                 Err(error) => {
-                    drop(reservation);
+                    drop(request);
                     let status = match error {
                         vfs::Error::Path(_) => status::BAD_PATH,
                         vfs::Error::NotADirectory | vfs::Error::NotFound => status::NO_ENTRY,
@@ -586,6 +545,9 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
                     return key.finish(world, queue, status, 0);
                 }
             };
+            let OpenRequest {
+                held, reservation, ..
+            } = request;
             let (produced, offered) = match node {
                 vfs::Node::File(file) => (
                     crate::object::file(file),

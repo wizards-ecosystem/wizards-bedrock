@@ -1,0 +1,15 @@
+[package]
+name = "service-tree"
+description = "Hierarchical service accounting for world-owned queues"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+order-tree.workspace = true
+world-tree.workspace = true
+
+[lints]
+workspace = true

@@ -58,6 +58,37 @@ fn neither_a_reserved_link_nor_an_embedded_space_hides_anything() {
     assert_eq!((found.name(), found.cluster), (&b"A B.TXT"[..], 3));
 }
 
+#[test]
+fn lookup_resumes_across_directory_sectors() {
+    let mut volume = image_volume(1, 4);
+    set_link(&mut volume, FIRST_DATA_CLUSTER, FIRST_DATA_CLUSTER + 1);
+    set_link(&mut volume, FIRST_DATA_CLUSTER + 1, END_OF_CHAIN);
+    let first = volume
+        .bpb()
+        .sector_of(FIRST_DATA_CLUSTER)
+        .expect("first cluster") as usize;
+    let second = volume
+        .bpb()
+        .sector_of(FIRST_DATA_CLUSTER + 1)
+        .expect("second cluster") as usize;
+    for slot in volume.source.sectors[first].chunks_exact_mut(ENTRY_BYTES) {
+        slot[0] = 0xE5;
+    }
+    let slot = &mut volume.source.sectors[second][..ENTRY_BYTES];
+    slot[..11].copy_from_slice(b"TARGET  TXT");
+    slot[11] = attribute::ARCHIVE;
+    slot[26..28].copy_from_slice(&3u16.to_le_bytes());
+
+    let mut cursor = DirectoryCursor::new(FIRST_DATA_CLUSTER);
+    assert_eq!(volume.lookup_step(&mut cursor, b"target.txt"), Ok(None));
+    assert_eq!(volume.source.reads.len(), 1);
+    let entry = volume
+        .lookup_step(&mut cursor, b"target.txt")
+        .expect("second sector")
+        .expect("entry");
+    assert_eq!((entry.name(), entry.cluster), (&b"TARGET.TXT"[..], 3));
+}
+
 #[derive(Debug)]
 struct SectorImage {
     sectors: Vec<[u8; SECTOR_BYTES]>,

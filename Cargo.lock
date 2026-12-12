@@ -375,6 +375,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "service-tree"
+version = "0.5.0"
+dependencies = [
+ "order-tree",
+ "world-tree",
+]
+
+[[package]]
 name = "slab-layout"
 version = "0.5.0"
 dependencies = [
@@ -631,6 +639,7 @@ dependencies = [
  "pci-config",
  "ps2-keys",
  "ring-proto",
+ "service-tree",
  "stack-layout",
  "timebase",
  "trap-cause",

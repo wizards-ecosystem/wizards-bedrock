@@ -334,8 +334,8 @@ limits (descendants, threads, handles per table) and, under its life lock (rank 
 remaining budgets and a bitmap of descendant arena slots. The root can delegate 2,047 of the
 2,048 slots. Each bitmap occupies 256 bytes independent of population.
 A membership lookup checks the registry generation while holding the life lock.
-A closed ancestor can retain stale bits and cannot grant access through them. Detach and creation
-rollback clear each open ancestor's bit before the slot becomes reusable.
+Detach and creation rollback clear each ancestor's bit before the slot becomes reusable.
+A world closes only after its descendant set empties, preserving their scheduling paths.
 
 A dying world's bitmap can only shrink. Teardown skips empty words and reads each populated word
 again under the life lock. It captures the generations of the remaining members under that lock
@@ -370,14 +370,14 @@ worlds' spaces, waiting at most for the operation that has such a space out and 
 then takes down; waits until the reaper has released every thread, record and stack, every
 process's own teardown has released it and no spawn into it is in flight; repoints every record
 that still names one of its forwarded endpoints, while other worlds can still pin it; ends every
-memory object it still has, those in transit included; publishes Closed and waits for any slot that
+memory object it still has, those in transit included; waits for descendant detach; publishes Closed and waits for any slot that
 names its node and generation; once no hold borrows the record, holds it alone (`hold` and
 `unpublished` read the state under the record pool's lock and refuse Closed, and the creator's
 holds touch only Free worlds), leaves every ancestor's set and only then credits the
 nearest ancestor still holding a set with its own slot and unspent budgets, releases every object
 page, drops the record in its slot and bumps the node's generation; and then dissolves the arena,
 popping its surrendered list 512 frames at a time, each frame zeroed and credited once to the
-nearest Live ancestor, chosen again for every chunk. No step waits on another world's teardown.
+nearest Live ancestor, chosen again for every chunk. Only descendant detach can delay an ancestor's closure.
 A descendant still dying returns its own share when it detaches, so each set holds at most the
 members its world's budget paid for at every instant.
 
@@ -502,10 +502,12 @@ stack another still stands on. Every switch passes through `task::prepare`, whic
 `kernel/src/thread.rs` is the policy. A thread is an object in its world's thread pool (kernel
 threads in the root world), named by world, index and generation, with its name, entry, owner, a
 `libs/wake-state` wake word and its scheduling links. Each processor has its own run queue and idle
-thread behind a run-queue lock; the queue links ready threads both ways through their records, with
-the arithmetic in `libs/eevdf` and a 3 ms slice timed from the end of the decision that hands a
-thread the processor, so the decision's own cost is never its bill. The queue keeps its weighted
-average vruntime as running sums updated on push and removal, and its sleepers in deadline order.
+thread behind a run-queue lock. Each CPU prepares group storage before admission.
+`libs/service-tree` orders sibling subtrees by service in nanoseconds, with local work as
+one peer. A waking branch retains debt and starts at least at its parent's service floor.
+Each world has its own ready list, weighted average and 3 ms EEVDF slices. The dispatch
+decision is outside the slice. Stealing transfers thread lag, leaving subtree debt local
+to that CPU. Sleepers share one deadline list per processor.
 Every queue link, sleeper link and the running and idle threads are holds of the thread's record and
 world, so a decision reaches each thread without the registry and its locks; a thread holds its
 world only while it is queued, asleep or running, which is never past the point teardown already
@@ -514,7 +516,7 @@ candidate, the kernel takes the first candidate. The idle thread sits outside th
 when nothing else can and halts. Every processor that schedules has one, so a thread that blocks or
 exits always has a thread to switch to. It takes no thread lock, since one it held could wait
 forever, so it wakes the service worker to log what calls and switches left behind. The other kernel
-threads are the keyboard poller and the service worker. A ring 0 frame is preempted at trap exit,
+threads include the keyboard poller, file worker and reaper. A ring 0 frame is preempted at trap exit,
 after end-of-interrupt, and only when it had interrupts enabled. Every spin lock clears that flag,
 so critical sections need no preempt count. A ring 3 thread is preempted in its handoff, as a
 thread. Every lock is dropped before a switch. A new or woken thread goes to its last processor if
@@ -840,7 +842,7 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 16 | `Map` | maps `length` pages of object `second` from byte `offset` (page aligned) at address `argument` in space `handle` (0 for the caller's, else a staged space with `MAP`); flag bit 0 `WRITE` takes a writer, bit 1 `EXECUTE` needs a sealed executable object, its `EXECUTE` right and lands inside a `Reserved` record, which it carves. Needs `MAP` and `READ`; rights are checked before state and address. Completes with the address, or `NO_ADDRESS` when the range is taken or not user memory, `LIMIT` past 64 records. An object of another world maps through one of its mapper slots: `LIMIT` when none is free, `DEAD` when the object or its world is ending |
 | 17 | `Unmap` | removes the whole mapping record at `argument` of `length` pages (`NOT_FOUND` otherwise) and completes after the flush that cleared its translations; only then does a writable record's writer go |
 | 18 | `WorldCreate` | makes a child of the caller's world from the 40-byte world descriptor in buffer 0 at `at` (8-byte aligned): version 2, frames per colour, colour mask (0 for the parent's), descendants, threads and handles per table, flags (bit 0 grants the raw time right) and precision in nanoseconds (`u64` at 32, 0 for the parent's). Completes with a world handle `DUPLICATE TRANSFER INSPECT SPAWN KILL`; `NO_MEMORY` when the parent cannot donate the frames, `LIMIT` past a budget, the depth, the parent's mask, or a precision finer than the parent's or not the root's times a power of two, `DENIED` for an unknown flag or a raw grant from a world without the right, `DEAD` when an ancestor is dying |
-| 19 | `WorldKill` | needs `KILL`; completes once the world is gone and its frames are its heir's, while its descendants end on their own; `DEAD` for a world already dying, `DENIED` for the root, `NO_ROOM` past 8 waiting kills of one world. A cancel ends the wait, not the kill |
+| 19 | `WorldKill` | needs `KILL`; completes once the world is gone and its frames are its heir's, after its descendants detach; `DEAD` for a world already dying, `DENIED` for the root, `NO_ROOM` past 8 waiting kills of one world. A cancel ends the wait, not the kill |
 | 20 | `WorldInspect` | `handle` names a world (`INSPECT`) or is 0 for the caller's; completes with the frames the world reserves, and `extra` with the frames it uses |
 | 21 | `ProcessSpawn` | spawns a process from the 64-byte spawn descriptor in buffer `buffer` at `at` (8-byte aligned, `native_abi::spawn`) into the caller's world or a descendant (`SPAWN`); consumes the staged space and moves the bootstrap endpoint (both `TRANSFER`). Completes with a process handle `DUPLICATE TRANSFER WAIT INSPECT`; `DENIED` for a bad start or stack, `NO_QUOTA`, `NO_MEMORY`, `LIMIT`, `DEAD` |
 | 22 | `Wait` | needs `WAIT` on a process handle; completes when the process has ended with the detail as value and the kind (1 exited, 2 faulted, 3 killed) as `extra`; `LIMIT` past 4 pending waits |
@@ -902,12 +904,12 @@ thread's record, and the reply right names that thread: a call word carries a ta
 thread cell from a pending slot, beside the slot and the cell generation. A thread blocked in
 `Receive` waits armed on its endpoint with the sequence of its wait. A call that pops such a reader
 claims its wait and hands it the processor directly (`thread::wait_handing`), without the
-scheduler's choice: the server takes the caller's entity, so it continues the caller's position in
-time on that processor, and records the call it was handed and the root of the caller's chain as
-`charge_to`. While the server has received both calls and not finished replying to them, each
-charge also debits the root caller's lag, so the caller pays for its server when it is placed
-again; the donation is checked against the calls' cells at each charge, so it ends with the call
-and outlasts the server's own blocking calls. The caller waits on its
+scheduler's choice. The server inherits the caller's entity and the root caller's world
+account. The actual receiver checks the message it dequeued, including calls that were
+already queued. A loan names both the immediate and root call generations. Dispatch and
+charge recheck them and the paying world's liveness. Delivered service also debits the
+blocked root thread's lag. A blocked borrower releases its payer hold and validates again
+on placement. The caller waits on its
 cell until an outcome, its deadline or a kill. A deadline or a kill moves the cell to `TimedOut` or
 `Cancelled` through the same transition as a ring call's, writing `DELIVERED` when the server had
 received it; when the peer decided the call first, or is copying its reply in, that outcome stands
@@ -1158,12 +1160,12 @@ opens the SMAP window, for one copy. Each first walks every page and requires ef
 permission, checks the range against the user limit by comparison, and recovers a fault at a
 linker fixup that only the trap adapter writes.
 
-The service worker clears a shared wake flag before each round of the reaper. One round takes
+A dedicated reaper clears its wake flag before each round. One round takes
 all work pending at its start. A submission during the round sets the flag for another pass.
 The worker advances each teardown until it finishes or a step must wait. Only an idle
 worker with unfinished cleanup arms a one-millisecond retry. New work can wake it sooner.
-Every exiting thread joins the reaper's list (`kernel/src/reaper.rs`), which the service worker
-serves in order with the world teardowns, so no path running on that stack frees or reuses it. The
+Every exiting thread joins the reaper's list (`kernel/src/reaper.rs`), which it
+serves alongside the world teardowns, so no path running on that stack frees or reuses it. The
 reaper waits until the thread is dead and `on_cpu` is clear, then gives the thread's binding back
 to its process's space and counts the thread out (`ProcessRef::depart`). For the process's last
 thread, if nothing ended the process before, its own `ThreadExit` status becomes the process's
@@ -1299,10 +1301,11 @@ so the retirement path runs on every boot.
 
 The driver (`kernel/src/nvme.rs`, over `libs/nvme`) brings up one controller with one I/O queue
 pair, polled and read-only. Queue size, doorbell stride, timeouts and page sizes come from `CAP`,
-and every poll is bounded. Controller interrupts are masked through `INTMS`. A namespace must use
-512-byte blocks with no metadata, and one command is outstanding at a time. The controller owns a
-write-only DMA page for Identify Namespace and block reads. Admission maps it before enabling bus
-mastering. The queue and transfer mappings stay installed while the controller runs, so command
+and every poll is bounded. Controller interrupts are masked through `INTMS`. Namespaces use 512-byte
+or 4096-byte blocks without metadata. Identify Controller bounds each read by MDTS and a
+128 KiB buffer. One command is outstanding at a time. Larger reads split, and a PRP list
+describes transfers beyond two pages. Adjacent FAT sectors can share the last native read.
+Admission maps the buffer before enabling bus mastering. The queue and transfer mappings stay installed while the controller runs, so command
 polling keeps the IOMMU lock free. A timeout or protocol anomaly clears `CC.EN`. Once
 `CSTS.RDY = 0` is observed, the driver revokes all DMA mappings and drains the IOMMU. An uncertain
 stop or revocation withholds the affected frames for the boot. Later reads complete with `IO`.
@@ -1324,9 +1327,10 @@ offset.
 `RingEnter` admits file operations and console writes to an eight-slot FIFO in the submitting
 world (`kernel/src/queue/work.rs`). Its first queued request pays one arena frame, returned when
 the last request completes or is cancelled. A full queue or a missing frame answers `NO_ROOM`.
-`OpenAt` reserves its handle slot and copies its path at admission. One worker visits ready
-worlds in slot order, claiming at most one request per world per pass. The bitmap only directs
-the search. The worker checks the queue generation and pending operation before claiming a request
+`OpenAt` reserves its handle slot and copies its path at admission. A single worker selects a world through
+a second service tree. It charges the requesting world for CPU time and charges each ancestor
+for submitted NVMe sectors in 512-byte units with a minimum of one per turn. A lookup advances
+one component or one FAT directory sector per turn. The worker validates the pending operation
 and runs it outside the locks.
 
 A FAT file read holds its place at the head while it seeks. Each turn caches one table sector

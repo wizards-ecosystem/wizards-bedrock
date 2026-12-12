@@ -29,6 +29,7 @@ members = [
     "libs/ps2-keys",
     "libs/register-bits",
     "libs/ring-proto",
+    "libs/service-tree",
     "libs/slab-layout",
     "libs/stack-layout",
     "libs/timebase",
@@ -77,6 +78,7 @@ default-members = [
     "libs/ps2-keys",
     "libs/register-bits",
     "libs/ring-proto",
+    "libs/service-tree",
     "libs/slab-layout",
     "libs/stack-layout",
     "libs/timebase",
@@ -119,6 +121,7 @@ mmio-range = { path = "libs/mmio-range" }
 native-abi = { path = "libs/native-abi" }
 nvme = { path = "libs/nvme" }
 object-pool = { path = "libs/object-pool" }
+order-tree = { path = "libs/order-tree" }
 panic-record = { path = "libs/panic-record" }
 path-walk = { path = "libs/path-walk" }
 pci-config = { path = "libs/pci-config" }
@@ -127,6 +130,7 @@ port-space = { path = "libs/port-space" }
 ps2-keys = { path = "libs/ps2-keys" }
 register-bits = { path = "libs/register-bits" }
 ring-proto = { path = "libs/ring-proto" }
+service-tree = { path = "libs/service-tree" }
 slab-layout = { path = "libs/slab-layout" }
 stack-layout = { path = "libs/stack-layout" }
 timebase = { path = "libs/timebase" }

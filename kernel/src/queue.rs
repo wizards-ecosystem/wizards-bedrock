@@ -44,7 +44,7 @@ pub(crate) use selftest::TestQueue;
 
 pub(crate) use call::{CallCell, CallSlot, Caller, abandon, close_call};
 use ring::write_u32;
-pub(crate) use work::{FileQueue, request_reap, request_reports, start_worker, worker_is_ready};
+pub(crate) use work::{FileQueue, request_reports, start_worker, worker_is_ready};
 
 const PUBLICATION_WORDS: usize = 4;
 
