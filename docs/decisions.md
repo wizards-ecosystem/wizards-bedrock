@@ -1701,6 +1701,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   across retries. Run the liveness pass after exploring the complete graph to avoid repeated
   passes over partial graphs.
 
+- **D-884** The Rehome state graph clears a record's world when the record goes away and clears
+  a mover's copied link and cursor after their last observer. Retirement can clear an unnameable
+  forward. World teardown keeps the dead record's forward because a mover can still read it back.
+  The transition guards, checked bounds and fairness obligations stay the same.
+
 - **D-845** QEMU runs reserve their scratch directories by exclusive creation. A process ID
   can recur across containers sharing one target directory. Only the successful creator
   removes its directory, so another live run keeps its image and recovery evidence.
