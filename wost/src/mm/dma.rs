@@ -37,6 +37,11 @@ impl DmaMappingOwner {
 }
 
 impl DmaSegment {
+    pub const VACANT: Self = Self {
+        segment: None,
+        mapping_owner: None,
+    };
+
     // A device may read every byte, so the run is cleared of whatever the kernel left in it.
     #[must_use = "a refused conversion frees the run"]
     pub fn zeroed(mut segment: Segment) -> Option<Self> {

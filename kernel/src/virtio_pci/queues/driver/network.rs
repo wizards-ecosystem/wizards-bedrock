@@ -1,26 +1,13 @@
-use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
 use virtio::{net, split};
-use wost::mm::{DmaSegment, allocate_contiguous};
+use wost::mm::DmaSegment;
 
 use super::{Device, Error, time};
 
 const COMMAND: usize = 1024;
 const ACKNOWLEDGE: usize = 1024;
 const QUEUE_PAIRS: [u8; 2] = [4, 0];
-
-pub(super) fn allocate_control(segments: &mut Vec<DmaSegment>) -> Result<(), Error> {
-    let allocate = || {
-        allocate_contiguous(1, 1)
-            .and_then(DmaSegment::zeroed)
-            .ok_or(Error::Memory)
-    };
-    let pages = [allocate()?, allocate()?];
-    segments.try_reserve(2).map_err(|_| Error::Memory)?;
-    segments.extend(pages);
-    Ok(())
-}
 
 impl Device {
     pub(super) fn enable_network_pairs(

@@ -1,6 +1,6 @@
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+mod dma;
 mod quota;
 
 use core::ops::Deref;
@@ -19,6 +19,7 @@ use wost::mm::{DmaSegment, Sealing, SharedBytes};
 use wost::sync::{Leaf, SpinLock};
 use x86_paging::PAGE_SIZE;
 
+pub(crate) use dma::{BLOCKS as DMA_SEGMENT_BLOCKS, Segments};
 pub(crate) use quota::CodeQuota;
 
 use crate::arena::{Local, Pages};
@@ -152,7 +153,7 @@ impl Mappers {
 
 #[derive(Debug)]
 enum DmaPages {
-    Available(Vec<DmaSegment>),
+    Available(Segments),
     Preparing(NodeRef),
     Loaned(NodeRef),
     Retained,
@@ -263,26 +264,36 @@ impl MemoryObject {
         }
     }
 
-    pub(crate) fn new_dma(earmark: &mut Earmark, pages: u32, mappers: u32) -> Option<Self> {
-        let mut segments = Vec::new();
-        segments.try_reserve_exact(pages as usize).ok()?;
+    pub(crate) fn dma_frames_for(pages: u32, mappers: u32, control: bool) -> Option<u32> {
+        Self::frames_for(pages, mappers)?
+            .checked_add(Segments::frames_for(pages)?)?
+            .checked_add(pages)?
+            .checked_add(if control { 4 } else { 0 })
+    }
+
+    pub(crate) fn new_dma(earmark: &mut Earmark, pages: u32, mappers: u32, control: bool) -> Self {
+        let mut segments = Segments::new(earmark, pages as usize);
         let mut object = Self::new(earmark, Kind::Shareable, pages, mappers);
         for page in 0..pages {
             let slot = slot_mut(object.frames.get_mut(), page);
             let Some(Frame::Writable(frame)) = slot.take() else {
                 panic!("a new DMA object lost its writable data page");
             };
-            let Some(home) = earmark.take(FrameKind::ArenaObject) else {
-                panic!("a new DMA object outran the earmark for its page home");
-            };
-            let Some((bytes, segment)) = frame.share(home).into_dma() else {
-                panic!("a new DMA object's writable page was no data frame");
-            };
+            let (bytes, segment) = dma_page(earmark, frame);
             *slot = Some(Frame::Dma(bytes));
-            segments.push(segment);
+            segments.init(page as usize, segment);
+        }
+        if control {
+            segments.init_control(core::array::from_fn(|_| {
+                let frame = earmark
+                    .take(FrameKind::ArenaData)
+                    .unwrap_or_else(|| panic!("a DMA control page outran its earmark"));
+                let (_, segment) = dma_page(earmark, frame);
+                segment
+            }));
         }
         object.mappers.get_mut().dma = Some(DmaPages::Available(segments));
-        Some(object)
+        object
     }
 
     pub(crate) const fn kind(&self) -> Kind {
@@ -493,7 +504,7 @@ impl MemoryObject {
 pub(crate) struct DmaLoan {
     world: Hold<World>,
     local: Local<MemoryObject>,
-    segments: Vec<DmaSegment>,
+    segments: Option<Segments>,
 }
 
 impl DmaLoan {
@@ -522,12 +533,18 @@ impl DmaLoan {
         Ok(Self {
             world,
             local,
-            segments,
+            segments: Some(segments),
         })
     }
 
-    pub(crate) fn segments(&mut self) -> &mut Vec<DmaSegment> {
-        &mut self.segments
+    pub(crate) fn segments(&mut self) -> &mut [DmaSegment] {
+        self.backing().contiguous()
+    }
+
+    pub(crate) fn backing(&mut self) -> &mut Segments {
+        self.segments
+            .as_mut()
+            .unwrap_or_else(|| panic!("a live DMA loan lost its backing"))
     }
 
     pub(crate) fn admit(&self) {
@@ -544,14 +561,15 @@ impl DmaLoan {
 
 impl Drop for DmaLoan {
     fn drop(&mut self) {
+        let mut segments = self
+            .segments
+            .take()
+            .unwrap_or_else(|| panic!("a DMA loan was returned twice"));
         if let Some(object) = self.world.memories.hold(self.local) {
-            let returned = if self
-                .segments
-                .iter()
-                .all(|page| !page.has_mapping() && !page.is_retained())
-            {
-                DmaPages::Available(core::mem::take(&mut self.segments))
+            let returned = if segments.reusable() {
+                DmaPages::Available(segments)
             } else {
+                drop(segments);
                 DmaPages::Retained
             };
             let previous = object.mappers.lock_leaf().dma.replace(returned);
@@ -565,7 +583,7 @@ impl Drop for DmaLoan {
 }
 
 impl MemoryObject {
-    fn lend_dma(&self, target: NodeRef) -> Result<Vec<DmaSegment>, u32> {
+    fn lend_dma(&self, target: NodeRef) -> Result<Segments, u32> {
         let mut mappers = self.mappers.lock_leaf();
         if mappers.closed {
             return Err(status::DEAD);
@@ -693,6 +711,16 @@ impl MemoryObject {
         let mut mappers = self.mappers.lock_leaf();
         (0..count).all(|index| mappers.mapper(index).slot.state() != MapperState::Revoking)
     }
+}
+
+fn dma_page(earmark: &mut Earmark, frame: ArenaFrame) -> (SharedBytes, DmaSegment) {
+    let home = earmark
+        .take(FrameKind::ArenaObject)
+        .unwrap_or_else(|| panic!("a new DMA page outran the earmark for its home"));
+    frame
+        .share(home)
+        .into_dma()
+        .unwrap_or_else(|| panic!("a DMA page was no data frame"))
 }
 
 // Outside any pin or lock. The last reference ends the object here unless another world maps it

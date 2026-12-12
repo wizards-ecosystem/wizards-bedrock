@@ -1,4 +1,3 @@
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use boot_record::{Fact, Record};
@@ -19,7 +18,7 @@ use super::{
 };
 use crate::arch::current::vector;
 use crate::arena::Local;
-use crate::memory::{DmaLoan, MemoryObject};
+use crate::memory::{DMA_SEGMENT_BLOCKS, DmaLoan, MemoryObject};
 use crate::pci::{self, MemoryBarAdmission};
 use crate::process::ProcessRef;
 use crate::processors::MAX_PROCESSORS;
@@ -131,9 +130,21 @@ impl Connection {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Shard {
     cpu: usize,
     doorbells: [usize; 2],
+}
+
+struct Shards {
+    entries: [Shard; MAX_PROCESSORS],
+    count: usize,
+}
+
+impl Shards {
+    fn as_slice(&self) -> &[Shard] {
+        &self.entries[..self.count]
+    }
 }
 
 struct Device {
@@ -250,9 +261,10 @@ impl Service {
             return Err(status::DENIED);
         }
         let mut loan = DmaLoan::take(owner, world, memory)?;
-        let ready = device
-            .start(loan.segments())
-            .and_then(|shards| device.lend_doorbells(&self.doorbells, world, generation, &shards));
+        let (mut blocks, control) = loan.backing().slices();
+        let ready = device.start(&mut blocks, control).and_then(|shards| {
+            device.lend_doorbells(&self.doorbells, world, generation, shards.as_slice())
+        });
         let (doorbells, connection, count) = match ready {
             Ok(ready) => ready,
             Err(reason) => {
@@ -260,7 +272,8 @@ impl Service {
                     "virtio: {} driver admission refused: {reason}",
                     device.lease.at()
                 );
-                if !device.stop(loan.segments()) {
+                let (mut blocks, control) = loan.backing().slices();
+                if !device.stop(&mut blocks, control) {
                     quarantine(&mut driver);
                 }
                 return Err(status::IO);
@@ -306,10 +319,8 @@ impl Service {
         if shard >= active.count || pair >= (pages / 2) as u64 {
             return Err(status::BAD_HANDLE);
         }
-        let offset = shard * pages + pair as usize * 2;
-        let [outbound, inbound, ..] = &active.loan.segments()[offset..] else {
-            return Err(status::IO);
-        };
+        let index = shard * (pages / 2) + pair as usize;
+        let [outbound, inbound] = active.loan.backing().pair(index).ok_or(status::IO)?;
         let (Some(outbound), Some(inbound)) = (outbound.address(), inbound.address()) else {
             return Err(status::IO);
         };
@@ -522,7 +533,8 @@ impl Service {
                 target.signal_device_completion();
             }
         }
-        let stopped = device.stop(loan.segments());
+        let (mut blocks, control) = loan.backing().slices();
+        let stopped = device.stop(&mut blocks, control);
         #[cfg(feature = "net-bench")]
         if self.kind == virtio::Device::Network {
             let generation = connection.generation;
@@ -578,41 +590,68 @@ impl Device {
         Ok(count)
     }
 
-    fn start(&mut self, segments: &mut Vec<DmaSegment>) -> Result<Vec<Shard>, Error> {
+    fn start(
+        &mut self,
+        blocks: &mut [&mut [DmaSegment]],
+        mut control: Option<&mut [DmaSegment; 2]>,
+    ) -> Result<Shards, Error> {
         let pages = self.profile.pages();
-        if !segments.len().is_multiple_of(pages) {
+        let client_pages = blocks.iter().map(|block| block.len()).sum::<usize>();
+        if !client_pages.is_multiple_of(pages) {
             return Err(Error::Memory);
         }
         let limit = self
             .queue_limit
-            .min(segments.len() / pages)
+            .min(client_pages / pages)
             .min(INTERRUPTS_PER_DOMAIN);
-        let mut shards = Vec::new();
-        shards.try_reserve_exact(limit).map_err(|_| Error::Memory)?;
+        let mut shards = Shards {
+            entries: [Shard {
+                cpu: 0,
+                doorbells: [0; 2],
+            }; MAX_PROCESSORS],
+            count: 0,
+        };
         let mut destinations = [0; INTERRUPTS_PER_DOMAIN];
         for (cpu, destination) in percpu::online_targets()
             .filter(|&(cpu, _)| cpu < MAX_PROCESSORS)
             .take(limit)
         {
-            destinations[shards.len()] = destination;
-            shards.push(Shard {
+            destinations[shards.count] = destination;
+            shards.entries[shards.count] = Shard {
                 cpu,
                 doorbells: [0; 2],
-            });
+            };
+            shards.count += 1;
         }
-        if shards.is_empty() {
+        if shards.count == 0 {
             return Err(Error::Queue);
         }
-        let multiqueue = shards.len() > 1;
+        let multiqueue = shards.count > 1;
         let network_control = self.profile == Profile::Network && multiqueue;
-        let client_pages = segments.len();
-        if network_control {
-            network::allocate_control(segments)?;
+        if !network_control {
+            control = None;
         }
-        let (segments, control) = segments.split_at_mut(client_pages);
-        let segments = &mut segments[..shards.len() * pages];
-        let mut control: Option<&mut [DmaSegment; 2]> = control.try_into().ok();
-        if !segments.iter_mut().all(DmaSegment::zero) {
+        if network_control
+            && control
+                .as_deref_mut()
+                .is_none_or(|pair| !pair.iter_mut().all(DmaSegment::zero))
+        {
+            return Err(Error::Memory);
+        }
+        let mut remaining = shards.count * pages;
+        let mut prefix = blocks.iter_mut().map(|block| {
+            let count = remaining.min(block.len());
+            remaining -= count;
+            &mut block[..count]
+        });
+        let mut segments: [&mut [DmaSegment]; DMA_SEGMENT_BLOCKS] =
+            core::array::from_fn(|_| prefix.next().unwrap_or(&mut []));
+        if remaining != 0
+            || !segments
+                .iter_mut()
+                .flat_map(|block| block.iter_mut())
+                .all(DmaSegment::zero)
+        {
             return Err(Error::Memory);
         }
         self.lease
@@ -626,8 +665,13 @@ impl Device {
         }
         let common_bar = usize::from(self.transport.common.bar());
         let mapping = self.bars[common_bar].as_ref().ok_or(Error::Queue)?;
-        admit(&mut self.lease, mapping, segments, control.as_deref_mut())?;
-        self.program_interrupts(&destinations[..shards.len()])?;
+        admit(
+            &mut self.lease,
+            mapping,
+            &mut segments,
+            control.as_deref_mut(),
+        )?;
+        self.program_interrupts(&destinations[..shards.count])?;
         let required = self.profile.required_features()
             | if multiqueue {
                 self.profile.multiqueue_features()
@@ -649,7 +693,7 @@ impl Device {
             Profile::Network if multiqueue => {
                 let configured = self.configured_queues()?;
                 let index = configured.checked_mul(2).ok_or(Error::Queue)?;
-                if usize::from(configured) < shards.len() || index >= count {
+                if usize::from(configured) < shards.count || index >= count {
                     return Err(Error::Queue);
                 }
                 (count, Some(index))
@@ -657,7 +701,7 @@ impl Device {
             _ => (count, None),
         };
         let queues_per_shard = self.profile.queues();
-        if usize::from(count) < shards.len() * queues_per_shard {
+        if usize::from(count) < shards.count * queues_per_shard {
             return Err(Error::Queue);
         }
         let mut registers = Common {
@@ -671,11 +715,15 @@ impl Device {
         if registers.mapping.read_u16(config_vector)? != common::NO_VECTOR {
             return Err(Error::Interrupt);
         }
-        for (shard_index, (shard, pages)) in shards
-            .iter_mut()
-            .zip(segments.chunks_exact(pages))
+        let pairs_per_shard = pages / 2;
+        let mut queue_pairs = segments
+            .iter()
+            .flat_map(|block| block.as_chunks::<2>().0)
             .enumerate()
-        {
+            .filter_map(|(index, pair)| {
+                (index % pairs_per_shard < queues_per_shard).then_some(pair)
+            });
+        for (shard_index, shard) in shards.entries[..shards.count].iter_mut().enumerate() {
             for (queue, doorbell) in shard.doorbells[..queues_per_shard].iter_mut().enumerate() {
                 *doorbell = configure_queue(
                     &mut registers,
@@ -684,7 +732,7 @@ impl Device {
                     self.profile,
                     (shard_index * queues_per_shard + queue) as u16,
                     shard_index as u16,
-                    &pages[queue * 2..][..2],
+                    queue_pairs.next().ok_or(Error::Memory)?,
                 )?;
             }
         }
@@ -704,7 +752,7 @@ impl Device {
         };
         activate(&mut registers)?;
         if let Some((index, doorbell, pages)) = control {
-            self.enable_network_pairs(index, doorbell, pages, shards.len() as u16)?;
+            self.enable_network_pairs(index, doorbell, pages, shards.count as u16)?;
         }
         self.lease
             .set_msix(self.msix, MsixControl::Enabled)
@@ -796,7 +844,21 @@ impl Device {
         Ok(())
     }
 
-    fn stop(&mut self, segments: &mut Vec<DmaSegment>) -> bool {
+    fn stop(
+        &mut self,
+        blocks: &mut [&mut [DmaSegment]],
+        control: Option<&mut [DmaSegment; 2]>,
+    ) -> bool {
+        assert!(
+            blocks.len() <= DMA_SEGMENT_BLOCKS,
+            "a retiring VirtIO loan exceeds its block limit"
+        );
+        let mut slices = blocks.iter_mut().map(|block| &mut **block);
+        let mut segments: [&mut [DmaSegment]; DMA_SEGMENT_BLOCKS + 1] =
+            core::array::from_fn(|_| slices.next().unwrap_or(&mut []));
+        if let Some(control) = control {
+            segments[DMA_SEGMENT_BLOCKS] = control;
+        }
         let masked = self
             .lease
             .set_msix(self.msix, MsixControl::Disabled)
@@ -814,11 +876,8 @@ impl Device {
                     mapping,
                     base: self.base,
                 };
-                retire(&mut self.lease, &mut registers, segments)
+                retire(&mut self.lease, &mut registers, &mut segments)
             });
-        if self.profile == Profile::Network && segments.len() % virtio::net::PAGES == 2 {
-            segments.truncate(segments.len() - 2);
-        }
         retired && masked
     }
 }

@@ -455,26 +455,32 @@ impl Vtd {
     fn map_segments(
         &mut self,
         slot: usize,
-        segments: &mut [DmaSegment],
+        blocks: &mut [&mut [DmaSegment]],
         access: impl Fn(usize) -> DmaAccess,
     ) -> Result<(), SegmentChangeError> {
         self.verify_idle_queue()
             .map_err(SegmentChangeError::Refused)?;
-        for (index, segment) in segments.iter_mut().enumerate() {
-            let staged = match access(index) {
-                DmaAccess::Read => self.stage_segment::<true, false>(slot, segment),
-                DmaAccess::Write => self.stage_segment::<false, true>(slot, segment),
-                DmaAccess::ReadWrite => self.stage_segment::<true, true>(slot, segment),
-            };
-            if let Err(error) = staged {
-                // The refused segment can already be mapped. Undo only our prefix.
-                self.revoke_mapped(slot, &mut segments[..index])
-                    .map_err(SegmentChangeError::Retained)?;
-                return Err(error);
-            }
+        let staged = blocks
+            .iter_mut()
+            .flat_map(|block| block.iter_mut())
+            .enumerate()
+            .try_for_each(|(index, segment)| {
+                match access(index) {
+                    DmaAccess::Read => self.stage_segment::<true, false>(slot, segment),
+                    DmaAccess::Write => self.stage_segment::<false, true>(slot, segment),
+                    DmaAccess::ReadWrite => self.stage_segment::<true, true>(slot, segment),
+                }
+                .map_err(|error| (index, error))
+            });
+        if let Err((index, error)) = staged {
+            // The refused segment can already be mapped. Undo only our prefix.
+            self.revoke_mapped(slot, blocks, index)
+                .map_err(SegmentChangeError::Retained)?;
+            return Err(error);
         }
         if let Err(reason) = self.invalidate([IOTLB]) {
-            let _ = self.revoke_mapped(slot, segments);
+            let count = blocks.iter().map(|block| block.len()).sum();
+            let _ = self.revoke_mapped(slot, blocks, count);
             return Err(SegmentChangeError::Retained(reason));
         }
         Ok(())
@@ -553,22 +559,35 @@ impl Vtd {
         Ok(())
     }
 
-    fn revoke_mapped(&mut self, slot: usize, mapped: &mut [DmaSegment]) -> Result<(), Error> {
-        if mapped.is_empty() {
+    fn revoke_mapped(
+        &mut self,
+        slot: usize,
+        blocks: &mut [&mut [DmaSegment]],
+        count: usize,
+    ) -> Result<(), Error> {
+        if count == 0 {
             return Ok(());
         }
         let mut cleared = Ok(());
-        for segment in mapped.iter() {
+        for segment in blocks.iter().flat_map(|block| block.iter()).take(count) {
             cleared = cleared.and(self.clear_segment(slot, segment));
         }
         if let Err(reason) = self.finish_revocation(slot, cleared) {
-            for segment in mapped {
+            for segment in blocks
+                .iter_mut()
+                .flat_map(|block| block.iter_mut())
+                .take(count)
+            {
                 segment.retain();
             }
             return Err(reason);
         }
         let domain = self.active_mut(slot);
-        for segment in mapped {
+        for segment in blocks
+            .iter_mut()
+            .flat_map(|block| block.iter_mut())
+            .take(count)
+        {
             assert!(
                 segment.release_mapping(domain.owner),
                 "mapping owner changed during revocation"
@@ -822,14 +841,22 @@ impl Vtd {
         })
     }
 
-    pub fn park(&mut self, function: Address, segments: &mut [DmaSegment]) -> Result<(), Error> {
+    pub fn park(
+        &mut self,
+        function: Address,
+        blocks: &mut [&mut [DmaSegment]],
+    ) -> Result<(), Error> {
         if !self.is_boundary_active() {
             return Err(Error::InterruptBoundaryLost);
         }
         let slot = self.slot(function).ok_or(Error::NoActiveDomain)?;
         let domain = self.domains[slot].ok_or(Error::NoActiveDomain)?;
         let mut mapped = 0;
-        for segment in segments.iter().filter(|segment| segment.has_mapping()) {
+        for segment in blocks
+            .iter()
+            .flat_map(|block| block.iter())
+            .filter(|segment| segment.has_mapping())
+        {
             if !segment.is_mapped_by(domain.owner) {
                 return Err(Error::MappingSetMismatch);
             }
@@ -863,7 +890,11 @@ impl Vtd {
         if !self.is_boundary_active() {
             return Err(Error::InterruptBoundaryLost);
         }
-        for segment in segments.iter_mut().filter(|segment| segment.has_mapping()) {
+        for segment in blocks
+            .iter_mut()
+            .flat_map(|block| block.iter_mut())
+            .filter(|segment| segment.has_mapping())
+        {
             assert!(
                 segment.release_mapping(domain.owner),
                 "a retiring domain lost a checked mapping"
@@ -1253,14 +1284,16 @@ impl DmaSpace<'_> {
     }
 
     #[must_use = "the device must wait for all queue mappings"]
-    pub fn map_queue_pairs(
+    pub fn map_queue_blocks(
         &mut self,
-        pairs: &mut [[DmaSegment; 2]],
+        blocks: &mut [&mut [DmaSegment]],
     ) -> Result<(), SegmentChangeError> {
-        if pairs.is_empty() {
+        if blocks.iter().all(|block| block.is_empty())
+            || blocks.iter().any(|block| !block.len().is_multiple_of(2))
+        {
             return Err(SegmentChangeError::Refused(Error::InvalidRange));
         }
-        self.map_segments(pairs.as_flattened_mut(), |index| {
+        self.unit.map_segments(self.slot, blocks, |index| {
             if index.is_multiple_of(2) {
                 DmaAccess::Read
             } else {
@@ -1275,7 +1308,7 @@ impl DmaSpace<'_> {
         segments: &mut [DmaSegment],
         access: impl Fn(usize) -> DmaAccess,
     ) -> Result<(), SegmentChangeError> {
-        self.unit.map_segments(self.slot, segments, access)
+        self.unit.map_segments(self.slot, &mut [segments], access)
     }
 
     #[must_use = "a still-mapped segment is still reachable by the device"]
@@ -1295,8 +1328,9 @@ impl DmaSpace<'_> {
         {
             return Err(SegmentChangeError::Refused(Error::InvalidRange));
         }
+        let count = segments.len();
         self.unit
-            .revoke_mapped(self.slot, segments)
+            .revoke_mapped(self.slot, &mut [segments], count)
             .map_err(SegmentChangeError::Retained)
     }
 

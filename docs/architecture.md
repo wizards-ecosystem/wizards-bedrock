@@ -1265,8 +1265,10 @@ A DMA loan and its foreign mapper slots change under one lock. A fresh loan firs
 excludes foreign mappings. Only after device setup can its named world generation claim
 a mapper, even if another world holds a valid memory handle. Retirement blocks new claims.
 A reserved or revoking slot also prevents the next loan until the previous CPU translations
-are gone. A failed DMA drain retains the backing. The root pays for payload frames and
-mapper slots. The contiguous segment vector still uses the kernel heap.
+are gone. A failed DMA drain retains the backing. The client arena pays for payload frames,
+mapper slots and the blocks of segment descriptors that travel with the loan. A network object
+that can supply multiple queue pairs also prepays both pages of its private control queue.
+The remapping unit checks and drains the complete loan across its descriptor blocks.
 
 Each remapping unit keeps queued invalidation enabled from takeover. Context, IOTLB and interrupt
 entry invalidations share a 4 KiB descriptor ring with a completion word in separate memory.

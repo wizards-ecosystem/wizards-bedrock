@@ -221,18 +221,21 @@ fn cycle_dma_windows(function: Address) -> Option<()> {
         space.unmap_segment(&mut page).ok()?;
         scratch.push(page);
     }
-    let (pairs, _) = scratch[..4].as_chunks_mut::<2>();
-    space.map_segment_for_device_write(&mut pairs[1][1]).ok()?;
-    if space.map_queue_pairs(pairs).is_ok()
-        || pairs.as_flattened()[..3]
-            .iter()
-            .any(DmaSegment::has_mapping)
-        || !pairs[1][1].has_mapping()
     {
-        return None;
+        let (first, second) = scratch[..4].split_at_mut(2);
+        space.map_segment_for_device_write(&mut second[1]).ok()?;
+        if space.map_queue_blocks(&mut [first, second]).is_ok()
+            || first
+                .iter()
+                .chain(&second[..1])
+                .any(DmaSegment::has_mapping)
+            || !second[1].has_mapping()
+        {
+            return None;
+        }
+        space.unmap_segment(&mut second[1]).ok()?;
+        space.map_queue_blocks(&mut [first, second]).ok()?;
     }
-    space.unmap_segment(&mut pairs[1][1]).ok()?;
-    space.map_queue_pairs(pairs).ok()?;
     // A mixed batch must be refused before any of its valid mappings disappear.
     if space.unmap_segments(&mut scratch[..5]).is_ok()
         || !scratch[..4].iter().all(DmaSegment::has_mapping)

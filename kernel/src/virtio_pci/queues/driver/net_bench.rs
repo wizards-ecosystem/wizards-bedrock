@@ -51,7 +51,7 @@ fn measure(context: &mut ThreadContext) -> Result<(u64, u64), &'static str> {
     }
     let mut segments = Vec::new();
     segments
-        .try_reserve_exact(LANES * PAGES + 2)
+        .try_reserve_exact(LANES * PAGES)
         .map_err(|_| "DMA allocation failed")?;
     for _ in 0..LANES * PAGES {
         let page = allocate_contiguous(1, 1)
@@ -59,6 +59,12 @@ fn measure(context: &mut ThreadContext) -> Result<(u64, u64), &'static str> {
             .ok_or("DMA allocation failed")?;
         segments.push(page);
     }
+    let allocate_control = || {
+        allocate_contiguous(1, 1)
+            .and_then(DmaSegment::zeroed)
+            .ok_or("control queue allocation failed")
+    };
+    let mut control = [allocate_control()?, allocate_control()?];
     let mut device = {
         let mut driver = NETWORK.state.lock();
         if driver.active.is_some() {
@@ -66,8 +72,8 @@ fn measure(context: &mut ThreadContext) -> Result<(u64, u64), &'static str> {
         }
         driver.device.take().ok_or("network device unavailable")?
     };
-    let result = execute(context, &mut device, &mut segments);
-    let stopped = device.stop(&mut segments);
+    let result = execute(context, &mut device, &mut segments, &mut control);
+    let stopped = device.stop(&mut [&mut segments], Some(&mut control));
     let mut driver = NETWORK.state.lock();
     driver.device = Some(device);
     if !stopped {
@@ -81,10 +87,14 @@ fn execute(
     context: &mut ThreadContext,
     device: &mut Device,
     segments: &mut Vec<DmaSegment>,
+    control: &mut [DmaSegment; 2],
 ) -> Result<(u64, u64), &'static str> {
     let root = world::root().ok_or("no root world")?;
-    let shards = device.start(segments).map_err(|_| "queue startup failed")?;
+    let shards = device
+        .start(&mut [segments], Some(control))
+        .map_err(|_| "queue startup failed")?;
     let shards: [Shard; LANES] = shards
+        .as_slice()
         .try_into()
         .map_err(|_| "four queue pairs are required")?;
     let mut lanes: [Vec<DmaSegment>; LANES] = core::array::from_fn(|_| Vec::new());
@@ -135,7 +145,6 @@ fn execute(
         CONTROL.wait_unless(context, || FINISHED.load(Ordering::Acquire) == started);
     }
     let mut result = Ok((start, 0));
-    let control_pages = segments.len();
     for worker in &WORKERS {
         let work = worker
             .lock_leaf()
@@ -147,7 +156,6 @@ fn execute(
                 .map(|time| (end.max(time), processors | (1u64 << work.cpu)))
         });
     }
-    segments.rotate_left(control_pages);
     device.return_notify_bar(doorbells.reclaim());
     let (finished, processors) = result?;
     let elapsed = finished

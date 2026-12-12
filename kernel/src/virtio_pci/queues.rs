@@ -83,7 +83,7 @@ impl Profile {
 fn retire(
     device: &mut pci::Device,
     registers: &mut Common<'_>,
-    segments: &mut [DmaSegment],
+    blocks: &mut [&mut [DmaSegment]],
 ) -> bool {
     let at = device.at();
     let fenced = device.disable_bus_master_for_retirement();
@@ -97,7 +97,7 @@ fn retire(
     if fenced.is_err() {
         return false;
     }
-    if !iommu::release_candidate(device, segments) {
+    if !iommu::release_candidate_blocks(device, blocks) {
         warn!("virtio: {at} DMA retirement was quarantined");
         return false;
     }
@@ -107,21 +107,17 @@ fn retire(
 fn admit(
     device: &mut pci::Device,
     mapping: &MappedBar,
-    pages: &mut [DmaSegment],
+    blocks: &mut [&mut [DmaSegment]],
     control: Option<&mut [DmaSegment; 2]>,
 ) -> Result<(), Error> {
     let mut installed = iommu::installed();
     let mut isolation = installed.space(device.at()).ok_or(Error::Isolation)?;
-    let (pairs, tail) = pages.as_chunks_mut::<2>();
-    if !tail.is_empty() {
-        return Err(Error::Memory);
-    }
     isolation
-        .map_queue_pairs(pairs)
+        .map_queue_blocks(blocks)
         .map_err(|_| Error::Isolation)?;
     if let Some(control) = control {
         isolation
-            .map_queue_pairs(core::slice::from_mut(control))
+            .map_queue_blocks(&mut [control])
             .map_err(|_| Error::Isolation)?;
     }
     let domain = isolation.domain().ok_or(Error::Isolation)?;

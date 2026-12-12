@@ -94,7 +94,7 @@ fn measure(context: &mut ThreadContext) -> Result<u64, &'static str> {
         driver.device.take().ok_or("read-only device unavailable")?
     };
     let result = execute(context, root, &mut device, &mut segments, addresses);
-    let stopped = device.stop(&mut segments);
+    let stopped = device.stop(&mut [&mut segments], None);
     let mut driver = BLOCK.state.lock();
     driver.device = Some(device);
     if !stopped {
@@ -111,8 +111,13 @@ fn execute(
     segments: &mut Vec<DmaSegment>,
     addresses: [[[u64; 2]; PAIRS]; LANES],
 ) -> Result<u64, &'static str> {
-    let shards = device.start(segments).map_err(|_| "queue startup failed")?;
-    let shards: [Shard; LANES] = shards.try_into().map_err(|_| "four queues are required")?;
+    let shards = device
+        .start(&mut [segments], None)
+        .map_err(|_| "queue startup failed")?;
+    let shards: [Shard; LANES] = shards
+        .as_slice()
+        .try_into()
+        .map_err(|_| "four queues are required")?;
     let (doorbells, _, _) = device
         .lend_doorbells(&BLOCK.doorbells, root, 0, &shards)
         .map_err(|_| "doorbell loan failed")?;

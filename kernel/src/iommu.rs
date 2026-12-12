@@ -564,6 +564,13 @@ pub(crate) fn is_interrupt_boundary_active() -> bool {
 }
 
 pub(crate) fn release_candidate(device: &pci::Device, segments: &mut [DmaSegment]) -> bool {
+    release_candidate_blocks(device, &mut [segments])
+}
+
+pub(crate) fn release_candidate_blocks(
+    device: &pci::Device,
+    blocks: &mut [&mut [DmaSegment]],
+) -> bool {
     let mut fabric = INSTALLED.lock();
     let at = device.at().function_base();
     let Some((slot, unit)) = fabric
@@ -571,7 +578,10 @@ pub(crate) fn release_candidate(device: &pci::Device, segments: &mut [DmaSegment
         .and_then(|slot| fabric.units.get_mut(slot).map(|unit| (slot, unit)))
         .filter(|(_, unit)| unit.isolation.functions().any(|function| function == at))
     else {
-        return segments.iter().all(|segment| !segment.has_mapping());
+        return blocks
+            .iter()
+            .flat_map(|block| block.iter())
+            .all(|segment| !segment.has_mapping());
     };
     if unit.state != InstalledState::Ready {
         return false;
@@ -580,7 +590,7 @@ pub(crate) fn release_candidate(device: &pci::Device, segments: &mut [DmaSegment
         warn!("iommu: requester {at} could not prove retirement fencing: {reason}");
         return false;
     }
-    if let Err(reason) = unit.isolation.park(at, segments) {
+    if let Err(reason) = unit.isolation.park(at, blocks) {
         warn!("iommu: requester {at} could not retire its domain: {reason}");
         unit.state = InstalledState::Quarantined;
         return false;

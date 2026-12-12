@@ -1466,6 +1466,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-867** Earmark DMA segment descriptor blocks and any multiqueue control pages when
+  creating a client queue object. The descriptor run needs no contiguous arena allocation.
+  Lending moves its owners together, and VT-d keeps the single data-queue publication wait
+  and the complete-set retirement check across all blocks.
+
 - **D-861** On domain retirement submit interrupt-entry invalidation, context invalidation
   and a draining IOTLB invalidation in order with one final wait. No intermediate result is
   consumable. Retain route ownership and frames until completion and boundary readback.

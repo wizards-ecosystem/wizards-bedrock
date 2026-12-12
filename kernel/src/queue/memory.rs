@@ -69,10 +69,15 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
         Ok(mappers) if mappers <= MAPPERS => mappers,
         _ => return refuse(token, status::LIMIT),
     };
+    let control = submission.flags == flags::NETWORK_QUEUE && pages as usize > virtio::net::PAGES;
+    let contents = if dma.is_some() {
+        MemoryObject::dma_frames_for(pages, mappers, control)
+    } else {
+        MemoryObject::frames_for(pages, mappers)
+    };
     let Some(frames) = MemoryPool::frames_for(1)
-        .zip(MemoryObject::frames_for(pages, mappers))
+        .zip(contents)
         .and_then(|(record, contents)| record.checked_add(contents))
-        .and_then(|frames| frames.checked_add(if dma.is_some() { pages } else { 0 }))
     else {
         return refuse(token, status::NO_MEMORY);
     };
@@ -83,10 +88,7 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
         return refuse(token, status::NO_MEMORY);
     };
     let object = if dma.is_some() {
-        let Some(object) = MemoryObject::new_dma(&mut earmark, pages, mappers) else {
-            return refuse(token, status::NO_MEMORY);
-        };
-        object
+        MemoryObject::new_dma(&mut earmark, pages, mappers, control)
     } else {
         MemoryObject::new(&mut earmark, kind, pages, mappers)
     };
