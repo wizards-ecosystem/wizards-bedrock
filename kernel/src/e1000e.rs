@@ -4,11 +4,12 @@ use e1000e::{BUFFER_PAGES, Batch, DESCRIPTORS, PAGES, RX_BUFFERS, TX_BUFFERS};
 use native_abi::ring::status;
 use world_tree::{NodeRef, WorldState};
 use wost::arch::current::percpu;
+use wost::mm::slab::Hold;
 use wost::sync::ThreadLock;
 
 use crate::arena::Local;
 use crate::memory::{DmaLoan, MemoryObject};
-use crate::process::ProcessRef;
+use crate::process::{Process, ProcessRef};
 use crate::thread::ThreadContext;
 use crate::wait::WaitQueue;
 use crate::world::registry;
@@ -40,7 +41,7 @@ struct Driver {
 struct Connection {
     owner: NodeRef,
     target: NodeRef,
-    process: Option<ProcessRef>,
+    process: Option<(ProcessRef, Hold<Process>)>,
     generation: u64,
     cpu: usize,
     loan: DmaLoan,
@@ -50,11 +51,19 @@ impl Connection {
     fn authorizes(&self, process: ProcessRef, generation: u64) -> Result<(), u32> {
         if process.world() != self.target
             || generation != self.generation
-            || self.process.is_some_and(|bound| process != bound)
+            || self
+                .process
+                .as_ref()
+                .is_some_and(|(bound, _)| process != *bound)
         {
             return Err(status::DENIED);
         }
-        if registry::state(self.target) != Some(WorldState::Live) || process.is_ending() {
+        if registry::state(self.target) != Some(WorldState::Live)
+            || self
+                .process
+                .as_ref()
+                .is_some_and(|(_, running)| running.is_ending())
+        {
             return Err(status::DEAD);
         }
         Ok(())
@@ -143,7 +152,13 @@ pub(crate) fn addresses(
     let pages = active.loan.segments();
     let tx = pages[TX_BUFFERS + pair].address().ok_or(status::IO)?;
     let rx = pages[RX_BUFFERS + pair].address().ok_or(status::IO)?;
-    active.process = Some(process);
+    if active.process.is_none() {
+        let (_, running) = process.hold().ok_or(status::DEAD)?;
+        if running.is_ending() {
+            return Err(status::DEAD);
+        }
+        active.process = Some((process, running));
+    }
     Ok((tx.get(), rx.get()))
 }
 
@@ -181,7 +196,7 @@ fn publish(driver: &mut Driver, receive: Option<u32>, transmit: Option<u32>) -> 
 fn authorize(driver: &Driver, process: ProcessRef, generation: u64) -> Result<usize, u32> {
     let active = driver.active.as_ref().ok_or(status::DEAD)?;
     active.authorizes(process, generation)?;
-    if active.process != Some(process) {
+    if active.process.is_none() {
         return Err(status::DENIED);
     }
     Ok(active.cpu)
@@ -290,7 +305,12 @@ pub(crate) fn stop_world(world: NodeRef) {
 }
 
 pub(crate) fn stop_process(process: ProcessRef) {
-    stop(|active| active.process == Some(process));
+    stop(|active| {
+        active
+            .process
+            .as_ref()
+            .is_some_and(|(bound, _)| *bound == process)
+    });
 }
 
 fn stop(matches: impl FnOnce(&Connection) -> bool) {
