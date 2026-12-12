@@ -2424,10 +2424,10 @@ pub(crate) fn release(context: &mut ThreadContext, thread: ThreadRef) -> bool {
         Err(Removal::Refused(Refusal::Stale)) => return true,
         Err(Removal::Refused(reason)) => panic!("a thread record refused its removal: {reason}"),
     };
-    world.credit_thread();
-    drop(world);
     let Thread { task, .. } = removed;
     mem::unmap_task(context, task).release(context);
+    world.credit_thread();
+    drop(world);
     #[cfg(feature = "selftest")]
     LIVE.fetch_sub(1, Ordering::AcqRel);
     true

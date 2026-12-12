@@ -102,9 +102,9 @@ against them. A statement changes only together with the code it governs.
 - **Containment.** Every kernel object made for a world's request lives in a frame that world's
   arena owns, and such a frame holds only that world's objects and data. Objects name each other by
   index and generation, never by address, so an arena's contents are a value. A reference into
-  another world is weak: it never keeps that world or its objects alive, except a scheduler list's
-  hold on a thread that is queued, asleep or running there, which ends when the thread leaves that
-  list.
+  another world is weak, with two exceptions. A scheduler list holds a thread until it leaves the
+  list. Admitted file work holds its payer's world until the turn completes or is cancelled, so
+  the work can charge the same account generation throughout.
 - **Refusal.** An arena never uses more frames of a colour than it has reserved. A request past the
   reservation returns a refusal to its caller and changes no state, in that world or any other.
 - **Separation.** Nothing a world does allocates from another world's arena or lowers its free
