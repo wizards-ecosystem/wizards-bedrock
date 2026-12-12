@@ -1431,8 +1431,9 @@ The separate `Serve` boot fixes the reassigned root read-only and uses the trust
 module. Bootstrap 1.2 adds optional roles 8 (store) and 9 (image). Readers still accept 1.1.
 The boot world can open a digest, then delegate its image without granting the namespace.
 The full digest fits a 40-byte transit record because an immutable image needs no origin
-count. A namespace sent through a child bootstrap arrives dead. The controller cannot
-lend a raw queue with a mounted view. The host checks the whole disk for equality after
+count. A namespace sent through a child bootstrap arrives dead. The storage lock holds
+the mount alongside the selected controller. Raw reads, grants and controller readmission
+all use the same check that excludes a mounted view. The host checks the whole disk for equality after
 the child reads across a sparse boundary and EOF on both block sizes.
 
 `libs/fat32` is a read-only, allocation-free FAT32 reader over any `Sectors` source, the same crate

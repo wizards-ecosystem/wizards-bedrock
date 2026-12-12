@@ -7,7 +7,7 @@ use native_abi::witness::image_store::{DATA_BYTE, DATA_BYTES, DATA_DIGEST};
 use nvme::StoreStep;
 
 use super::store::{StoreAdmissionError, StoreGrant, StoreMedium};
-use super::{BringUpError, CONTROLLER};
+use super::{BringUpError, STORAGE};
 use crate::{info, storage::StoreProvision};
 
 const OWNER: Owner = [0x42; 32];
@@ -46,8 +46,8 @@ pub(crate) fn exercise_store(
     provision: StoreProvision,
     loader: &[u8],
 ) -> Result<Option<Vec<u8>>, StoreExerciseError> {
-    let mut held = CONTROLLER.lock();
-    let controller = held.as_mut().ok_or(StoreExerciseError::NoController)?;
+    let mut held = STORAGE.lock();
+    let controller = held.raw().ok_or(StoreExerciseError::NoController)?;
     let step = provision.step();
     let mut medium =
         StoreMedium::open(controller, provision).map_err(StoreExerciseError::Admission)?;
@@ -61,11 +61,12 @@ pub(crate) fn exercise_store(
 }
 
 pub(crate) fn serve_store(provision: StoreProvision) -> Result<StoreGrant, StoreExerciseError> {
-    let mut held = CONTROLLER.lock();
-    let controller = held.as_mut().ok_or(StoreExerciseError::NoController)?;
+    let mut held = STORAGE.lock();
+    let controller = held.raw().ok_or(StoreExerciseError::NoController)?;
     let medium = StoreMedium::open(controller, provision).map_err(StoreExerciseError::Admission)?;
     let native_bytes = medium.block_bytes();
-    let grant = medium.serve(OWNER)?;
+    let (mount, grant) = medium.serve(OWNER)?;
+    held.mounted = Some(mount);
     info!("nvme-store: Serve complete on {native_bytes}-byte blocks, read only");
     Ok(grant)
 }

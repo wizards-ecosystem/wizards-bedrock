@@ -1251,6 +1251,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Storage
 
+- **D-865** Mount an immutable root beside the selected controller under the storage
+  lock. Carrying it inside every candidate overflowed the guarded boot stack in debug
+  discovery. One raw-access check now excludes both fresh queue grants and controller
+  readmission throughout a mount, including while a reader borrows the root.
+
 - **D-862** A same-owner successor with data must extend the allocation tail and name a
   newly allocated index. A surviving empty successor after a damaged ownership transition
   must restore redundancy before reuse. A valid checksum alone cannot establish either

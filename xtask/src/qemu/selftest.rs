@@ -1,7 +1,7 @@
 use core::time::Duration;
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use super::serial::Selftest;
 use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Remapping};
@@ -33,7 +33,9 @@ pub(crate) fn run_selftest(
                 silence = Instant::now() + quiet;
             }
             Event::Exited(status) => {
-                selftest.conclude(status.code())?;
+                selftest
+                    .conclude(status.code())
+                    .with_context(|| format!("QEMU self-test ended with {status}"))?;
                 println!("[xtask] self-test passed");
                 return Ok(());
             }

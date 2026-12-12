@@ -85,7 +85,6 @@ pub(crate) struct Controller {
     block_bytes: u32,
     transfer_bytes: u64,
     store_serial: bool,
-    read_only_store: Option<store::ReadOnlyStore>,
 }
 
 #[derive(Debug)]
@@ -569,7 +568,25 @@ impl DisabledController {
     }
 }
 
-static CONTROLLER: ThreadLock<rank::Storage, Option<Controller>> = ThreadLock::new(None);
+// The mount belongs to the selected namespace, never to controllers moving through discovery.
+struct Storage {
+    controller: Option<Controller>,
+    mounted: Option<store::ReadOnlyStore>,
+}
+
+impl Storage {
+    fn raw(&mut self) -> Option<&mut Controller> {
+        if self.mounted.is_some() {
+            return None;
+        }
+        self.controller.as_mut()
+    }
+}
+
+static STORAGE: ThreadLock<rank::Storage, Storage> = ThreadLock::new(Storage {
+    controller: None,
+    mounted: None,
+});
 
 static UNCOMMITTED: ThreadLock<rank::Storage, Option<Controller>> = ThreadLock::new(None);
 
@@ -594,7 +611,12 @@ struct RetainedController {
 
 pub(crate) fn keep(mut controller: Controller, device: crate::pci::Device) {
     controller.device = Some(device);
-    *CONTROLLER.lock() = Some(controller);
+    let mut storage = STORAGE.lock();
+    assert!(
+        storage.controller.is_none(),
+        "two NVMe controllers were selected"
+    );
+    storage.controller = Some(controller);
 }
 
 pub(crate) fn keep_uncommitted(controller: Controller) {
@@ -654,7 +676,7 @@ fn quarantine_controller(controller: Controller) -> ControllerRetirement {
 }
 
 pub(crate) fn namespace_sectors() -> Option<u64> {
-    CONTROLLER.lock().as_ref()?.sector_count()
+    STORAGE.lock().raw()?.sector_count()
 }
 
 pub(crate) fn read_sector(sector: u64, into: &mut [u8; fat32::SECTOR_BYTES]) -> Result<(), ()> {
@@ -662,10 +684,7 @@ pub(crate) fn read_sector(sector: u64, into: &mut [u8; fat32::SECTOR_BYTES]) -> 
 }
 
 pub(crate) fn read_sectors(first: u64, into: &mut [u8]) -> Result<(), ()> {
-    let mut held = CONTROLLER.lock();
-    let controller = held.as_mut().ok_or(())?;
-    if controller.read_only_store.is_some() {
-        return Err(());
-    }
+    let mut held = STORAGE.lock();
+    let controller = held.raw().ok_or(())?;
     controller.read_sectors(first, into).map_err(|_| ())
 }

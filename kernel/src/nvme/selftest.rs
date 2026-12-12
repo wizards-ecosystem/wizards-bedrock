@@ -6,11 +6,11 @@ use x86_paging::PAGE_SIZE;
 
 use nvme::{READ_BATCH, TransferError};
 
-use super::{BringUpError, CONTROLLER, open_lane};
+use super::{BringUpError, STORAGE, open_lane};
 
 pub(crate) fn read_block_probe_for_test(lba: u64) -> Option<(usize, [u8; 8], [u8; 8])> {
-    let mut held = CONTROLLER.lock();
-    let controller = held.as_mut()?;
+    let mut held = STORAGE.lock();
+    let controller = held.raw()?;
     let block = controller.block_bytes as usize;
     let data = controller.data.segment_mut();
     if !data.write_at(0, &[0; 8])
@@ -29,8 +29,8 @@ pub(crate) fn read_block_probe_for_test(lba: u64) -> Option<(usize, [u8; 8], [u8
 }
 
 pub(crate) fn read_limits_for_test() -> Option<(usize, usize)> {
-    let mut locked = CONTROLLER.lock();
-    let controller = locked.as_mut()?;
+    let mut locked = STORAGE.lock();
+    let controller = locked.raw()?;
     controller.data.segment_mut().fill(0xA5).then_some((
         controller.block_bytes as usize,
         controller.transfer_bytes as usize,
@@ -38,23 +38,23 @@ pub(crate) fn read_limits_for_test() -> Option<(usize, usize)> {
 }
 
 pub(crate) fn read_commands_for_test() -> Option<u64> {
-    CONTROLLER
+    STORAGE
         .lock()
-        .as_ref()
+        .raw()
         .map(|controller| controller.read_commands)
 }
 
 pub(crate) fn queue_entries_for_test() -> Option<u32> {
-    CONTROLLER
+    STORAGE
         .lock()
-        .as_ref()
-        .map(super::Controller::queue_entries)
+        .raw()
+        .map(|controller| controller.queue_entries())
 }
 
 pub(crate) fn timeout_quiesces_for_test() -> bool {
-    if CONTROLLER
+    if STORAGE
         .lock()
-        .as_ref()
+        .raw()
         .is_some_and(|controller| controller.lane_capacity.is_some())
     {
         return lanes_reconnect_and_quiesce().unwrap_or(false);
@@ -63,8 +63,8 @@ pub(crate) fn timeout_quiesces_for_test() -> bool {
 }
 
 fn time_out_primary() -> bool {
-    let mut held = CONTROLLER.lock();
-    let Some(controller) = held.as_mut() else {
+    let mut held = STORAGE.lock();
+    let Some(controller) = held.raw() else {
         return false;
     };
     controller.a_timeout_quiesces_before_dma_returns()
@@ -158,13 +158,13 @@ fn lanes_reconnect_and_quiesce() -> Option<bool> {
         return Some(false);
     }
     // A different namespace must not inherit this controller's admitted grants.
-    CONTROLLER.lock().as_mut()?.identity.as_mut()?[1][0] ^= 1;
+    STORAGE.lock().raw()?.identity.as_mut()?[1][0] ^= 1;
     let refused = matches!(
         super::readmit_for_grant(&grant),
         Err(BringUpError::IdentityChanged)
     ) && super::readmit_for_grant(&grant).is_err()
         && super::read_sector(0, &mut [0; fat32::SECTOR_BYTES]).is_err()
-        && CONTROLLER.lock().as_ref().is_some_and(|controller| {
+        && STORAGE.lock().raw().is_some_and(|controller| {
             controller.dma.is_quiesced()
                 && !controller.has_dma_mappings()
                 && controller
@@ -246,8 +246,8 @@ fn cycle_dma_windows(function: Address) -> Option<()> {
 pub(crate) fn unmapped_write_is_fenced_for_test() -> Option<FenceWitness> {
     const PATTERN: u8 = 0xA5;
 
-    let mut held = CONTROLLER.lock();
-    let controller = held.as_mut()?;
+    let mut held = STORAGE.lock();
+    let controller = held.raw()?;
     cycle_dma_windows(controller.function)?;
     controller.read_blocks(0, 1).ok()?;
     if !controller.data.segment_mut().fill(PATTERN) {

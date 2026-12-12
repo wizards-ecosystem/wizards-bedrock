@@ -4,8 +4,8 @@ use super::{BringUpError, Controller, DmaState, disable, lane, preparation};
 use crate::{info, pci, warn};
 
 pub(crate) fn readmit_for_grant(blocks: &core::ops::Range<u64>) -> Result<(), BringUpError> {
-    let mut held = super::CONTROLLER.lock();
-    let controller = held.as_mut().ok_or(BringUpError::NotReady)?;
+    let mut held = super::STORAGE.lock();
+    let controller = held.raw().ok_or(BringUpError::NotReady)?;
     if !controller.dma.is_settled() {
         return Ok(());
     }

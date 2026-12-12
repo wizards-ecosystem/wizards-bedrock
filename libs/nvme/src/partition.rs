@@ -16,7 +16,7 @@ pub enum StoreStep {
     Serve,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct StorePartition {
     first_lba: u64,
     end_lba: u64,

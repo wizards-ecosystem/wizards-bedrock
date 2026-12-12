@@ -9,8 +9,8 @@ use wost::mm::{DmaSegment, PhysicalAddress};
 use x86_paging::PAGE_SIZE;
 
 use super::{
-    BringUpError, COMMAND_TIMEOUT_MS, CONTROLLER, Controller, IO_QUEUE, NAMESPACE, POLL_ATTEMPTS,
-    QueuePair, clock_ns, write, write_submission,
+    BringUpError, COMMAND_TIMEOUT_MS, Controller, IO_QUEUE, NAMESPACE, POLL_ATTEMPTS, QueuePair,
+    STORAGE, clock_ns, write, write_submission,
 };
 
 pub(crate) const LANES: usize = 4;
@@ -47,9 +47,9 @@ pub(crate) fn open_lane(
         }
         *address = physical_address(page).ok_or(BringUpError::NoMemory)?;
     }
-    let mut held = CONTROLLER.lock();
-    let controller = held.as_mut().ok_or(BringUpError::NotReady)?;
-    if controller.dma.is_settled() || controller.read_only_store.is_some() {
+    let mut held = STORAGE.lock();
+    let controller = held.raw().ok_or(BringUpError::NotReady)?;
+    if controller.dma.is_settled() {
         return Err(BringUpError::NotReady);
     }
     if blocks
@@ -217,8 +217,8 @@ impl Lane {
     }
 
     fn publish(&mut self, tail: u32) -> Result<(), BringUpError> {
-        let mut held = CONTROLLER.lock();
-        let controller = active_controller(held.as_mut(), self.function)?;
+        let mut held = STORAGE.lock();
+        let controller = active_controller(held.raw(), self.function)?;
         let registers = controller
             .registers
             .as_mut()
@@ -272,8 +272,8 @@ impl Lane {
     }
 
     fn acknowledge(&self) -> Result<(), BringUpError> {
-        let mut held = CONTROLLER.lock();
-        let controller = active_controller(held.as_mut(), self.function)?;
+        let mut held = STORAGE.lock();
+        let controller = active_controller(held.raw(), self.function)?;
         let registers = controller
             .registers
             .as_mut()
@@ -287,8 +287,8 @@ impl Lane {
 
     fn fail(&mut self, reason: BringUpError) -> Result<(), BringUpError> {
         self.flight.close();
-        let mut held = CONTROLLER.lock();
-        let controller = active_controller(held.as_mut(), self.function)?;
+        let mut held = STORAGE.lock();
+        let controller = active_controller(held.raw(), self.function)?;
         controller.fail_controller(reason)
     }
 
@@ -301,9 +301,9 @@ impl Lane {
         {
             return Err(BringUpError::Isolation);
         }
-        let mut held = CONTROLLER.lock();
+        let mut held = STORAGE.lock();
         let controller = held
-            .as_mut()
+            .raw()
             .filter(|controller| controller.function == self.function)
             .ok_or(BringUpError::Isolation)?;
         if !self.flight.is_idle() && !controller.dma.is_settled() {
