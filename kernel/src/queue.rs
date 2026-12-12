@@ -1082,7 +1082,7 @@ impl Fields {
                 offset: true,
                 argument: true,
                 length: true,
-                flags: flags::MAP_WRITE | flags::MAP_EXECUTE,
+                flags: flags::MAP_WRITE | flags::MAP_EXECUTE | flags::MAP_PRIVATE_WRITE,
                 ..none
             },
             Opcode::Unmap => Self {
