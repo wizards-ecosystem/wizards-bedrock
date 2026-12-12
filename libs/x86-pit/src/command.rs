@@ -58,10 +58,15 @@ impl ControlWord {
     }
 
     pub const fn read_back_status(channel: Channel) -> Self {
-        const READ_BACK: u8 = 0b11 << 6;
         const SKIP_COUNT: u8 = 1 << 5;
 
-        Self(READ_BACK | SKIP_COUNT | channel.select_bit())
+        Self(Self::read_back_count_and_status(channel).0 | SKIP_COUNT)
+    }
+
+    pub const fn read_back_count_and_status(channel: Channel) -> Self {
+        const READ_BACK: u8 = 0b11 << 6;
+
+        Self(READ_BACK | channel.select_bit())
     }
 
     pub const fn bits(self) -> u8 {

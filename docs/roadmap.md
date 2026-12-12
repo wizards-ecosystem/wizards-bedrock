@@ -331,7 +331,8 @@ Later phases:
 - The host tool's QEMU boots are verified on Linux; on the Windows host it has only been compiled
   and unit-tested.
 - Calibration and the watchdog use the PIT even on systems reporting a CPUID rate (D-814).
-  A full PIT period lost to host scheduling can alias a measurement.
+  Startup rejects terminal counts (D-873). A full PIT period lost to host scheduling can
+  still alias a watchdog measurement.
 - The toolchain and the `limine` 0.5.0 pin change only when a concrete need forces it.
 
 ## 8. Open decisions

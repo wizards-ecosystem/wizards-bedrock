@@ -8,7 +8,7 @@ use x86_apic::timer::{self, Divide};
 use x86_pit::calibrate::WatchdogVerdict;
 use x86_pit::{CRYSTAL_HZ, calibrate, elapsed_ticks};
 
-use crate::arch::current::pit::Pit;
+use crate::arch::current::pit::{CountRefusal, Pit};
 
 #[cfg(feature = "selftest")]
 mod selftest;
@@ -29,8 +29,7 @@ const MINIMUM_LEAD_NS: u64 = 50_000;
 // Twenty milliseconds: port reads are noise, and well inside the counter's 54.9 ms span.
 const WINDOW_TICKS: u16 = (CRYSTAL_HZ / 50) as u16;
 
-// Ten ms: a stall across the 54.9 ms span folds into a rate no bound can see, so it discards.
-const MAX_STEP: u16 = (CRYSTAL_HZ / 100) as u16;
+const MAX_WINDOW_TICKS: u16 = (CRYSTAL_HZ / 50 + CRYSTAL_HZ / 100) as u16;
 
 // A stalled window costs a retry but cannot contribute to agreement.
 const MAX_WINDOWS: u32 = 5;
@@ -46,16 +45,10 @@ const WATCHDOG_NS: u64 = 40 * NANOSECONDS_PER_MS;
 
 const WATCHDOG_FAILURES: usize = 2;
 
-const _: () = {
-    assert!(
-        CRYSTAL_HZ / 50 <= u16::MAX as u32,
-        "the window must fit the counter"
-    );
-    assert!(
-        WINDOW_TICKS as u32 + MAX_STEP as u32 <= u16::MAX as u32,
-        "the window plus the largest step must fit the counter"
-    );
-};
+const _: () = assert!(
+    CRYSTAL_HZ / 50 + CRYSTAL_HZ / 100 <= u16::MAX as u32,
+    "the calibration window must fit the counter"
+);
 
 // QEMU models a gigahertz and VMware tens of megahertz; far outside is a corrupted reading.
 const BELIEVABLE_APIC_HZ: core::ops::RangeInclusive<u64> = 1_000_000..=50_000_000_000;
@@ -259,7 +252,6 @@ pub(crate) fn init() -> Result<Calibration, TimeError> {
     Ok(calibration)
 }
 
-// Consecutive windows reduce noise; a full-span stall can still alias both measurements.
 fn agreeing_pair(mut sample: impl FnMut() -> Option<Calibration>) -> Option<Calibration> {
     let mut candidate: Option<Calibration> = None;
     let mut measured = 0;
@@ -301,13 +293,15 @@ pub(crate) enum Refusal {
     Overshot = 4,
     NotBelievable = 5,
     Disagreed = 6,
+    CrystalUnloaded = 7,
+    CrystalTerminal = 8,
 }
 
 impl fmt::Display for Refusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::None => formatter.write_str("nothing was measured"),
-            Self::CrystalStepped => formatter.write_str("the crystal stepped backwards or too far"),
+            Self::CrystalStepped => formatter.write_str("the crystal count moved backwards"),
             Self::NeverClosed => {
                 formatter.write_str("the window never closed; the crystal may not be counting")
             }
@@ -319,11 +313,22 @@ impl fmt::Display for Refusal {
             Self::Disagreed => {
                 formatter.write_str("no agreeing pair of believable windows was admitted")
             }
+            Self::CrystalUnloaded => formatter.write_str("the crystal did not load its count"),
+            Self::CrystalTerminal => formatter.write_str("the crystal reached terminal count"),
         }
     }
 }
 
 impl core::error::Error for Refusal {}
+
+impl From<CountRefusal> for Refusal {
+    fn from(refusal: CountRefusal) -> Self {
+        match refusal {
+            CountRefusal::Unloaded => Self::CrystalUnloaded,
+            CountRefusal::Terminal => Self::CrystalTerminal,
+        }
+    }
+}
 
 impl Refusal {
     pub(crate) fn last() -> Self {
@@ -334,6 +339,8 @@ impl Refusal {
             4 => Self::Overshot,
             5 => Self::NotBelievable,
             6 => Self::Disagreed,
+            7 => Self::CrystalUnloaded,
+            8 => Self::CrystalTerminal,
             _ => Self::None,
         }
     }
@@ -356,19 +363,19 @@ fn measured(pit: &mut Pit) -> Result<Calibration, Refusal> {
     apic::arm_timer(u32::MAX);
     pit.start_measurement();
 
-    let pit_start = pit.count();
+    let pit_start = pit.calibration_count()?;
     let apic_start = apic::timer_current_count();
     let tsc_start = cpu::timestamp();
 
-    let mut previous = 0;
+    let mut previous = pit_start;
     let mut polls = 0;
     loop {
-        let elapsed = elapsed_ticks(pit_start, pit.count());
-        if elapsed < previous || elapsed - previous > MAX_STEP {
+        let count = pit.calibration_count()?;
+        if count > previous {
             return Err(Refusal::CrystalStepped);
         }
-        previous = elapsed;
-        if elapsed >= WINDOW_TICKS {
+        previous = count;
+        if pit_start - count >= WINDOW_TICKS {
             break;
         }
         polls += 1;
@@ -379,9 +386,12 @@ fn measured(pit: &mut Pit) -> Result<Calibration, Refusal> {
     }
 
     // The same order as the opening reads, so each clock's window spans the same read costs.
-    let pit_end = pit.count();
+    let pit_end = pit.calibration_count()?;
     let apic_end = apic::timer_current_count();
     let tsc_end = cpu::timestamp();
+    if pit_end > previous {
+        return Err(Refusal::CrystalStepped);
+    }
 
     // The APIC counts down and the timestamp counter up, the only difference between the two.
     let apic_counted = u64::from(
@@ -392,9 +402,8 @@ fn measured(pit: &mut Pit) -> Result<Calibration, Refusal> {
     let tsc_counted = tsc_end
         .checked_sub(tsc_start)
         .ok_or(Refusal::CounterWentBack)?;
-    let pit_ticks = elapsed_ticks(pit_start, pit_end);
-    // The closing reads sit outside the step guard, so a range bounds a fold since loop exit.
-    if !(WINDOW_TICKS..=WINDOW_TICKS + MAX_STEP).contains(&pit_ticks) {
+    let pit_ticks = pit_start - pit_end;
+    if !(WINDOW_TICKS..=MAX_WINDOW_TICKS).contains(&pit_ticks) {
         return Err(Refusal::Overshot);
     }
 
