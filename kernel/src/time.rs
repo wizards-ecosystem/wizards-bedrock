@@ -5,10 +5,10 @@ use timebase::{Clock, Timebase};
 use wost::arch::current::{apic, cpu, interrupt, percpu};
 use wost::sync::{Leaf, SpinLock};
 use x86_apic::timer::{self, Divide};
-use x86_pit::calibrate::WatchdogVerdict;
-use x86_pit::{CRYSTAL_HZ, calibrate, elapsed_ticks};
+use x86_pit::calibrate::{Interval, WatchdogVerdict};
+use x86_pit::{CRYSTAL_HZ, CountRefusal, calibrate};
 
-use crate::arch::current::pit::{CountRefusal, Pit};
+use crate::arch::current::pit::Pit;
 
 #[cfg(feature = "selftest")]
 mod selftest;
@@ -100,7 +100,7 @@ impl ClockHardware {
 #[derive(Clone, Copy, Debug)]
 struct WatchdogArm {
     tsc_start: u64,
-    pit_start: u16,
+    pit_start: Option<u16>,
     expected_pit_ticks: u16,
 }
 
@@ -363,14 +363,14 @@ fn measured(pit: &mut Pit) -> Result<Calibration, Refusal> {
     apic::arm_timer(u32::MAX);
     pit.start_measurement();
 
-    let pit_start = pit.calibration_count()?;
+    let pit_start = pit.running_count()?;
     let apic_start = apic::timer_current_count();
     let tsc_start = cpu::timestamp();
 
     let mut previous = pit_start;
     let mut polls = 0;
     loop {
-        let count = pit.calibration_count()?;
+        let count = pit.running_count()?;
         if count > previous {
             return Err(Refusal::CrystalStepped);
         }
@@ -386,7 +386,7 @@ fn measured(pit: &mut Pit) -> Result<Calibration, Refusal> {
     }
 
     // The same order as the opening reads, so each clock's window spans the same read costs.
-    let pit_end = pit.calibration_count()?;
+    let pit_end = pit.running_count()?;
     let apic_end = apic::timer_current_count();
     let tsc_end = cpu::timestamp();
     if pit_end > previous {
@@ -509,7 +509,7 @@ pub(crate) fn arm_at(deadline_ns: u64) {
     hardware.armed = hardware.pit.as_mut().map(|pit| {
         pit.start_measurement();
         WatchdogArm {
-            pit_start: pit.count(),
+            pit_start: pit.running_count().ok(),
             tsc_start: cpu::timestamp(),
             expected_pit_ticks,
         }
@@ -543,32 +543,31 @@ pub(crate) fn on_expiry() {
         return;
     }
     let apic_remaining = apic::timer_current_count();
+    if apic_remaining != 0 {
+        return;
+    }
     let tsc_end = cpu::timestamp();
-    let (verdict, pit_ticks) = {
+    let (arm, interval) = {
         let mut hardware = HARDWARE.lock_leaf();
         let Some(arm) = hardware.armed.take() else {
             return;
         };
-        let Some(pit) = hardware.pit.as_mut() else {
-            return;
-        };
-        let pit_ticks = elapsed_ticks(arm.pit_start, pit.count());
-        let verdict = match tsc_end.checked_sub(arm.tsc_start) {
-            Some(tsc_ticks) => calibrate::watchdog_verdict(
-                apic_remaining,
-                tsc_ticks,
-                pit_ticks,
-                arm.expected_pit_ticks,
-                TSC_HZ.load(Ordering::Relaxed),
-            ),
-            None => WatchdogVerdict::Disagreed,
-        };
-        (verdict, pit_ticks)
+        let interval = hardware.pit.as_mut().map_or(Interval::Invalid, |pit| {
+            Interval::from_counts(arm.pit_start, pit.running_count())
+        });
+        (arm, interval)
     };
     if revoked_at().is_some() {
-        advance_scheduler(pit_ticks);
+        advance_scheduler(interval.lower_bound());
         return;
     }
+    let verdict = calibrate::watchdog_verdict(
+        apic_remaining,
+        tsc_end.checked_sub(arm.tsc_start),
+        interval,
+        arm.expected_pit_ticks,
+        TSC_HZ.load(Ordering::Relaxed),
+    );
     act_on_watchdog(verdict);
 }
 

@@ -1,4 +1,28 @@
-use crate::CRYSTAL_HZ;
+use crate::{CRYSTAL_HZ, CountRefusal};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Interval {
+    Measured(u16),
+    Terminal(u16),
+    Invalid,
+}
+
+impl Interval {
+    pub const fn from_counts(start: Option<u16>, end: Result<u16, CountRefusal>) -> Self {
+        match (start, end) {
+            (Some(start), Ok(end)) if end <= start => Self::Measured(start - end),
+            (Some(start), Err(CountRefusal::Terminal)) => Self::Terminal(start),
+            _ => Self::Invalid,
+        }
+    }
+
+    pub const fn lower_bound(self) -> u16 {
+        match self {
+            Self::Measured(ticks) | Self::Terminal(ticks) => ticks,
+            Self::Invalid => 0,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WatchdogVerdict {
@@ -10,8 +34,8 @@ pub enum WatchdogVerdict {
 // A late expiry is inconclusive because latency and a slow APIC look alike.
 pub const fn watchdog_verdict(
     apic_remaining: u32,
-    tsc_ticks: u64,
-    pit_ticks: u16,
+    tsc_ticks: Option<u64>,
+    interval: Interval,
     expected_pit_ticks: u16,
     expected_tsc_hz: u64,
 ) -> WatchdogVerdict {
@@ -21,6 +45,12 @@ pub const fn watchdog_verdict(
     if apic_remaining != 0 || expected_pit_ticks == 0 || expected_tsc_hz == 0 {
         return WatchdogVerdict::Inconclusive;
     }
+    let Some(tsc_ticks) = tsc_ticks else {
+        return WatchdogVerdict::Disagreed;
+    };
+    let Interval::Measured(pit_ticks) = interval else {
+        return WatchdogVerdict::Inconclusive;
+    };
 
     let expected = expected_pit_ticks as u64;
     let tolerance = expected / AGREEMENT_DIVISOR;

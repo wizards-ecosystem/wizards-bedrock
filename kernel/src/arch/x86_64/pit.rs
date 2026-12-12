@@ -2,7 +2,7 @@ use core::fmt;
 
 use wost::arch::current::port::{self, PortBlock};
 use x86_pit::command::{Access, Channel, ControlWord, OperatingMode};
-use x86_pit::{STATUS_NULL_COUNT, STATUS_OUTPUT};
+use x86_pit::{CountRefusal, STATUS_NULL_COUNT, mode0_running_count};
 
 const REGISTER_COUNT: usize = 4;
 
@@ -33,12 +33,6 @@ impl fmt::Display for ClaimError {
 }
 
 impl core::error::Error for ClaimError {}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum CountRefusal {
-    Unloaded,
-    Terminal,
-}
 
 #[derive(Debug)]
 pub(crate) struct Pit {
@@ -73,16 +67,7 @@ impl Pit {
         }
     }
 
-    pub(crate) fn count(&mut self) -> u16 {
-        PortBlock::write(
-            &mut self.registers,
-            register::CONTROL,
-            ControlWord::latch(Channel::Zero).bits(),
-        );
-        self.read_count()
-    }
-
-    pub(crate) fn calibration_count(&mut self) -> Result<u16, CountRefusal> {
+    pub(crate) fn running_count(&mut self) -> Result<u16, CountRefusal> {
         PortBlock::write(
             &mut self.registers,
             register::CONTROL,
@@ -90,20 +75,9 @@ impl Pit {
         );
         // Read-back returns status first; both count bytes must drain the latch even on refusal.
         let status = PortBlock::read::<u8>(&mut self.registers, register::CHANNEL_0);
-        let count = self.read_count();
-        if status & STATUS_NULL_COUNT != 0 {
-            return Err(CountRefusal::Unloaded);
-        }
-        if status & STATUS_OUTPUT != 0 {
-            return Err(CountRefusal::Terminal);
-        }
-        Ok(count)
-    }
-
-    fn read_count(&mut self) -> u16 {
         let low = PortBlock::read::<u8>(&mut self.registers, register::CHANNEL_0);
         let high = PortBlock::read::<u8>(&mut self.registers, register::CHANNEL_0);
-        u16::from_le_bytes([low, high])
+        mode0_running_count(status, u16::from_le_bytes([low, high]))
     }
 
     // A control word stops the counter until a count is written, and this driver writes none.

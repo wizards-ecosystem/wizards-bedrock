@@ -606,17 +606,21 @@ read-back captures each count with its status in mode 0. A count must be loaded 
 monotonic before terminal output, which stays high through a numerical wrap. Two consecutive
 measurements must agree to one part in 64. A complete CPUID leaf 0x15 rate on an invariant TSC
 must agree with the measured rate too. Leaf 0x16 is diagnostic. Calibration gives up after five
-measurements or five discarded windows. The PIT stays active as a watchdog. Two consecutive
-conclusive disagreements revoke public time: `Uptime`
-stays at the last trusted value and scheduling continues on a private epoch.
+measurements or five discarded windows. The PIT stays active as a watchdog and checks status
+at both ends of a window. A terminal or invalid count makes the measurement inconclusive.
+A reversed TSC at a genuine expiry remains a disagreement. Any pending vector with time left
+on the current APIC countdown leaves its sample alone. Two consecutive conclusive disagreements
+revoke public time. `Uptime` stays at the last trusted value and scheduling continues on a
+private epoch.
 
 The processor that calibrated owns the clock: only its expiries arm and judge the PIT watchdog,
 and another processor's alarm programs only its own APIC timer. The origin is stored before the
 conversion, which is published with Release and read with Acquire, so a reader on any processor
 that sees a rate sees the origin taken with it. All processors publish the greatest reading in one atomic word. An older sample
 cannot roll back time or overwrite revocation. A counter below the origin or a watchdog
-failure freezes that same word. The private scheduler epoch then advances from the frozen
-reading by the owner's expiries. A processor joins only if its `IA32_TSC_ADJUST` equals the owner's and a step test
+failure freezes that same word. Each genuine expiry advances the private scheduler using
+the measured interval or the start-to-terminal lower bound, with a one-tick floor.
+A processor joins only if its `IA32_TSC_ADJUST` equals the owner's and a step test
 run on both at once, each reading the counter under one lock, never sees it go back
 (`time::counter_matches_owner`, `time::counter_steps_forward`). An NVMe or VT-d wait is
 bounded by the clock, through `timebase::PollLimit` for NVMe, with a spin count only when no clock

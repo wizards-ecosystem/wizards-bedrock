@@ -52,11 +52,6 @@ impl ControlWord {
         Self(channel.bits() | access.bits() | mode.bits())
     }
 
-    // Zero access bits make the word a latch command.
-    pub const fn latch(channel: Channel) -> Self {
-        Self(channel.bits())
-    }
-
     pub const fn read_back_status(channel: Channel) -> Self {
         const SKIP_COUNT: u8 = 1 << 5;
 

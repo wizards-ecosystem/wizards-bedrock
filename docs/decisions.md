@@ -569,6 +569,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   unloaded samples, terminal output or a count that increases. The terminal bit stays high
   through a numerical wrap and distinguishes it from a late poll inside the 20–30 ms window.
   Two consecutive windows must still agree for both measured rates.
+- **D-877** The runtime watchdog latches PIT status at both ends. A terminal, unloaded or
+  increasing count is inconclusive. A TSC reversal at an expired countdown still disagrees.
+  A pending vector with time left on the current countdown leaves its sample alone.
+  After revocation, a genuine expiry advances the private scheduler by the measured interval
+  or the start-to-terminal lower bound, with a one-tick floor.
 - **D-572** The processor that calibrated the clock owns it and its PIT watchdog. The conversion is
   published with Release after the origin and read with Acquire, and revocation is one
   compare-and-swap of a word that carries the last trusted reading, so no reader on any processor

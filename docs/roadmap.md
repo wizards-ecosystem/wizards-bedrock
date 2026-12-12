@@ -332,8 +332,8 @@ Later phases:
 - The host tool's QEMU boots are verified on Linux; on the Windows host it has only been compiled
   and unit-tested.
 - Calibration and the watchdog use the PIT even on systems reporting a CPUID rate (D-814).
-  Startup rejects terminal counts (D-873). A full PIT period lost to host scheduling can
-  still alias a watchdog measurement.
+  Startup checks PIT status (D-873). The watchdog treats terminal counts as inconclusive
+  and uses a lower bound for private scheduler progress after revocation (D-877).
 - The toolchain and the `limine` 0.5.0 pin change only when a concrete need forces it.
 
 ## 8. Open decisions
