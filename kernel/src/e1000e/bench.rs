@@ -28,6 +28,8 @@ struct Work {
 }
 
 pub(crate) fn run(context: &mut ThreadContext) {
+    #[cfg(feature = "e1000e-timings")]
+    info!("e1000e-timings: image marker v1");
     if let Err(reason) = measure(context) {
         warn!("e1000e-bench: failed {reason}");
     }
@@ -102,7 +104,11 @@ fn worker(context: &mut ThreadContext, index: usize) {
         .lock_leaf()
         .take()
         .unwrap_or_else(|| panic!("the e1000e worker started without DMA state"));
+    #[cfg(feature = "e1000e-timings")]
+    super::timings::begin("kernel", work.cpu);
     work.sample = sample(context, &mut work, index);
+    #[cfg(feature = "e1000e-timings")]
+    super::timings::finish();
     *WORK.lock_leaf() = Some(work);
     FINISHED.store(true, Ordering::Release);
     CONTROL.wake_one();
@@ -143,7 +149,10 @@ fn sample(context: &mut ThreadContext, work: &mut Work, index: usize) -> Result<
         .map_err(|reason| {
             warn!("e1000e-bench: kernel batch {batch} failed: {reason:?}");
             "frame exchange failed"
-        })
+        })?;
+        #[cfg(feature = "e1000e-timings")]
+        super::timings::completed();
+        Ok::<_, &'static str>(())
     };
     for batch in first..first + WARMUP {
         exchange(batch)?;
@@ -191,6 +200,8 @@ impl CompletionSignal for Signal<'_> {
             WAITERS.wait_until(self.context, Some(self.deadline), || {
                 interrupt_sequence() != after
             });
+            #[cfg(feature = "e1000e-timings")]
+            super::timings::dispatched();
         }
     }
 }

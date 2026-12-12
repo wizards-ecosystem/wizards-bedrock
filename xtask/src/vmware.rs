@@ -171,6 +171,7 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
         Kernel::IpcBench(_)
         | Kernel::BlockBench
         | Kernel::E1000eWitness
+        | Kernel::E1000eTimings
         | Kernel::NetBench
         | Kernel::NvmeBench
         | Kernel::NetworkWitness => {
@@ -267,7 +268,11 @@ fn print_checklist(kernel: Kernel) {
         Kernel::IpcBench(_) => {
             println!("[xtask] look for `ipc-bench: online=` samples in the fresh serial log");
         }
-        Kernel::NvmeBench | Kernel::NetBench | Kernel::E1000eWitness | Kernel::NetworkWitness => {
+        Kernel::NvmeBench
+        | Kernel::NetBench
+        | Kernel::E1000eWitness
+        | Kernel::E1000eTimings
+        | Kernel::NetworkWitness => {
             println!("[xtask] this fixture requires the QEMU test harness");
         }
         Kernel::BlockBench => {

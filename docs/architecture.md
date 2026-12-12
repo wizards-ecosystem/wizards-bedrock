@@ -1385,6 +1385,13 @@ driver still verifies every descriptor and frame in ring 3. Teardown
 fences the requester, disables its engines and interrupts, then drains and retires
 its DMA mappings before the client can lend the pages again.
 
+`cargo xtask e1000e-check --timings` adds a diagnostic build. For each timed sample it
+reports the count, mean and maximum for tail publication, publication start to the last
+interrupt observed before completion, device handler entry to waiter wake and wake to the
+return from the kernel wait. The publication-to-interrupt interval includes emulation
+and interrupt delivery. It also includes the Ethernet peer when the last observed
+interrupt comes from the reply. The plain qualification build omits the probes.
+
 ## 9. Storage and the VFS
 
 `survey_the_bus` tries each NVMe function in turn and keeps the first that passes. Selection holds

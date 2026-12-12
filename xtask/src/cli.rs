@@ -55,6 +55,7 @@ OPTIONS:
     --shipped         vmware tasks: select the image users boot, not self-test
     --per-cpu-pins    ipc-bench: use one world pin publication slot per processor
     --quiescent-pins  ipc-bench: reclaim after observing processor quiescence
+    --timings         e1000e-check: report guest publication and wake timings
     --message-format=<FMT>
                       check only: forwarded to cargo
     -h, --help        print this help
@@ -84,7 +85,9 @@ pub enum Task {
     QualifyDrivers,
     RecoveryCheck,
     BlockBench,
-    E1000eCheck,
+    E1000eCheck {
+        timings: bool,
+    },
     NetBench,
     NvmeBench,
     NetCheck,
@@ -133,6 +136,7 @@ struct Options {
     all: bool,
     shipped: bool,
     pins: Option<PinMode>,
+    timings: bool,
     passthrough: Option<Vec<OsString>>,
 }
 
@@ -155,6 +159,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
             "--check" => options.check = true,
             "--all" => options.all = true,
             "--shipped" => options.shipped = true,
+            "--timings" => options.timings = true,
             "--per-cpu-pins" | "--quiescent-pins" => {
                 let pins = if flag == "--per-cpu-pins" {
                     PinMode::PerCpu
@@ -200,6 +205,9 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     if options.pins.is_some() && name != "ipc-bench" {
         bail!("IPC benchmark pin options do not apply to `{name}`");
     }
+    if options.timings && name != "e1000e-check" {
+        bail!("`--timings` does not apply to `{name}`");
+    }
     if options.message_format.is_some() && name != "check" {
         bail!("`--message-format` does not apply to `{name}`");
     }
@@ -230,7 +238,9 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "qualify-drivers" => Task::QualifyDrivers,
         "recovery-check" => Task::RecoveryCheck,
         "block-bench" => Task::BlockBench,
-        "e1000e-check" => Task::E1000eCheck,
+        "e1000e-check" => Task::E1000eCheck {
+            timings: options.timings,
+        },
         "net-bench" => Task::NetBench,
         "nvme-bench" => Task::NvmeBench,
         "net-check" => Task::NetCheck,

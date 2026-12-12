@@ -68,7 +68,12 @@ pub fn run(task: Task) -> Result<()> {
             qemu::block_bench(&paths, &run.image())
         }
         Task::StoreCheck => tasks::store_check(&paths),
-        Task::E1000eCheck => exercise(&paths, Kernel::E1000eWitness, qemu::e1000e::exercise),
+        Task::E1000eCheck { timings: false } => {
+            exercise(&paths, Kernel::E1000eWitness, qemu::e1000e::exercise)
+        }
+        Task::E1000eCheck { timings: true } => {
+            exercise(&paths, Kernel::E1000eTimings, qemu::e1000e::timings)
+        }
         Task::NetBench => exercise(&paths, Kernel::NetBench, qemu::network::bench),
         Task::NvmeBench => exercise(&paths, Kernel::NvmeBench, qemu::nvme::bench),
         Task::NetCheck => exercise(&paths, Kernel::NetworkWitness, qemu::network::exercise),
@@ -100,7 +105,7 @@ fn qualify_drivers() -> Result<()> {
     let mut failures = Vec::new();
     for (name, task) in [
         ("recovery-check", Task::RecoveryCheck),
-        ("e1000e-check", Task::E1000eCheck),
+        ("e1000e-check", Task::E1000eCheck { timings: false }),
         ("block-bench", Task::BlockBench),
         ("nvme-bench", Task::NvmeBench),
         ("net-check", Task::NetCheck),

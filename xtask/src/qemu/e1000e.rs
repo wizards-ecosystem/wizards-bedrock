@@ -16,6 +16,14 @@ const DEADLINE: Duration = Duration::from_secs(30);
 const BATCHES: usize = e1000e::TOTAL_BATCHES;
 
 pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
+    measure(run, false)
+}
+
+pub(crate) fn timings(run: &RunDirectory) -> Result<()> {
+    measure(run, true)
+}
+
+fn measure(run: &RunDirectory, timings: bool) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").context("binding the e1000e frame peer")?;
     let backend = format!("socket,id=wizardnet,connect={}", listener.local_addr()?);
     let command = Installation::locate()?.command_with_nic(
@@ -36,6 +44,10 @@ pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
     let peer = std::thread::spawn(move || exchange(peer));
     let mut kernel = [None; e1000e::GENERATIONS];
     let mut fenced = [0; e1000e::GENERATIONS];
+    let mut timed = 0;
+    if timings {
+        println!("[xtask] e1000e timing columns are count/mean_ns/max_ns");
+    }
     loop {
         match machine.next(deadline)? {
             Event::Line(line) => {
@@ -55,6 +67,10 @@ pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
                 if line.contains("e1000e-bench: failed") || line.contains("iommu: fault") {
                     bail!("{line}");
                 }
+                if let Some((_, sample)) = line.split_once("e1000e-timings: mode=") {
+                    println!("[xtask] e1000e timings mode={sample}");
+                    timed += 1;
+                }
                 if let Some(Record::Exit(exit)) = serial::read_record(&line)? {
                     if exit.status == LOADER_AGREED {
                         peer.join()
@@ -63,6 +79,10 @@ pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
                             kernel.iter().all(Option::is_some)
                                 && fenced.iter().all(|elapsed| *elapsed != 0),
                             "incomplete e1000e comparison"
+                        );
+                        ensure!(
+                            !timings || timed == 2 * e1000e::GENERATIONS,
+                            "incomplete e1000e timings"
                         );
                         println!(
                             "[xtask] exchanged {} frames in each direction, four fenced generations and one killed driver",

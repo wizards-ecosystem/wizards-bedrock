@@ -19,6 +19,8 @@ mod device;
 
 #[cfg(feature = "e1000e-witness")]
 pub(crate) mod bench;
+#[cfg(feature = "e1000e-timings")]
+mod timings;
 
 use device::Device;
 
@@ -136,6 +138,8 @@ pub(crate) fn attach(
         cpu,
         loan,
     });
+    #[cfg(feature = "e1000e-timings")]
+    timings::begin("fenced", cpu);
     Ok(generation)
 }
 
@@ -239,6 +243,8 @@ pub(crate) fn wait(
             return Err(status::TIMED_OUT);
         }
         WAITERS.wait_until(context, Some(deadline), || interrupt_sequence() != after);
+        #[cfg(feature = "e1000e-timings")]
+        timings::dispatched();
     }
 }
 
@@ -261,7 +267,9 @@ pub(crate) fn exchange(
     let transmit = u32::try_from(transmit).map_err(|_| status::DENIED)?;
     let batch = Batch::new(receive, transmit).ok_or(status::DENIED)?;
     let clock = registry::clock(process.world()).ok_or(status::DEAD)?;
-    let deadline = clock.to_host_ns(clock.now_ns().saturating_add(timeout_ns));
+    let started = clock.to_world_ns(time::now_ns());
+    let started = started - started % clock.precision_ns();
+    let deadline = clock.to_host_ns(started.saturating_add(timeout_ns));
     let mut driver = DRIVER.lock();
     authorize_cpu(&driver, process, generation)?;
     publish(&mut driver, Some(receive), Some(transmit))?;
@@ -277,6 +285,8 @@ pub(crate) fn exchange(
             })
             .map_err(|_| status::IO)?;
         if completed {
+            #[cfg(feature = "e1000e-timings")]
+            timings::completed();
             return Ok(sequence);
         }
         drop(driver);
@@ -287,6 +297,8 @@ pub(crate) fn exchange(
             return Err(status::TIMED_OUT);
         }
         WAITERS.wait_until(context, Some(deadline), || interrupt_sequence() != sequence);
+        #[cfg(feature = "e1000e-timings")]
+        timings::dispatched();
         driver = DRIVER.lock();
         authorize_cpu(&driver, process, generation)?;
     }
@@ -297,8 +309,12 @@ fn interrupt_sequence() -> u64 {
 }
 
 pub(crate) fn on_interrupt() {
+    #[cfg(feature = "e1000e-timings")]
+    let entered = time::now_ns();
     INTERRUPTS.fetch_add(1, Ordering::Release);
     let _woken = WAITERS.wake_all();
+    #[cfg(feature = "e1000e-timings")]
+    timings::interrupt(entered, _woken);
 }
 
 pub(crate) fn stop_world(world: NodeRef) {
@@ -333,6 +349,8 @@ fn stop(matches: impl FnOnce(&Connection) -> bool) {
     } else {
         quarantine(&mut driver);
     }
+    #[cfg(feature = "e1000e-timings")]
+    timings::finish();
 }
 
 fn quarantine(driver: &mut Driver) {

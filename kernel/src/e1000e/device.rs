@@ -273,12 +273,22 @@ impl Device {
         receive: Option<u32>,
         transmit: Option<u32>,
     ) -> Result<(), MmioError> {
+        #[cfg(feature = "e1000e-timings")]
+        let timed = receive.is_some() && transmit.is_some();
+        #[cfg(feature = "e1000e-timings")]
+        if timed {
+            super::timings::publishing();
+        }
         fence(Ordering::Release);
         if let Some(tail) = receive {
             self.registers.write_u32(r::RDT, tail)?;
         }
         if let Some(tail) = transmit {
             self.registers.write_u32(r::TDT, tail)?;
+        }
+        #[cfg(feature = "e1000e-timings")]
+        if timed {
+            super::timings::published();
         }
         Ok(())
     }
