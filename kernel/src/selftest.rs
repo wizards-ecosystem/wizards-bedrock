@@ -233,6 +233,9 @@ pub(crate) fn run(context: &mut ThreadContext) {
             error!("selftest: {name} FAILED");
         }
     }
+    if failed == 0 {
+        crate::thread::report_cross_cpu_service(context);
+    }
     crate::thread::report_processors();
     let expected = CHECKS.len();
     let verdict = Verdict {

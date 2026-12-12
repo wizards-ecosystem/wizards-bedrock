@@ -82,7 +82,7 @@ pub fn run(task: Task) -> Result<()> {
         Task::Clippy => tasks::clippy(&paths),
         Task::Fmt(mode) => tasks::fmt(&paths, mode),
         Task::Test => tasks::test(&paths),
-        Task::TestBoot(profile) => tasks::test_boot(&paths, profile),
+        Task::TestBoot { profile, four_cpus } => tasks::test_boot(&paths, profile, four_cpus),
         Task::BootCheck(profile) => tasks::boot_check(&paths, profile),
         Task::DegradedCheck(profile) => tasks::degraded_check(&paths, profile),
         Task::VerifyVendor => vendor::verify(&paths),

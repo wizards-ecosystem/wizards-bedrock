@@ -2,11 +2,12 @@ use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use world_tree::{Limits, NodeRef};
-use wost::arch::current::cpu::CounterAccess;
+use wost::arch::current::{cpu::CounterAccess, percpu};
 
-use super::{Prepared, ThreadContext, create, mark_runnable_on, resolved, sched, yield_now};
+use super::{Prepared, QUEUES, ThreadContext, create, mark_runnable_on, sleep_ms, yield_now};
 use crate::selftest::runs_until;
 use crate::world::{self, Request, Time, registry};
+use crate::{info, time, warn};
 
 pub(super) static RETIREMENTS: AtomicUsize = AtomicUsize::new(0);
 
@@ -52,7 +53,7 @@ fn child(context: &mut ThreadContext, parent: NodeRef, branches: u32) -> Option<
     .ok()
 }
 
-fn start(context: &mut ThreadContext, world: NodeRef) -> bool {
+fn start(context: &mut ThreadContext, world: NodeRef, cpu: usize) -> bool {
     let Ok(thread) = create(
         context,
         world,
@@ -65,15 +66,32 @@ fn start(context: &mut ThreadContext, world: NodeRef) -> bool {
     ) else {
         return false;
     };
-    sched(&resolved(thread), |sched| sched.pinned = true);
-    mark_runnable_on(thread, Some(0));
+    mark_runnable_on(thread, Some(cpu));
     true
+}
+
+fn begin() {
+    STOP.store(false, Ordering::Release);
+    STARTED.store(0, Ordering::Release);
+}
+
+fn finish(context: &mut ThreadContext, worlds: [Option<NodeRef>; 2]) -> bool {
+    STOP.store(true, Ordering::Release);
+    for world in worlds.into_iter().flatten() {
+        world::kill(world);
+    }
+    (0..100_000).any(|_| {
+        yield_now(context);
+        worlds
+            .into_iter()
+            .flatten()
+            .all(|world| registry::state(world).is_none())
+    })
 }
 
 pub(crate) fn subtree_service_is_independent_of_population(context: &mut ThreadContext) -> bool {
     const WINDOW_NS: u64 = 120_000_000;
-    STOP.store(false, Ordering::Release);
-    STARTED.store(0, Ordering::Release);
+    begin();
     let Some(root) = world::root() else {
         return false;
     };
@@ -85,7 +103,7 @@ pub(crate) fn subtree_service_is_independent_of_population(context: &mut ThreadC
         let first = child(context, branch, 0)?;
         let second = child(context, branch, 0)?;
         for world in [single, branch, branch, first, second] {
-            if !start(context, world) {
+            if !start(context, world, 0) {
                 return None;
             }
         }
@@ -108,23 +126,102 @@ pub(crate) fn subtree_service_is_independent_of_population(context: &mut ThreadC
         }
         Some(service())
     })();
-    STOP.store(true, Ordering::Release);
-    let nodes = [single, branch];
-    for world in nodes.into_iter().flatten() {
-        world::kill(world);
-    }
-    let completed = (0..100_000).any(|_| {
-        yield_now(context);
-        nodes
-            .into_iter()
-            .flatten()
-            .all(|world| registry::state(world).is_none())
-    });
+    let completed = finish(context, [single, branch]);
     let Some((single, branch)) = sampled else {
         return false;
     };
-    crate::info!(
+    info!(
         "threads: one thread received {single} ns, four across its sibling subtree received {branch} ns"
     );
     completed && single.saturating_mul(2) > branch && branch.saturating_mul(2) > single
+}
+
+pub(crate) fn report_cross_cpu_service(context: &mut ThreadContext) {
+    let mut cpus = [0; 4];
+    let count = percpu::online_count();
+    if !matches!(count, 2 | 4) {
+        return;
+    }
+    let cpus = &mut cpus[..count];
+    for (cpu, (id, _)) in cpus.iter_mut().zip(percpu::online_targets()) {
+        *cpu = id;
+    }
+    let Some(root) = world::root() else {
+        return;
+    };
+    begin();
+    let narrow = child(context, root, 0);
+    let wide = child(context, root, 2);
+    let sample = (|| measure_cross_cpu_service(context, cpus, [narrow?, wide?]))();
+    if !finish(context, [narrow, wide]) {
+        warn!("threads: cross-CPU service sample worlds did not retire");
+    }
+    let Some((elapsed, samples)) = sample else {
+        warn!("threads: cross-CPU service sample unavailable on {count} processors");
+        return;
+    };
+    let mut narrow_total = 0;
+    let mut wide_total = 0;
+    for (&cpu, [narrow, wide]) in cpus.iter().zip(samples) {
+        narrow_total += narrow;
+        wide_total += wide;
+        info!("threads: cross-CPU service cpu={cpu} narrow_ns={narrow} wide_ns={wide}");
+    }
+    info!(
+        "threads: cross-CPU service processors={count} elapsed_ns={elapsed} narrow_ns={narrow_total} wide_ns={wide_total}"
+    );
+}
+
+fn measure_cross_cpu_service(
+    context: &mut ThreadContext,
+    cpus: &[usize],
+    [narrow, wide]: [NodeRef; 2],
+) -> Option<(u64, [[u64; 2]; 4])> {
+    const WINDOW_MS: u64 = 250;
+    let shared = cpus.len() / 2;
+    for (index, &cpu) in cpus.iter().enumerate() {
+        let (first, second) = if index < shared {
+            (narrow, wide)
+        } else {
+            let descendant = child(context, wide, 0)?;
+            (descendant, descendant)
+        };
+        if !start(context, first, cpu) || !start(context, second, cpu) {
+            return None;
+        }
+    }
+    if !runs_until(2000, || STARTED.load(Ordering::Acquire) == 2 * cpus.len()) {
+        return None;
+    }
+
+    let snapshot = || {
+        let mut samples = [[0; 2]; 4];
+        for (sample, &cpu) in samples.iter_mut().zip(cpus) {
+            let queue = QUEUES[cpu].lock_ranked();
+            *sample = [
+                queue.accounts.consumed(narrow),
+                queue.accounts.consumed(wide),
+            ];
+        }
+        samples
+    };
+    let before = snapshot();
+    let started = time::now_ns();
+    sleep_ms(context, WINDOW_MS);
+    let elapsed = time::now_ns().saturating_sub(started);
+    if !time::is_calibrated() || elapsed == 0 {
+        return None;
+    }
+    let mut samples = snapshot();
+    for ([narrow, wide], [before_narrow, before_wide]) in samples.iter_mut().zip(before) {
+        *narrow = narrow.checked_sub(before_narrow)?;
+        *wide = wide.checked_sub(before_wide)?;
+    }
+    let valid = samples[..cpus.len()]
+        .iter()
+        .enumerate()
+        .all(|(index, &[narrow, wide])| {
+            (narrow != 0 || wide != 0) && (index < shared || narrow == 0)
+        });
+    valid.then_some((elapsed, samples))
 }

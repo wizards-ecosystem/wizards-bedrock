@@ -36,7 +36,9 @@ mod selftest;
 #[cfg(feature = "selftest")]
 use selftest::{LIVE, RETIREMENTS};
 #[cfg(feature = "selftest")]
-pub(crate) use selftest::{live, retirements, subtree_service_is_independent_of_population};
+pub(crate) use selftest::{
+    live, report_cross_cpu_service, retirements, subtree_service_is_independent_of_population,
+};
 
 const BOOT_STACK_BYTES: u64 = 32 * 1024;
 

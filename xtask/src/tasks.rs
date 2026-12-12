@@ -94,8 +94,8 @@ pub(crate) fn ci(paths: &Paths) -> Result<()> {
     test(paths)?;
     supply_chain::verify(paths)?;
     vendor::verify(paths)?;
-    test_boot(paths, Profile::Release)?;
-    test_boot(paths, Profile::Dev)?;
+    test_boot(paths, Profile::Release, false)?;
+    test_boot(paths, Profile::Dev, false)?;
     boot_check(paths, Profile::Release)?;
     degraded_check(paths, Profile::Release)?;
     store_check(paths)?;
@@ -130,12 +130,13 @@ pub(crate) fn test(paths: &Paths) -> Result<()> {
     cargo::run(paths, "tests", &args)
 }
 
-pub(crate) fn test_boot(paths: &Paths, profile: Profile) -> Result<()> {
+pub(crate) fn test_boot(paths: &Paths, profile: Profile, four_cpus: bool) -> Result<()> {
     let run = RunDirectory::create(paths)?;
     image::build(paths, profile, Kernel::SelfTest, &run.image(), None)?;
-    let processors = match profile {
-        Profile::Release => qemu::Processors::Two,
-        Profile::Dev => qemu::Processors::One,
+    let processors = match (profile, four_cpus) {
+        (_, true) => qemu::Processors::Four,
+        (Profile::Release, false) => qemu::Processors::Two,
+        (Profile::Dev, false) => qemu::Processors::One,
     };
     qemu::run_selftest(&run, SELFTEST_QUIET, processors)
 }

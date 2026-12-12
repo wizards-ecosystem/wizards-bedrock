@@ -53,6 +53,7 @@ OPTIONS:
     --check           fmt only: do not rewrite
     --all             clean only: also remove the generated vm/ directory
     --shipped         vmware tasks: select the image users boot, not self-test
+    --four-cpus       test-boot: repeat the self-test boot with four processors
     --per-cpu-pins    ipc-bench: use one world pin publication slot per processor
     --quiescent-pins  ipc-bench: reclaim after observing processor quiescence
     --timings         e1000e-check: report guest publication and wake timings
@@ -104,7 +105,10 @@ pub enum Task {
     Clippy,
     Fmt(FmtMode),
     Test,
-    TestBoot(Profile),
+    TestBoot {
+        profile: Profile,
+        four_cpus: bool,
+    },
     BootCheck(Profile),
     DegradedCheck(Profile),
     VerifyVendor,
@@ -135,6 +139,7 @@ struct Options {
     check: bool,
     all: bool,
     shipped: bool,
+    four_cpus: bool,
     pins: Option<PinMode>,
     timings: bool,
     passthrough: Option<Vec<OsString>>,
@@ -159,6 +164,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
             "--check" => options.check = true,
             "--all" => options.all = true,
             "--shipped" => options.shipped = true,
+            "--four-cpus" => options.four_cpus = true,
             "--timings" => options.timings = true,
             "--per-cpu-pins" | "--quiescent-pins" => {
                 let pins = if flag == "--per-cpu-pins" {
@@ -201,6 +207,9 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     }
     if options.shipped && !matches!(name, "vmware" | "qualify-vmware") {
         bail!("`--shipped` does not apply to `{name}`");
+    }
+    if options.four_cpus && name != "test-boot" {
+        bail!("`--four-cpus` does not apply to `{name}`");
     }
     if options.pins.is_some() && name != "ipc-bench" {
         bail!("IPC benchmark pin options do not apply to `{name}`");
@@ -254,7 +263,10 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "fmt" if options.check => Task::Fmt(FmtMode::Check),
         "fmt" => Task::Fmt(FmtMode::Write),
         "test" => Task::Test,
-        "test-boot" => Task::TestBoot(profile),
+        "test-boot" => Task::TestBoot {
+            profile,
+            four_cpus: options.four_cpus,
+        },
         "boot-check" => Task::BootCheck(profile),
         "degraded-check" => Task::DegradedCheck(profile),
         "supply-chain" => Task::SupplyChain,
