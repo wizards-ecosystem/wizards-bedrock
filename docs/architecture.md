@@ -287,18 +287,19 @@ to a new child whose mask lies within the parent's and never takes what the pare
 promised, and a refusal changes nothing. For each colour the unused reservations never exceed the
 free frames, so the kernel's own allocations take only unreserved frames and a reserved frame can
 always be taken. An operation calls `pool::earmark` first and then takes `ArenaFrame`s that cannot
-fail; each arrives zeroed and is zeroed when released. `pool::dissolve` pops the arena's surrendered
-list in bounded steps, zeroing and freeing each frame, and then returns the reservation to the heir
-with its `used` counts at zero. A two-level bitmap finds an available arena slot under the same
-lock. One word names full groups and each group holds 64 occupied or retired slots. Every
-`ArenaId` includes the generation. The last generation retires its slot. Each node counts its
-`ArenaFrame` and `SealedFrame` tokens, and dissolve refuses with no change while that count or an
-earmark is not zero, so no safe handle reaches a frame it frees. A holder ends a token either by
+fail; each arrives zeroed and is zeroed when released. `pool::dissolve` scrubs a bounded prefix of
+the arena's surrendered list outside the allocator lock. It frees the scrubbed frames under the
+lock and returns the reservation to the heir when no frames remain charged. A two-level bitmap
+finds an available arena slot under the same lock. One word names full groups and each group holds
+64 occupied or retired slots. Every `ArenaId` includes the generation. The last generation
+retires its slot. Each node counts its `ArenaFrame` and `SealedFrame` tokens, and dissolve refuses
+with no change while that count or an earmark is not zero, so no safe handle reaches a frame it
+frees. A holder ends a token either by
 releasing it (zeroed and credited at once) or by `surrender`, which costs constant time and leaves
 the frame charged. A surrendered frame's record turns `Surrendered`, still naming the arena, and
 links the frame surrendered before it; the head sits in the arena's node. The frame's own bytes stay
 untouched, since a processor may still walk a surrendered table. With no token left, those frames
-are all the arena still holds, so dissolve never reads the frame table.
+are all the arena still holds, so dissolve follows only their links.
 
 Kernel objects made for a world live in object pages (`wost/src/mm/slab.rs`). An `ObjectPage` owns
 one arena object frame and holds `libs/object-pool`'s slot state, one borrow count per slot and the
@@ -376,8 +377,9 @@ names its node and generation; once no hold borrows the record, holds it alone (
 holds touch only Free worlds), leaves every ancestor's set and only then credits the
 nearest ancestor still holding a set with its own slot and unspent budgets, releases every object
 page, drops the record in its slot and bumps the node's generation; and then dissolves the arena,
-popping its surrendered list 512 frames at a time, each frame zeroed and credited once to the
-nearest Live ancestor, chosen again for every chunk. Only descendant detach can delay an ancestor's closure.
+taking up to 512 surrendered frames at a time. A single dissolver pins the prefix, releases the
+frame lock to zero the contents, then reacquires it to credit the nearest Live ancestor.
+Each frame stays taken until the credit. The recipient is chosen again for each chunk. Only descendant detach can delay an ancestor's closure.
 A descendant still dying returns its own share when it detaches, so each set holds at most the
 members its world's budget paid for at every instant.
 
@@ -605,9 +607,10 @@ stays at the last trusted value and scheduling continues on a private epoch.
 The processor that calibrated owns the clock: only its expiries arm and judge the PIT watchdog,
 and another processor's alarm programs only its own APIC timer. The origin is stored before the
 conversion, which is published with Release and read with Acquire, so a reader on any processor
-that sees a rate sees the origin taken with it. Revocation is one compare-and-swap of one word that
-holds the last trusted reading, and after it the scheduler epoch is that reading plus the owner's
-expiries since. A processor joins only if its `IA32_TSC_ADJUST` equals the owner's and a step test
+that sees a rate sees the origin taken with it. All processors publish the greatest reading in one atomic word. An older sample
+cannot roll back time or overwrite revocation. A counter below the origin or a watchdog
+failure freezes that same word. The private scheduler epoch then advances from the frozen
+reading by the owner's expiries. A processor joins only if its `IA32_TSC_ADJUST` equals the owner's and a step test
 run on both at once, each reading the counter under one lock, never sees it go back
 (`time::counter_matches_owner`, `time::counter_steps_forward`). An NVMe or VT-d wait is
 bounded by the clock, through `timebase::PollLimit` for NVMe, with a spin count only when no clock
@@ -840,8 +843,8 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 8 | `Random` | fills `length` bytes of `buffer` from `at` with output of the caller's world stream; completes with the byte count, or `UNAVAILABLE` before the generator is seeded |
 | 9 | `Close` | ends `handle`; its object goes once no handle or kernel reference holds it |
 | 10 | `BufferRegister` | makes the shareable memory object `handle` (`READ WRITE`) buffer `argument`, 1 to 15 (`BAD_BUFFER` otherwise); a sealable object answers `DENIED`, a registered index `BUSY` |
-| 11 | `MemoryCreate` | makes an object of `argument` zeroed pages in the caller's world. Flag bit 0 makes it shareable. Flag bit 1 lets the root create a shareable VirtIO block loan with ten pages per queue, and completes with `extra = 1` for a writable device. The field `second` gives a shareable object that many mapper slots, at most 64 (`limits::MAPPERS`, `LIMIT` past it, `DENIED` on a sealable object), paid for by the caller. The handle carries `TRANSFER READ WRITE MAP`, plus `DUPLICATE` for shareable objects |
-| 12 | `MemoryCopy` | copies `length` bytes from object `second` at byte `argument` into object `handle` at byte `offset`; needs `READ` and `WRITE`, and both ranges inside their objects (`BAD_BUFFER` otherwise) |
+| 11 | `MemoryCreate` | makes an object of `argument` zeroed pages in the caller's world. Flag bit 0 makes it shareable. Flag bit 1 lets the root create a shareable VirtIO block loan with ten pages per queue, and completes with `extra = 1` for a writable device. Bits 2, 3 and 4 select root-created VirtIO network (36 pages per pair), 82574L (66 pages) and NVMe (32 pages) loans respectively. The field `second` gives a shareable object that many mapper slots, at most 64 (`limits::MAPPERS`, `LIMIT` past it, `DENIED` on a sealable object), paid for by the caller. The handle carries `TRANSFER READ WRITE MAP`, plus `DUPLICATE` for shareable objects |
+| 12 | `MemoryCopy` | copies `length` bytes from object `second` at byte `argument` into object `handle` at byte `offset`, including overlapping ranges of one object as if through a temporary buffer; needs `READ` and `WRITE`, and both ranges inside their objects (`BAD_BUFFER` otherwise) |
 | 13 | `MemorySeal` | with flag bit 0, seals the sealable object `handle` read-only, or with bit 1 for execution against the code quota `second` (`MODIFY`, `NO_QUOTA` past it); needs `WRITE` and no writer (`BUSY`), and a writable mapping is a writer. Completes with the new handle `DUPLICATE TRANSFER READ MAP`; the old value is gone |
 | 14 | `SpaceCreate` | makes an empty staged space in the caller's world; completes with a handle `TRANSFER MAP` that `Reserve`, `Map`, `Unmap` and `ProcessSpawn` name. `NO_MEMORY` when the arena cannot cover its tables |
 | 15 | `Reserve` | records `argument` pages in space `handle` (0 for the caller's, `MAP`). A zero `offset` chooses a seeded range aligned to 2 to the power of `flags` pages (at most 9). A nonzero `offset` supplies a page-aligned address and requires zero `flags`. Returns the address or `NO_ADDRESS` |
@@ -849,13 +852,22 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 17 | `Unmap` | removes the whole mapping record at `argument` of `length` pages (`NOT_FOUND` otherwise) and completes after the flush that cleared its translations; only then does a writable record's writer go |
 | 18 | `WorldCreate` | makes a child of the caller's world from the 40-byte world descriptor in buffer 0 at `at` (8-byte aligned): version 2, frames per colour, colour mask (0 for the parent's), descendants, threads and handles per table, flags (bit 0 grants the raw time right) and precision in nanoseconds (`u64` at 32, 0 for the parent's). Completes with a world handle `DUPLICATE TRANSFER INSPECT SPAWN KILL`; `NO_MEMORY` when the parent cannot donate the frames, `LIMIT` past a budget, the depth, the parent's mask, or a precision finer than the parent's or not the root's times a power of two, `DENIED` for an unknown flag or a raw grant from a world without the right, `DEAD` when an ancestor is dying |
 | 19 | `WorldKill` | needs `KILL`; completes once the world is gone and its frames are its heir's, after its descendants detach; `DEAD` for a world already dying, `DENIED` for the root, `NO_ROOM` past 8 waiting kills of one world. A cancel ends the wait, not the kill |
-| 20 | `WorldInspect` | `handle` names a world (`INSPECT`) or is 0 for the caller's; completes with reserved and used frames. With `WORLD_SERVICE` (bit 0), the root alone can read subtree CPU nanoseconds rounded down to its clock precision and `extra` holds NVMe file reads in 512-byte units |
+| 20 | `WorldInspect` | `handle` names a world (`INSPECT`) or is 0 for the caller's; completes with reserved and used frames. With `WORLD_SERVICE` (bit 0), the root alone can read subtree CPU nanoseconds rounded down to its clock precision and `extra` holds submitted NVMe reads from file service and driver batches in 512-byte units |
 | 21 | `ProcessSpawn` | spawns a process from the 64-byte spawn descriptor in buffer `buffer` at `at` (8-byte aligned, `native_abi::spawn`) into the caller's world or a descendant (`SPAWN`); consumes the staged space and moves the bootstrap endpoint (both `TRANSFER`). Completes with a process handle `DUPLICATE TRANSFER WAIT INSPECT`; `DENIED` for a bad start or stack, `NO_QUOTA`, `NO_MEMORY`, `LIMIT`, `DEAD` |
 | 22 | `Wait` | needs `WAIT` on a process handle; completes when the process has ended with the detail as value and the kind (1 exited, 2 faulted, 3 killed) as `extra`; `LIMIT` past 4 pending waits |
-| 23 | `ThreadCreate` | starts a thread of the calling process at `argument` with its stack top in `offset` and `second` in `rdi`, and no entry block. The entry must lie in an executable record of a sealed executable object and the top, 16-byte aligned, just above a writable object record, in the caller's space (`DENIED` otherwise); `LIMIT` past the world's threads limit, `BUSY` while another thread's operation has the space, `DEAD` once the process is ending |
+| 23 | `ThreadCreate` | starts a thread of the calling process at `argument` with its stack top in `offset` and `second` in `rdi`, and no entry block. The entry must lie in an executable record of a sealed executable object and the top, 16-byte aligned, just above a writable object record, in the caller's space (`DENIED` otherwise); `LIMIT` past the world's threads limit, `BUSY` while another thread's operation has the space, `DEAD` once the process is ending. For a bound driver the flag `NETWORK_SHARD` (1), `NVME_SHARD` (2) or `E1000E_SHARD` (4) places the thread on the processor for generation `handle` and shard `length` (zero for the 82574L) |
 | 29 | `ReadDirectory` | needs `ENUMERATE` on a directory handle. Reads one page into a 512-byte region of buffer 0 and returns the number of bytes produced. With flag bit 0, resumes from the cookie at the start of that region |
 | 30 | `WriteConsole` | needs `WRITE` on a framebuffer console handle. Copies up to 256 bytes of UTF-8 from buffer 0 at `at` and completes with the byte count once rendered |
 | 31 | `ReadInput` | needs a keyboard handle with `READ` and without `TRANSFER`. Completes with one Unicode scalar from a translated keypress. Waits on an empty text queue and accepts cancellation |
+| 32 | `VirtioBlockAttach` | the root lends memory `second` to the driver world `handle` and receives the generation and queue count |
+| 33 | `VirtioBlockQueue` | obtains a DMA address pair at `offset` on shard `length` under generation `argument` |
+| 34 | `VirtioBlockNotify` | rings the bound shard and returns the prior interrupt sequence |
+| 35 | `VirtioBlockInterrupt` | waits for a new interrupt sequence on the bound shard |
+| 36 | `VirtioNetworkAttach` | like block attach, for receive/transmit pairs |
+| 37 | `VirtioNetworkQueue` | obtains a DMA address pair for the bound network shard |
+| 40 | `NvmeAttach` | the root lends `second` to `handle` on queue `length` for native blocks `[argument, offset)` and receives the generation and native block size |
+| 45 | `E1000eAttach` | the root lends `second` to `handle` with completion processor index `length` and receives the generation |
+| 46 | `E1000eQueue` | binds generation `argument` and obtains the DMA pair at `offset` |
 
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
 (4), `CANCELLED` (5), `NOT_FOUND` (6, a cancel that named nothing in flight), `NO_ROOM` (7),
@@ -897,6 +909,11 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 8 | `Uptime` | reads the caller's world clock in nanoseconds |
 | 9 | `BlockNotify` | rings the bound VirtIO block shard in `rsi` under generation `rdi` and returns the 63-bit interrupt sequence before the notification |
 | 10 | `BlockWait` | waits on the same generation and shard for a sequence other than `rdx` until the absolute world deadline in `r10` and returns the observed sequence |
+| 11 | `NetworkNotify` | like `BlockNotify` with the receive or transmit queue in `rsi` |
+| 12 | `NetworkWait` | like `BlockWait` for the network queue |
+| 13 | `NvmeReadBatch` | reads 32 native blocks under generation `rdi` on lane `rsi` from LBA `rdx` and returns the native block size |
+| 16 | `E1000eNotify` | publishes receive and transmit tails in `rsi` and `rdx` for generation `rdi`. All ones skips a tail |
+| 17 | `E1000eWait` | waits on generation `rdi` after sequence `rsi` until deadline `rdx` |
 
 The block calls return the negated ring status on refusal. They authorize the caller against the
 queue lease and its generation. A waiter rechecks that lease when it wakes.
@@ -909,14 +926,16 @@ synchronous call is admitted as a ring `ChannelCall` is, but its cell and stagin
 thread's record, and the reply right names that thread: a call word carries a tag bit telling a
 thread cell from a pending slot, beside the slot and the cell generation. A thread blocked in
 `Receive` waits armed on its endpoint with the sequence of its wait. A call that pops such a reader
-claims its wait and hands it the processor directly (`thread::wait_handing`), without the
-scheduler's choice. The server inherits the caller's entity and the root caller's world
+claims its wait and places it on the run queue (`thread::wait_handing`). The scheduler still
+selects the least-served subtree. The server inherits the caller's entity and the root caller's world
 account. The actual receiver checks the message it dequeued, including calls that were
-already queued. A loan names both the immediate and root call generations. Dispatch and
-charge recheck them and the paying world's liveness. Delivered service also debits the
+already queued. A loan names the immediate and root call generations and its chain depth. Dispatch and
+charge check each intervening loan and call generation and the paying world's liveness. A chain
+may contain at most 16 calls; another synchronous call returns `LIMIT` before admission.
+Delivered service also debits the
 root thread's lag. The debit survives a race with parking or wake placement and is
 applied to the thread once. A matching reply closes the interval before waking its caller.
-The two generation checks cover the ends of the chain, without walking intermediate servers. A blocked borrower releases its payer hold and validates again
+A blocked borrower releases its payer hold and validates again
 on placement. The caller waits on its
 cell until an outcome, its deadline or a kill. A deadline or a kill moves the cell to `TimedOut` or
 `Cancelled` through the same transition as a ring call's, writing `DELIVERED` when the server had
@@ -1268,7 +1287,8 @@ The world handle needs `KILL` and the local memory handle needs `READ WRITE MAP`
 returns a connection generation and the queue count. `VirtioBlockQueue` (33) takes the generation
 as `argument`, a zero-based shard as `length` and a zero-based page pair as `offset`. It binds
 the caller's process and returns the pair's device-readable and device-writable DMA addresses.
-The block driver requests all five pairs of a shard with one `RingEnter`. After a
+The block witness requests all attached shards’ queue pairs in one stream of ring batches,
+with at most eight queries per `RingEnter`. After a
 notification it checks the used ring before reading the clock for an interrupt wait. All waits
 for the same batch share a deadline.
 `VirtioBlockNotify` (34) takes the generation and shard and rings the
@@ -1303,14 +1323,29 @@ the surviving receipt. The host independently checks the hash chain and all occu
 This workload has one ordered stream, deterministic effects and a nonwrapping 16-bit batch id.
 
 VirtIO network uses the same requester admission and drain with a separate device service.
-One MSI-X entry signals the receive and transmit queues on the same processor. Each queue has
-32 descriptors. The device reads descriptors, available rings and transmit payloads, and writes
-used rings and receive payloads. The root creates the 36-page loan with `NETWORK_QUEUE` and
-attaches it to a child with `VirtioNetworkAttach` (36). The bound process obtains DMA addresses
-with `VirtioNetworkQueue` (37) and uses `NetworkNotify` and `NetworkWait` for queue numbers
-0 (receive) and 1 (transmit). The used rings identify which buffers have completed.
-The network driver requests the eighteen address pairs in batches of eight, eight and two.
-Both drivers check the completion token and status for every pair.
+Each shard has receive and transmit queues with one MSI-X entry routed to the shard's
+processor. Every queue has 32 descriptors. The device reads descriptors, available rings and
+transmit payloads, and writes used rings and receive payloads. The root creates a
+`NETWORK_QUEUE` loan with 36 pages per pair and attaches it with `VirtioNetworkAttach` (36).
+The kernel activates multiple pairs through a control queue that uses kernel-owned DMA pages.
+The bound process obtains each shard's eighteen DMA address pairs with `VirtioNetworkQueue`
+(37), then creates a thread on the shard's processor with `ThreadCreate` and
+`NETWORK_SHARD`. For shard `n`, `NetworkNotify` and `NetworkWait` use queue numbers
+`2n` (receive) and `2n + 1` (transmit). Both doorbells share a single producer claim for
+the generation. Retirement withdraws the doorbells, clears producer claims, and drains the
+DMA domain before reconnect can use the client's pages.
+
+The Intel 82574L path claims BAR0 and the MSI-X table while bus mastering is fenced. It
+uses one receive and one transmit ring with 64 legacy descriptors each. A 66-page
+client loan holds the two bidirectional descriptor pages, 32 read-only transmit pages
+and 32 write-only receive pages in one requester domain. The first successful
+`E1000eQueue` (46) binds the process for the generation created by the root's
+`E1000eAttach` (45). The attach selects the processor for the remapped completion
+vector. The bound process can start a thread on that processor using its generation.
+Only the bound process on the selected processor can publish receive and transmit
+tails through `E1000eNotify` or wait for completion through `E1000eWait`. Teardown
+fences the requester, disables its engines and interrupts, then drains and retires
+its DMA mappings before the client can lend the pages again.
 
 ## 9. Storage and the VFS
 
@@ -1320,16 +1355,34 @@ to bus mastering, started and made to read block 0. A failed candidate is retire
 rollback before the next is tried. QEMU and VMware each present a namespace-less controller first,
 so the retirement path runs on every boot.
 
-The driver (`kernel/src/nvme.rs`, over `libs/nvme`) brings up one controller with one I/O queue
-pair, polled and read-only. Queue size, doorbell stride, timeouts and page sizes come from `CAP`,
+The driver (`kernel/src/nvme.rs`, over `libs/nvme`) brings up one controller with a primary polled I/O
+queue pair for FAT reads and provisioned store access. Queue size, doorbell stride, timeouts and page sizes come from `CAP`,
 and every poll is bounded. Controller interrupts are masked through `INTMS`. Namespaces use 512-byte
 or 4096-byte blocks without metadata. Identify Controller bounds each read by MDTS and a
-128 KiB buffer. One command is outstanding at a time. Larger reads split, and a PRP list
+128 KiB buffer. The primary pair runs one command at a time. Larger reads split, and a PRP list
 describes transfers beyond two pages. Adjacent FAT sectors can share the last native read.
 Admission maps the buffer before enabling bus mastering. The queue and transfer mappings stay installed while the controller runs, so command
 polling keeps the IOMMU lock free. A timeout or protocol anomaly clears `CC.EN`. Once
 `CSTS.RDY = 0` is observed, the driver revokes all DMA mappings and drains the IOMMU. An uncertain
 stop or revocation withholds the affected frames for the boot. Later reads complete with `IO`.
+
+Up to four more polled pairs each carry one batch of 32 native reads at a time.
+The root grants a child a range and 32 client pages. The kernel checks the range,
+processor, generation and bound process, builds the commands and rings the doorbell.
+The device may only write the client pages. Completions can arrive out of order.
+Each command identifier must appear exactly once before the queue can be lent again.
+Controller failure stops the other lanes too. A healthy pair keeps its queue memory
+across reconnect while the old payload mappings are drained.
+
+A disposable 16 MiB NVMe namespace is writable only under the QEMU `WZNS` handoff.
+The requester, controller serial and partition table must match. The store addresses
+4 KiB blocks between the two 1 MiB guards through a separate device-readable write
+page. The store flushes payloads before publishing an alternate root and flushes that
+root before acknowledging it. A successor owner starts with an empty index. The old
+root must be retired durably before its blocks can be reused, including after a restart.
+The boot check restores the loader by SHA-256 and compares it byte for byte against
+the trusted boot module before executing it. It also checks a one-chunk clone, which
+never runs. The writable path ends with a flush, normal shutdown and DMA revocation.
 
 `libs/fat32` is a read-only, allocation-free FAT32 reader over any `Sectors` source, the same crate
 on the host and in the kernel. The volume starts at sector 2048 of the namespace
@@ -1345,21 +1398,46 @@ names `storage` and `console` (`kernel/src/devfs.rs`). A device is its own `Node
 paths, escapes and over-long names are refused, and there is no root. Each `Read` names its own
 offset.
 
+The mutable tmpfs service (`libs/tmpfs`, `witness/ring3/src/tmpfs.rs`) is separate from that
+boot fixture. Each instance runs in a client world with one bootstrap channel, which is the
+namespace authority. The witness starts instances in two worlds and exercises their isolation.
+A server reserves 32 stack pages in its child world; its fixed arena holds two files of up to
+8192 bytes each, two open tokens and a total logical byte limit of 8192. The fixed arena is paid
+whether or not files are filled; no request can grow it. Names are nonempty components of at most
+32 bytes, excluding NUL, slash, `.` and `..`. Create, lookup, read, write, truncate, unlink and
+close all refuse invalid or exhausted requests. Writes and growth are atomic on quota failure,
+including integer overflow. Gaps and grown or reused bytes read as zero. Unlink invalidates all
+open tokens for that file; close invalidates one token. Generations prevent deleted identities
+from becoming valid when slots are reused. Killing the world reclaims the service and its pages.
+
+`native_abi::tmpfs` names its channel protocol. Every message is exactly 64 bytes with little-endian
+64-bit words. A request carries the version in the high 32 bits and the operation in the low 32 bits of the
+word at byte 0, token at 8, offset or truncate length at
+16, payload length at 24 and up to 32 payload bytes at 32. Create and lookup take a name as the
+payload; write takes data; read takes a maximum payload length. A response carries the version and status in the high and low halves of the word at 0,
+new token at 8, transferred byte count at 16 and read data at 32. Shutdown ends the instance.
+Tokens are scoped to the issuing endpoint, including across server restarts. Requests carry no
+handles. Any holder of the endpoint may use its namespace and shut it down.
+
 `RingEnter` admits file operations and console writes to an eight-slot FIFO in the submitting
 world (`kernel/src/queue/work.rs`). Its first queued request pays one arena frame, returned when
 the last request completes or is cancelled. A full queue or a missing frame answers `NO_ROOM`.
-`OpenAt` reserves its handle slot and copies its path at admission. A single worker selects a world through
-a second service tree. It charges the requesting world for CPU time and charges each ancestor
+`OpenAt` reserves its handle slot and copies its path at admission. Each request holds the current
+paying world, including a live synchronous caller's account. A single worker selects a payer through
+a second service tree and rotates among the owners whose queue heads name that payer. It charges
+the payer for CPU time and charges each ancestor
 for submitted NVMe sectors in 512-byte units with a minimum of one per turn. A lookup advances
 one component or one FAT directory sector per turn. The worker validates the pending operation
-and runs it outside the locks.
+and runs it outside the locks. A queued request keeps its payer generation until cancellation or
+completion, so work already admitted remains charged there even if its caller exits.
 
 A FAT file read holds its place at the head while it seeks. Each turn caches one table sector
 for each of the two chain walkers. After at most twelve table reads it either reaches the
 offset or saves the cluster, visit count and cycle check for the next pass. Between turns the
 request is cancellable. Only the final turn copies bytes. A 512-byte ring read can cross one
 cluster boundary, costing up to three more table reads and two data reads. The first turn
-also mounts the volume. Phase 10's object store replaces the FAT reader and file worker.
+also mounts the volume. This read-only path remains separate from the image store and the
+mutable tmpfs server in ring 3.
 
 ## 10. Console and input
 
@@ -1454,6 +1532,10 @@ taking pins. `models/Call.tla` checks the `libs/channel-state` call cell over tw
 cell, racing reply, close of the reply right, cancel, timeout and the death of either side: each
 call has exactly one outcome, a reply right succeeds at most once and only on the call it names, a
 received call is never peer closed, and each moved handle is in exactly one place.
+`models/ServiceLoan.tla` checks a sampled three-hop delivered loan against cancellation, cell
+generation reuse and payer death. Its unchecked-ancestor mutation admits a charge after the
+middle call ends. It abstracts each validation as one sample and does not model the elapsed
+interval between scheduler charges.
 `models/Rehome.tla` checks the endpoint re-home over one channel whose ends both move, bounce and
 lose the world they left, racing writes, closes and world deaths: at rest each live end names its
 peer's current record or reports peer closed with its peer dead, each entry is in exactly one

@@ -259,11 +259,19 @@ Phase 9:
   witness fills all 32 request slots on each active queue after reconnect (D-803). The QEMU
   scratch witness streams writes and measures three recoveries with kills a second apart.
   It verifies receipts and restores client state after a whole VM dies (D-820, D-821).
-  NVMe retains its domain.
-- VirtIO network runs a receive/transmit pair in a fenced process (D-807).
+  NVMe retains its domain. `cargo xtask recovery-check` also requires all six pauses
+  from kill through durable acknowledgment to be under 50 ms. This has missed the bound
+  under TCG. The functional boot check alone cannot sign off recovery latency.
+- VirtIO network runs per-core receive/transmit pairs in a fenced process (D-807, D-828).
   `cargo xtask net-check` exchanges batches of 32 Ethernet frames with an isolated QEMU
-  peer across two driver generations. Per-core network pairs and the comparison with the
-  kernel executor remain open.
+  socket peer across two driver generations. `cargo xtask net-bench` compares four pairs
+  in the kernel and fenced modes and exercises reconnect on all four (D-829).
+  The comparison needs Linux with `/dev/net/tun`, unprivileged user and network namespaces,
+  and Python 3 to provision the isolated Ethernet peers.
+- `cargo xtask e1000e-check` uses an Intel 82574L with one fenced receive/transmit pair
+  (D-836, D-841). It compares batches of 32 frames in the kernel and fenced modes using
+  each of four CPUs in turn. The check wraps both rings, kills a driver with an armed
+  receive descriptor and reconnects with the same client loan (D-842).
 - `cargo xtask block-bench` compares the kernel and fenced VirtIO block paths in three
   four-processor QEMU boots. Each mode runs four producers using the same batch code. The
   kernel executor retires the read-only device before the fenced driver acquires it (D-805,
@@ -271,23 +279,32 @@ Phase 9:
 - Claims are linear tokens never dropped, and uncertain outcomes park in write-only statics
   (`kernel/src/pci.rs`, `kernel/src/iommu.rs`, `kernel/src/nvme.rs`). Restartable drivers need a
   revoke that cannot be refused.
-- NVMe polls one command at a time on long-lived queue and transfer mappings
-  (`kernel/src/nvme.rs`, `kernel/src/nvme/io.rs`). It revokes all its DMA mappings after observing
-  a stop. A fenced driver needs per-core queues and a bring-up it can rerun after reset.
+- `cargo xtask nvme-bench` compares four polled hardware queues with four pinned producers
+  in a driver process (D-832, D-843). It checks both native block sizes, rejects stale and
+  out-of-range reads, and verifies the exact sector charge before and after world teardown.
+  A healthy controller can lend a retired pair again. Recovery from controller failure still
+  stops at quiescence or quarantine. Automatic reset and readmission remain open.
+- Qualification requires all device comparisons within the ten percent band. The four-pair
+  TAP run and VMware qualification need their respective hosts. The 82574L check has one
+  active hardware pair and cannot demonstrate four concurrent pairs.
 
 Phase 10:
-- The read-only NVMe path identifies controller limits, splits reads and uses PRP lists
-  for 512-byte and 4 KiB blocks (D-819). Writes, flush and shutdown remain open.
-- FAT32 starts at sector 2048. File seeks yield after at most twelve table reads per turn
-  (D-811). A lookup yields between components and directory sectors (D-818).
-- A single-writer copy-on-write extent checkpoints up to 6 KiB with content checksums,
-  chunk reuse and compare-and-publish. It backs the scratch client's journal (D-821).
-  The object store needs a partition table, a bounded block-range capability and extents over
-  buffers mapped once.
-- The VFS, tmpfs, devfs and file worker run in the kernel (`kernel/src/vfs.rs`,
-  `kernel/src/queue/work.rs`). They are replaced, not extended.
-- Each world funds eight file-work slots. A shared worker charges native read sizes across
-  the whole ancestry. Explicit bandwidth reservations remain open.
+- The normal NVMe path bounds reads by MDTS and uses PRP lists for 512-byte and 4 KiB blocks
+  (D-819). A separate provisioned range permits writes, flush and normal shutdown (D-831).
+  FAT32 stays read-only. File seeks yield after at most twelve table reads per turn (D-811).
+  A lookup yields between components and directory sectors (D-818).
+- `cargo xtask store-check` publishes the flat ring 3 loader and a one-chunk clone, checks
+  physical deduplication, and boots the loader recovered by SHA-256. It checks a damaged
+  image, a malformed partition, both guards, reassignment and sparse reads after reboot
+  (D-833, D-844). The storage authority is provisioned only on disposable QEMU media.
+  The scratch client's small checkpoint and receipts continue to use the VirtIO write path.
+- A ring 3 server handles mutable tmpfs operations for one client world (D-827).
+  The compatibility VFS, static boot files, devfs and FAT worker remain in the kernel.
+  Moving those interfaces to services, exposing persistent images to general world clients
+  and admitting real disks are unfinished.
+- Each world funds eight file-work slots. Shared file work keeps the payer captured at
+  admission. Direct NVMe reads and file turns charge the same device service tree.
+  Explicit bandwidth reservations remain open.
 
 Later phases:
 - The platform is two hypervisors gated by a private `WZDH` table and their CPUID identity, with one

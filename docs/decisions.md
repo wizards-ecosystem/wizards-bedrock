@@ -414,6 +414,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   make memory ring 3 or a device reaches, still zero the run they take, since the kernel may have
   written it. Zeroing on allocation instead would leave kernel and table bytes in free frames, and
   a dirty bit per frame would add state to every record for a cost this pays once per free.
+- **D-847** One dissolver at a time scrubs a dying arena's bounded surrendered prefix outside
+  the allocator lock. The frames remain charged and their links stay intact throughout the scrub.
+  The allocator lock covers publishing the scrubbed frames as free and their accounting credits,
+  so the scrub need not mask interrupts or block other processors' allocations (D-497, D-525).
 - **D-520** A kernel object lives in a slot of an object page, and a reference to it held by
   kernel code is a counted `Hold` rather than a lifetime: a slot with borrows cannot be removed or
   reached mutably, a page with borrows cannot close, and `pool::dissolve` refuses while any object
@@ -493,6 +497,37 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Scheduling, locks and time
 
+- **D-846** A single atomic clock word retains the greatest observed time and a revocation bit.
+  An observation concurrent with revocation cannot advance the frozen clock, and a counter below
+  its calibration origin revokes it at the last served reading. Wrapping that subtraction turned
+  a counter reset or offset error into centuries of elapsed time and could expire a hardware
+  operation immediately. A detecting processor notifies the clock owner, whose reschedule
+  replaces any old alarm and keeps a periodic recovery alarm even while idle; otherwise a remote
+  revocation could leave private scheduler time frozen. A 64-bit counter wrap is outside the
+  supported boot lifetime.
+- **D-838** File admission samples the payer immediately before inserting the request, with local
+  interrupts disabled through the insertion. A cancellation on another processor concurrent
+  with admission may order after that sample; work already admitted keeps the sampled payer.
+  The allocation of a missing queue page happens before this interval, so preemption during
+  allocation cannot carry stale payer authority into a later request.
+- **D-837** If a departing thread exhausts the bounded batch of expired loans, it dispatches the
+  idle thread and immediately revisits the service tree. With no calibrated clock, it instead
+  drains expired candidates until it finds a valid one, since no alarm may wake idle. Dispatching
+  the last expired candidate after moving it to its home account could bypass a less-served subtree.
+- **D-830** A file request holds the payer at admission, including a synchronous loan's root,
+  until cancellation or completion. The ready index groups owner FIFO heads by payer and rotates
+  owners sharing one payer. The worker charges that held generation for CPU and device service,
+  including work finishing after the caller exits. A head leaves the index before its hold is
+  dropped, so teardown cannot recycle an account while queued work still names it.
+- **D-825** A synchronous handoff places the receiver with the caller's entity and lag, then
+  selects through the service tree. Directly dispatching the receiver let repeated calls bypass
+  a less-served sibling subtree. When the caller's subtree wins, its receiver remains eligible
+  for the same dispatch.
+- **D-826** A loan records its chain depth and checks every intervening call generation and
+  inherited loan at dispatch and charge. Checking only the endpoints allowed a cancelled middle
+  call to keep charging the root. Chains are limited to 16 synchronous calls, matching the
+  world-tree depth budget; a further call returns `LIMIT` before admission. This bounds the
+  validation work even for adversarial chains (amends D-756 and D-816).
 - **D-815** A processor picks the least served branch at each level, then uses EEVDF within
   the chosen world. Local work competes as one sibling. Flat selection let four threads take
   four times a peer's service. Empty branches retain debt and earn no idle credit. Each CPU
@@ -774,6 +809,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
   until its teardown has seen it off the processor, and a kernel thread leaves it `Exited`, reusable
   only by another running thread. The reaper's queue is bounded by the thread slots until thread
   records live in arenas.
+- **D-834** `MemoryCopy` copies overlapping ranges in one object in the direction that preserves
+  the source until read. The fixed bounce buffer alone cannot preserve a source longer than the
+  buffer when a forward copy overwrites the next chunk (amends D-533).
 - **D-533** A memory object is a page array of arena data frames in its world, and its state word
   moves by compare and swap from `libs/memory-object`. A seal changes the state first, then seals
   every frame under the object's lock and waits for the flush, then renews the handle's entry in
@@ -1194,6 +1232,49 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## Storage
 
+- **D-844** The cold boot check anchors execution to the flat loader in the boot image.
+  Its SHA-256 selects the stored object and every byte must match before launch. A cloned
+  image with one changed byte exercises chunk sharing but is never executed. A crash
+  between the two D-833 ownership commits can leave valid roots for different owners.
+  The successor must durably retire the old root before the next payload allocation.
+  Reading the new empty namespace needs no repair write.
+
+- **D-843** Root grants a driver world one NVMe queue, one contiguous range of native
+  blocks and 32 client pages. The kernel builds the commands so the driver cannot submit
+  another LBA or redirect DMA. The first successful use binds a process and generation.
+  Process exit closes the lease before record reclamation. Submitted reads debit the
+  current service payer through the same ancestor index as file service, even if the
+  controller subsequently stops. Unsubmitted and rejected batches cost no sectors.
+
+
+- **D-831** Writable NVMe admission requires the QEMU TCG `WZNS` boot handoff for the selected
+  PCI function, the `BEDROCK-STORE` controller serial and the exact scratch partition table.
+  Native 512-byte and 4096-byte writes draw from a dedicated device-read-only DMA page.
+  Each write invalidates the cached read range. A successful store step ends after NVMe Flush
+  where required, normal shutdown, verified controller disable and DMA revocation. The normal
+  FAT32 boot keeps its read-only path. The QEMU check provisions and inspects disposable images.
+
+- **D-832** The NVMe controller asks for four additional queue pairs when its advertised queue
+  depth can hold a batch of 32 with one entry left unused. Each lane owns a pair of DMA queues and
+  reads into client pages mapped for device writes. An LBA interval bounds a lane. Each batch
+  publishes one submission tail and rings one completion head after accepting every command ID.
+  Incomplete or unrecognized completions stop the controller before any affected frames can
+  return. A settled lane drains the client's mappings and lends the idle pair to the next
+  generation. Lanes poll their own completion queues, sharing the controller lock for doorbells.
+
+- **D-833** A single lease holder writes a bounded NVMe partition in 4 KiB store blocks. Images
+  use the SHA-256 of their bytes. A copy-on-write index deduplicates chunks within an owner, and
+  checksummed manifests verify the chunks named by an image. Data and metadata reach stable
+  storage before the alternating root is written and flushed. Reassignment publishes empty roots
+  for both slots before reusing the extent, so old digests are unreachable and unwritten chunks
+  read as zeros (D-748). Released capacity is reclaimed by reassigning the whole range.
+
+- **D-827** Mutable tmpfs is a bounded ring 3 service in each client world, rather than a
+  mutable kernel VFS backend. Its endpoint is the authority for that namespace; file tokens have
+  meaning only on that endpoint. Fixed capacities and an explicit per-world byte limit bound both
+  memory and work. A world pays for its server's copied stack pages, and killing the world reclaims
+  them. This keeps writable storage and its lifetime out of the kernel while FAT remains read-only.
+
 - **D-818** A file turn costs the number of 512-byte sectors submitted to hardware, at least
   one for cached or metadata work. Charge the entire ancestry in a device index separate
   from CPU time. One directory sector or component bounds each lookup turn. Equal turns
@@ -1301,10 +1382,42 @@ number and is added here, as one entry or as an amending id on the entry it chan
 
 ## DMA isolation and PCI
 
+- **D-828** VirtIO network negotiates automatic receive steering when a device and the client
+  can supply more than one queue pair. Each pair receives one source-validated MSI-X route
+  to its processor. A bound process creates the pair's thread on that processor, and the
+  first producer to notify owns both doorbells until the generation retires. The control
+  queue uses separate kernel DMA pages, and admission waits for the exact queue-pair
+  acknowledgement before lending any doorbells.
+
+- **D-829** Each network throughput sample boots one QEMU device and uses four pinned
+  producers in each execution mode. The kernel executor retires the device before the
+  fenced process starts. The host checks all batch-32 traffic in both directions over
+  isolated TAP lanes. The measured process posts fresh receive buffers before it is
+  killed. The host verifies one further batch per lane when the replacement reconnects
+  the same client loan. Three paired samples must produce a median fenced throughput
+  within ten percent of the kernel.
+
+- **D-839** The VirtIO block witness submits address queries for all attached shards as one
+  stream of ring batches. Each query retains the same process and generation checks; filling the
+  ring reduces the number of kernel entries during connection (amends D-813).
 - **D-813** The ring 3 session batches only inline VirtIO queue address queries. Each query
   still names a driver generation and has its own token and result. The session consumes the
   complete batch before reporting a refused query. A deferred operation runs alone so it never
   needs a reorder buffer or a second owner of the completion head.
+
+- **D-842** The 82574L comparison uses the same controller and exchange code for both paths.
+  It serializes one active queue pair across four pinned workers per mode. Each worker
+  exchanges eight warmup batches and 256 timed batches of 32 frames with one isolated peer.
+  The harness compares the two samples for each processor and requires the median throughput
+  ratio to be within ten percent. This controller has two hardware queue pairs.
+- **D-841** The root chooses the completion processor when attaching the 82574L. A bound
+  process can start a thread on that processor using its generation. Tail writes and
+  interrupt waits require the bound process on the selected processor.
+- **D-836** The 82574L uses legacy receive and transmit descriptors in client memory.
+  Both descriptor pages need device read and write access. Transmit payload pages grant
+  device read access and receive payload pages grant device write access. One exact-requester
+  remapped MSI-X vector wakes the process that bound the generation. The kernel keeps the PCI
+  lease and register mapping. It fences and resets the function before retiring the domain.
 
 - **D-807** VirtIO network uses one remapped completion vector for both queues of a receive and
   transmit pair. Used rings distinguish their completions. The client owns the rings and frame
@@ -1436,6 +1549,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   non-requester and its PIIX4 ISA bridge is fenced by masking both 8237 controllers (D-392, D-426).
 
 ## Build, gate and release
+
+- **D-845** QEMU runs reserve their scratch directories by exclusive creation. A process ID
+  can recur across containers sharing one target directory. Only the successful creator
+  removes its directory, so another live run keeps its image and recovery evidence.
+
 
 - **D-790** Each generated VMware image carries a boot module with its generation ID. The kernel
   reports it once in the transcript. Qualification requires that ID in the transcript and rebuilds

@@ -8,7 +8,8 @@
 Bedrock is an experimental Rust kernel for x86_64 and UEFI, run in disposable virtual machines.
 [Limine](https://github.com/limine-bootloader/limine) enters it in long mode; the kernel then
 installs its own descriptor and page tables, turns on the CPU's supervisor protections, schedules
-threads, fences PCI DMA behind VT-d and reads an NVMe disk. A ring 3 loader starts the boot
+threads and fences PCI DMA behind VT-d. The FAT32 boot volume stays read-only.
+On a provisioned QEMU scratch disk the kernel can publish a loader image by digest and boot it. A ring 3 loader starts the boot
 supervisor and terminal. Their access to kernel objects comes through capability handles.
 
 ## Quick start
@@ -40,7 +41,13 @@ cargo xtask build --release    compile the kernel and check the linked image
 cargo xtask image              write target/bedrock.img
 cargo xtask run                boot the shipped image in QEMU, serial on stdio
 cargo xtask test-boot          boot the self-test kernel and read its verdict
+cargo xtask store-check        recover a loader by digest on 512-byte and 4 KiB NVMe
+cargo xtask recovery-check     require each durable VirtIO restart in less than 50 ms
+cargo xtask block-bench        compare four VirtIO block queues at batch 32
+cargo xtask nvme-bench         compare four NVMe queues on both block sizes
+cargo xtask e1000e-check       compare fenced and kernel 82574L on four CPUs in turn
 cargo xtask net-check          exchange Ethernet batches across a fenced driver reconnect
+cargo xtask net-bench          compare four-processor VirtIO networking on Linux TAP
 cargo xtask vmware             generate vm/self-test/ (add --shipped for vm/shipped/)
 cargo xtask ipc-bench          generate vm/ipc-bench/ for cross-world channel throughput
 cargo xtask debug              open the debug kernel at kmain in GDB (`GDB`, or gdb on PATH)
@@ -70,7 +77,7 @@ on the exact commit.
 | Step | Task | What it requires |
 |---:|---|---|
 | 1 | `fmt --check` | formatted source |
-| 2 | `clippy` | no lint on the host graph or the shipped, self-test and IPC benchmark kernel graphs |
+| 2 | `clippy` | no lint on the host graph or the shipped, self-test, device and IPC kernel graphs |
 | 3 | `test` | host tests pass |
 | 4 | `supply-chain` | every locked crate has a reviewed license row in `supply-chain/inventory.txt` |
 | 5 | `verify-vendor` | every vendored binary matches its `CHECKSUMS` digest |
@@ -78,6 +85,11 @@ on the exact commit.
 | 7 | `test-boot --debug` | the same with overflow checks on |
 | 8 | `boot-check --release` | the shipped image settles with no panic, runs ring 3 and reads an injected key |
 | 9 | `degraded-check --release` | a machine without x2APIC and one without an IOMMU each refuse what they must |
+| 10 | `store-check` | nine fresh boots cover partition refusal, publication, corruption, recovery and reassignment |
+
+The performance checks run separately. `recovery-check` applies the strict latency threshold
+after both disk inspections and the interrupted VM boot. `net-bench` needs Linux TAP and private
+network and user namespaces. The 82574L comparison drives one pair at a time.
 
 Outside the gate are `model-check` (TLC over `models/`, needs Java), `verify` (Verus over the proven
 `libs/` crates, needs the build `tools/verus/VERSION` pins), `vmware` and `qualify-vmware` (generate,
@@ -112,12 +124,14 @@ docs/            architecture, conventions, roadmap and decisions
 | `boot-record` | the versioned one-line records a boot is judged by |
 | `channel-state` | inbox rings, the call cell machine, receiver queues and the peer check |
 | `checkpoint` | copy-on-write checkpoints for a fenced extent |
+| `e1000e` | Intel 82574L register and descriptor operations |
 | `eevdf` | virtual-deadline scheduling arithmetic |
 | `elf64` | ELF64 headers, loadable segments and static position-independent images with relative relocations |
 | `entropy` | ChaCha20, BLAKE2s and the seeded random generator state |
 | `fat32` | a read-only FAT32 reader over any sector source |
 | `frame-space` | the physical frame bitmap |
 | `handle-space` | handle encoding and quotas |
+| `image-store` | checksummed copy-on-write images on a bounded extent |
 | `lock-order` | lock ranks checked by type, the equal-rank pair rule and the held-rank word |
 | `memory-map` | a bounded firmware memory map that refuses rather than truncates |
 | `memory-object` | memory object state words, code quotas, mapping records, mapper slots and placement |
@@ -138,6 +152,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `slab-layout` | heap size classes |
 | `stack-layout` | guarded stack geometry |
 | `timebase` | ticks to nanoseconds by multiply and shift |
+| `tmpfs` | mutable files owned by a ring 3 server |
 | `tlb-generation` | shootdown generations, CPU sets, PCID slots and acknowledgements |
 | `trap-cause` | exception vector and error-code decoding |
 | `virtio` | VirtIO PCI transport descriptions |
