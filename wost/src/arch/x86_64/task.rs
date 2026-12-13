@@ -32,6 +32,7 @@ pub enum TaskError {
     InTrap,
     ForeignFrame,
     UserFrame,
+    HasRoots,
 }
 
 impl fmt::Display for TaskError {
@@ -45,6 +46,7 @@ impl fmt::Display for TaskError {
             Self::InTrap => "inside a trap handler",
             Self::ForeignFrame => "not the frame the live handler was entered with",
             Self::UserFrame => "a ring 3 frame switches only through its handoff",
+            Self::HasRoots => "the task is bound to an address space or borrows one",
         })
     }
 }
@@ -65,6 +67,7 @@ pub(super) struct Record {
     counter: UnsafeCell<cpu::CounterAccess>,
     entry: UnsafeCell<Option<(Entry, usize)>>,
     starts_interruptible: AtomicBool,
+    borrows: AtomicBool,
     // Held by the processor running the task and by whoever changes it while it runs nowhere.
     on_cpu: AtomicBool,
     state: AtomicU8,
@@ -98,6 +101,7 @@ impl Record {
             counter: UnsafeCell::new(cpu::CounterAccess::Trapped),
             entry: UnsafeCell::new(entry),
             starts_interruptible: AtomicBool::new(interruptible),
+            borrows: AtomicBool::new(false),
             on_cpu: AtomicBool::new(false),
             state: AtomicU8::new(FRESH),
             named: AtomicBool::new(false),
@@ -258,6 +262,24 @@ impl Task {
         record.named.store(true, Ordering::Release);
     }
 
+    // For a task that never reads the user half: a switch to it leaves the loaded root in place.
+    pub fn borrow_roots(&self) -> Result<(), TaskError> {
+        let record = self.record();
+        if !record.hold() {
+            return Err(TaskError::OnProcessor);
+        }
+        let outcome = if record.state.load(Ordering::Acquire) != FRESH {
+            Err(TaskError::Started)
+        } else if record.page_table().is_some() {
+            Err(TaskError::HasRoots)
+        } else {
+            record.borrows.store(true, Ordering::Release);
+            Ok(())
+        };
+        record.let_go();
+        outcome
+    }
+
     // Exactly one claim holds a task, and only a live one off every processor.
     #[must_use = "a dropped claim lets the task go again"]
     pub fn claim(&self) -> Option<Claimed> {
@@ -355,6 +377,30 @@ pub(super) fn current_record() -> Option<&'static Record> {
     // SAFETY: a processor's current task is claimed by it, so its record lives at least until a
     // later task here lets it go, and the caller runs on this task.
     Some(unsafe { &*(address as *const Record) })
+}
+
+pub(super) fn borrows_root() -> bool {
+    current_record().is_some_and(|record| record.borrows.load(Ordering::Acquire))
+}
+
+// Runs with interrupts off on the borrower's own processor.
+pub(super) fn return_borrowed_root() {
+    if !borrows_root() {
+        return;
+    }
+    leave_borrowed_root(None);
+    percpu::current().load_root(None);
+}
+
+// The root stays published until the processor is off it, so a reclaim's scan never misses it.
+fn leave_borrowed_root(next: Option<mm::PhysicalAddress>) {
+    let kernel = paging::active_root();
+    let loaded = cpu::page_table_base();
+    if loaded != kernel && Some(loaded) != next {
+        // SAFETY: activation froze the higher half every root shares, so the kernel root maps this
+        // code, its stack and all a borrower touches where they already are.
+        unsafe { cpu::load_page_table_register(kernel.get()) };
+    }
 }
 
 // Only for this processor's exclusion owner, which `interrupt` checks before it asks.
@@ -524,7 +570,14 @@ fn prepare(next: Claimed, leaving: u8) -> (*mut u64, u64) {
 
     // Root, route and privilege stack move together before the target can run.
     let roots = next.page_table();
-    block.load_root(roots.map(AddressSpaceRoots::full_root));
+    let borrows = roots.is_none() && next.borrows.load(Ordering::Acquire);
+    if !borrows {
+        let loading = roots.map(AddressSpaceRoots::full_root);
+        if current.is_some_and(|current| current.borrows.load(Ordering::Acquire)) {
+            leave_borrowed_root(loading);
+        }
+        block.load_root(loading);
+    }
     let route = if let Some(roots) = roots.filter(|roots| roots.is_paired()) {
         let Some(landing) = next.kernel_stack_top() else {
             panic!("a paired task has no kernel stack");
@@ -552,8 +605,9 @@ fn prepare(next: Claimed, leaving: u8) -> (*mut u64, u64) {
         },
         kpti::Route::full_load,
     );
-    if cpu::page_table_register() != wanted & !cpu::CR3_NO_FLUSH
-        || route.is_some_and(kpti::Route::needs_full_flush)
+    if !borrows
+        && (cpu::page_table_register() != wanted & !cpu::CR3_NO_FLUSH
+            || route.is_some_and(kpti::Route::needs_full_flush))
     {
         // SAFETY: `bind_address_space` matched the higher half to the kernel root, frozen at
         // activation; the route reserves its tags and flushes them on reassignment with IF clear.
@@ -625,6 +679,10 @@ pub fn bind_address_space(task: &Task, binding: Binding) -> Result<Bound, (TaskE
     if record.state.load(Ordering::Acquire) != FRESH {
         record.let_go();
         return Err((TaskError::Started, binding));
+    }
+    if record.borrows.load(Ordering::Acquire) {
+        record.let_go();
+        return Err((TaskError::HasRoots, binding));
     }
     // SAFETY: the hold excludes every claim and change until it is let go.
     unsafe { *record.page_table.get() = Some(roots) };
@@ -846,6 +904,10 @@ fn user_entry_preflight(entry: u64, stack_top: u64) -> Result<(), UserError> {
         return Err(UserError::NoExtendedState);
     }
     let record = running();
+    // A borrower would enter whichever space it found loaded.
+    if record.borrows.load(Ordering::Acquire) {
+        return Err(UserError::EntryNotExecutable(entry));
+    }
     let mine = record.kernel_stack_top();
     match record.page_table() {
         Some(roots) if roots.is_paired() => paired_isolation(roots, mine),

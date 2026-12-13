@@ -1487,6 +1487,9 @@ fn make_idle(context: &mut ThreadContext, root: NodeRef, cpu: usize) -> Result<(
         start: None,
     };
     let idle = resolved(create(context, root, prepared)?);
+    if let Err(reason) = idle.task.borrow_roots() {
+        panic!("a fresh idle thread refused to borrow roots: {reason}");
+    }
     QUEUES[cpu].lock(context).idle = Some(idle);
     Ok(())
 }

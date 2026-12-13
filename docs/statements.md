@@ -201,7 +201,10 @@ against them. A statement changes only together with the code it governs.
 - **Shootdown.** A frame or table returns to its pool only after every flush that covers a removed
   translation has completed on every processor that could reuse it. Both PCIDs of a retained pair
   are invalidated before acknowledgement, and reassigning a pair flushes both tags before their
-  next use. No processor waits with interrupts off or a spin lock held.
+  next use. An idle task that keeps a user root keeps it published, and the root returns to its
+  pool only after every processor has left it. Only a space's threads and an idle task run on
+  its root, and a task that borrows a root is bound to none. No processor waits with interrupts
+  off or a spin lock held.
 - **Queues.** A runnable thread is on one queue, on one processor, or on both only while it is
   being switched out; it is on neither only inside one move made with interrupts off. A thread is
   picked only by the processor whose queue holds it, and never while it is still on a processor.

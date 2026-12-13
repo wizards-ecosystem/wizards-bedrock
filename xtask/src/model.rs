@@ -80,6 +80,22 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         "Shootdown.stale-slot.cfg",
         Some("FreedOnlyWhenFlushed"),
     ),
+    ("IdleRoot.tla", "IdleRoot.cfg", None),
+    (
+        "IdleRoot.tla",
+        "IdleRoot.no-return.cfg",
+        Some("FreedOnlyWhenUnloaded"),
+    ),
+    (
+        "IdleRoot.tla",
+        "IdleRoot.unpublished.cfg",
+        Some("FreedOnlyWhenUnloaded"),
+    ),
+    (
+        "IdleRoot.tla",
+        "IdleRoot.early-unpublish.cfg",
+        Some("FreedOnlyWhenUnloaded"),
+    ),
     ("PcidShootdown.tla", "PcidShootdown.cfg", None),
     (
         "PcidShootdown.tla",

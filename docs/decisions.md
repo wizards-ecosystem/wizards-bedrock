@@ -263,6 +263,18 @@ number and is added here, as one entry or as an amending id on the entry it chan
   acknowledgements. Kernel clears flush every context. Queuing tag masks keeps the global
   acknowledgement counter and needs no per-space generation, allocation or reverse map
   (amends D-250 and D-576).
+- **D-887** A processor's idle task keeps the user root it finds loaded, so a thread that blocks
+  and wakes on the same processor resumes without a `CR3` load. The switch to the idle task
+  leaves the root published, and every flush for the space still reaches the processor. No
+  binding pins a kept root. A reclaim queues a return on each processor that publishes the root
+  and waits before any table goes back, world teardown recalls every kept root before its arena
+  dissolves, and a switch from the idle task loads the kernel root before the publication
+  changes. Every other kernel thread still loads the kernel root, because self-tests read
+  user-half mappings of the kernel root. A task that borrows is bound to no space and is refused
+  every user copy and ring 3 entry. A PCID for unpaired roots would also avoid the flush, but it
+  needs a processor with PCID and the same lifetime rule. On a quiet QEMU host the fenced
+  82574L sample fell from a median of 180 ms to 167 ms over sixteen samples a side, against 160
+  ms and 157 ms for the in-kernel executor (amends D-783).
 - **D-577** A direct-map upgrade to writable sends no shootdown; a write through the stale entry
   faults and the kernel's fault path resumes it when the live leaf is writable. A wait for a
   shootdown happens only with interrupts on and no spin lock held, and a drop that cannot wait

@@ -5,7 +5,7 @@ use x86_paging::{ENTRIES, Entry, Level, TablePrivilege};
 use super::super::{cpu, task::Released};
 use super::{
     AddressSpace, AddressSpaceRoots, MapError, Reach, ReclaimError, ReclaimFailure, TableRoot,
-    active_root, entry_slot, is_active, is_user_address,
+    active_root, entry_slot, flush, is_active, is_user_address,
 };
 use crate::mm::pool::{ArenaFrame, Earmark, FrameKind};
 use crate::mm::{self, PhysicalAddress};
@@ -61,15 +61,18 @@ impl AddressSpace {
         if let Some(reason) = self.reclaim_refusal(roots, released.as_ref()) {
             return Err(ReclaimFailure { reason, released });
         }
+        flush::borrowed(roots).settle();
 
         let returned = self.table_frames();
         self.bindings = 0;
         for table in self.tables.drain(..) {
             // SAFETY: `take_owned_table` allocated and forgot each for this space, so this rebuilds
-            // its one handle as the space empties for good; the refusals prove nothing walks it.
+            // its one handle as the space empties for good; the refusals and the borrowers' return
+            // prove nothing walks it.
             drop(unsafe { mm::Frame::from_raw(table) });
         }
-        // The refusals prove nothing walks them, so each returns zeroed to its arena.
+        // The refusals and the borrowers' return prove nothing walks them, so each returns zeroed
+        // to its arena.
         self.each_arena_table(drop);
         self.arena_tables = 0;
         if self.reach == Reach::UserHalfOnly {
@@ -77,12 +80,12 @@ impl AddressSpace {
             return Ok(returned);
         }
         if let Some(stripped) = roots.stripped_root() {
-            // SAFETY: paired construction allocated and forgot this distinct
-            // root exactly once, and the active-root refusal covers it too.
+            // SAFETY: paired construction allocated and forgot this distinct root exactly once,
+            // and the active-root refusal and the borrowers' return cover it too.
             drop(unsafe { mm::Frame::from_raw(stripped) });
         }
         // SAFETY: construction allocated and forgot the full root exactly once, before anything
-        // could record it, and the active-root refusal covers it too.
+        // could record it, and the active-root refusal and the borrowers' return cover it too.
         drop(unsafe { mm::Frame::from_raw(root) });
         self.roots = None;
 

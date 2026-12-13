@@ -1,6 +1,7 @@
 use core::sync::atomic::Ordering;
 
 use world_tree::{Admission, Limits, MAX_DEPTH, NodeRef, Path, Progress, WorldState, WorldStep};
+use wost::arch::current::paging;
 use wost::mm::pool::{self, ArenaId, Dissolved};
 
 use super::{Killer, WORDS, registry};
@@ -117,6 +118,7 @@ pub(crate) fn step(context: &mut ThreadContext, node: NodeRef, step: WorldStep) 
             let Some(remains) = registry::remains(node) else {
                 panic!("world {} dissolved without its remains", node.node);
             };
+            paging::recall_borrowed().wait(context);
             let progress = dissolve(&remains.path, remains.arena);
             if progress == Progress::Done {
                 for killer in remains.killers.into_iter().flatten() {

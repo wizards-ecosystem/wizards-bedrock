@@ -249,7 +249,8 @@ Phase 8:
 - Generic `unmap` returns an `Unmapped` token that holds the detached frames. The caller releases
   the token after unlocking, as it does for task stacks and device ranges.
 - Paired roots retain PCID pairs on processors with PCID and INVPCID. Shootdowns cover both tags
-  on processors retaining the address space (D-783).
+  on processors retaining the address space (D-783). An idle task keeps the user root it finds
+  loaded, and a reclaim waits for every processor to leave the root (D-887).
 - A cross-world channel write pins its peer's world through a per-processor publication slot
   (D-782). `cargo xtask ipc-bench` builds a separate machine with the former shared count for
   comparison. Add `--per-cpu-pins` for the kernel's publication slots or `--quiescent-pins` for

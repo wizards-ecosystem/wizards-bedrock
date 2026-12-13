@@ -29,6 +29,7 @@ use crate::sync::{Leaf, Once, SpinLock};
 const UNKNOWN_ROOT: u64 = u64::MAX;
 const UNTAGGED_CONTEXT: u64 = 1;
 const EVERY_CONTEXT: u64 = 1 << (SLOTS + 1);
+const BORROWED_ROOT: u64 = 1 << (SLOTS + 2);
 
 pub(super) const GS_BASE: u32 = 0xC000_0101;
 
@@ -259,6 +260,9 @@ impl PerCpu {
 
     pub(super) fn finish_invalidations(&self) {
         let mask = self.invalidations.swap(0, Ordering::AcqRel);
+        if mask & BORROWED_ROOT != 0 {
+            task::return_borrowed_root();
+        }
         if !cpu::page_table_context_ids_enabled() || mask & EVERY_CONTEXT != 0 {
             cpu::reload_page_table();
         } else {
@@ -566,6 +570,15 @@ pub(super) fn queue_user_invalidations(root: PhysicalAddress, space: u64) -> u64
         } else {
             tagged
         })
+    })
+}
+
+// Every other processor with `root` loaded, or with any user root when none is named. A running
+// task of the root's space keeps it; only a borrower gives it back.
+pub(super) fn queue_borrowed_roots(root: Option<PhysicalAddress>) -> u64 {
+    others_where(|block| {
+        let loaded = block.loaded_root.load(Ordering::SeqCst);
+        loaded != 0 && root.is_none_or(|root| loaded == root.get()) && block.queue(BORROWED_ROOT)
     })
 }
 

@@ -457,13 +457,24 @@ reused. When a slot is assigned, the processor publishes the identity before inv
 stripped tag and loading the full tag with a flush. Both entry and exit may then retain the tags.
 
 A user-half clear queues both tags on every processor that published the space, including
-processors that have switched away. For untagged roots it queues a flush on processors running the
-root. A kernel-half clear or direct-map downgrade queues every context on every online processor.
+processors that have switched away. For untagged roots it queues a flush on processors that have
+the root loaded. A kernel-half clear or direct-map downgrade queues every context on every online processor.
 A clear fences before reading published owners, so a processor missed by the scan must flush
 during a new assignment before it can use the space. The requester queues each flush before
 advancing the global acknowledgement generation and sending the shootdown vector. The handler
 reads that generation, drains its queue, then records the acknowledgement. With PCID off it
 reloads `CR3`. The queues hold tag masks, so they never refer to a retired space or its tables.
+
+A processor's idle task keeps the user root it finds loaded (`Task::borrow_roots`). The switch to
+it loads nothing and leaves the root published, so the thread it replaced resumes there without a
+`CR3` load and every flush for that space still reaches the processor. Any other kernel thread
+loads the kernel root, and a switch from the idle task to anything but the same space loads the
+kernel root before the publication changes. A task that borrows is refused every user copy. No
+binding pins a borrowed root. `AddressSpace::reclaim` therefore queues a return request on each
+processor that publishes the root and waits for the acknowledgements before any table goes back.
+The handler loads the kernel root if the running task borrows. An unreclaimed space surrenders its
+tables to its arena, so world teardown recalls every borrowed root with `paging::recall_borrowed`
+before the arena dissolves.
 
 A `Flush` completes once each target has acknowledged its generation. `Unmapped::release` waits
 before returning its frames. A token may be dropped once its flush has settled. `Flush::wait` needs
@@ -1622,7 +1633,10 @@ ends if the worker and cancellation steps make progress.
 wake and a timeout over two waits: a blocked thread stays reachable by a waker, and a wait completes
 once, by a claim on that wait. `models/Shootdown.tla` checks `libs/tlb-generation` on three CPUs
 with two concurrent unmaps: a frame is freed only when every CPU that holds its translation is off
-the space with a slot seen below the flush, and every flush wait ends. `models/PcidShootdown.tla`
+the space with a slot seen below the flush, and every flush wait ends. `models/IdleRoot.tla`
+checks the root an idle task keeps on three CPUs and two threads: a processor with the root loaded
+publishes it, the root is freed only after every processor has left it, other kernel threads run
+on the kernel root, and the reclaim ends. `models/PcidShootdown.tla`
 checks the kernel's slot publication, retagging and shootdown acknowledgements across two spaces
 and two processors. `models/Pin.tla` checks the
 benchmark's counted pin on a world node. A world's frames stay allocated while it is pinned, and

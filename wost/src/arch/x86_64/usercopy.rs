@@ -3,7 +3,7 @@ use core::fmt;
 
 use x86_paging::{Flags, PAGE_SIZE};
 
-use super::{cpu, interrupt, paging};
+use super::{cpu, interrupt, paging, task};
 
 pub use super::paging::USER_END;
 
@@ -165,6 +165,10 @@ fn admits(address: u64, len: usize, direction: Direction) -> Result<(), UserCopy
         .ok_or(UserCopyError::Wraps(address))?;
     if end > USER_END {
         return Err(UserCopyError::NotUserMemory(address));
+    }
+    // A borrower has no user half of its own, whatever root it finds loaded.
+    if task::borrows_root() {
+        return Err(UserCopyError::Unmapped(address));
     }
 
     let mut page = address & !(PAGE_SIZE - 1);

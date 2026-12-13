@@ -102,6 +102,15 @@ pub(super) fn user(roots: AddressSpaceRoots) -> Flush {
     ))
 }
 
+pub(super) fn borrowed(roots: AddressSpaceRoots) -> Flush {
+    shoot(percpu::queue_borrowed_roots(Some(roots.full_root())))
+}
+
+// Complete once no other processor runs on a user root it only borrows.
+pub fn recall_borrowed() -> Flush {
+    shoot(percpu::queue_borrowed_roots(None))
+}
+
 // Requests queue their masks before publishing a generation, so this drain covers `latest`.
 pub(crate) fn answer() {
     let latest = REQUESTED.load(Ordering::Acquire);
