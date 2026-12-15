@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use native_abi::timepage::{Constants, NOW_NS, mode};
+use native_abi::timepage::{Constants, NOW_NS, constants, mode};
 use ring_proto::SharedLayout;
 use wost::mm::pool::ArenaFrame;
 use wost::mm::{SharedFrame, SharedRing};
@@ -120,7 +120,14 @@ impl WorldClock {
         host_ns.saturating_sub(self.origin_ns.load(Ordering::Acquire))
     }
 
-    pub(crate) fn inherit(&self, elapsed: u64) {
+    pub(crate) fn inherit(&self, elapsed: u64, identity: u64) {
+        {
+            let mut page = self.page.lock_leaf();
+            let page = page
+                .as_mut()
+                .unwrap_or_else(|| panic!("a new world has no clock page"));
+            write(page, constants::GENERATION, &identity.to_le_bytes());
+        }
         let now = time::now_ns();
         let origin = (now - now % self.precision_ns()).saturating_sub(elapsed);
         self.origin_ns.store(origin, Ordering::Release);

@@ -7,8 +7,8 @@ use wost::mm::pool;
 use x86_paging::PAGE_SIZE;
 
 use super::{
-    BITS, Backing, Bitmap, COPY_CHUNK, Image, Page, Records, Saved, check_mapping, reserve,
-    working_word, working_word_mut,
+    BITS, Backing, Bitmap, Image, Page, Records, Saved, check_mapping, reserve, working_word,
+    working_word_mut,
 };
 use crate::arena::{Local, Pages};
 use crate::memory::{Kind, MemoryObject, Payer, SealRefusal};
@@ -267,12 +267,9 @@ impl Saved {
 }
 
 fn write_object(object: &MemoryObject, out: &mut impl Write) -> Result<(), u32> {
-    let mut chunk = [0; COPY_CHUNK];
-    for at in (0..object.bytes()).step_by(chunk.len()) {
-        if !object.read(at, &mut chunk) {
-            return Err(status::DEAD);
-        }
-        out.bytes(&chunk)?;
+    for page in 0..object.pages() {
+        let start = u64::from(page) * PAGE_SIZE;
+        out.page(|offset, bytes| object.read(start + offset as u64, bytes))?;
     }
     Ok(())
 }
@@ -287,13 +284,9 @@ fn read_object(
     let mut earmark = reserve(context, owner, pages)?;
     let object = MemoryObject::new(&mut earmark, Kind::Sealable, pages, 0);
     object.acquire_writer().map_err(|_| status::BUSY)?;
-    let mut chunk = [0; COPY_CHUNK];
-    let loaded = (0..object.bytes()).step_by(chunk.len()).try_for_each(|at| {
-        input.bytes(&mut chunk)?;
-        object
-            .write(at, &chunk)
-            .then_some(())
-            .ok_or(status::BAD_BUFFER)
+    let loaded = (0..pages).try_for_each(|page| {
+        let start = u64::from(page) * PAGE_SIZE;
+        input.page(|offset, bytes| object.write(start + offset as u64, bytes))
     });
     object.release_writer();
     loaded?;

@@ -110,14 +110,8 @@ impl Queue {
 impl RingImage {
     pub(crate) fn save(&self, out: &mut impl Write) -> Result<(), u32> {
         out.u32(self.protocol.submissions().head())?;
-        let mut bytes = [0; 256];
         for frame in [&self.pages, &self.data] {
-            for at in (0..BYTES).step_by(bytes.len()) {
-                if !frame.read_at(at, &mut bytes) {
-                    return Err(status::BAD_BUFFER);
-                }
-                out.bytes(&bytes)?;
-            }
+            out.page(|at, bytes| frame.read_at(at, bytes))?;
         }
         Ok(())
     }
@@ -139,13 +133,7 @@ impl RingImage {
             let mut frame = earmark
                 .take(FrameKind::ArenaData)
                 .ok_or(status::NO_MEMORY)?;
-            let mut bytes = [0; 256];
-            for at in (0..BYTES).step_by(bytes.len()) {
-                input.bytes(&mut bytes)?;
-                if !frame.write_at(at, &bytes) {
-                    return Err(status::BAD_BUFFER);
-                }
-            }
+            input.page(|at, bytes| frame.write_at(at, bytes))?;
             Ok::<_, u32>(frame)
         };
         Ok(Self {

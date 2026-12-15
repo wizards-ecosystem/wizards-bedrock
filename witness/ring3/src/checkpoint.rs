@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use native_abi::ring::{Completion, DATA_BYTES, Opcode, Submission, flags, status};
-use native_abi::{Call, PAGE_BYTES, wait, witness};
+use native_abi::{Call, PAGE_BYTES, timepage, wait, witness};
 use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
@@ -101,12 +101,21 @@ struct CopyWorld {
     identity: u64,
 }
 
+struct Cohort {
+    identities: [u64; COPIES],
+    samples: [[u64; PROCESSES]; COPIES + 1],
+}
+
 pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
     let (reserved, _) = with_world(program, CHILD_FRAMES_PER_COLOUR, usage)?;
     let colours = u32::try_from(reserved / u64::from(CHILD_FRAMES_PER_COLOUR))
         .ok()
         .filter(|&count| count != 0)
         .ok_or(Failure::Child)?;
+    let mut cohort = Cohort {
+        identities: [0; COPIES],
+        samples: [[0; PROCESSES]; COPIES + 1],
+    };
     let saved = with_world_threads(
         program,
         (PROCESSES as u32 * CHILD_FRAMES_PER_COLOUR).div_ceil(colours),
@@ -149,7 +158,7 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
                     Ok(done) if done.extra != 0 => Some(done.value),
                     Ok(_) => return Err(Failure::Child),
                 };
-                clone_all(program, world, processes, snapshot.value)?;
+                clone_all(program, world, processes, snapshot.value, &mut cohort)?;
                 Ok(saved)
             })();
             let closed = program.handle(Opcode::Close, snapshot.value);
@@ -172,6 +181,10 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         let retired = retire_world(program, copy.world);
         let draws = check?;
         if copy.identity == 0
+            || cohort.identities.contains(&copy.identity)
+            || draws
+                .iter()
+                .any(|sample| cohort.samples.as_flattened().contains(sample))
             || draws
                 .iter()
                 .enumerate()
@@ -202,6 +215,7 @@ fn clone_all(
     source: u64,
     processes: [u64; PROCESSES],
     snapshot: u64,
+    cohort: &mut Cohort,
 ) -> Result<(), Failure> {
     let mut copies = [None; COPIES];
     let mut result = (|| {
@@ -227,11 +241,12 @@ fn clone_all(
             {
                 return Err(Failure::Child);
             }
+            cohort.identities[index] = done.extra;
         }
         for copy in copies.iter().flatten() {
             freeze(program, copy.world)?;
         }
-        let mut samples = [[0; PROCESSES]; COPIES + 1];
+        let samples = &mut cohort.samples;
         samples[0] = resume(program, source, 0, processes)?;
         for (copy, draws) in copies.iter().flatten().zip(&mut samples[1..]) {
             *draws = resume_copy(program, *copy)?;
@@ -310,15 +325,22 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     }
     session.simple(Opcode::Close, entry.bootstrap_handle())?;
     let before = draw(&mut session, &data)?;
+    let generation = witness_rt::time_word(entry, timepage::constants::GENERATION);
     let identity = witness_rt::checkpoint();
-    if identity & witness::DRAWN != 0 || read(&data) != before {
+    data.read(MARKER, &mut marker);
+    let current = witness_rt::time_word(entry, timepage::constants::GENERATION);
+    if identity & witness::DRAWN != 0
+        || read(&data) != before
+        || marker != [0; 8]
+        || current != if identity == 0 { generation } else { identity }
+    {
         return Err(Failure::Child);
     }
     let fresh = draw(&mut session, &data)?;
     if fresh == before {
         return Err(Failure::Child);
     }
-    data.write(MARKER, &identity.to_le_bytes());
+    data.write(MARKER, &(!identity).to_le_bytes());
     if identity != 0 && witness_rt::checkpoint() != 0 {
         return Err(Failure::Child);
     }
@@ -328,7 +350,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         0,
         u64::from_le_bytes(marker),
     ))?;
-    if echo.value != identity || read(&data) != fresh {
+    if echo.value != !identity || read(&data) != fresh {
         return Err(Failure::Child);
     }
     let limb = (identity >> (role * u64::from(u16::BITS))) & u64::from(u16::MAX);

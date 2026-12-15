@@ -204,10 +204,15 @@ impl Controller {
         u64::from(self.block_bytes) / SECTOR_BYTES as u64
     }
 
-    pub(super) fn read_sectors(
+    pub(super) fn read_sectors(&mut self, first: u64, into: &mut [u8]) -> Result<(), BringUpError> {
+        self.read_ahead(first, into, 0)
+    }
+
+    pub(super) fn read_ahead(
         &mut self,
         first: u64,
         mut into: &mut [u8],
+        following_sectors: u64,
     ) -> Result<(), BringUpError> {
         if self.dma.is_settled() || !self.data.segment().has_mapping() {
             return Err(BringUpError::NotReady);
@@ -218,6 +223,7 @@ impl Controller {
         let sectors = (into.len() / SECTOR_BYTES) as u64;
         if !first
             .checked_add(sectors)
+            .and_then(|end| end.checked_add(following_sectors))
             .zip(self.sector_count())
             .is_some_and(|(end, capacity)| end <= capacity)
         {
@@ -234,7 +240,7 @@ impl Controller {
                 Some(hit) => hit,
                 None => {
                     let skip = sector % sectors_per_block;
-                    let copied = want.min(max_sectors - skip);
+                    let copied = (want + following_sectors).min(max_sectors - skip);
                     let blocks = (skip + copied).div_ceil(sectors_per_block);
                     self.read_blocks(sector / sectors_per_block, blocks as u32)?;
                     let start = sector - skip;

@@ -2,11 +2,11 @@ use core::ops::Deref;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use world_tree::{Admission, Limits, MAX_DEPTH, NodeRef, Path, Reclaimed, WorldEvent, WorldState};
-use wost::mm::pool::{self, ArenaId, ColourMask, FrameKind, Refused};
+use wost::mm::pool::{self, ArenaId, FrameKind, Refused};
 use wost::mm::slab::{Hold, Removal};
 use wost::sync::{Leaf, PinGuard, SpinLock};
 
-use super::{Killer, Time, World, WorldKey};
+use super::{Donation, Killer, Time, World, WorldKey};
 use crate::arena::{Local, Pool};
 use crate::rank;
 use crate::thread::ThreadContext;
@@ -130,7 +130,7 @@ pub(super) fn prepare(
     arena: ArenaId,
     key: &WorldKey,
     path: Path,
-    mask: ColourMask,
+    donation: Option<Donation>,
     limits: Limits,
     time: Time,
 ) -> Result<NodeRef, Refused> {
@@ -153,7 +153,7 @@ pub(super) fn prepare(
         .start(time.precision_ns, frame, home)
         .map_err(|_| Refused::NoMemory)?;
     let record = entry.records.insert(&mut earmark, || {
-        World::new(arena, time.counter, path, mask, limits)
+        World::new(arena, time.counter, path, donation, limits)
     });
     // Nothing reads the key before `publish`, so the zero key it replaces is never observed.
     let Some(()) = entry

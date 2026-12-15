@@ -140,26 +140,30 @@ fn compress(state: &mut [u32; 8], block: &[u8; BLOCK_SIZE]) {
     }
 
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for (word, constant) in schedule.into_iter().zip(ROUND_CONSTANTS) {
-        let sigma1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let choose = (e & f) ^ (!e & g);
-        let temp1 = h
-            .wrapping_add(sigma1)
-            .wrapping_add(choose)
-            .wrapping_add(constant)
-            .wrapping_add(word);
-        let sigma0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let majority = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = sigma0.wrapping_add(majority);
+    let rounds = schedule.as_chunks::<8>().0;
+    let constants = ROUND_CONSTANTS.as_chunks::<8>().0;
+    for (words, constants) in rounds.iter().zip(constants) {
+        for i in 0..8 {
+            let sigma1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ (!e & g);
+            let temp1 = h
+                .wrapping_add(sigma1)
+                .wrapping_add(choose)
+                .wrapping_add(constants[i])
+                .wrapping_add(words[i]);
+            let sigma0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = sigma0.wrapping_add(majority);
 
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
     }
 
     for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {

@@ -75,6 +75,12 @@ struct Life {
     capturing: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Donation {
+    mask: ColourMask,
+    per_colour: u32,
+}
+
 pub(crate) struct World {
     arena: ArenaId,
     key: WorldKey,
@@ -82,7 +88,7 @@ pub(crate) struct World {
     stream: SpinLock<rank::Object, Local>,
     counter: CounterAccess,
     path: Path,
-    mask: ColourMask,
+    donation: Option<Donation>,
     limits: Limits,
     life: SpinLock<rank::Object, Life>,
     resumed: AtomicU64,
@@ -132,7 +138,7 @@ impl World {
         arena: ArenaId,
         counter: CounterAccess,
         path: Path,
-        mask: ColourMask,
+        donation: Option<Donation>,
         limits: Limits,
     ) -> Self {
         Self {
@@ -141,7 +147,7 @@ impl World {
             stream: SpinLock::new(Local::new(mm::wipe)),
             counter,
             path,
-            mask,
+            donation,
             limits,
             life: SpinLock::new(Life {
                 budgets: Budgets::new(limits),
@@ -378,16 +384,8 @@ fn create_root(context: &mut ThreadContext) -> Result<NodeRef, RootRefusal> {
         precision_ns: timepage::PRECISION_NS,
         counter: CounterAccess::Raw,
     };
-    let root = registry::prepare(
-        context,
-        arena,
-        &key,
-        Path::ROOT,
-        pool::full_mask(),
-        limits,
-        time,
-    )
-    .map_err(RootRefusal::Arena)?;
+    let root = registry::prepare(context, arena, &key, Path::ROOT, None, limits, time)
+        .map_err(RootRefusal::Arena)?;
     let published = registry::publish(root);
     assert!(
         published,

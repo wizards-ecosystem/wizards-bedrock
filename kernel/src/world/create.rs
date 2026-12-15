@@ -5,7 +5,7 @@ use wost::mm::pool::{self, ArenaId, ColourMask, Refused};
 
 use wost::arch::current::cpu::CounterAccess;
 
-use super::{Time, World, WorldKey, registry, teardown};
+use super::{Donation, Time, World, WorldKey, registry, teardown};
 use crate::thread::ThreadContext;
 use crate::{random, timepage};
 
@@ -57,7 +57,9 @@ pub(crate) fn create(
         let world = registry::pin(parent, Admission::Live).ok_or(Refusal::Dead)?;
         let path = world.path.child(parent).map_err(|_| Refusal::Limit)?;
         let mask = match request.mask {
-            0 => world.mask,
+            0 => world
+                .donation
+                .map_or_else(pool::full_mask, |grant| grant.mask),
             bits => pool::colour_mask(bits).ok_or(Refusal::Limit)?,
         };
         let coarsest = registry::clock(parent).ok_or(Refusal::Dead)?.precision_ns();
@@ -172,7 +174,10 @@ impl Child {
             arena,
             &key,
             self.path,
-            self.mask,
+            Some(Donation {
+                mask: self.mask,
+                per_colour: self.request.per_colour,
+            }),
             self.request.limits,
             self.time,
         ) {

@@ -20,6 +20,7 @@ use crate::{storage::StoreProvision, warn};
 pub(super) struct StoreMedium<'controller> {
     controller: &'controller mut Controller,
     partition: StorePartition,
+    read_ahead: bool,
 }
 
 #[derive(Debug)]
@@ -85,6 +86,7 @@ impl<'controller> StoreMedium<'controller> {
         Ok(Self {
             controller,
             partition,
+            read_ahead: false,
         })
     }
 
@@ -148,6 +150,7 @@ fn with_store<T>(
     let mut medium = StoreMedium {
         controller: controller.as_mut().ok_or(Error::Unclaimed)?,
         partition: *partition,
+        read_ahead: false,
     };
     operation(root, &mut medium)
 }
@@ -157,7 +160,7 @@ pub(crate) fn world_store_ready() -> bool {
 }
 
 fn with_world_store(
-    operation: impl FnOnce(&mut Store<'_, StoreMedium<'_>>) -> Result<(), Error>,
+    operation: impl FnOnce(&mut StoreMedium<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut storage = STORAGE.lock();
     let super::Storage {
@@ -170,8 +173,9 @@ fn with_world_store(
     let mut medium = StoreMedium {
         controller: controller.as_mut().ok_or(Error::Io)?,
         partition: *partition,
+        read_ahead: false,
     };
-    operation(&mut Store::open(&mut medium, WORLD_STORE_OWNER)?)
+    operation(&mut medium)
 }
 
 pub(crate) fn save_world(
@@ -179,7 +183,10 @@ pub(crate) fn save_world(
     digest: Digest,
     source: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    with_world_store(|store| store.publish_from(bytes, digest, source).map(|_| ()))
+    with_world_store(|medium| {
+        Store::open(medium, WORLD_STORE_OWNER)?.publish_from(bytes, digest, source)?;
+        Ok(())
+    })
 }
 
 pub(crate) fn load_world(
@@ -187,7 +194,11 @@ pub(crate) fn load_world(
     bytes: u64,
     sink: impl FnMut(u64, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    with_world_store(|store| store.read_into(digest, bytes, sink))
+    with_world_store(|medium| {
+        medium.controller.data.invalidate();
+        medium.read_ahead = true;
+        Store::open(medium, WORLD_STORE_OWNER)?.read_into(digest, bytes, sink)
+    })
 }
 
 pub(crate) fn lookup_image<Slot>(request: Lookup<Slot>) -> Resolution<Slot, Error> {
@@ -216,8 +227,13 @@ impl Medium for StoreMedium<'_> {
             .map_err(|_| Error::Bounds)?;
         let sector =
             transfer.lba() * (u64::from(self.controller.block_bytes) / SECTOR_BYTES as u64);
+        let following = if self.read_ahead {
+            (self.blocks() - block - 1) * (BLOCK_BYTES / SECTOR_BYTES) as u64
+        } else {
+            0
+        };
         self.controller
-            .read_sectors(sector, into)
+            .read_ahead(sector, into, following)
             .map_err(report_io)
     }
 

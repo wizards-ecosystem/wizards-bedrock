@@ -107,18 +107,16 @@ pub(crate) fn capture(
     };
     let _capture = Capture(&world);
     let clock = registry::clock(node).ok_or(status::DEAD)?;
-    let usage = pool::usage(world.arena()).ok_or(status::DEAD)?;
+    let donation = world.donation.ok_or(status::DENIED)?;
     let mut mask = 0;
-    let mut per_colour = 0;
     for colour in 0..pool::colours() as usize {
-        if world.mask.contains(colour) {
+        if donation.mask.contains(colour) {
             mask |= 1u64 << colour;
-            per_colour = u32::try_from(usage.reserved_in(colour)).map_err(|_| status::LIMIT)?;
         }
     }
     let request = Request {
         mask,
-        per_colour,
+        per_colour: donation.per_colour,
         limits: world.limits,
         time: Time {
             precision_ns: clock.precision_ns(),
@@ -229,7 +227,7 @@ fn with_snapshot<T>(
 
 impl Image {
     fn save(&self, out: &mut impl Write) -> Result<(), u32> {
-        out.bytes(b"WZWORLD1")?;
+        out.bytes(b"WZWORLD2")?;
         out.u32(native_abi::ring::VERSION)?;
         out.u64(native_abi::entry::VERSION)?;
         out.u32(self.request.per_colour)?;
@@ -254,7 +252,7 @@ impl Image {
     ) -> Result<Self, u32> {
         let mut magic = [0; 8];
         input.bytes(&mut magic)?;
-        if magic != *b"WZWORLD1"
+        if magic != *b"WZWORLD2"
             || input.u32()? != native_abi::ring::VERSION
             || input.u64()? != native_abi::entry::VERSION
         {
@@ -336,7 +334,7 @@ impl Image {
         let mut observations = Set::new(context, &world, self.processes.count)?;
         registry::clock(node)
             .ok_or(status::DEAD)?
-            .inherit(self.elapsed);
+            .inherit(self.elapsed, identity);
         for index in 0..self.processes.count {
             let process = self.processes.get(index)?;
             *observations.slot(index)? = Some(process.restore(context, owner, &world, identity)?);

@@ -1294,6 +1294,14 @@ number and is added here, as one entry or as an amending id on the entry it chan
   ring entries restore from one image in parallel without holding a lock across frame
   allocation. The single ring producer recycles submission slots after the kernel
   publishes its head and matches completions by token.
+- **D-894** Snapshot the original per-colour donation. A dying descendant can release
+  its budget before the last frames return, so a balance sampled during teardown does
+  not describe the grant. Each restored clock carries the new identity in its generation
+  word before a process maps it.
+- **D-895** The world archive compares full pages before reusing a dictionary slot.
+  The hash selects candidates only. Zero pages have a separate encoding. Bounded
+  read-ahead stays within the world partition, and the store verifies both its chunk
+  references and the complete stream before the kernel interprets it.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's

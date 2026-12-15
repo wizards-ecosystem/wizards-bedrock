@@ -902,7 +902,9 @@ kernel narrows it with `try_from` and refuses or saturates.
 The receipt pins the digest and length. The archive binds the native entry and ring versions,
 resource limits, clock policy and elapsed time to the saved process set. Each process carries its
 continuation, event counter, drained ring, memory records, bytes and working set. Restore checks
-the entire stream before admitting a child. The manager can close the resident snapshot and
+the entire stream before admitting a child. The archive encodes each page as zero,
+a literal or a reference to a byte-identical earlier literal in a bounded dictionary.
+The manager can close the resident snapshot and
 retire its source before loading a receipt. Only the `Worlds` NVMe lease admits this writer.
 
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
@@ -1073,7 +1075,8 @@ The time page is mapped read-only at its placed address (`kernel/src/timepage.rs
 widths in `native_abi::timepage`, whose `Constants::encode` writes the constants). Version 2 holds
 constants written before any mapping exists: version (`u32` at 0, value `2`), page size (`u32` at
 4), mode (`u32` at 8: `0` none, `1` normal), precision in nanoseconds (`u64` at 16) and generation
-(`u64` at 24, never 0). One aligned `u64` at 64 holds world time in nanoseconds. Only a world with
+(`u64` at 24, initially 1, set to the clone identity before any restored mapping).
+One aligned `u64` at 64 holds world time in nanoseconds. Only a world with
 the raw time right can execute `rdtsc`, so the page carries a value, not a conversion, and needs no
 sequence lock. A raw world's page is the same.
 
