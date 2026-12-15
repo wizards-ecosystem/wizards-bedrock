@@ -5,17 +5,11 @@ use ring_proto::{Capacity, Drained};
 use wost::mm::pool::{self, ArenaFrame, Earmark, FrameKind};
 
 use super::{load_index, publish_index};
-use crate::queue::{PUBLICATION_WORDS, Queue, SharedQueue};
+use crate::queue::{INDICES, Queue, SharedQueue};
 use crate::thread::ThreadContext;
 use crate::world::World;
 use crate::world::archive::{Read, Write};
 
-const INDICES: [usize; PUBLICATION_WORDS] = [
-    header::SUBMISSION_HEAD,
-    header::SUBMISSION_TAIL,
-    header::COMPLETION_HEAD,
-    header::COMPLETION_TAIL,
-];
 const PAYLOAD: [Range<usize>; 2] = [
     0..header::SUBMISSION_HEAD,
     header::COMPLETION_TAIL + size_of::<u32>()..BYTES,
@@ -64,17 +58,13 @@ impl Queue {
             let ring = self.ring.lock_leaf();
             let protocol = ring.drained_protocol().ok_or(status::BUSY)?;
             for range in PAYLOAD {
-                copy(
-                    range,
-                    |at, bytes| ring.pages.read_payload_at(at, bytes),
-                    |at, bytes| pages.write_at(at, bytes),
-                )?;
+                if !ring.pages.copy_payload_to(&mut pages, range) {
+                    return Err(status::BAD_BUFFER);
+                }
             }
-            copy(
-                0..DATA_BYTES,
-                |at, bytes| ring.data.read_at(at, bytes),
-                |at, bytes| data.write_at(at, bytes),
-            )?;
+            if !ring.data.copy_to(&mut data) {
+                return Err(status::BAD_BUFFER);
+            }
             protocol
         };
         RingImage::validated(pages, data, protocol)
@@ -132,47 +122,28 @@ impl RingImage {
     }
 
     pub(crate) fn restore(&self, earmark: &mut Earmark, rekey: u64) -> Result<SharedQueue, u32> {
-        let mut ring = SharedQueue::new(earmark).ok_or(status::NO_MEMORY)?;
+        let mut pages = earmark
+            .take(FrameKind::ArenaData)
+            .ok_or(status::NO_MEMORY)?;
+        let mut data = earmark
+            .take(FrameKind::ArenaData)
+            .ok_or(status::NO_MEMORY)?;
         for range in PAYLOAD {
-            copy(
-                range,
-                |at, bytes| self.pages.read_at(at, bytes),
-                |at, bytes| ring.pages.write_payload_at(at, bytes),
-            )?;
+            if !pages.copy_words_from(&self.pages, range) {
+                return Err(status::BAD_BUFFER);
+            }
         }
-        copy(
-            0..DATA_BYTES,
-            |at, bytes| self.data.read_at(at, bytes),
-            |at, bytes| ring.data.write_at(at, bytes),
-        )?;
-        if !ring
-            .pages
-            .write_payload_at(header::REKEY, &rekey.to_le_bytes())
+        if !data.copy_words_from(&self.data, 0..DATA_BYTES)
+            || !pages.write_at(header::REKEY, &rekey.to_le_bytes())
         {
             return Err(status::BAD_BUFFER);
         }
         let (protocol, words) = self.protocol.restore();
-        ring.protocol = protocol;
+        let ring =
+            SharedQueue::from_frames(earmark, pages, data, protocol).ok_or(status::NO_MEMORY)?;
         for (at, value) in INDICES.into_iter().zip(words) {
             publish_index(&ring.pages, at, value);
         }
         Ok(ring)
     }
-}
-
-fn copy(
-    range: Range<usize>,
-    mut read: impl FnMut(usize, &mut [u8]) -> bool,
-    mut write: impl FnMut(usize, &[u8]) -> bool,
-) -> Result<(), u32> {
-    let mut bytes = [0; 256];
-    let mut at = range.start;
-    while at < range.end {
-        let len = bytes.len().min(range.end - at);
-        if !read(at, &mut bytes[..len]) || !write(at, &bytes[..len]) {
-            return Err(status::BAD_BUFFER);
-        }
-        at += len;
-    }
-    Ok(())
 }

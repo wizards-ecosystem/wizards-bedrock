@@ -304,6 +304,11 @@ impl SharedBytes {
         read_shared(&self.0, offset, into)
     }
 
+    #[must_use = "a refused shared-memory copy changed no bytes"]
+    pub fn copy_to(&self, into: &mut ArenaFrame) -> bool {
+        into.copy_words_from(&self.0.home().frame, 0..FRAME_BYTES as usize)
+    }
+
     pub fn frame(&self) -> SharedFrame {
         SharedFrame(self.0.another())
     }
@@ -342,6 +347,12 @@ impl<const WORDS: usize> SharedRing<WORDS> {
             return false;
         }
         read_shared(&self.allocation, offset, into)
+    }
+
+    #[must_use = "a refused ring-payload copy changed no bytes"]
+    pub fn copy_payload_to(&self, into: &mut ArenaFrame, range: core::ops::Range<usize>) -> bool {
+        self.layout.contains_payload(range.start, range.len())
+            && into.copy_words_from(&self.allocation.home().frame, range)
     }
 
     pub fn load_acquire_u32(&self, offset: usize) -> Option<u32> {

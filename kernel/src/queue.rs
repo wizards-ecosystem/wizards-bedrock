@@ -11,7 +11,7 @@ use native_abi::ring::{
 };
 use ring_proto::{Capacity, Queues, SharedLayout};
 use world_tree::NodeRef;
-use wost::mm::pool::{Earmark, FrameKind};
+use wost::mm::pool::{ArenaFrame, Earmark, FrameKind};
 use wost::mm::slab::{Hold, Refusal, Removal};
 use wost::mm::{SharedBytes, SharedFrame, SharedRing};
 use wost::sync::{Leaf, SpinLock};
@@ -49,9 +49,14 @@ pub(crate) use ring::RingImage;
 use ring::write_u32;
 pub(crate) use work::{FileQueue, charge_read, request_reports, start_worker, worker_is_ready};
 
-const PUBLICATION_WORDS: usize = 4;
+const INDICES: [usize; 4] = [
+    header::SUBMISSION_HEAD,
+    header::SUBMISSION_TAIL,
+    header::COMPLETION_HEAD,
+    header::COMPLETION_TAIL,
+];
 
-type RingPages = SharedRing<PUBLICATION_WORDS>;
+type RingPages = SharedRing<{ INDICES.len() }>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Pending {
@@ -299,21 +304,24 @@ impl QueueRef {
 
 impl SharedQueue {
     pub(crate) fn new(earmark: &mut Earmark) -> Option<Self> {
+        let submission = Capacity::new(SUBMISSIONS).ok()?;
+        let completion = Capacity::new(COMPLETIONS).ok()?;
+        let protocol = Queues::new(submission, completion).ok()?;
         let ring = earmark.take(FrameKind::ArenaData)?;
-        let ring_home = earmark.take(FrameKind::ArenaObject)?;
         let data = earmark.take(FrameKind::ArenaData)?;
+        Self::from_frames(earmark, ring, data, protocol)
+    }
+
+    fn from_frames(
+        earmark: &mut Earmark,
+        ring: ArenaFrame,
+        data: ArenaFrame,
+        protocol: Queues,
+    ) -> Option<Self> {
+        let ring_home = earmark.take(FrameKind::ArenaObject)?;
         let data_home = earmark.take(FrameKind::ArenaObject)?;
         // Shared, so a space mapping them keeps them until its leaves are gone.
-        let layout = SharedLayout::new(
-            native_abi::ring::BYTES,
-            [
-                header::SUBMISSION_HEAD,
-                header::SUBMISSION_TAIL,
-                header::COMPLETION_HEAD,
-                header::COMPLETION_TAIL,
-            ],
-        )
-        .ok()?;
+        let layout = SharedLayout::new(native_abi::ring::BYTES, INDICES).ok()?;
         let mut shared = ring.share(ring_home).into_ring(layout).ok()?;
 
         // Written before the pages are ever mapped, so no program sees a ring it cannot read.
@@ -321,14 +329,10 @@ impl SharedQueue {
         write_u32(&mut shared, header::SUBMISSIONS, SUBMISSIONS);
         write_u32(&mut shared, header::COMPLETIONS, COMPLETIONS);
 
-        let submission = Capacity::new(SUBMISSIONS).ok()?;
-        let completion = Capacity::new(COMPLETIONS).ok()?;
-        let state = Queues::new(submission, completion).ok()?;
-
         Some(Self {
             pages: shared,
             data: data.share(data_home).into_bytes(),
-            protocol: state,
+            protocol,
         })
     }
 

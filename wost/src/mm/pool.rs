@@ -449,6 +449,23 @@ impl ArenaFrame {
         self.span().read_at(at, into)
     }
 
+    #[must_use = "a refused frame copy changed no bytes"]
+    pub fn copy_words_from(&mut self, source: &Self, range: core::ops::Range<usize>) -> bool {
+        const WORD: usize = size_of::<u64>();
+        if range.end > FRAME_BYTES
+            || range.start > range.end
+            || !range.start.is_multiple_of(WORD)
+            || !range.end.is_multiple_of(WORD)
+        {
+            return false;
+        }
+        let from = source.span();
+        let to = self.span();
+        range
+            .step_by(WORD)
+            .all(|at| from.read_u64(at).is_some_and(|word| to.write_u64(at, word)))
+    }
+
     pub(crate) const fn mappings(&self) -> &Mappings {
         &self.mappings
     }
