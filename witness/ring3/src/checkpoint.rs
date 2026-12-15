@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use native_abi::ring::{Completion, DATA_BYTES, Opcode, Submission, flags, status};
 use native_abi::{Call, PAGE_BYTES, timepage, wait, witness};
@@ -24,6 +24,12 @@ const WORKER: u64 = 0x434c_4f4e_4500;
 static READY: AtomicUsize = AtomicUsize::new(0);
 static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
 static DONE: AtomicUsize = AtomicUsize::new(0);
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+fn cancel_workers() {
+    CANCELLED.store(true, Ordering::Release);
+    crate::event::signal();
+}
 
 pub(super) fn worker(argument: u64) -> Option<u64> {
     let index = argument.checked_sub(WORKER)?;
@@ -33,23 +39,28 @@ pub(super) fn worker(argument: u64) -> Option<u64> {
     READY.fetch_add(1, Ordering::Release);
     crate::event::signal();
     if crate::event::until(TIMEOUT_NS, || {
-        PUBLISHED.load(Ordering::Acquire) > index as usize
+        CANCELLED.load(Ordering::Acquire) || PUBLISHED.load(Ordering::Acquire) > index as usize
     })
     .is_err()
     {
-        return Some(1);
+        cancel_workers();
     }
-    witness_rt::call(Call::RingEnter, 0);
+    let cancelled = CANCELLED.load(Ordering::Acquire);
+    if !cancelled {
+        witness_rt::call(Call::RingEnter, 0);
+    }
     DONE.fetch_add(1, Ordering::Release);
     crate::event::signal();
-    Some(0)
+    Some(u64::from(cancelled))
 }
 
-fn issue(session: &mut Session, snapshot: u64) -> Result<[Completion; COPIES], Failure> {
+fn start_workers(session: &mut Session) -> Result<(), Failure> {
     let pages = STACK_PAGES * COPIES as u32;
     let stack = session.memory(pages)?;
-    session.map(0, stack, STACK_BASE, pages, flags::MAP_WRITE)?;
-    session.simple(Opcode::Close, stack)?;
+    let mapped = session.map(0, stack, STACK_BASE, pages, flags::MAP_WRITE);
+    let closed = session.simple(Opcode::Close, stack);
+    mapped?;
+    closed?;
     for index in 0..COPIES {
         session.submit(Submission {
             offset: STACK_BASE + (index as u64 + 1) * u64::from(STACK_PAGES) * PAGE_BYTES as u64,
@@ -57,37 +68,96 @@ fn issue(session: &mut Session, snapshot: u64) -> Result<[Completion; COPIES], F
             ..Submission::simple(Opcode::ThreadCreate, 0, crate::thread_entry())
         })?;
     }
-    crate::event::until(TIMEOUT_NS, || READY.load(Ordering::Acquire) == COPIES)?;
-    let request = Submission {
-        handle: snapshot,
-        ..Submission::simple(Opcode::WorldClone, 0, 0)
-    };
-    let first = session.publish(&[request])?;
+    wait_workers(&READY)
+}
+
+fn wait_workers(count: &AtomicUsize) -> Result<(), Failure> {
+    crate::event::until(TIMEOUT_NS, || {
+        CANCELLED.load(Ordering::Acquire) || count.load(Ordering::Acquire) == COPIES
+    })?;
+    if CANCELLED.load(Ordering::Acquire) {
+        return Err(Failure::Child);
+    }
+    Ok(())
+}
+
+fn publish(
+    session: &mut Session,
+    request: Submission,
+    published: &mut usize,
+) -> Result<(), Failure> {
     let start = witness_rt::call(Call::Uptime, 0);
-    let mut published = 1;
     loop {
-        while published < COPIES && session.publish(&[request]).is_ok() {
-            published += 1;
+        if CANCELLED.load(Ordering::Acquire) {
+            return Err(Failure::Child);
         }
-        if PUBLISHED.swap(published, Ordering::Release) != published {
+        while *published < COPIES && session.publish(&[request]).is_ok() {
+            *published += 1;
+        }
+        if PUBLISHED.swap(*published, Ordering::Release) != *published {
             crate::event::signal();
         }
-        if published == COPIES {
+        if *published == COPIES {
             break;
         }
         if witness_rt::call(Call::Uptime, 0).saturating_sub(start) >= TIMEOUT_NS {
             return Err(Failure::Ring);
         }
     }
-    crate::event::until(TIMEOUT_NS, || DONE.load(Ordering::Acquire) == COPIES)?;
+    wait_workers(&DONE)
+}
+
+fn issue(
+    session: &mut Session,
+    snapshot: u64,
+    copies: &mut [Option<CopyWorld>; COPIES],
+) -> Result<(), Failure> {
+    let request = Submission {
+        handle: snapshot,
+        ..Submission::simple(Opcode::WorldClone, 0, 0)
+    };
+    let first = start_workers(session)
+        .and_then(|()| session.publish(&[request]))
+        .inspect_err(|_| cancel_workers())?;
+    let mut published = 1;
+    let issued = publish(session, request, &mut published);
+    if issued.is_err() {
+        cancel_workers();
+        witness_rt::call(Call::RingEnter, 0);
+        crate::event::until(u64::MAX, || DONE.load(Ordering::Acquire) == COPIES)?;
+    }
     let mut answers = [Completion {
         token: 0,
-        status: 0,
+        status: status::CANCELLED,
         value: 0,
         extra: 0,
     }; COPIES];
-    session.collect(first, &mut answers)?;
-    Ok(answers)
+    let collected = session.collect(first, &mut answers[..published]);
+    for (slot, done) in copies.iter_mut().zip(answers) {
+        if done.status == status::OK {
+            *slot = Some(CopyWorld {
+                world: done.value,
+                identity: done.extra,
+            });
+        }
+    }
+    issued?;
+    collected?;
+    for (index, done) in answers.into_iter().enumerate() {
+        if done.status != status::OK {
+            return Err(Failure::Refused(Opcode::WorldClone, done.status));
+        }
+        if done.extra == 0
+            || done.extra & witness::DRAWN != 0
+            || copies[..index]
+                .iter()
+                .flatten()
+                .any(|copy| copy.identity == done.extra || copy.world == done.value)
+        {
+            return Err(Failure::Child);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -111,7 +181,8 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         copies: [None; COPIES],
         samples: [[0; PROCESSES]; COPIES + 1],
     };
-    let saved = with_world_threads(
+    let mut saved = None;
+    let captured = with_world_threads(
         program,
         (PROCESSES as u32 * CHILD_FRAMES_PER_COLOUR).div_ceil(colours),
         PROCESSES as u32 + 1,
@@ -147,32 +218,35 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
                 if snapshot.extra != PROCESSES as u64 {
                     return Err(Failure::Child);
                 }
-                let saved = match program.handle(Opcode::WorldSave, snapshot.value) {
-                    Err(Failure::Refused(Opcode::WorldSave, status::UNAVAILABLE)) => None,
+                match program.handle(Opcode::WorldSave, snapshot.value) {
+                    Err(Failure::Refused(Opcode::WorldSave, status::UNAVAILABLE)) => {}
                     Err(error) => return Err(error),
-                    Ok(done) if done.extra != 0 => Some(done.value),
-                    Ok(_) => return Err(Failure::Child),
-                };
-                clone_all(program, world, processes, snapshot.value, &mut cohort)?;
-                Ok(saved)
+                    Ok(done) => {
+                        saved = Some(done.value);
+                        if done.extra == 0 {
+                            return Err(Failure::Child);
+                        }
+                    }
+                }
+                clone_all(program, world, processes, snapshot.value, &mut cohort)
             })();
-            let closed = program.handle(Opcode::Close, snapshot.value);
-            let saved = result?;
-            closed?;
-            Ok(saved)
+            result.and(program.handle(Opcode::Close, snapshot.value).map(|_| ()))
         },
-    )?;
+    );
     let mut result = if let Some(receipt) = saved {
-        with_world(program, CHILD_FRAMES_PER_COLOUR, |program, sibling| {
-            let reserved = usage(program, sibling)?;
-            reload(program, receipt, &cohort)?;
-            if usage(program, sibling)? != reserved {
-                return Err(Failure::Child);
-            }
-            Ok(())
-        })
+        let loaded = captured.and_then(|()| {
+            with_world(program, CHILD_FRAMES_PER_COLOUR, |program, sibling| {
+                let reserved = usage(program, sibling)?;
+                reload(program, receipt, &cohort)?;
+                if usage(program, sibling)? != reserved {
+                    return Err(Failure::Child);
+                }
+                Ok(())
+            })
+        });
+        loaded.and(program.handle(Opcode::Close, receipt).map(|_| ()))
     } else {
-        Ok(())
+        captured
     };
     for copy in cohort.copies.into_iter().flatten() {
         result = result.and(program.handle(Opcode::Close, copy.world).map(|_| ()));
@@ -181,33 +255,30 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
 }
 
 fn reload(program: &mut BootProgram, receipt: u64, cohort: &Cohort) -> Result<(), Failure> {
-    let loaded = program.handle(Opcode::WorldLoad, receipt);
-    let closed = program.handle(Opcode::Close, receipt);
-    let done = loaded?;
+    let done = program.handle(Opcode::WorldLoad, receipt)?;
     let copy = CopyWorld {
         world: done.value,
         identity: done.extra,
     };
-    let check = closed
-        .and_then(|_| {
-            let old = cohort
-                .copies
-                .iter()
-                .flatten()
-                .find(|old| old.identity >> 32 == copy.identity >> 32)
-                .ok_or(Failure::Child)?;
-            if old.identity >= copy.identity
-                || !matches!(
-                    program.handle(Opcode::WorldInspect, old.world),
-                    Err(Failure::Refused(Opcode::WorldInspect, status::DEAD))
-                )
-            {
-                return Err(Failure::Child);
-            }
-            Ok(())
-        })
-        .and_then(|_| freeze(program, copy.world))
-        .and_then(|_| resume_copy(program, copy));
+    let check = (|| {
+        let old = cohort
+            .copies
+            .iter()
+            .flatten()
+            .find(|old| old.identity >> 32 == copy.identity >> 32)
+            .ok_or(Failure::Child)?;
+        if old.identity >= copy.identity
+            || !matches!(
+                program.handle(Opcode::WorldInspect, old.world),
+                Err(Failure::Refused(Opcode::WorldInspect, status::DEAD))
+            )
+        {
+            return Err(Failure::Child);
+        }
+        Ok(())
+    })()
+    .and_then(|_| freeze(program, copy.world))
+    .and_then(|_| resume_copy(program, copy));
     let retired = retire_world(program, copy.world);
     let draws = check?;
     if copy.identity == 0
@@ -246,29 +317,7 @@ fn clone_all(
 ) -> Result<(), Failure> {
     let copies = &mut cohort.copies;
     let mut result = (|| {
-        let answers = issue(&mut program.session, snapshot)?;
-        for (slot, done) in copies.iter_mut().zip(answers) {
-            if done.status == status::OK {
-                *slot = Some(CopyWorld {
-                    world: done.value,
-                    identity: done.extra,
-                });
-            }
-        }
-        for (index, done) in answers.into_iter().enumerate() {
-            if done.status != status::OK {
-                return Err(Failure::Refused(Opcode::WorldClone, done.status));
-            }
-            if done.extra == 0
-                || done.extra & witness::DRAWN != 0
-                || copies[..index]
-                    .iter()
-                    .flatten()
-                    .any(|copy| copy.identity == done.extra || copy.world == done.value)
-            {
-                return Err(Failure::Child);
-            }
-        }
+        issue(&mut program.session, snapshot, copies)?;
         for copy in copies.iter().flatten() {
             freeze(program, copy.world)?;
         }
