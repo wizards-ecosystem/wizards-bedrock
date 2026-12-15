@@ -66,6 +66,26 @@ impl<'authority> DirectSpan<'authority> {
             && self.write_at(full, &bytes[..self.len - full])
     }
 
+    pub(super) fn copy_words_from(&self, source: &Self, range: core::ops::Range<usize>) -> bool {
+        const WORD: usize = size_of::<UnalignedWord>();
+        if range.start > range.end
+            || range.end > self.len.min(source.len)
+            || !range.start.is_multiple_of(WORD)
+            || !range.end.is_multiple_of(WORD)
+        {
+            return false;
+        }
+        for at in range.step_by(WORD) {
+            let from = source.base.wrapping_add(at).cast::<UnalignedWord>();
+            let into = self.base.wrapping_add(at).cast::<UnalignedWord>();
+            // SAFETY: the source span keeps this complete byte-aligned word live for the read.
+            let word = unsafe { from.read_volatile() };
+            // SAFETY: the same checked interval lies in the writable destination span.
+            unsafe { into.write_volatile(word) };
+        }
+        true
+    }
+
     pub(super) fn write_at(&self, offset: usize, bytes: &[u8]) -> bool {
         let Ok(range) = AccessRange::repeated(offset, bytes.len(), 1, self.len) else {
             return false;

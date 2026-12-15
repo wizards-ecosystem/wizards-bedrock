@@ -160,6 +160,15 @@ enum Frame {
 }
 
 impl Frame {
+    fn copy_to(&self, into: &mut ArenaFrame) -> bool {
+        match self {
+            Self::Writable(frame) => into.copy_words_from(frame, 0..PAGE_BYTES),
+            Self::Dma(frame) => frame.copy_to(into),
+            Self::Sealing(frame) => frame.sealed().copy_to(into),
+            Self::Sealed(frame) => frame.copy_to(into),
+        }
+    }
+
     fn read_at(&self, offset: usize, bytes: &mut [u8]) -> bool {
         match self {
             Self::Writable(frame) => frame.read_at(offset, bytes),
@@ -321,19 +330,15 @@ impl MemoryObject {
 
     pub(crate) fn copy_into(&self, earmark: &mut Earmark) -> Self {
         let mut copy = Self::new(earmark, self.kind, self.pages, 0);
-        let mut chunk = [0; COPY_CHUNK];
         for page in 0..self.pages {
             let Some(Frame::Writable(target)) = slot_mut(copy.frames.get_mut(), page) else {
                 panic!("a new object has no writable destination frame");
             };
             self.frames.read(None, |blocks| {
-                let source = frame_at(blocks, page);
-                for at in (0..PAGE_BYTES).step_by(chunk.len()) {
-                    assert!(
-                        source.read_at(at, &mut chunk) && target.write_at(at, &chunk),
-                        "an in-page object copy was refused"
-                    );
-                }
+                assert!(
+                    frame_at(blocks, page).copy_to(target),
+                    "a whole frame copy was refused"
+                );
             });
         }
         copy

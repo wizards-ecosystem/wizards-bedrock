@@ -451,19 +451,7 @@ impl ArenaFrame {
 
     #[must_use = "a refused frame copy changed no bytes"]
     pub fn copy_words_from(&mut self, source: &Self, range: core::ops::Range<usize>) -> bool {
-        const WORD: usize = size_of::<u64>();
-        if range.end > FRAME_BYTES
-            || range.start > range.end
-            || !range.start.is_multiple_of(WORD)
-            || !range.end.is_multiple_of(WORD)
-        {
-            return false;
-        }
-        let from = source.span();
-        let to = self.span();
-        range
-            .step_by(WORD)
-            .all(|at| from.read_u64(at).is_some_and(|word| to.write_u64(at, word)))
+        self.span().copy_words_from(&source.span(), range)
     }
 
     pub(crate) const fn mappings(&self) -> &Mappings {
@@ -594,12 +582,21 @@ impl SealedFrame {
         &self.mappings
     }
 
-    #[must_use = "a refused frame read copied no bytes"]
-    pub fn read_at(&self, at: usize, into: &mut [u8]) -> bool {
+    fn span(&self) -> Option<DirectSpan<'_>> {
         // SAFETY: this handle keeps the frame charged and sealed, its bytes back no Rust value, and
         // the span is only read.
-        let span = unsafe { DirectSpan::from_proven_run(self.address(), FRAME_BYTES as u64) };
-        span.is_some_and(|span| span.read_at(at, into))
+        unsafe { DirectSpan::from_proven_run(self.address(), FRAME_BYTES as u64) }
+    }
+
+    #[must_use = "a refused frame read copied no bytes"]
+    pub fn read_at(&self, at: usize, into: &mut [u8]) -> bool {
+        self.span().is_some_and(|span| span.read_at(at, into))
+    }
+
+    #[must_use = "a refused sealed frame copy changed no bytes"]
+    pub fn copy_to(&self, into: &mut ArenaFrame) -> bool {
+        self.span()
+            .is_some_and(|span| into.span().copy_words_from(&span, 0..FRAME_BYTES))
     }
 
     // The caller must already have removed every mapping of the frame and waited for that flush.
