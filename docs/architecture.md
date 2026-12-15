@@ -1698,8 +1698,9 @@ self-test name failures for the message only.
 ## 12. Models
 
 `models/Clone.tla` checks two readers racing the last handle close and immediate slot
-reuse. Both restore two processes. The model tracks the references through failed
-admission, wakeup, process death and the last translation flush.
+reuse. Both prepare two process threads. A failed restore retires every prepared thread;
+a committed world dispatches each exactly once before it can enter user mode. Kill blocks
+entry, and backing references survive through the last translation flush.
 
 `models/Inherited.tla` starts with one sealed executable and two eligible
 descendants. It checks quota refunds, two aliases per child, failed assembly
@@ -1707,8 +1708,9 @@ and parent death through the last flush and source slot reuse. Flush completion
 is a hardware event. Cleanup has weak fairness.
 
 `models/Freeze.tla` checks two process slots, one child debit and two resumes. It checks
-that every charged thread is parked with a drained ring at freeze, and that resume
-and kill release waiters even if a wake races with registration or arrives late.
+that every charged thread is parked with a drained ring at freeze. The capture guard
+holds that cut against resume while continuations are read and clears on success or
+failure. Resume and kill release waiters even if a wake races with registration or arrives late.
 
 `models/DmaLoan.tla` checks two successive targets, a sibling and two mapper slots.
 It admits a claim that finishes during retirement. Reuse needs a drain and cleared slots.
@@ -1721,9 +1723,10 @@ and power loss. Mutations omit the data barrier or accept a receipt for another 
 `models/Ring.tla` checks ring admission: no dropped completion, reservations equal to unreported
 operations, and never more completions than operations. `models/RingMemory.tla` checks index
 publication with terminal ownership. `models/FileTurns.tla` checks a world FIFO with two slots,
-three requests and at most one yield per request. Cancellation can release a pending slot before
-removing its work. Every running turn owns the pending operation it names, and each admission
-ends if the worker and cancellation steps make progress.
+three requests, two payer identities and at most one yield per request. Cancellation can release
+a pending slot before removing its work. Every running turn owns the pending operation it names,
+keeps the submitting payer through selection and slot reuse, charges that payer once per turn,
+and ends if the worker and cancellation steps make progress.
 
 `models/Wakeup.tla` checks the `libs/wake-state` word against a
 wake and a timeout over two waits: a blocked thread stays reachable by a waker, and a wait completes

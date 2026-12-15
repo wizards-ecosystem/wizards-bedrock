@@ -3,14 +3,17 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANT Mutation
 ASSUME Mutation \in {"none", "Partial", "ActiveSpawn", "BusyRing",
-                     "NoRecheck", "MissedStop", "StaleWake"}
+                     "NoRecheck", "MissedStop", "StaleWake",
+                     "ResumeDuringCapture", "UnparkDuringCapture", "FailedGuard"}
 
 Threads == 1..2
 Epochs == 0..2
 Waiting == {"testing", "joining", "linked", "asleep"}
 
-VARIABLES mode, phase, busy, spawning, child, count, seen, epoch, wakes, stopping
-vars == <<mode, phase, busy, spawning, child, count, seen, epoch, wakes, stopping>>
+VARIABLES mode, phase, busy, spawning, child, count, seen, epoch, wakes, stopping,
+          capture, guarded
+world == <<mode, phase, busy, spawning, child, count, seen, epoch, wakes, stopping>>
+vars == <<world, capture, guarded>>
 
 Init ==
     /\ mode = "gathering"
@@ -18,6 +21,7 @@ Init ==
     /\ busy = {} /\ spawning = {} /\ child = FALSE
     /\ count = 0 /\ seen = [i \in Threads |-> 0]
     /\ epoch = 0 /\ wakes = {} /\ stopping = {}
+    /\ capture = "idle" /\ guarded = FALSE
 
 Charged == {i \in Threads: phase[i] # "free"}
 Current == {i \in Threads: phase[i] \in Waiting /\ seen[i] = epoch}
@@ -67,13 +71,30 @@ Freeze ==
 
 Resume ==
     /\ mode = "frozen" /\ epoch < 2
+    /\ ~guarded \/ Mutation = "ResumeDuringCapture"
     /\ mode' = "gathering" /\ count' = 0
     /\ epoch' = epoch + 1 /\ wakes' = wakes \cup {epoch'}
     /\ UNCHANGED <<phase, busy, spawning, child, seen, stopping>>
 
+BeginCapture ==
+    /\ mode = "frozen" /\ ~guarded
+    /\ guarded' = TRUE /\ capture' = "reading"
+    /\ UNCHANGED world
+
+CheckCapture ==
+    /\ capture = "reading"
+    /\ capture' = "failed" \/ (mode = "frozen" /\ capture' = "publishing")
+    /\ UNCHANGED <<world, guarded>>
+
+DropGuard ==
+    /\ capture \in {"failed", "publishing"}
+    /\ capture' = "idle" /\ guarded' = (Mutation = "FailedGuard" /\ capture = "failed")
+    /\ UNCHANGED world
+
 \* The waiting thread tests the epoch again under the list lock, then death after linking.
 Step(i) ==
     /\ \/ /\ phase[i] = "testing"
+          /\ mode # "dying" \/ ~guarded \/ seen[i] # epoch \/ Mutation = "UnparkDuringCapture"
           /\ At(i, IF mode = "dying" \/ seen[i] # epoch THEN "running" ELSE "joining")
        \/ /\ phase[i] = "joining"
           /\ At(i, IF seen[i] # epoch /\ Mutation # "NoRecheck" THEN "testing" ELSE "linked")
@@ -99,15 +120,19 @@ Stop(i) ==
     /\ At(i, IF phase[i] \in {"linked", "asleep"} THEN "testing" ELSE phase[i])
     /\ UNCHANGED <<mode, busy, spawning, child, count, seen, epoch, wakes>>
 
-Next ==
+WorldStep ==
     \/ Freeze \/ Resume \/ Child \/ Kill
     \/ \E i \in Threads: Spawn(i) \/ Credit(i) \/ Ring(i) \/ Arrive(i) \/ Step(i) \/ Stop(i)
     \/ \E e \in Epochs: Wake(e)
 
+Next ==
+    \/ WorldStep /\ UNCHANGED <<capture, guarded>>
+    \/ BeginCapture \/ CheckCapture \/ DropGuard
+
 Spec ==
-    /\ Init /\ [][Next]_vars
-    /\ \A i \in Threads: WF_vars(Step(i)) /\ WF_vars(Stop(i))
-    /\ \A e \in Epochs: WF_vars(Wake(e))
+    /\ Init /\ [][Next]_vars /\ WF_vars(CheckCapture) /\ WF_vars(DropGuard)
+    /\ \A i \in Threads: WF_world(Step(i)) /\ WF_world(Stop(i))
+    /\ \A e \in Epochs: WF_world(Wake(e))
 
 StableCut ==
     mode = "frozen" =>
@@ -115,6 +140,14 @@ StableCut ==
         /\ spawning = {} /\ ~child /\ busy = {}
 
 ExactArrivals == mode # "dying" => count = Cardinality(Current)
+
+GuardOwned == guarded = (capture # "idle")
+StableCapture == guarded =>
+    /\ mode \in {"frozen", "dying"} /\ Charged # {} /\ Charged = Current
+    /\ count = Cardinality(Current)
+    /\ spawning = {} /\ ~child /\ busy = {}
+
+GuardCleared == guarded ~> ~guarded
 
 NoLostWake ==
     \A i \in Threads: phase[i] = "asleep" =>

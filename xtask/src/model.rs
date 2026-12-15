@@ -68,6 +68,16 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         "FileTurns.stale-slot.cfg",
         Some("RunningOwnsRequest"),
     ),
+    (
+        "FileTurns.tla",
+        "FileTurns.owner-charge.cfg",
+        Some("ChargedToSubmitter"),
+    ),
+    (
+        "FileTurns.tla",
+        "FileTurns.stale-payer.cfg",
+        Some("SelectedPayer"),
+    ),
     ("Wakeup.tla", "Wakeup.cfg", None),
     (
         "Wakeup.tla",
@@ -157,6 +167,17 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
     ("Freeze.tla", "Freeze.no-recheck.cfg", Some("NoLostWake")),
     ("Freeze.tla", "Freeze.missed-stop.cfg", Some("NoLostWake")),
     ("Freeze.tla", "Freeze.stale-wake.cfg", Some("ExactArrivals")),
+    (
+        "Freeze.tla",
+        "Freeze.resume-capture.cfg",
+        Some("StableCapture"),
+    ),
+    (
+        "Freeze.tla",
+        "Freeze.unpark-capture.cfg",
+        Some("StableCapture"),
+    ),
+    ("Freeze.tla", "Freeze.failed-guard.cfg", Some("GuardOwned")),
     ("Clone.tla", "Clone.cfg", None),
     ("Clone.tla", "Clone.stale-acquire.cfg", Some("ReadLifetime")),
     (
@@ -171,8 +192,22 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("Clone.tla", "Clone.partial.cfg", Some("CompleteRestore")),
     ("Clone.tla", "Clone.failed-entry.cfg", Some("EntryBarrier")),
-    ("Clone.tla", "Clone.no-recheck.cfg", Some("NoLostWake")),
-    ("Clone.tla", "Clone.missed-stop.cfg", Some("NoLostWake")),
+    (
+        "Clone.tla",
+        "Clone.early-dispatch.cfg",
+        Some("DispatchBarrier"),
+    ),
+    (
+        "Clone.tla",
+        "Clone.double-dispatch.cfg",
+        Some("ConsumedOnce"),
+    ),
+    ("Clone.tla", "Clone.lost-retire.cfg", Some("ConsumedOnce")),
+    (
+        "Clone.tla",
+        "Clone.run-after-kill.cfg",
+        Some("EntryBarrier"),
+    ),
     ("Inherited.tla", "Inherited.cfg", None),
     (
         "Inherited.tla",

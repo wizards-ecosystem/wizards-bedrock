@@ -2,29 +2,31 @@
 EXTENDS Naturals, FiniteSets
 
 CONSTANT Mutation
-ASSUME Mutation \in {"none", "StaleAcquire", "UncountedRead", "EarlyRelease",
-                     "Partial", "FailedEntry", "NoRecheck", "MissedStop"}
+ASSUME Mutation \in {"none", "StaleAcquire", "UncountedRead", "EarlyRelease", "Partial",
+                     "FailedEntry", "EarlyDispatch", "DoubleDispatch", "LostRetire", "RunAfterKill"}
 
 Users == 1..2
 Processes == 1..2
-Readers == {"reading", "aborting", "waking", "ready"}
-Released == {"waking", "ready", "live", "dying"}
-Killed == {"failed", "dying"}
-Linked == {"linked", "asleep"}
+Readers == {"reading", "aborting", "committed"}
+Committed == {"committed", "live"}
+Unstarted == {"pending", "issuing"}
 
-VARIABLES handle, generation, refs, backing, phase, thread, stopping
-vars == <<handle, generation, refs, backing, phase, thread, stopping>>
+VARIABLES handle, generation, refs, backing, phase, thread, killed, consumed
+vars == <<handle, generation, refs, backing, phase, thread, killed, consumed>>
 
 Init ==
     /\ handle = "open" /\ generation = 1 /\ refs = 1 /\ backing = 1
     /\ phase = [u \in Users |-> "new"]
     /\ thread = [u \in Users |-> [p \in Processes |-> "absent"]]
-    /\ stopping = {}
+    /\ killed = {}
+    /\ consumed = [u \in Users |-> [p \in Processes |-> 0]]
 
 Move(u, state) == phase' = [phase EXCEPT ![u] = state]
 At(u, p, state) == thread' = [thread EXCEPT ![u][p] = state]
 Installed(u) == {p \in Processes: thread[u][p] # "absent"}
 Reachable(u) == {p \in Installed(u): thread[u][p] # "flushed"}
+Pending(u) == {p \in Processes: thread[u][p] \in Unstarted}
+Consume(u, p) == consumed' = [consumed EXCEPT ![u][p] = @ + 1]
 
 \* Reuse the slot immediately on the last release. Only generation one owns this backing.
 DropReference ==
@@ -34,16 +36,16 @@ DropReference ==
 
 Close ==
     /\ handle = "open" /\ handle' = "closing"
-    /\ UNCHANGED <<generation, refs, backing, phase, thread, stopping>>
+    /\ UNCHANGED <<generation, refs, backing, phase, thread, killed, consumed>>
 
 ReleaseHandle ==
     /\ handle = "closing" /\ handle' = "closed" /\ DropReference
-    /\ UNCHANGED <<phase, thread, stopping>>
+    /\ UNCHANGED <<phase, thread, killed, consumed>>
 
 Resolve(u) ==
     /\ phase[u] = "new"
     /\ Move(u, IF handle = "open" THEN "resolved" ELSE "refused")
-    /\ UNCHANGED <<handle, generation, refs, backing, thread, stopping>>
+    /\ UNCHANGED <<handle, generation, refs, backing, thread, killed, consumed>>
 
 Acquire(u) ==
     /\ phase[u] = "resolved"
@@ -52,84 +54,86 @@ Acquire(u) ==
             /\ refs' = IF Mutation = "UncountedRead" /\ \E v \in Users: phase[v] \in Readers
                        THEN refs ELSE refs + 1
        ELSE /\ Move(u, "refused") /\ UNCHANGED refs
-    /\ UNCHANGED <<handle, generation, backing, thread, stopping>>
+    /\ UNCHANGED <<handle, generation, backing, thread, killed, consumed>>
 
-\* Each installed process can run the kernel entry stub immediately.
-Install(u, p) ==
+Prepare(u, p) ==
     /\ phase[u] = "reading" /\ Installed(u) = 1..(p - 1)
-    /\ At(u, p, "testing") /\ backing' = backing + 1
-    /\ UNCHANGED <<handle, generation, refs, phase, stopping>>
+    /\ At(u, p, "pending") /\ backing' = backing + 1
+    /\ UNCHANGED <<handle, generation, refs, phase, killed, consumed>>
 
 Finish(u) ==
     /\ phase[u] = "reading"
     /\ \/ /\ Installed(u) = Processes \/ (Mutation = "Partial" /\ Installed(u) # {})
-          /\ Move(u, "waking")
+          /\ Move(u, "committed")
        \/ /\ Installed(u) # Processes /\ Move(u, "aborting")
-    /\ UNCHANGED <<handle, generation, refs, backing, thread, stopping>>
+    /\ UNCHANGED <<handle, generation, refs, backing, thread, killed, consumed>>
 
-WakeList(u) ==
-    thread' = [thread EXCEPT ![u] =
-        [p \in Processes |-> IF thread[u][p] \in Linked THEN "testing" ELSE thread[u][p]]]
+\* Taking the token out of its slot and placing the thread on a run queue are separate.
+Take(u, p) ==
+    /\ phase[u] = "committed" \/ (Mutation = "EarlyDispatch" /\ phase[u] = "reading")
+    /\ thread[u][p] = "pending" /\ Pending(u) \cap (1..(p - 1)) = {}
+    /\ At(u, p, "issuing")
+    /\ UNCHANGED <<handle, generation, refs, backing, phase, killed, consumed>>
 
-Wake(u) ==
-    /\ phase[u] = "waking" /\ Move(u, "ready") /\ WakeList(u)
-    /\ UNCHANGED <<handle, generation, refs, backing, stopping>>
+Dispatch(u, p) ==
+    /\ thread[u][p] = "issuing" \/ (Mutation = "DoubleDispatch" /\ thread[u][p] = "queued")
+    /\ Consume(u, p) /\ At(u, p, "queued")
+    /\ UNCHANGED <<handle, generation, refs, backing, phase, killed>>
+
+Discard(u, p) ==
+    /\ phase[u] = "aborting" /\ thread[u][p] = "pending"
+    /\ Consume(u, p) /\ At(u, p, IF Mutation = "FailedEntry" THEN "queued" ELSE "retired")
+    /\ UNCHANGED <<handle, generation, refs, backing, phase, killed>>
 
 Return(u) ==
-    /\ phase[u] \in {"ready", "aborting"}
-    /\ IF phase[u] = "ready"
-       THEN /\ Move(u, "live") /\ UNCHANGED stopping
-       ELSE /\ Move(u, "failed") /\ stopping' = stopping \cup {u}
+    /\ phase[u] \in {"committed", "aborting"}
+    /\ Pending(u) = {} \/ (Mutation = "LostRetire" /\ phase[u] = "aborting")
+    /\ IF phase[u] = "committed"
+       THEN /\ Move(u, "live") /\ UNCHANGED killed
+       ELSE /\ Move(u, "failed") /\ killed' = killed \cup {u}
     /\ DropReference
-    /\ UNCHANGED <<handle, thread>>
+    /\ UNCHANGED <<handle, thread, consumed>>
 
 Kill(u) ==
-    /\ phase[u] = "live" /\ Move(u, "dying")
-    /\ stopping' = stopping \cup {u}
-    /\ UNCHANGED <<handle, generation, refs, backing, thread>>
+    /\ phase[u] \in {"reading", "committed", "live"} /\ u \notin killed
+    /\ killed' = killed \cup {u}
+    /\ thread' = [thread EXCEPT ![u] =
+        [p \in Processes |-> IF thread[u][p] = "user" THEN "stopping" ELSE thread[u][p]]]
+    /\ UNCHANGED <<handle, generation, refs, backing, phase, consumed>>
 
-Stop(u) ==
-    /\ u \in stopping /\ WakeList(u)
-    /\ stopping' = stopping \ {u}
-    /\ UNCHANGED <<handle, generation, refs, backing, phase>>
+Enter(u, p) ==
+    /\ thread[u][p] = "queued"
+    /\ At(u, p, IF u \in killed /\ Mutation # "RunAfterKill" THEN "retired" ELSE "user")
+    /\ UNCHANGED <<handle, generation, refs, backing, phase, killed, consumed>>
 
-Wait(u, p) ==
-    /\ \/ /\ thread[u][p] = "testing" /\ phase[u] \notin Killed
-          /\ At(u, p, IF phase[u] \in Released
-                         \/ (Mutation = "FailedEntry" /\ phase[u] = "aborting")
-                      THEN "user" ELSE "joining")
-       \/ /\ thread[u][p] = "joining"
-          /\ At(u, p, IF phase[u] \in Released /\ Mutation # "NoRecheck"
-                      THEN "testing" ELSE "linked")
-       \/ /\ thread[u][p] = "linked"
-          /\ At(u, p, IF phase[u] \in Killed /\ Mutation # "MissedStop"
-                      THEN "testing" ELSE "asleep")
-    /\ UNCHANGED <<handle, generation, refs, backing, phase, stopping>>
+Retire(u, p) ==
+    /\ thread[u][p] \in {"user", "stopping"} /\ At(u, p, "retired")
+    /\ UNCHANGED <<handle, generation, refs, backing, phase, killed, consumed>>
 
 Unmap(u, p) ==
-    /\ thread[u][p] = "user" \/ (thread[u][p] = "testing" /\ phase[u] \in Killed)
-    /\ At(u, p, "unmapped")
+    /\ thread[u][p] = "retired" /\ At(u, p, "unmapped")
     /\ backing' = IF Mutation = "EarlyRelease" THEN backing - 1 ELSE backing
-    /\ UNCHANGED <<handle, generation, refs, phase, stopping>>
+    /\ UNCHANGED <<handle, generation, refs, phase, killed, consumed>>
 
 Flush(u, p) ==
     /\ thread[u][p] = "unmapped" /\ At(u, p, "flushed")
     /\ backing' = IF Mutation = "EarlyRelease" THEN backing ELSE backing - 1
-    /\ UNCHANGED <<handle, generation, refs, phase, stopping>>
+    /\ UNCHANGED <<handle, generation, refs, phase, killed, consumed>>
 
 Progress ==
     \/ ReleaseHandle
     \/ \E u \in Users:
-        \/ Resolve(u) \/ Acquire(u) \/ Finish(u) \/ Wake(u) \/ Return(u) \/ Stop(u)
+        \/ Resolve(u) \/ Acquire(u) \/ Finish(u) \/ Return(u)
         \/ \E p \in Processes:
-            \/ Install(u, p) \/ Wait(u, p) \/ Flush(u, p)
-            \/ phase[u] \in Killed /\ Unmap(u, p)
+            \/ Prepare(u, p) \/ Take(u, p) \/ Dispatch(u, p) \/ Discard(u, p)
+            \/ Enter(u, p) \/ Unmap(u, p) \/ Flush(u, p)
+            \/ u \in killed /\ Retire(u, p)
 
 Next ==
     \/ Progress \/ Close
     \/ \E u \in Users:
         \/ Kill(u)
-        \/ phase[u] \notin Killed /\ \E p \in Processes: Unmap(u, p)
+        \/ u \notin killed /\ \E p \in Processes: Retire(u, p)
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Progress)
 
@@ -142,18 +146,22 @@ Conservation ==
     /\ backing = (IF generation = 1 THEN 1 ELSE 0)
                  + Cardinality({<<u, p>> \in Users \X Processes: p \in Reachable(u)})
 
-CompleteRestore == \A u \in Users: phase[u] \in Released => Installed(u) = Processes
+CompleteRestore == \A u \in Users: phase[u] \in Committed => Installed(u) = Processes
+DispatchBarrier == \A u \in Users, p \in Processes:
+    thread[u][p] \in {"issuing", "queued"} => phase[u] \in Committed
 EntryBarrier == \A u \in Users, p \in Processes:
-    thread[u][p] = "user" => phase[u] \in Released /\ Installed(u) = Processes
+    thread[u][p] = "user" => phase[u] \in Committed /\ Installed(u) = Processes /\ u \notin killed
 
-NoLostWake == \A u \in Users, p \in Processes:
-    thread[u][p] = "asleep" =>
-        phase[u] \in {"reading", "aborting", "waking"} \/ u \in stopping
+ConsumedOnce == \A u \in Users:
+    /\ phase[u] \in {"live", "failed"} => Pending(u) = {}
+    /\ \A p \in Processes:
+        consumed[u][p] = IF p \in (Installed(u) \ Pending(u)) THEN 1 ELSE 0
 
 Settled(u) ==
     \/ phase[u] = "refused"
-    \/ phase[u] \in Killed /\ Reachable(u) = {} /\ u \notin stopping
-    \/ phase[u] = "live" /\ \A p \in Processes: thread[u][p] \in {"user", "flushed"}
+    \/ phase[u] \in {"live", "failed"} /\ u \in killed /\ Reachable(u) = {}
+    \/ phase[u] = "live" /\ u \notin killed
+       /\ \A p \in Processes: thread[u][p] \in {"user", "flushed"}
 
 Completion == <>[](handle # "closing" /\ \A u \in Users: Settled(u))
 =============================================================================
