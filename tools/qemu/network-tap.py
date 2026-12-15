@@ -46,8 +46,7 @@ def open_lane(lane, peer_fd):
 
 
 def relay(lanes, parent):
-    for tap, _, _ in lanes:
-        os.close(tap)
+    # Keep the TAP descriptors until the selector stops listening on their interfaces.
     os.close(1)
     with selectors.DefaultSelector() as selector:
         for _, ethernet, peer in lanes:
