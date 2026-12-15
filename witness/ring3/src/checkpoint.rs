@@ -22,6 +22,7 @@ const STACK_BASE: u64 = 0x4010_0000;
 const BOUNDARY: u64 = 1 << 30;
 const ALIAS_Y: u64 = BOUNDARY + 2 * PAGE_BYTES as u64;
 const ALIAS_X: u64 = BOUNDARY + 4 * PAGE_BYTES as u64;
+const ALIAS_Z: u64 = BOUNDARY + 6 * PAGE_BYTES as u64;
 const WORKER: u64 = 0x434c_4f4e_4500;
 static READY: AtomicUsize = AtomicUsize::new(0);
 static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
@@ -458,14 +459,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         return Err(Failure::Child);
     }
     if role == 0 {
-        let object = session.memory(1)?;
-        let sealed = session
-            .submit(Submission {
-                handle: object,
-                flags: flags::SEAL_READ,
-                ..Submission::simple(Opcode::MemorySeal, 0, 0)
-            })?
-            .value;
+        let sealed = blank_read(&mut session)?;
         session.map(0, sealed, ALIAS_Y, 1, 0)?;
         session.map(0, sealed, ALIAS_X, 1, 0)?;
         session.simple(Opcode::Close, sealed)?;
@@ -522,19 +516,18 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     data.write(MARKER, &(!identity).to_le_bytes());
     if identity != 0 {
         if role == 1 {
-            let object = session.memory(1)?;
-            let sealed = session
-                .submit(Submission {
-                    handle: object,
-                    flags: flags::SEAL_READ,
-                    ..Submission::simple(Opcode::MemorySeal, 0, 0)
-                })?
-                .value;
-            session.map(0, sealed, ALIAS_X, 1, 0)?;
-            session.simple(Opcode::Close, sealed)?;
-            Data::mapped(ALIAS_X).read(0, &mut marker);
-            if marker != [0; 8] {
-                return Err(Failure::Child);
+            let first = blank_read(&mut session)?;
+            session.map(0, first, ALIAS_Y, 1, 0)?;
+            session.simple(Opcode::Close, first)?;
+            let second = blank_read(&mut session)?;
+            session.map(0, second, ALIAS_X, 1, 0)?;
+            session.map(0, second, ALIAS_Z, 1, 0)?;
+            session.simple(Opcode::Close, second)?;
+            for address in [ALIAS_Y, ALIAS_X, ALIAS_Z] {
+                Data::mapped(address).read(0, &mut marker);
+                if marker != [0; 8] {
+                    return Err(Failure::Child);
+                }
             }
         }
         let next = witness_rt::checkpoint();
@@ -578,6 +571,17 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let limb = (identity >> (role * u64::from(u16::BITS))) & u64::from(u16::MAX);
     let sample = u64::from_le_bytes(fresh.first_chunk().copied().ok_or(Failure::Child)?);
     Ok(witness::DRAWN | (role << ROLE_SHIFT) | (limb << SAMPLE_BITS) | (sample & SAMPLE_MASK))
+}
+
+fn blank_read(session: &mut Session) -> Result<u64, Failure> {
+    let object = session.memory(1)?;
+    Ok(session
+        .submit(Submission {
+            handle: object,
+            flags: flags::SEAL_READ,
+            ..Submission::simple(Opcode::MemorySeal, 0, 0)
+        })?
+        .value)
 }
 
 fn draw(session: &mut Session, data: &Data) -> Result<[u8; DRAW_BYTES], Failure> {

@@ -132,6 +132,20 @@ fn words(pages: u64) -> impl Iterator<Item = u64> {
 }
 
 impl Saved {
+    fn alias_object(
+        prior: &[Option<Self>],
+        position: usize,
+    ) -> Result<(Local<MemoryObject>, ObjectState), u32> {
+        let Some(Some(Self {
+            backing: Backing::Object { memory, state, .. },
+            ..
+        })) = prior.get(position).copied()
+        else {
+            return Err(status::BAD_BUFFER);
+        };
+        Ok((memory, state))
+    }
+
     fn save(
         &self,
         owner: &World,
@@ -146,7 +160,17 @@ impl Saved {
             UserAccess::Write => 2,
             UserAccess::Execute => 3,
         })?;
-        let mut backing = self.backing;
+        let mut backing = match self.backing {
+            Backing::Alias { position, first } => {
+                let (memory, state) = Self::alias_object(prior, position)?;
+                Backing::Object {
+                    memory,
+                    first,
+                    state,
+                }
+            }
+            backing => backing,
+        };
         if let Backing::Object { memory, first, .. } = backing
             && let Some(position) = prior.iter().position(|previous| {
                 previous.is_some_and(
@@ -255,13 +279,7 @@ impl Saved {
             ALIAS => {
                 let position = usize::from(input.u8()?);
                 let first = input.u32()?;
-                let Some(Some(Self {
-                    backing: Backing::Object { memory, state, .. },
-                    ..
-                })) = prior.get(position).copied()
-                else {
-                    return Err(status::BAD_BUFFER);
-                };
+                let (memory, state) = Self::alias_object(prior, position)?;
                 let object = owner.memories.hold(memory).ok_or(status::DEAD)?;
                 check_mapping(extent, access, first, object.pages(), state)?;
                 Backing::Alias { position, first }
