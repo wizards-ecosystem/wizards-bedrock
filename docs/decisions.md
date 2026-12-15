@@ -1810,6 +1810,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   extensions, so KVM's signature remains at leaf `0x40000000`. The ordinary and release images
   still refuse that platform. A separate KVM launch requests host VMX and exercises one guest exit;
   it cannot substitute for the TCG phase gate or VMware qualification.
+- **D-906** Extend D-905's opt-in witness through `VMRESUME`: after the first `VMCALL` exit, check
+  its guest RIP and instruction length, advance RIP, then require a second `VMCALL` exit from the
+  same VMCS. Each entry installs a current host stack and return RIP. This remains a VMX mechanism
+  check and does not qualify a Linux guest or replace the phase gates.
 
 ## Build, gate and release
 

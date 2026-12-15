@@ -42,6 +42,8 @@ const HOST_ADDRESS_SIZE: u32 = 1 << 9;
 const EXIT_LOAD_EFER: u32 = 1 << 21;
 const ENTRY_LOAD_EFER: u32 = 1 << 15;
 const EXPECTED_EXIT: u64 = 18;
+const EXIT_INSTRUCTION_LENGTH: u64 = 0x440c;
+const GUEST_RIP: u64 = 0x681e;
 const PIN_DEFAULTS: u32 = 0x0000_0016;
 const PRIMARY_DEFAULTS: u32 = 0x0401_e172;
 const EXIT_DEFAULTS: u32 = 0x0003_6dff;
@@ -54,6 +56,8 @@ pub enum Failure {
     Instruction(&'static str, u64),
     Vmwrite(u64),
     UnexpectedExit(u64),
+    UnexpectedInstructionLength(u64),
+    UnexpectedGuestRip { expected: u64, actual: u64 },
 }
 
 impl fmt::Display for Failure {
@@ -66,6 +70,12 @@ impl fmt::Display for Failure {
             }
             Self::Vmwrite(field) => write!(formatter, "VMWRITE failed at {field:#x}"),
             Self::UnexpectedExit(reason) => write!(formatter, "unexpected VM exit {reason:#x}"),
+            Self::UnexpectedInstructionLength(length) => {
+                write!(formatter, "unexpected VM exit instruction length {length}")
+            }
+            Self::UnexpectedGuestRip { expected, actual } => {
+                write!(formatter, "guest RIP {actual:#x}, expected {expected:#x}")
+            }
         }
     }
 }
@@ -111,7 +121,9 @@ impl Pages {
                 0,
                 &(self.guest.address().get() | 5 | (6 << 3)).to_le_bytes(),
             )
-            || !self.guest.write_at(0, &[0x0f, 0x01, 0xc1])
+            || !self
+                .guest
+                .write_at(0, &[0x0f, 0x01, 0xc1, 0x90, 0x0f, 0x01, 0xc1])
         {
             return Err(Failure::NoMemory);
         }
@@ -467,10 +479,10 @@ fn write_controls(capabilities: &Capabilities, eptp: u64) -> Result<(), Failure>
     Ok(())
 }
 
-fn launch() -> bool {
+fn enter(resume: bool) -> bool {
     let failed: u64;
     // SAFETY: the current VMCS has complete checked guest, host and control state. The VM exit
-    // returns to label 2 with the same host stack and no guest instruction changed a register.
+    // returns to label 2 with this entry's host stack and no guest instruction changed a register.
     unsafe {
         asm!(
             "mov rax, rsp",
@@ -479,7 +491,12 @@ fn launch() -> bool {
             "lea rax, [rip + 2f]",
             "vmwrite rax, r9",
             "jbe 3f",
+            "test r11, r11",
+            "jnz 5f",
             "vmlaunch",
+            "jmp 3f",
+            "5:",
+            "vmresume",
             "3:",
             "mov r10, 1",
             "jmp 4f",
@@ -488,12 +505,32 @@ fn launch() -> bool {
             "4:",
             in("r8") 0x6c14u64,
             in("r9") 0x6c16u64,
+            in("r11") u64::from(resume),
             lateout("r10") failed,
             out("rax") _,
             options(nostack),
         );
     }
     failed == 0
+}
+
+fn expect_vmcall(expected_rip: u64) -> Result<u64, Failure> {
+    let reason = vmread(0x4402)?;
+    if reason != EXPECTED_EXIT {
+        return Err(Failure::UnexpectedExit(reason));
+    }
+    let actual = vmread(GUEST_RIP)?;
+    if actual != expected_rip {
+        return Err(Failure::UnexpectedGuestRip {
+            expected: expected_rip,
+            actual,
+        });
+    }
+    let length = vmread(EXIT_INSTRUCTION_LENGTH)?;
+    if length != 3 {
+        return Err(Failure::UnexpectedInstructionLength(length));
+    }
+    Ok(actual + length)
 }
 
 fn restore_data_selectors(ds: u16, es: u16) {
@@ -536,13 +573,14 @@ pub fn smoke(context: &mut ThreadContext, arena: ArenaId) -> Result<(), Failure>
             write_guest()?;
             data_selectors = Some(write_host(before_cr0, before_cr4 | VMXE)?);
             attempted = true;
-            if !launch() {
+            if !enter(false) {
                 return Err(Failure::Instruction("VMLAUNCH", vmread(0x4400)?));
             }
-            let reason = vmread(0x4402)?;
-            if reason != EXPECTED_EXIT {
-                return Err(Failure::UnexpectedExit(reason));
+            vmwrite(GUEST_RIP, expect_vmcall(0)?)?;
+            if !enter(true) {
+                return Err(Failure::Instruction("VMRESUME", vmread(0x4400)?));
             }
+            expect_vmcall(4)?;
             Ok(())
         })();
         let clear_error = loaded
