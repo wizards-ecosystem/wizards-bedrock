@@ -227,9 +227,11 @@ against them. A statement changes only together with the code it governs.
   registered, the thread is not left blocked. A blocked thread is always linked where a waker can
   reach it, and a wait completes once.
 - **Shootdown.** A frame or table returns to its pool only after every flush that covers a removed
-  translation has completed on every processor that could reuse it. Both PCIDs of a retained pair
-  are invalidated before acknowledgement, and reassigning a pair flushes both tags before their
-  next use. An idle task that keeps a user root keeps it published, and the root returns to its
+  translation has completed on every processor that could reuse it. A merged request targets
+  the union at the newer generation. A CPU behind either request stays behind the merge.
+  Both PCIDs of a retained pair are invalidated before acknowledgement. Reassigning a pair
+  flushes both tags before their next use. An idle task that keeps a user root keeps it
+  published, and the root returns to its
   pool only after every processor has left it. Only a space's threads and an idle task run on
   its root, and a task that borrows a root is bound to none. No processor waits with interrupts
   off or a spin lock held.

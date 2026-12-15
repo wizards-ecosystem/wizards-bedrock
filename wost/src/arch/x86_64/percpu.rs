@@ -8,7 +8,7 @@ use alloc::boxed::Box;
 use limine::mp::Cpu;
 
 use lock_order::HeldRanks;
-use tlb_generation::{Load, SLOTS, Slots};
+use tlb_generation::{Load, SLOTS, Shootdown, Slots};
 
 use x86_paging::kpti::EnclavePermission::{ReadOnly, Writable};
 use x86_paging::{Flags, PAGE_SIZE};
@@ -602,10 +602,10 @@ fn invalidate_tagged(mask: u64) {
     }
 }
 
-// The processors in `set` that have not yet flushed for `generation`.
-pub(super) fn behind(set: u64, generation: u64) -> u64 {
+pub(super) fn behind(request: Shootdown) -> u64 {
+    let set = request.remaining().bits();
     online()
-        .filter(|block| set & bit(block) != 0 && block.flushed() < generation)
+        .filter(|block| set & bit(block) != 0 && block.flushed() < request.generation())
         .fold(0, |lagging, block| lagging | bit(block))
 }
 

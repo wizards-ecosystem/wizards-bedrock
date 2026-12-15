@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use tlb_generation::{Action, Extent, advance, catch_up};
+use tlb_generation::{Action, CpuSet, Extent, Shootdown, advance, catch_up};
 
 use super::super::{interrupt, percpu};
 use super::AddressSpaceRoots;
@@ -12,39 +12,27 @@ static REQUESTED: AtomicU64 = AtomicU64::new(0);
 // Processors that may hold a stale translation, by index, and the generation each must reach.
 #[derive(PartialEq, Eq, Debug)]
 #[must_use = "a translation may survive until the flush completes"]
-pub struct Flush {
-    cpus: u64,
-    generation: u64,
-}
+pub struct Flush(Shootdown);
 
 impl Flush {
     pub const fn none() -> Self {
-        Self {
-            cpus: 0,
-            generation: 0,
-        }
+        Self(Shootdown::pending(CpuSet::empty(), 0))
     }
 
     pub const fn merge(&mut self, other: Self) {
-        self.cpus |= other.cpus;
-        if other.generation > self.generation {
-            self.generation = other.generation;
-        }
+        self.0 = self.0.merge(other.0);
     }
 
     pub(crate) const fn duplicate(&self) -> Self {
-        Self {
-            cpus: self.cpus,
-            generation: self.generation,
-        }
+        Self(self.0)
     }
 
     // Every other processor past the newest shootdown requested so far, so past every earlier one.
     pub(crate) fn barrier() -> Self {
-        Self {
-            cpus: percpu::others(),
-            generation: REQUESTED.load(Ordering::Acquire),
-        }
+        Self(Shootdown::pending(
+            CpuSet::from_bits(percpu::others()),
+            REQUESTED.load(Ordering::Acquire),
+        ))
     }
 
     pub fn is_complete(&self) -> bool {
@@ -57,7 +45,7 @@ impl Flush {
     }
 
     fn laggards(&self) -> u64 {
-        percpu::behind(self.cpus, self.generation)
+        percpu::behind(self.0)
     }
 
     // Waits only where the statement allows: interrupts on and no spin lock held.
@@ -85,10 +73,7 @@ fn shoot(targets: u64) -> Flush {
         panic!("shootdown generations exhausted");
     };
     percpu::send_shootdown(targets);
-    Flush {
-        cpus: targets,
-        generation: previous + 1,
-    }
+    Flush(Shootdown::pending(CpuSet::from_bits(targets), previous + 1))
 }
 
 pub(super) fn kernel() -> Flush {

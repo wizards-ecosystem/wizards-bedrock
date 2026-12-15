@@ -483,10 +483,33 @@ impl Shootdown {
                 targets.spec_contains(cpu) && cpu != requester.spec_index()),
     )]
     pub const fn new(targets: CpuSet, requester: Cpu, generation: u64) -> Self {
+        Self::pending(targets.without(requester), generation)
+    }
+
+    #[verus_spec(r =>
+        ensures
+            r.spec_generation() == generation,
+            r.spec_remaining() == remaining,
+    )]
+    pub const fn pending(remaining: CpuSet, generation: u64) -> Self {
         Self {
             generation,
-            remaining: targets.without(requester),
+            remaining,
         }
+    }
+
+    #[verus_spec(r => ensures proof::merged(self, other, r))]
+    #[must_use]
+    pub const fn merge(self, other: Self) -> Self {
+        let generation = if self.generation < other.generation {
+            other.generation
+        } else {
+            self.generation
+        };
+        proof! {
+            proof::lemma_union_bits(self.remaining.0, other.remaining.0);
+        }
+        Self::pending(CpuSet(self.remaining.0 | other.remaining.0), generation)
     }
 
     #[verus_spec(r =>

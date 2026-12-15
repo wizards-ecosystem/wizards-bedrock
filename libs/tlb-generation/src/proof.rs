@@ -64,6 +64,18 @@ impl Shootdown {
     pub open(crate) spec fn spec_remaining(self) -> CpuSet {
         self.remaining
     }
+
+    pub open(crate) spec fn behind(self, cpu: int, seen: u64) -> bool {
+        self.remaining.spec_contains(cpu) && seen < self.generation
+    }
+}
+
+pub open(crate) spec fn merged(a: Shootdown, b: Shootdown, result: Shootdown) -> bool {
+    &&& result.generation == if a.generation < b.generation { b.generation } else { a.generation }
+    &&& forall|cpu: int| #[trigger] result.remaining.spec_contains(cpu)
+        == (a.remaining.spec_contains(cpu) || b.remaining.spec_contains(cpu))
+    &&& forall|cpu: int, seen: u64| a.behind(cpu, seen) || b.behind(cpu, seen)
+        ==> #[trigger] result.behind(cpu, seen)
 }
 
 // The flush a CPU performs covers the request, never moves its generation back, and is a range
@@ -334,6 +346,20 @@ pub proof fn lemma_test_bit(word: u64, bit: u64)
         requires
             bit < 64,
     ;
+}
+
+pub proof fn lemma_union_bits(a: u64, b: u64)
+    ensures
+        forall|bit: u64| bit < 64 ==> #[trigger] bit_set(a | b, bit)
+            == (bit_set(a, bit) || bit_set(b, bit)),
+{
+    assert forall|bit: u64| bit < 64 implies #[trigger] bit_set(a | b, bit)
+        == (bit_set(a, bit) || bit_set(b, bit)) by {
+        assert(bit_set(a | b, bit) == (bit_set(a, bit) || bit_set(b, bit))) by (bit_vector)
+            requires
+                bit < 64,
+        ;
+    }
 }
 
 pub proof fn lemma_with_bit(word: u64, set: u64)
