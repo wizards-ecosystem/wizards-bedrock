@@ -1318,6 +1318,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   Restore shares the backing only within the child's colour grant. During one
   exclusive mapping run the leaf table remains valid until the next 2 MiB
   boundary. Each leaf still checks its frame, rights, vacant slot and charge.
+- **D-899** Compare one saved memory page per request. Process ordinals and
+  virtual addresses remain usable across rekeying and physical relocation.
+  The caller needs inspection rights on both snapshots. The kernel reports
+  the count and first position of changed bytes. Live ring, data and clock
+  mappings have no comparable saved memory object. Store receipts grant
+  restore only.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's

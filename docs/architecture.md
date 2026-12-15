@@ -818,7 +818,7 @@ worlds.
 
 ### The ring
 
-Each program has one ring, version 6, and buffer 0. Each maps one page at the address
+Each program has one ring, version 7, and buffer 0. Each maps one page at the address
 in the entry block (`kernel/src/queue.rs`, layout in
 `native_abi::ring`). The queue is an object in its world's queue pool, and both pages are arena
 data frames of that world, mapped without ownership and kept alive by the mapping. The kernel
@@ -893,11 +893,12 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 48 | `ImageRead` | requires `READ` on an image and reads up to 512 bytes at `offset` into the selected buffer, returning the byte count or zero at EOF |
 | 49 | `WorldFreeze` | root holder of `FREEZE` closes a live leaf to spawns once all its threads park. Returns the count or `BUSY` |
 | 50 | `WorldResume` | root holder of `FREEZE` opens a frozen leaf and releases the parked threads. Returns the count or `BUSY` |
-| 51 | `WorldSnapshot` | root captures a frozen direct child with `FREEZE SPAWN INSPECT`. Returns the snapshot handle and process count |
+| 51 | `WorldSnapshot` | root captures a frozen direct child with `FREEZE SPAWN INSPECT`. Returns a `SPAWN INSPECT` snapshot handle and process count |
 | 52 | `WorldClone` | root instantiates a snapshot with `SPAWN`. Returns a new world handle and the identity seen at the continuation |
 | 53 | `WorldProcess` | root acquires a process observation by zero-based index in a clone with `INSPECT` |
 | 54 | `WorldSave` | root publishes the resident snapshot on the exclusive world volume and receives a receipt handle and byte count. Without the volume it returns `UNAVAILABLE` |
 | 55 | `WorldLoad` | root restores a receipt with `SPAWN` into a fresh child. Returns the world handle and continuation identity |
+| 56 | `WorldDiff` | root compares a page at aligned virtual address `offset` in process ordinal `argument` with `INSPECT` on both resident snapshots (`handle`, `second`). Returns the differing byte count and first differing offset, or 0 and 4096 for equality |
 
 The receipt pins the digest and length. The archive binds the native entry and ring versions,
 resource limits, clock policy and elapsed time to the saved process set. Each process carries its

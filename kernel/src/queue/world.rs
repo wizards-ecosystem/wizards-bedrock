@@ -31,7 +31,13 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
             let wanted = Rights::FREEZE.union(Rights::SPAWN).union(Rights::INSPECT);
             resolve(&mut process, submission.handle, wanted)
                 .and_then(|node| snapshot::capture(process.context, process.world, node))
-                .map(|(local, count)| (ObjectRef::Snapshot(local), Rights::SPAWN, u64::from(count)))
+                .map(|(local, count)| {
+                    (
+                        ObjectRef::Snapshot(local),
+                        Rights::SPAWN.union(Rights::INSPECT),
+                        u64::from(count),
+                    )
+                })
         }
         Opcode::WorldClone | Opcode::WorldSave | Opcode::WorldLoad => {
             let local = match process.table.resolve(process.context, submission.handle) {
@@ -90,6 +96,31 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
             }
             refuse(token, status::BAD_HANDLE)
         }
+    }
+}
+
+pub(super) fn diff(process: Process<'_, '_>, submission: Submission) -> Completion {
+    let token = submission.token;
+    if crate::world::root() != Some(process.here.world) {
+        return refuse(token, status::DENIED);
+    }
+    let mut inspect = |handle| match process.table.resolve(process.context, handle) {
+        Ok((ObjectRef::Snapshot(local), rights)) if rights.contains(Rights::INSPECT) => Ok(local),
+        Ok(_) => Err(status::DENIED),
+        Err(error) => Err(unresolved(error)),
+    };
+    let result = (|| {
+        let left = inspect(submission.handle)?;
+        let right = inspect(submission.second)?;
+        let index = u32::try_from(submission.argument).map_err(|_| status::NOT_FOUND)?;
+        snapshot::diff(process.world, left, right, index, submission.offset)
+    })();
+    match result {
+        Ok((count, first)) => Completion {
+            extra: first as u64,
+            ..answer(token, count as u64)
+        },
+        Err(reason) => refuse(token, reason),
     }
 }
 

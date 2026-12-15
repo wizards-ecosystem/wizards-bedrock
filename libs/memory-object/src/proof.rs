@@ -136,6 +136,71 @@ pub(crate) proof fn lemma_extend_match(
     }
 }
 
+pub open spec fn differing_bytes(a: Seq<u8>, b: Seq<u8>, end: int) -> int
+    decreases end,
+{
+    if 0 < end <= a.len() && end <= b.len() {
+        differing_bytes(a, b, end - 1) + if a[end - 1] == b[end - 1] { 0int } else { 1int }
+    } else {
+        0
+    }
+}
+
+pub open spec fn difference_prefix(
+    a: Seq<u8>,
+    b: Seq<u8>,
+    end: int,
+    count: usize,
+    first: usize,
+) -> bool {
+    &&& a.len() == PAGE && b.len() == PAGE && 0 <= end <= PAGE
+    &&& count == differing_bytes(a, b, end)
+    &&& (count == 0 <==> first == PAGE)
+    &&& count > 0 ==> first < end && a[first as int] != b[first as int]
+    &&& forall|j: int| 0 <= j < end && j < first ==> #[trigger] a[j] == b[j]
+}
+
+impl crate::snapshot::PageDiff {
+    #[verifier::type_invariant]
+    pub(crate) open spec fn bounded_difference(&self) -> bool {
+        &&& self.count <= self.position() <= PAGE
+        &&& if self.count == 0 { self.first == PAGE } else { self.first < self.position() }
+    }
+
+    pub open(crate) spec fn position(&self) -> int {
+        self.chunks * CHUNK
+    }
+
+    pub open(crate) spec fn measured(&self, a: Seq<u8>, b: Seq<u8>) -> bool {
+        difference_prefix(a, b, self.position(), self.count, self.first)
+    }
+}
+
+pub(crate) proof fn lemma_difference_byte(
+    a: Seq<u8>,
+    b: Seq<u8>,
+    at: int,
+    count: usize,
+    first: usize,
+    next_count: usize,
+    next_first: usize,
+)
+    requires
+        difference_prefix(a, b, at, count, first),
+        at < PAGE,
+        next_count == count + if a[at] == b[at] { 0int } else { 1int },
+        next_first == if count == 0 && a[at] != b[at] { at } else { first as int },
+    ensures
+        difference_prefix(a, b, at + 1, next_count, next_first),
+{
+    assert forall|j: int| 0 <= j < at + 1 && j < next_first implies
+        #[trigger] a[j] == b[j] by {
+        if j != at {
+            assert(j < first);
+        }
+    }
+}
+
 pub open spec fn snapshot_mapping(
     state: crate::ObjectState,
     access: Access,

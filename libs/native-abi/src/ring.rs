@@ -1,7 +1,7 @@
 use crate::PAGE_BYTES;
 
 // Bumped whenever a reader-visible layout changes.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 // One page; buffer 0, the data page, is a second page mapped on its own.
 pub const BYTES: usize = PAGE_BYTES;
@@ -140,6 +140,7 @@ pub enum Opcode {
     WorldProcess,
     WorldSave,
     WorldLoad,
+    WorldDiff,
     WorldInspect,
     ProcessSpawn,
     Wait,
@@ -218,6 +219,7 @@ impl Opcode {
             53 => Self::WorldProcess,
             54 => Self::WorldSave,
             55 => Self::WorldLoad,
+            56 => Self::WorldDiff,
             other => Self::Unknown(other),
         }
     }
@@ -273,6 +275,7 @@ impl Opcode {
             Self::WorldProcess => 53,
             Self::WorldSave => 54,
             Self::WorldLoad => 55,
+            Self::WorldDiff => 56,
             Self::Unknown(other) => other,
         }
     }

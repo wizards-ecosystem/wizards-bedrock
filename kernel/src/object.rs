@@ -41,7 +41,7 @@ impl ObjectType {
             Self::Reply | Self::Console => Rights::WRITE,
             Self::Space => Rights::MAP,
             Self::Process => Rights::NONE,
-            Self::Snapshot => Rights::SPAWN,
+            Self::Snapshot => Rights::SPAWN.union(Rights::INSPECT),
             Self::CodeQuota => Rights::MODIFY,
         }
     }

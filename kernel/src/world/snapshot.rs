@@ -185,6 +185,25 @@ pub(crate) fn instantiate(
     })
 }
 
+pub(crate) fn diff(
+    owner: &World,
+    left: Local<Snapshot>,
+    right: Local<Snapshot>,
+    index: u32,
+    address: u64,
+) -> Result<(usize, usize), u32> {
+    with_snapshot(owner, left, |left| {
+        with_snapshot(owner, right, |right| {
+            let (Backing::Resident(a), Backing::Resident(b)) = (left, right) else {
+                return Err(status::DENIED);
+            };
+            a.processes
+                .get(index)?
+                .diff(owner, b.processes.get(index)?, address)
+        })
+    })
+}
+
 pub(crate) fn save(
     context: &mut ThreadContext,
     owner: &World,

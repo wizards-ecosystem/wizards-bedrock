@@ -492,6 +492,7 @@ impl Queue {
             | Opcode::WorldSave
             | Opcode::WorldLoad
             | Opcode::WorldProcess => world::snapshot(process, submission),
+            Opcode::WorldDiff => world::diff(process, submission),
             Opcode::WorldInspect => world::inspect(process, submission),
             Opcode::ProcessSpawn => process::spawn(self, process, submission),
             Opcode::Wait => return process::wait(self, process, submission),
@@ -1074,6 +1075,13 @@ impl Fields {
                     | flags::NETWORK_QUEUE
                     | flags::E1000E_QUEUE
                     | flags::NVME_QUEUE,
+                ..none
+            },
+            Opcode::WorldDiff => Self {
+                handle: true,
+                second: true,
+                offset: true,
+                argument: true,
                 ..none
             },
             Opcode::MemoryCopy => Self {

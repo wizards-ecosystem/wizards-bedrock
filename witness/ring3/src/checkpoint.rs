@@ -272,6 +272,12 @@ fn clone_all(
         for copy in copies.iter().flatten() {
             freeze(program, copy.world)?;
         }
+        let copy = copies[0].ok_or(Failure::Child)?;
+        let changed = program.handle(Opcode::WorldSnapshot, copy.world)?.value;
+        let compared = compare(&mut program.session, snapshot, changed, copy.identity);
+        let closed = program.handle(Opcode::Close, changed);
+        compared?;
+        closed?;
         let samples = &mut cohort.samples;
         samples[0] = resume(program, source, 0, processes)?;
         for (copy, draws) in copies.iter().flatten().zip(&mut samples[1..]) {
@@ -291,6 +297,40 @@ fn clone_all(
         result = result.and(program.handle(Opcode::WorldKill, copy.world).map(|_| ()));
     }
     result
+}
+
+fn compare(
+    session: &mut Session,
+    original: u64,
+    changed: u64,
+    identity: u64,
+) -> Result<(), Failure> {
+    let bytes = identity.to_le_bytes();
+    let count = bytes.iter().filter(|&&byte| byte != 0).count();
+    let first = bytes
+        .iter()
+        .position(|&byte| byte != 0)
+        .ok_or(Failure::Child)?;
+    let mut diff = |index, address| {
+        session.submit(Submission {
+            second: changed,
+            offset: address,
+            ..Submission::about(Opcode::WorldDiff, 0, original, index)
+        })
+    };
+    for index in 0..PROCESSES as u64 {
+        let equal = diff(index, BOUNDARY - PAGE_BYTES as u64)?;
+        let delta = diff(index, BOUNDARY)?;
+        if (equal.value, equal.extra) != (0, PAGE_BYTES as u64)
+            || (delta.value, delta.extra) != (count as u64, first as u64)
+        {
+            return Err(Failure::Child);
+        }
+    }
+    match diff(0, BOUNDARY + 1) {
+        Err(Failure::Refused(Opcode::WorldDiff, status::BAD_BUFFER)) => Ok(()),
+        _ => Err(Failure::Child),
+    }
 }
 
 fn resume_copy(program: &mut BootProgram, copy: CopyWorld) -> Result<[u64; PROCESSES], Failure> {

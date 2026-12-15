@@ -60,6 +60,15 @@ pub(crate) struct Frozen {
 }
 
 impl Frozen {
+    pub(crate) fn diff(
+        &self,
+        owner: &World,
+        other: &Self,
+        address: u64,
+    ) -> Result<(usize, usize), u32> {
+        self.space.diff(owner, &other.space, address)
+    }
+
     pub(crate) fn save(&self, out: &mut impl Write, preceding: Option<&Self>) -> Result<(), u32> {
         out.u64(self.continuation.entry)?;
         out.u64(self.continuation.stack)?;

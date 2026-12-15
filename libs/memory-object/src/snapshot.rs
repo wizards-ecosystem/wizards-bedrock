@@ -2,6 +2,7 @@
 use vstd::prelude::*;
 use vstd::prelude::{proof, verus, verus_spec, verus_verify};
 
+use crate::archive::PAGE;
 use crate::{Extent, ObjectState};
 
 #[verus_verify]
@@ -261,6 +262,150 @@ impl Comparison {
             crate::proof::lemma_extend_match(self, next);
         }
         Some(next)
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+#[derive(Debug)]
+pub struct PageDiff {
+    pub(crate) chunks: usize,
+    pub(crate) count: usize,
+    pub(crate) first: usize,
+}
+
+#[verus_verify]
+impl PageDiff {
+    #[verus_spec(r =>
+        ensures
+            r.position() == 0,
+            forall|a: Seq<u8>, b: Seq<u8>| a.len() == PAGE && b.len() == PAGE
+                ==> #[trigger] r.measured(a, b),
+    )]
+    pub const fn new() -> Self {
+        Self {
+            chunks: 0,
+            count: 0,
+            first: PAGE,
+        }
+    }
+
+    #[verus_spec(r =>
+        ensures
+            r.is_none() == (self.position() == PAGE),
+            r matches Some(at) ==> at == self.position() && at + CHUNK <= PAGE,
+    )]
+    pub const fn offset(&self) -> Option<usize> {
+        proof! {
+            use_type_invariant(self);
+        }
+        if self.chunks == PAGE / CHUNK {
+            None
+        } else {
+            Some(self.chunks * CHUNK)
+        }
+    }
+
+    #[verus_spec(r =>
+        ensures
+            r.is_some() == (self.position() == PAGE),
+            r matches Some((count, first)) ==> count <= PAGE && first <= PAGE
+                && (count == 0 <==> first == PAGE)
+                && forall|a: Seq<u8>, b: Seq<u8>| #[trigger] self.measured(a, b)
+                    ==> crate::proof::difference_prefix(a, b, PAGE as int, count, first)
+                        && (count == 0 <==> a == b),
+    )]
+    pub fn finish(self) -> Option<(usize, usize)> {
+        proof! {
+            use_type_invariant(&self);
+        }
+        if self.offset().is_some() {
+            return None;
+        }
+        proof! {
+            assert forall|a: Seq<u8>, b: Seq<u8>| #[trigger] self.measured(a, b)
+                implies (self.count == 0 <==> a == b) by {
+                if self.count == 0 {
+                    assert(a =~= b);
+                }
+            }
+        }
+        Some((self.count, self.first))
+    }
+}
+
+verus! {
+
+impl Default for PageDiff {
+    fn default() -> (r: Self)
+        ensures
+            r.position() == 0,
+            forall|a: Seq<u8>, b: Seq<u8>| a.len() == PAGE && b.len() == PAGE
+                ==> #[trigger] r.measured(a, b),
+    {
+        Self::new()
+    }
+}
+
+impl PageDiff {
+    pub fn step(
+        self,
+        at: usize,
+        a: &[u8; CHUNK],
+        b: &[u8; CHUNK],
+    ) -> (r: Option<Self>)
+        ensures
+            r.is_some() == (at == self.position() && at + CHUNK <= PAGE),
+            r matches Some(next) ==> next.position() == at + CHUNK
+                && forall|x: Seq<u8>, y: Seq<u8>| #[trigger] self.measured(x, y)
+                    && a@ == x.subrange(at as int, at + CHUNK)
+                    && b@ == y.subrange(at as int, at + CHUNK) ==> next.measured(x, y),
+    {
+        proof {
+            use_type_invariant(&self);
+        }
+        if self.offset()? != at {
+            return None;
+        }
+        let mut i = 0;
+        let mut count = self.count;
+        let mut first = self.first;
+        while i < CHUNK
+            invariant
+                i <= CHUNK,
+                at == self.position(),
+                at + CHUNK <= PAGE,
+                count <= at + i,
+                if count == 0 { first == PAGE } else { first < at + i },
+                forall|x: Seq<u8>, y: Seq<u8>| #[trigger] self.measured(x, y)
+                    && a@ == x.subrange(at as int, at + CHUNK)
+                    && b@ == y.subrange(at as int, at + CHUNK)
+                    ==> crate::proof::difference_prefix(x, y, at + i, count, first),
+            decreases CHUNK - i,
+        {
+            let different = a[i] != b[i];
+            let next_count = if different { count + 1 } else { count };
+            let next_first = if different && count == 0 { at + i } else { first };
+            assert forall|x: Seq<u8>, y: Seq<u8>| #[trigger] self.measured(x, y)
+                && a@ == x.subrange(at as int, at + CHUNK)
+                && b@ == y.subrange(at as int, at + CHUNK) implies
+                crate::proof::difference_prefix(x, y, at + i + 1, next_count, next_first) by {
+                assert(a@[i as int] == x[at + i]);
+                assert(b@[i as int] == y[at + i]);
+                crate::proof::lemma_difference_byte(
+                    x, y, at + i, count, first, next_count, next_first,
+                );
+            }
+            count = next_count;
+            first = next_first;
+            i += 1;
+        }
+        Some(Self {
+            chunks: self.chunks + 1,
+            count,
+            first,
+        })
     }
 }
 

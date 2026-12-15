@@ -105,6 +105,57 @@ impl Saved {
 }
 
 impl Image {
+    fn page(&self, address: u64) -> Option<(Local<MemoryObject>, u64)> {
+        if !address.is_multiple_of(PAGE_SIZE) {
+            return None;
+        }
+        let page = Extent::new(address / PAGE_SIZE, 1)?;
+        let records = &self.records.get(0)?.0;
+        let record = records.iter().flatten().find(|r| r.extent.contains(page))?;
+        let (memory, first) = match record.backing {
+            Backing::Object { memory, first, .. } => (memory, first),
+            Backing::Alias { position, first } => {
+                let Backing::Object { memory, .. } = records.get(position)?.as_ref()?.backing
+                else {
+                    return None;
+                };
+                (memory, first)
+            }
+            Backing::Private(memory) => (memory, 0),
+            Backing::Shared(_) | Backing::Guard | Backing::Reserved => return None,
+        };
+        let offset = u64::from(first).checked_add(page.first() - record.extent.first())?;
+        Some((memory, offset.checked_mul(PAGE_SIZE)?))
+    }
+
+    pub(crate) fn diff(
+        &self,
+        owner: &World,
+        other: &Self,
+        address: u64,
+    ) -> Result<(usize, usize), u32> {
+        if self.owner != owner.node() || other.owner != owner.node() {
+            return Err(status::DENIED);
+        }
+        let (left, start) = self.page(address).ok_or(status::BAD_BUFFER)?;
+        let (right, base) = other.page(address).ok_or(status::BAD_BUFFER)?;
+        let left = owner.memories.hold(left).ok_or(status::DEAD)?;
+        let right = owner.memories.hold(right).ok_or(status::DEAD)?;
+        if left.state() == ObjectState::Writable || right.state() == ObjectState::Writable {
+            return Err(status::DENIED);
+        }
+        let mut diff = snapshot::PageDiff::new();
+        let mut a = [0; COPY_CHUNK];
+        let mut b = [0; COPY_CHUNK];
+        while let Some(at) = diff.offset() {
+            if !left.read(start + at as u64, &mut a) || !right.read(base + at as u64, &mut b) {
+                return Err(status::BAD_BUFFER);
+            }
+            diff = diff.step(at, &a, &b).ok_or(status::BAD_BUFFER)?;
+        }
+        diff.finish().ok_or(status::BAD_BUFFER)
+    }
+
     fn sealed_at(&self, extent: Extent) -> Option<(Local<MemoryObject>, snapshot::Sealed)> {
         self.records.get(0)?.0.iter().flatten().find_map(|record| {
             let Backing::Object { memory, state, .. } = record.backing else {
