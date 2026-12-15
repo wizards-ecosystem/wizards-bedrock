@@ -45,7 +45,7 @@ pub(super) struct BootProgram {
     pub(super) session: Session,
     pub(super) data: Data,
     image: BootImage,
-    private_source: Option<(u64, u64)>,
+    templates: Templates,
     pub(super) grants: BootGrants,
 }
 
@@ -58,7 +58,7 @@ impl BootProgram {
             session,
             data,
             image: BootImage { image, quota, size },
-            private_source: None,
+            templates: Templates::default(),
             grants,
         })
     }
@@ -78,13 +78,8 @@ impl BootProgram {
         child: Child,
         private: bool,
     ) -> Result<(u64, u64), Failure> {
-        let private_source = private.then_some(&mut self.private_source);
-        let (space, entry) = prepare(
-            &mut self.session,
-            self.image,
-            child.stack_pages,
-            private_source,
-        )?;
+        let templates = private.then_some(&mut self.templates);
+        let (space, entry) = prepare(&mut self.session, self.image, child.stack_pages, templates)?;
         let endpoints = match self.session.simple(Opcode::ChannelCreate, 0) {
             Ok(endpoints) => endpoints,
             Err(failure) => {
@@ -147,11 +142,17 @@ impl BootProgram {
     }
 }
 
+#[derive(Default)]
+struct Templates {
+    initializer: Option<(u64, u64)>,
+    executable: Option<(Segment, u64)>,
+}
+
 fn prepare(
     session: &mut Session,
     boot: BootImage,
     stack_pages: u32,
-    mut private_source: Option<&mut Option<(u64, u64)>>,
+    mut templates: Option<&mut Templates>,
 ) -> Result<(u64, u64), Failure> {
     let stack_bytes = u64::from(stack_pages) * PAGE;
     let stack_base = STACK_TOP.checked_sub(stack_bytes).ok_or(Failure::Image)?;
@@ -179,7 +180,7 @@ fn prepare(
                         boot,
                         segment,
                         guard,
-                        private_source.as_deref_mut(),
+                        templates.as_deref_mut(),
                     )?;
                     contains_entry |= segment.is_executable()
                         && elf.entry() >= segment.address()
@@ -214,7 +215,7 @@ fn stage(
     boot: BootImage,
     segment: Segment,
     guard: u64,
-    private_source: Option<&mut Option<(u64, u64)>>,
+    mut templates: Option<&mut Templates>,
 ) -> Result<(), Failure> {
     let address = segment.address();
     let size = segment.memory_size();
@@ -235,7 +236,13 @@ fn stage(
     let mut count = pages;
     let mut offset = segment.offset();
     let mut file_size = segment.file_size();
-    if let Some(source) = private_source
+    if let Some((cached, object)) = templates.as_ref().and_then(|cache| cache.executable)
+        && cached == segment
+    {
+        session.reserve(space, first, count)?;
+        return session.map(space, object, first, count, flags::MAP_EXECUTE);
+    }
+    if let Some(source) = templates.as_mut().map(|cache| &mut cache.initializer)
         && segment.is_writable()
         && file_size != 0
         && source.is_none_or(|(mapped, _)| mapped == address)
@@ -302,6 +309,14 @@ fn stage(
         session.map(space, object, first, count, access)?;
         Ok(())
     })();
+    if result.is_ok()
+        && segment.is_executable()
+        && let Some(cache) = templates
+        && cache.executable.is_none()
+    {
+        cache.executable = Some((segment, object));
+        return Ok(());
+    }
     let closed = session.simple(Opcode::Close, object);
     result?;
     closed?;

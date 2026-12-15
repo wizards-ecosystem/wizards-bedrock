@@ -1333,6 +1333,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
   in the frozen set supports SHA, SSSE3 and SSE4.1 with isolated extended state.
   A stream can migrate during compression. Preserve its live vector registers
   and keep buffering, padding and the scalar fallback in `bedrock-sha256`.
+- **D-902** A descendant spawn may back a local executable copy with the
+  ancestor's sealed frames after the direct-map flush and only within the
+  child's colour grant. Keep the full copy reservation and debit the original
+  quota for each distinct child object as in D-770. Its aliases retain one
+  local object. The last release returns the debit and drops the source
+  reference after shootdown. The ancestor keeps its own charge until the
+  last reference goes. Ineligible objects take the physical copy path.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's

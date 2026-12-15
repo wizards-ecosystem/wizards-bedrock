@@ -130,6 +130,8 @@ against them. A statement changes only together with the code it governs.
   the list. Admitted file work holds its payer's world until the turn completes or is cancelled.
   A child's copy-on-write mapping holds its ancestor's sealed initializer until the last cached
   translation from that mapping is gone.
+  An inherited executable retains its ancestor's sealed backing through the same barrier.
+  Each child owns a local object and receives no handle to that backing.
 - **Refusal.** An arena never uses more frames of a colour than it has reserved. A request past the
   reservation returns a refusal to its caller and changes no state, in that world or any other.
 - **Separation.** Nothing a world does allocates from another world's arena or lowers its free
@@ -167,7 +169,9 @@ against them. A statement changes only together with the code it governs.
   exactly one new one; a refusal changes nothing.
 - **Execute.** The execute right exists only on a handle that a seal for execution produced, or on
   a narrowed copy of one. The live sealed executable pages charged to a quota never exceed its
-  limit.
+  limit. A descendant may reuse executable frames only with zero writers, a completed seal,
+  compatible colours and a separate debit for the full object to the same payer. Aliases
+  share one debit until the last mapping has been flushed.
 - **Mappings.** Every present user page-table entry is the image of one mapping record. Unmap and
   protect only remove permission. A frame returns to its arena only when its object has no handle,
   mapping or pin and every flush that covers its removed translations has completed.

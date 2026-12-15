@@ -10,7 +10,7 @@ use wost::mm::slab::Blank;
 use x86_paging::{PAGE_SIZE, user_mapping_fits};
 
 use crate::arena::{Local, Pages};
-use crate::memory::{self, Claim, Foreign, MemoryObject};
+use crate::memory::{self, Claim, Foreign, MemoryObject, Source};
 use crate::thread::ThreadContext;
 use crate::world::{MemoryPool, World};
 
@@ -19,7 +19,7 @@ mod private;
 pub(crate) mod staged;
 
 pub(crate) use image::Image;
-use private::{PrivatePage, Source};
+use private::PrivatePage;
 pub(crate) use staged::{Absent, Staged};
 
 const _: () = assert!(
@@ -789,9 +789,20 @@ impl Space {
                             let Some(state) = plan.states[position] else {
                                 panic!("a copy met an object its plan did not see");
                             };
-                            let charged = plan.charges[position].map(|(world, _)| world);
-                            let copied =
-                                copy_object(context, (from, to), earmark, memory, (state, charged));
+                            let charge = plan.charges[position];
+                            let inherited = charge.and_then(|debit| {
+                                MemoryObject::inherit_executable(from, to, memory, debit)
+                            });
+                            let copied = match inherited {
+                                Some(object) => to.memories.insert(earmark, || object),
+                                None => copy_object(
+                                    context,
+                                    (from, to),
+                                    earmark,
+                                    memory,
+                                    (state, charge.map(|(payer, _)| payer)),
+                                ),
+                            };
                             copies[position] = Some((original, copied));
                             copied
                         }

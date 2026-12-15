@@ -125,6 +125,29 @@ impl StateWord {
 
     #[verus_spec(r =>
         ensures
+            r.is_some() == (self.spec_state() == ObjectState::SealedExec
+                && self.spec_writers() == 0 && pages > 0 && pages == debited && colours_match),
+            match r {
+                Some(child) => child == self && child.spec_writers() == 0
+                    && child.spec_state() == ObjectState::SealedExec,
+                None => true,
+            },
+    )]
+    pub fn inherit_executable(self, pages: u32, debited: u32, colours_match: bool) -> Option<Self> {
+        if matches!(self.state, ObjectState::SealedExec)
+            && self.writers == 0
+            && pages != 0
+            && pages == debited
+            && colours_match
+        {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
+    #[verus_spec(r =>
+        ensures
             match r {
                 Ok(next) => self.spec_state() == ObjectState::Writable
                     && next.spec_writers() == self.spec_writers() + 1

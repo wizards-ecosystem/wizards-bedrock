@@ -74,6 +74,33 @@ impl Foreign {
 }
 
 #[derive(Debug)]
+pub(crate) struct Source(Foreign);
+
+impl Source {
+    pub(crate) fn acquire(owner: &World, memory: Local<MemoryObject>) -> Option<Self> {
+        owner.memories.acquire(memory).ok()?;
+        Some(Self(Foreign {
+            world: owner.node(),
+            memory,
+        }))
+    }
+
+    pub(crate) fn reach(&self) -> Reached {
+        self.0
+            .reach()
+            .unwrap_or_else(|| panic!("a retained source outlived its object"))
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        let world = registry::hold(self.0.world)
+            .unwrap_or_else(|| panic!("a retained source outlived its owner"));
+        release(&world, self.0.memory);
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct Reached {
     object: Hold<MemoryObject>,
     _world: Hold<World>,
@@ -131,6 +158,16 @@ struct Mappers {
 }
 
 impl Mappers {
+    fn new(count: u32, block: Pages<MapperBlock>) -> Self {
+        Self {
+            block,
+            count,
+            access: Access::shared(),
+            closed: false,
+            doomed: None,
+        }
+    }
+
     fn parts(&mut self) -> (&mut Access<Segments>, &mut [Mapper<ProcessRef>]) {
         let slots = if self.count == 0 {
             &mut [][..]
@@ -231,14 +268,16 @@ pub(crate) enum SealRefusal {
 #[derive(Debug)]
 enum FramePages {
     Mutable(SpinLock<rank::Object, Pages<Block>>),
-    Sealed(Pages<Block>, ColourMask),
+    Sealed(Pages<Block>),
+    Executable(Source),
 }
 
 impl FramePages {
     fn get_mut(&mut self) -> &mut Pages<Block> {
         match self {
             Self::Mutable(lock) => lock.get_mut(),
-            Self::Sealed(blocks, _) => blocks,
+            Self::Sealed(blocks) => blocks,
+            Self::Executable(_) => panic!("an inherited executable has no local frames"),
         }
     }
 
@@ -247,8 +286,16 @@ impl FramePages {
         context: Option<&mut ThreadContext>,
         inspect: impl FnOnce(&Pages<Block>) -> R,
     ) -> R {
-        match self {
-            Self::Sealed(blocks, _) => inspect(blocks),
+        let source;
+        let pages = if let Self::Executable(object) = self {
+            source = object.reach();
+            &source.frames
+        } else {
+            self
+        };
+        match pages {
+            Self::Executable(_) => panic!("an executable source must own its frames"),
+            Self::Sealed(blocks) => inspect(blocks),
             Self::Mutable(lock) => match context {
                 Some(context) => inspect(&lock.lock(context)),
                 None => inspect(&lock.lock_leaf()),
@@ -261,6 +308,7 @@ impl FramePages {
 #[derive(Debug)]
 pub(crate) struct MemoryObject {
     state: AtomicU64,
+    sealed_colours: AtomicU64,
     kind: Kind,
     pages: u32,
     frames: FramePages,
@@ -291,41 +339,55 @@ impl MemoryObject {
         }
         Self {
             state: AtomicU64::new(StateWord::WRITABLE.bits()),
+            sealed_colours: AtomicU64::new(0),
             kind,
             pages,
             frames: FramePages::Mutable(SpinLock::new(blocks)),
             charged: SpinLock::new(None),
-            mappers: SpinLock::new(Mappers {
-                block: Pages::build(earmark, u32::from(mappers > 0)),
-                count: mappers,
-                access: Access::shared(),
-                closed: false,
-                doomed: None,
-            }),
+            mappers: SpinLock::new(Mappers::new(
+                mappers,
+                Pages::build(earmark, u32::from(mappers > 0)),
+            )),
         }
     }
 
     pub(crate) fn into_backing(mut self) -> Self {
-        if self.state() != ObjectState::Writable {
+        if *self.sealed_colours.get_mut() != 0 {
             let blocks = core::mem::replace(self.frames.get_mut(), Pages::EMPTY);
-            let colours = u64::from(pool::colours());
-            let mut bits = 0;
-            for page in 0..self.pages {
-                let Frame::Sealed(frame) = frame_at(&blocks, page) else {
-                    panic!("an immutable backing contains an unsealed frame");
-                };
-                bits |= 1u64 << (frame.address().get() / PAGE_SIZE % colours);
-            }
-            let Some(mask) = pool::colour_mask(bits) else {
-                panic!("a sealed backing requires a nonempty colour set");
-            };
-            self.frames = FramePages::Sealed(blocks, mask);
+            self.frames = FramePages::Sealed(blocks);
         }
         self
     }
 
     pub(crate) fn within(&self, colours: ColourMask) -> bool {
-        matches!(&self.frames, FramePages::Sealed(_, mask) if mask.is_within(colours))
+        pool::colour_mask(self.sealed_colours.load(Ordering::Acquire))
+            .is_some_and(|mask| mask.is_within(colours))
+    }
+
+    pub(crate) fn inherit_executable(
+        from: &World,
+        to: &World,
+        memory: Local<Self>,
+        (payer, debited): (NodeRef, u32),
+    ) -> Option<Self> {
+        if from.node() == to.node() || !to.scheduler_path().contains(from.node()) {
+            return None;
+        }
+        let source = from.memories.hold(memory)?;
+        if source.charged() != Some(payer) || source.kind != Kind::Sealable {
+            return None;
+        }
+        let state = StateWord::from_bits(source.state.load(Ordering::Acquire))?
+            .inherit_executable(source.pages, debited, source.within(to.colours()))?;
+        Some(Self {
+            state: AtomicU64::new(state.bits()),
+            sealed_colours: AtomicU64::new(0),
+            kind: source.kind,
+            pages: source.pages,
+            frames: FramePages::Executable(Source::acquire(from, memory)?),
+            charged: SpinLock::new(Some(payer)),
+            mappers: SpinLock::new(Mappers::new(0, Pages::EMPTY)),
+        })
     }
 
     pub(crate) fn copy_into(&self, earmark: &mut Earmark) -> Self {
@@ -553,6 +615,8 @@ impl MemoryObject {
             }
         }
         flush.wait(context);
+        let colours = u64::from(pool::colours());
+        let mut bits = 0;
         let mut blocks = lock.lock(context);
         for page in 0..self.pages {
             let slot = slot_mut(&mut blocks, page);
@@ -562,8 +626,10 @@ impl MemoryObject {
             let Ok(frame) = sealing.finish() else {
                 panic!("a memory object's page awaited its flush and is still not sealed");
             };
+            bits |= 1u64 << (frame.address().get() / PAGE_SIZE % colours);
             *slot = Some(Frame::Sealed(frame));
         }
+        self.sealed_colours.store(bits, Ordering::Release);
         Ok(())
     }
 
@@ -973,9 +1039,11 @@ pub(crate) fn mapped_abroad(node: NodeRef) -> bool {
 // The frames go back to the arena here; a dropped object page would forget them.
 impl Drop for MemoryObject {
     fn drop(&mut self) {
-        let blocks = self.frames.get_mut();
-        for page in 0..self.pages {
-            drop(slot_mut(blocks, page).take());
+        if !matches!(self.frames, FramePages::Executable(_)) {
+            let blocks = self.frames.get_mut();
+            for page in 0..self.pages {
+                drop(slot_mut(blocks, page).take());
+            }
         }
         if let Some(world) = self.charged.get_mut().take()
             && let Some(world) = registry::hold(world)

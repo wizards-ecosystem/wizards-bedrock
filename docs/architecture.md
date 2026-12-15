@@ -1183,6 +1183,13 @@ ordinary mapped object into that world in the state the spawn's plan saw (an ori
 after the plan gives a writable copy), with each executable copy charged first to the quota its
 original was charged to, and rebuilds every record at its address.
 
+The loader retains one executable segment by its full descriptor within the
+same image. Each descendant gets a local object and its own execute charge.
+When the ancestor owns the sealed frames and all their colours are admitted,
+the local object holds a counted source reference through its last unmap and
+flush. It grants no handle into the ancestor. The seal publishes the colour
+mask only after every frame has finished sealing.
+
 The image loader keeps one sealed initializer for the first file-backed writable page and uses
 it in successive descendant launches. A private template requires a descendant. The child's
 private mapping starts with a read-only leaf over that source. A colour mismatch or an ordinary
