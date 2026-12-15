@@ -1771,9 +1771,10 @@ peer closed. A write can answer busy only if the peer began a move during the wr
 
 `cargo xtask model-check` uses the digest-pinned `tools/tla/tla2tools.jar`. Each mutation in
 `xtask/src/model.rs` must violate its named invariant. The Rehome cases include frozen-commit,
-write-once and `Rehome.small.cfg`. Only the small configuration has completed the liveness
-checks for peer closure and termination of every move and write. It covers two worlds and one
-move per end. TLC checks liveness after completing the state graph. Each invocation keeps
+write-once, `Rehome.small.cfg` and `Rehome.third.cfg`. Both configurations completed the liveness
+checks for peer closure and termination of every move and write. The small case covers two worlds
+and one move per end. The third-world case covers one move by A across three worlds while B stays
+put. TLC checks liveness after completing the state graph. Each invocation keeps
 transcripts and checkpoints under its own `target/model-check` directory.
 
 Both wider searches stopped without a verdict on December 14, 2026.

@@ -272,6 +272,7 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         "ServiceLoan.unchecked-ancestor.cfg",
         Some("NoInvalidBilling"),
     ),
+    ("Rehome.tla", "Rehome.third.cfg", None),
     // Run the largest temporal graph last so its resource demands cannot hide other results.
     ("Rehome.tla", "Rehome.small.cfg", None),
 ];
