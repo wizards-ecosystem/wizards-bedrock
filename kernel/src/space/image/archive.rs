@@ -307,5 +307,6 @@ fn read_object(
             SealRefusal::NoQuota => status::NO_QUOTA,
             SealRefusal::State(_) => status::BUSY,
         })?;
+    let object = object.into_backing();
     Ok(owner.memories.insert(&mut earmark, || object))
 }

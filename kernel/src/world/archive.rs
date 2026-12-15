@@ -1,5 +1,6 @@
 use bedrock_sha256::Hasher;
 use image_store::Error;
+use memory_object::archive::{self, Dictionary, Source, WAYS};
 use native_abi::PAGE_BYTES;
 use native_abi::ring::status;
 use wost::mm::pool;
@@ -73,14 +74,15 @@ impl Write for Size {
 }
 
 const CHUNK: usize = 3968;
-const LITERAL: u32 = 1 << 31;
-const SETS: usize = 112;
-const WAYS: usize = 4;
+const _: () = assert!(
+    archive::PAGE == PAGE_BYTES && PAGE_BYTES <= CHUNK * 2,
+    "a dictionary page spans at most three archive chunks"
+);
 
-struct Offsets([u64; SETS * WAYS]);
+struct Offsets(Dictionary);
 
 impl Blank for Offsets {
-    const BLANK: Self = Self([0; SETS * WAYS]);
+    const BLANK: Self = Self(Dictionary::EMPTY);
 }
 
 struct Chunk([u8; CHUNK]);
@@ -127,35 +129,40 @@ impl Archive {
         Ok(&self.pages.get(page).ok_or(status::BAD_BUFFER)?.0[span])
     }
 
-    fn equal_pages(&self, left: u64, right: u64) -> Result<bool, u32> {
+    fn fragments(&self, at: u64) -> Result<[&[u8]; 3], u32> {
+        let mut parts = [&[][..]; 3];
         let mut done = 0;
-        while done < PAGE_BYTES {
-            let a = self.prefix(left + done as u64, PAGE_BYTES - done)?;
-            let b = self.prefix(right + done as u64, a.len())?;
-            if &a[..b.len()] != b {
-                return Ok(false);
+        for part in &mut parts {
+            if done == PAGE_BYTES {
+                break;
             }
-            done += b.len();
+            *part = self.prefix(at + done as u64, PAGE_BYTES - done)?;
+            done += part.len();
         }
-        Ok(true)
+        Ok(parts)
     }
 
     fn identify(&mut self, at: u64, hash: u64) -> Result<u32, u32> {
-        let base = (hash % SETS as u64) as usize * WAYS;
-        let mut slot = base + (hash / SETS as u64 % WAYS as u64) as usize;
-        let offsets = self.offsets.get(0).ok_or(status::DEAD)?;
-        for i in base..base + WAYS {
-            let previous = offsets.0[i];
-            if previous == 0 {
-                slot = i;
+        let data = self.fragments(at)?;
+        let dictionary = &self.offsets.get(0).ok_or(status::DEAD)?.0;
+        if let Some(tag) = dictionary.zero(&data, at, self.bytes) {
+            return Ok(tag);
+        }
+        for way in 0..WAYS {
+            let Some(candidate) = dictionary.candidate(hash, way) else {
                 break;
-            }
-            if self.equal_pages(previous, at)? {
-                return Ok(i as u32 + 1);
+            };
+            let saved = self.fragments(candidate.1)?;
+            if let Some(tag) = dictionary.duplicate(candidate, at, self.bytes, &data, &saved) {
+                return Ok(tag);
             }
         }
-        self.offsets.get_mut(0).ok_or(status::DEAD)?.0[slot] = at;
-        Ok(LITERAL | (slot as u32 + 1))
+        self.offsets
+            .get_mut(0)
+            .ok_or(status::DEAD)?
+            .0
+            .insert(hash, at, self.bytes)
+            .ok_or(status::BAD_BUFFER)
     }
 
     pub(super) fn finished(&self) -> Result<(), u32> {
@@ -226,7 +233,6 @@ impl Write for Archive {
         Write::u32(self, 0)?;
         let at = self.cursor;
         let mut hash = 0u64;
-        let mut nonzero = 0;
         let mut bytes = [0; 512];
         for offset in (0..PAGE_BYTES).step_by(bytes.len()) {
             if !read(offset, &mut bytes) {
@@ -234,19 +240,14 @@ impl Write for Archive {
             }
             for word in bytes.as_chunks::<8>().0 {
                 let value = u64::from_le_bytes(*word);
-                nonzero |= value;
                 hash = (hash ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             }
             Write::bytes(self, &bytes)?;
         }
-        let tag = if nonzero == 0 {
-            0
-        } else {
-            self.identify(at, hash ^ (hash >> 32))?
-        };
+        let tag = self.identify(at, hash ^ (hash >> 32))?;
         self.cursor = header;
         Write::u32(self, tag)?;
-        if tag & LITERAL != 0 {
+        if archive::is_literal(tag) {
             self.cursor += PAGE_BYTES as u64;
         } else {
             self.bytes -= PAGE_BYTES as u64;
@@ -269,31 +270,28 @@ impl Read for Archive {
 
     fn page(&mut self, mut write: impl FnMut(usize, &[u8]) -> bool) -> Result<(), u32> {
         let tag = Read::u32(self)?;
-        if tag == 0 {
-            const ZERO: [u8; 512] = [0; 512];
-            for offset in (0..PAGE_BYTES).step_by(ZERO.len()) {
-                if !write(offset, &ZERO) {
-                    return Err(status::BAD_BUFFER);
-                }
-            }
-            return Ok(());
-        }
-        let slot = (tag & !LITERAL).checked_sub(1).ok_or(status::BAD_BUFFER)?;
-        let saved = self
+        let source = self
             .offsets
             .get_mut(0)
-            .and_then(|offsets| offsets.0.get_mut(slot as usize))
+            .and_then(|offsets| offsets.0.decode(tag, self.cursor, self.bytes))
             .ok_or(status::BAD_BUFFER)?;
-        if tag & LITERAL != 0 {
-            *saved = self.cursor;
-            self.cursor = self
-                .cursor
-                .checked_add(PAGE_BYTES as u64)
-                .ok_or(status::BAD_BUFFER)?;
-        } else if *saved == 0 {
-            return Err(status::BAD_BUFFER);
-        }
-        let at = *saved;
+        let at = match source {
+            Source::Zero => {
+                const ZERO: [u8; 512] = [0; 512];
+                for offset in (0..PAGE_BYTES).step_by(ZERO.len()) {
+                    if !write(offset, &ZERO) {
+                        return Err(status::BAD_BUFFER);
+                    }
+                }
+                return Ok(());
+            }
+            Source::Literal => {
+                let at = self.cursor;
+                self.cursor += PAGE_BYTES as u64;
+                at
+            }
+            Source::Previous(at) => at,
+        };
         let mut done = 0;
         while done < PAGE_BYTES {
             let bytes = self.prefix(at + done as u64, PAGE_BYTES - done)?;

@@ -1,10 +1,84 @@
 #[cfg(verus_only)]
+use crate::archive::{PAGE, Source};
+#[cfg(verus_only)]
 use crate::snapshot::{Access, Origin, Restore};
 use vstd::prelude::verus;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
 verus! {
+
+impl crate::archive::Dictionary {
+    pub open(crate) spec fn view(&self) -> Seq<u64> {
+        self.slots@
+    }
+}
+
+pub open spec fn page_bytes(parts: &[&[u8]; 3]) -> Seq<u8> {
+    parts[0]@ + parts[1]@ + parts[2]@
+}
+
+pub open spec fn zero_page(parts: &[&[u8]; 3]) -> bool {
+    &&& page_bytes(parts).len() == PAGE
+    &&& forall|i: int| 0 <= i < PAGE ==> #[trigger] page_bytes(parts)[i] == 0
+}
+
+pub open spec fn page_step(
+    before: Seq<u64>,
+    tag: u32,
+    at: u64,
+    limit: u64,
+) -> Option<(Source, Seq<u64>)> {
+    if at < 4 || at > limit || before.len() != 448 {
+        None
+    } else if tag == 0 {
+        Some((Source::Zero, before))
+    } else if 1 <= tag <= 448 {
+        let previous = before[tag - 1];
+        if 4 <= previous && previous + PAGE <= at - 4 {
+            Some((Source::Previous(previous), before))
+        } else {
+            None
+        }
+    } else if 0x8000_0001 <= tag <= 0x8000_01c0 && at + PAGE <= limit {
+        Some((Source::Literal, before.update(tag - 0x8000_0001, at)))
+    } else {
+        None
+    }
+}
+
+pub proof fn lemma_reference_requires_complete_literal(
+    before: Seq<u64>,
+    tag: u32,
+    at: u64,
+    limit: u64,
+)
+    requires
+        before.len() == 448,
+        1 <= tag <= 448,
+        before[tag - 1] < 4 || before[tag - 1] + PAGE > at - 4,
+    ensures
+        page_step(before, tag, at, limit).is_none(),
+{
+}
+
+pub proof fn lemma_page_step_after_compaction(
+    before: Seq<u64>,
+    tag: u32,
+    at: u64,
+    estimate: u64,
+    written: u64,
+    source: Source,
+    after: Seq<u64>,
+)
+    requires
+        page_step(before, tag, at, estimate) == Some((source, after)),
+        at <= written <= estimate,
+        source == Source::Literal ==> at + PAGE <= written,
+    ensures
+        page_step(before, tag, at, written) == Some((source, after)),
+{
+}
 
 pub open spec fn snapshot_mapping(
     state: crate::ObjectState,

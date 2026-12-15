@@ -366,6 +366,7 @@ fn save_private(
     object
         .seal(context, Seal::Read, None)
         .map_err(|_| status::BUSY)?;
+    let object = object.into_backing();
     Ok(owner.memories.insert(&mut earmark, || object))
 }
 

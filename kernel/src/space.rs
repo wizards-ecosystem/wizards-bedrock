@@ -887,6 +887,7 @@ fn copy_object(
         ObjectState::SealedExec => object.seal_charged(context, Seal::Execute, charged),
     };
     assert!(sealed.is_ok(), "a fresh copy refused its seal");
+    let object = object.into_backing();
     to.memories.insert(earmark, || object)
 }
 

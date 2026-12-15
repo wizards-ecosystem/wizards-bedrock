@@ -235,6 +235,10 @@ pub(crate) struct Pages<B> {
 }
 
 impl<B: Blank> Pages<B> {
+    pub(crate) const EMPTY: Self = Self {
+        directory: Directory::EMPTY,
+    };
+
     pub(crate) fn frames_for(count: u32) -> u32 {
         let mut frames = count;
         let mut depth = 0;

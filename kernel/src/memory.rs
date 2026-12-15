@@ -219,13 +219,42 @@ pub(crate) enum SealRefusal {
     NoQuota,
 }
 
+#[derive(Debug)]
+enum FramePages {
+    Mutable(SpinLock<rank::Object, Pages<Block>>),
+    Sealed(Pages<Block>),
+}
+
+impl FramePages {
+    fn get_mut(&mut self) -> &mut Pages<Block> {
+        match self {
+            Self::Mutable(lock) => lock.get_mut(),
+            Self::Sealed(blocks) => blocks,
+        }
+    }
+
+    fn read<R>(
+        &self,
+        context: Option<&mut ThreadContext>,
+        inspect: impl FnOnce(&Pages<Block>) -> R,
+    ) -> R {
+        match self {
+            Self::Sealed(blocks) => inspect(blocks),
+            Self::Mutable(lock) => match context {
+                Some(context) => inspect(&lock.lock(context)),
+                None => inspect(&lock.lock_leaf()),
+            },
+        }
+    }
+}
+
 // Pages of arena data frames, writable until a seal turns every one sealed at once.
 #[derive(Debug)]
 pub(crate) struct MemoryObject {
     state: AtomicU64,
     kind: Kind,
     pages: u32,
-    frames: SpinLock<rank::Object, Pages<Block>>,
+    frames: FramePages,
     charged: SpinLock<Leaf, Option<NodeRef>>,
     mappers: SpinLock<Leaf, Mappers>,
 }
@@ -255,7 +284,7 @@ impl MemoryObject {
             state: AtomicU64::new(StateWord::WRITABLE.bits()),
             kind,
             pages,
-            frames: SpinLock::new(blocks),
+            frames: FramePages::Mutable(SpinLock::new(blocks)),
             charged: SpinLock::new(None),
             mappers: SpinLock::new(Mappers {
                 block: Pages::build(earmark, u32::from(mappers > 0)),
@@ -267,6 +296,14 @@ impl MemoryObject {
         }
     }
 
+    pub(crate) fn into_backing(mut self) -> Self {
+        if self.state() != ObjectState::Writable {
+            let blocks = core::mem::replace(self.frames.get_mut(), Pages::EMPTY);
+            self.frames = FramePages::Sealed(blocks);
+        }
+        self
+    }
+
     pub(crate) fn copy_into(&self, earmark: &mut Earmark) -> Self {
         let mut copy = Self::new(earmark, self.kind, self.pages, 0);
         let mut chunk = [0; COPY_CHUNK];
@@ -274,16 +311,15 @@ impl MemoryObject {
             let Some(Frame::Writable(target)) = slot_mut(copy.frames.get_mut(), page) else {
                 panic!("a new object has no writable destination frame");
             };
-            let mut blocks = self.frames.lock_leaf();
-            let Some(source) = slot_mut(&mut blocks, page) else {
-                panic!("a live object lost its source frame");
-            };
-            for at in (0..PAGE_BYTES).step_by(chunk.len()) {
-                assert!(
-                    source.read_at(at, &mut chunk) && target.write_at(at, &chunk),
-                    "an in-page object copy was refused"
-                );
-            }
+            self.frames.read(None, |blocks| {
+                let source = frame_at(blocks, page);
+                for at in (0..PAGE_BYTES).step_by(chunk.len()) {
+                    assert!(
+                        source.read_at(at, &mut chunk) && target.write_at(at, &chunk),
+                        "an in-page object copy was refused"
+                    );
+                }
+            });
         }
         copy
     }
@@ -353,11 +389,11 @@ impl MemoryObject {
         {
             return None;
         }
-        let mut frames = self.frames.lock(context);
-        match slot_mut(&mut frames, 0) {
-            Some(Frame::Sealed(frame)) => Some(use_frame(frame)),
-            _ => None,
-        }
+        self.frames
+            .read(Some(context), |blocks| match frame_at(blocks, 0) {
+                Frame::Sealed(frame) => Some(use_frame(frame)),
+                _ => None,
+            })
     }
 
     fn transition(
@@ -397,17 +433,16 @@ impl MemoryObject {
         if !self.covers(at, into.len()) {
             return false;
         }
-        let mut blocks = self.frames.lock_leaf();
-        let mut done = 0;
-        while done < into.len() {
-            let (page, offset, len) = span(at, done, into.len());
-            let chunk = &mut into[done..done + len];
-            let read = slot_mut(&mut blocks, page)
-                .as_ref()
-                .is_some_and(|frame| frame.read_at(offset, chunk));
-            assert!(read, "a covered page of a memory object refused a read");
-            done += len;
-        }
+        self.frames.read(None, |blocks| {
+            let mut done = 0;
+            while done < into.len() {
+                let (page, offset, len) = span(at, done, into.len());
+                let chunk = &mut into[done..done + len];
+                let read = frame_at(blocks, page).read_at(offset, chunk);
+                assert!(read, "a covered page of a memory object refused a read");
+                done += len;
+            }
+        });
         true
     }
 
@@ -417,7 +452,10 @@ impl MemoryObject {
         if !self.covers(at, bytes.len()) {
             return false;
         }
-        let mut blocks = self.frames.lock_leaf();
+        let FramePages::Mutable(lock) = &self.frames else {
+            return false;
+        };
+        let mut blocks = lock.lock_leaf();
         let mut done = 0;
         while done < bytes.len() {
             let (page, offset, len) = span(at, done, bytes.len());
@@ -480,9 +518,12 @@ impl MemoryObject {
             self.transition(|word| word.seal(seal))?;
             *slot = charged;
         }
+        let FramePages::Mutable(lock) = &self.frames else {
+            panic!("a sealed frame collection accepted another seal");
+        };
         let mut flush = Flush::none();
         {
-            let mut blocks = self.frames.lock(context);
+            let mut blocks = lock.lock(context);
             for page in 0..self.pages {
                 let slot = slot_mut(&mut blocks, page);
                 let Some(Frame::Writable(frame)) = slot.take() else {
@@ -492,7 +533,7 @@ impl MemoryObject {
             }
         }
         flush.wait(context);
-        let mut blocks = self.frames.lock(context);
+        let mut blocks = lock.lock(context);
         for page in 0..self.pages {
             let slot = slot_mut(&mut blocks, page);
             let Some(Frame::Sealing(sealing)) = slot.take() else {
@@ -506,7 +547,6 @@ impl MemoryObject {
         Ok(())
     }
 
-    // Each of `pages` frames from page `first`, under the object's lock, with its index in the run.
     pub(crate) fn frames<E>(
         &self,
         context: &mut ThreadContext,
@@ -514,25 +554,25 @@ impl MemoryObject {
         pages: u64,
         mut visit: impl FnMut(u64, FrameRef<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut blocks = self.frames.lock(context);
-        for index in 0..pages {
-            let Some(page) = u32::try_from(index)
-                .ok()
-                .and_then(|index| first.checked_add(index))
-                .filter(|page| *page < self.pages)
-            else {
-                panic!("a mapping record ran past its object");
-            };
-            let frame = match slot_mut(&mut blocks, page) {
-                Some(Frame::Writable(frame)) => FrameRef::Writable(frame),
-                Some(Frame::Dma(frame)) => frame.frame_ref(),
-                Some(Frame::Sealed(frame)) => FrameRef::Sealed(frame),
-                Some(Frame::Sealing(frame)) => FrameRef::Sealed(frame.sealed()),
-                None => panic!("a memory object lost page {page}"),
-            };
-            visit(index, frame)?;
-        }
-        Ok(())
+        self.frames.read(Some(context), |blocks| {
+            for index in 0..pages {
+                let Some(page) = u32::try_from(index)
+                    .ok()
+                    .and_then(|index| first.checked_add(index))
+                    .filter(|page| *page < self.pages)
+                else {
+                    panic!("a mapping record ran past its object");
+                };
+                let frame = match frame_at(blocks, page) {
+                    Frame::Writable(frame) => FrameRef::Writable(frame),
+                    Frame::Dma(frame) => frame.frame_ref(),
+                    Frame::Sealed(frame) => FrameRef::Sealed(frame),
+                    Frame::Sealing(frame) => FrameRef::Sealed(frame.sealed()),
+                };
+                visit(index, frame)?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -923,6 +963,14 @@ impl Drop for MemoryObject {
             world.code.credit(self.pages);
         }
     }
+}
+
+fn frame_at(blocks: &Pages<Block>, page: u32) -> &Frame {
+    blocks
+        .get(page / PER_BLOCK)
+        .and_then(|block| block.frames.get((page % PER_BLOCK) as usize))
+        .and_then(Option::as_ref)
+        .unwrap_or_else(|| panic!("a live object lost frame {page}"))
 }
 
 fn slot_mut(blocks: &mut Pages<Block>, page: u32) -> &mut Option<Frame> {

@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod archive;
 // The crate's only unverified code: Verus cannot check formatting.
 #[cfg_attr(verus_only, verifier::external)]
 mod fmt;
