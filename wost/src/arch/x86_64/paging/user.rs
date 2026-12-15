@@ -1,6 +1,8 @@
-use x86_paging::{ENTRIES, Entry, Flags, Level, MappingRange, PAGE_SIZE, user_mapping_fits};
+use x86_paging::{
+    ENTRIES, Entry, Flags, LARGE_PAGE_SIZE, Level, MappingRange, PAGE_SIZE, user_mapping_fits,
+};
 
-use super::walk::{entry_slot, replace_mapping_slot, slot_in};
+use super::walk::{EntrySlot, entry_slot, replace_mapping_slot, slot_in};
 use super::{
     AddressSpace, Flush, MapError, NOT_THE_CALLERS, Reach, TableRoot, clear_mapping_slot, leaf_in,
     protected_stack_overlap,
@@ -49,12 +51,31 @@ pub enum UserAccess {
 pub struct FrameRun<'a> {
     space: &'a mut AddressSpace,
     tables: &'a mut Earmark,
+    leaf_table: Option<(u64, PhysicalAddress)>,
     access: UserAccess,
     next: u64,
     end: u64,
 }
 
 impl FrameRun<'_> {
+    fn slot(&mut self, flags: Flags) -> Result<EntrySlot, MapError> {
+        let region = self.next / LARGE_PAGE_SIZE;
+        if let Some((mapped, table)) = self.leaf_table
+            && mapped == region
+        {
+            return entry_slot(table, Level::Pt.index(self.next));
+        }
+        let (table, slot) = self.space.table_for(
+            TableRoot::Full,
+            self.next,
+            flags,
+            Level::Pt,
+            Some(self.tables),
+        )?;
+        self.leaf_table = Some((region, table));
+        Ok(slot)
+    }
+
     pub fn map(&mut self, frame: FrameRef<'_>) -> Result<(), MapError> {
         let at = self.next;
         let flags = match (frame, self.access) {
@@ -85,14 +106,10 @@ impl FrameRun<'_> {
             return Err(MapError::OutOfMemory);
         }
         // Count the translation before publishing the leaf.
-        if let Err(reason) = self.space.set(
-            TableRoot::Full,
-            at,
-            physical,
-            flags,
-            Level::Pt,
-            Some(self.tables),
-        ) {
+        if let Err(reason) = self
+            .slot(flags)
+            .and_then(|slot| slot.install(at, physical, flags, Level::Pt))
+        {
             frame.mappings().remove(writable);
             return Err(reason);
         }
@@ -133,6 +150,7 @@ impl AddressSpace {
         let mut run = FrameRun {
             space: self,
             tables,
+            leaf_table: None,
             access,
             next: at,
             end: at + len,

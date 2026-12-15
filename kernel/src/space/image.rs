@@ -2,8 +2,8 @@ use memory_object::snapshot::{self, Access, Origin, WORKING_WORDS};
 use memory_object::{Extent, ObjectState, RECORDS, Seal};
 use native_abi::ring::status;
 use world_tree::NodeRef;
-use wost::arch::current::paging::{AddressSpace, FrameRef, MapError, UserAccess};
-use wost::mm::pool::{self, Earmark, Usage};
+use wost::arch::current::paging::{AddressSpace, MapError, UserAccess};
+use wost::mm::pool::{self, Earmark};
 use wost::mm::slab::Blank;
 use x86_paging::{Flags, PAGE_SIZE, tables_for};
 
@@ -257,7 +257,6 @@ impl Image {
         if self.owner != owner.node() || !to.scheduler_path().contains(self.owner) {
             return Err(status::DENIED);
         }
-        let usage = pool::usage(to.arena()).ok_or(status::DEAD)?;
         let records = self.records.get(0).ok_or(status::DEAD)?;
         let mut frames = AddressSpace::user_root_tables(isolated)
             .and_then(|n| n.checked_add(Space::frames_for()))
@@ -285,7 +284,6 @@ impl Image {
             context,
             owner,
             to,
-            usage: &usage,
             tables: &mut tables,
             accessed: &self.accessed,
             page: 0,
@@ -425,7 +423,6 @@ struct Restore<'a> {
     context: &'a mut ThreadContext,
     owner: &'a World,
     to: &'a World,
-    usage: &'a Usage,
     tables: &'a mut Earmark,
     accessed: &'a Pages<Bitmap>,
     page: u64,
@@ -514,7 +511,10 @@ impl Restore<'_> {
             }
             Target::Private => {
                 let private = space.private.as_ref().ok_or(status::DEAD)?;
-                if self.hot(0)? && !private.read_at(self.context, 0, &mut [0]) {
+                let word = working_word(self.accessed, self.page).ok_or(status::LIMIT)?;
+                if snapshot::accessed(word, self.page)
+                    && !private.read_at(self.context, 0, &mut [0])
+                {
                     return Err(status::BAD_BUFFER);
                 }
                 private.fill(self.context, &mut space.address, self.tables, at)
@@ -529,6 +529,25 @@ impl Restore<'_> {
         Ok(())
     }
 
+    fn prefetch(&self, image: &MemoryObject, first: u32, pages: u64) -> Result<(), u32> {
+        let end = self.page.checked_add(pages).ok_or(status::LIMIT)?;
+        let mut page = self.page;
+        while page < end {
+            let word = working_word(self.accessed, page).ok_or(status::LIMIT)?;
+            let next = end.min((page | 63).saturating_add(1));
+            if word != 0 {
+                for hot in (page..next).filter(|&i| snapshot::accessed(word, i)) {
+                    let offset = u64::from(first) + (hot - self.page);
+                    if !image.read(offset * PAGE_SIZE, &mut [0]) {
+                        return Err(status::BAD_BUFFER);
+                    }
+                }
+            }
+            page = next;
+        }
+        Ok(())
+    }
+
     fn object(
         &mut self,
         space: &mut Space,
@@ -539,7 +558,7 @@ impl Restore<'_> {
     ) -> Result<Target, u32> {
         let image = self.owner.memories.hold(memory).ok_or(status::DEAD)?;
         let eligible =
-            origin != Origin::Object(ObjectState::Writable) && self.shares_colours(&image);
+            origin != Origin::Object(ObjectState::Writable) && image.within(self.to.colours());
         let plan = origin
             .restore(
                 image.state(),
@@ -582,35 +601,5 @@ impl Restore<'_> {
                 Ok(Target::Object { memory, first })
             }
         }
-    }
-
-    fn shares_colours(&mut self, image: &MemoryObject) -> bool {
-        let colours = u64::from(pool::colours());
-        image
-            .frames(self.context, 0, u64::from(image.pages()), |_, frame| {
-                let FrameRef::Sealed(frame) = frame else {
-                    return Err(());
-                };
-                let colour = frame.address().get() / PAGE_SIZE % colours;
-                (self.usage.reserved_in(colour as usize) != 0)
-                    .then_some(())
-                    .ok_or(())
-            })
-            .is_ok()
-    }
-
-    fn hot(&self, offset: u64) -> Result<bool, u32> {
-        let page = self.page.checked_add(offset).ok_or(status::LIMIT)?;
-        let word = working_word(self.accessed, page).ok_or(status::LIMIT)?;
-        Ok(snapshot::accessed(word, page))
-    }
-
-    fn prefetch(&self, image: &MemoryObject, first: u32, pages: u64) -> Result<(), u32> {
-        for offset in 0..pages {
-            if self.hot(offset)? && !image.read((u64::from(first) + offset) * PAGE_SIZE, &mut [0]) {
-                return Err(status::BAD_BUFFER);
-            }
-        }
-        Ok(())
     }
 }

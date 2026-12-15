@@ -57,9 +57,7 @@ pub(crate) fn create(
         let world = registry::pin(parent, Admission::Live).ok_or(Refusal::Dead)?;
         let path = world.path.child(parent).map_err(|_| Refusal::Limit)?;
         let mask = match request.mask {
-            0 => world
-                .donation
-                .map_or_else(pool::full_mask, |grant| grant.mask),
+            0 => world.colours(),
             bits => pool::colour_mask(bits).ok_or(Refusal::Limit)?,
         };
         let coarsest = registry::clock(parent).ok_or(Refusal::Dead)?.precision_ns();

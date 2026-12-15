@@ -14,7 +14,7 @@ use native_abi::limits::MAPPERS;
 use native_abi::ring::status;
 use world_tree::{Admission, NodeRef, Progress};
 use wost::arch::current::paging::{Flush, FrameRef};
-use wost::mm::pool::{ArenaFrame, Earmark, FrameKind, SealedFrame};
+use wost::mm::pool::{self, ArenaFrame, ColourMask, Earmark, FrameKind, SealedFrame};
 use wost::mm::slab::{Blank, Hold, Released, Removal};
 use wost::mm::{DmaSegment, Sealing, SharedBytes};
 use wost::sync::{Leaf, SpinLock};
@@ -222,14 +222,14 @@ pub(crate) enum SealRefusal {
 #[derive(Debug)]
 enum FramePages {
     Mutable(SpinLock<rank::Object, Pages<Block>>),
-    Sealed(Pages<Block>),
+    Sealed(Pages<Block>, ColourMask),
 }
 
 impl FramePages {
     fn get_mut(&mut self) -> &mut Pages<Block> {
         match self {
             Self::Mutable(lock) => lock.get_mut(),
-            Self::Sealed(blocks) => blocks,
+            Self::Sealed(blocks, _) => blocks,
         }
     }
 
@@ -239,7 +239,7 @@ impl FramePages {
         inspect: impl FnOnce(&Pages<Block>) -> R,
     ) -> R {
         match self {
-            Self::Sealed(blocks) => inspect(blocks),
+            Self::Sealed(blocks, _) => inspect(blocks),
             Self::Mutable(lock) => match context {
                 Some(context) => inspect(&lock.lock(context)),
                 None => inspect(&lock.lock_leaf()),
@@ -299,9 +299,24 @@ impl MemoryObject {
     pub(crate) fn into_backing(mut self) -> Self {
         if self.state() != ObjectState::Writable {
             let blocks = core::mem::replace(self.frames.get_mut(), Pages::EMPTY);
-            self.frames = FramePages::Sealed(blocks);
+            let colours = u64::from(pool::colours());
+            let mut bits = 0;
+            for page in 0..self.pages {
+                let Frame::Sealed(frame) = frame_at(&blocks, page) else {
+                    panic!("an immutable backing contains an unsealed frame");
+                };
+                bits |= 1u64 << (frame.address().get() / PAGE_SIZE % colours);
+            }
+            let Some(mask) = pool::colour_mask(bits) else {
+                panic!("a sealed backing requires a nonempty colour set");
+            };
+            self.frames = FramePages::Sealed(blocks, mask);
         }
         self
+    }
+
+    pub(crate) fn within(&self, colours: ColourMask) -> bool {
+        matches!(&self.frames, FramePages::Sealed(_, mask) if mask.is_within(colours))
     }
 
     pub(crate) fn copy_into(&self, earmark: &mut Earmark) -> Self {

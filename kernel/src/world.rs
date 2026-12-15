@@ -191,6 +191,11 @@ impl World {
         self.arena
     }
 
+    pub(crate) fn colours(&self) -> ColourMask {
+        self.donation
+            .map_or_else(pool::full_mask, |grant| grant.mask)
+    }
+
     pub(crate) const fn node(&self) -> NodeRef {
         NodeRef {
             node: self.arena.index(),

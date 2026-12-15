@@ -28,6 +28,21 @@ impl EntrySlot {
     pub(super) fn write(&self, entry: Entry) {
         self.word().store(entry.bits(), Ordering::Relaxed);
     }
+
+    pub(super) fn install(
+        self,
+        address: u64,
+        physical: u64,
+        flags: Flags,
+        target: Level,
+    ) -> Result<(), MapError> {
+        let entry = Entry::page(target, physical, flags).map_err(MapError::Encoding)?;
+        if self.read().is_present() {
+            return Err(MapError::Conflict(address));
+        }
+        self.write(entry);
+        Ok(())
+    }
 }
 
 pub(super) fn entry_slot(table: PhysicalAddress, index: usize) -> Result<EntrySlot, MapError> {

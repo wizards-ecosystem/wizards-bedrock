@@ -641,7 +641,7 @@ impl Session {
         })
     }
 
-    fn memory(&mut self, pages: u32) -> Result<u64, Failure> {
+    pub(super) fn memory(&mut self, pages: u32) -> Result<u64, Failure> {
         Ok(self
             .submit(Submission {
                 argument: u64::from(pages),

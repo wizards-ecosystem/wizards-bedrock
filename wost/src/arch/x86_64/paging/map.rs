@@ -400,24 +400,18 @@ impl AddressSpace {
         target: Level,
         supply: Option<&mut Earmark>,
     ) -> Result<(), MapError> {
-        let slot = self.table_for(root, virtual_address, flags, target, supply)?;
-        let entry = Entry::page(target, physical, flags).map_err(MapError::Encoding)?;
-        if slot.read().is_present() {
-            return Err(MapError::Conflict(virtual_address));
-        }
-        slot.write(entry);
-        Ok(())
+        let (_, slot) = self.table_for(root, virtual_address, flags, target, supply)?;
+        slot.install(virtual_address, physical, flags, target)
     }
 
-    // The slot at `target` for `virtual_address`, linking a fresh table at every absent level.
-    fn table_for(
+    pub(super) fn table_for(
         &mut self,
         root: TableRoot,
         virtual_address: u64,
         flags: Flags,
         target: Level,
         mut supply: Option<&mut Earmark>,
-    ) -> Result<EntrySlot, MapError> {
+    ) -> Result<(PhysicalAddress, EntrySlot), MapError> {
         let mut table = match root {
             TableRoot::Full => self.root(),
             TableRoot::Stripped => self
@@ -429,7 +423,7 @@ impl AddressSpace {
         for level in Level::WALK {
             let slot = entry_slot(table, level.index(virtual_address))?;
             if level == target {
-                return Ok(slot);
+                return Ok((table, slot));
             }
 
             let current = slot.read();

@@ -19,7 +19,7 @@ const SAMPLE_MASK: u64 = (1 << SAMPLE_BITS) - 1;
 const MARKER: usize = DATA_BYTES - size_of::<u64>();
 const DRAW_BYTES: usize = 32;
 const STACK_BASE: u64 = 0x4010_0000;
-const PRIVATE: u64 = 0x4020_0000;
+const BOUNDARY: u64 = 1 << 30;
 const WORKER: u64 = 0x434c_4f4e_4500;
 static READY: AtomicUsize = AtomicUsize::new(0);
 static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
@@ -47,13 +47,7 @@ pub(super) fn worker(argument: u64) -> Option<u64> {
 
 fn issue(session: &mut Session, snapshot: u64) -> Result<[Completion; COPIES], Failure> {
     let pages = STACK_PAGES * COPIES as u32;
-    let stack = session
-        .submit(Submission::simple(
-            Opcode::MemoryCreate,
-            0,
-            u64::from(pages),
-        ))?
-        .value;
+    let stack = session.memory(pages)?;
     session.map(0, stack, STACK_BASE, pages, flags::MAP_WRITE)?;
     session.simple(Opcode::Close, stack)?;
     for index in 0..COPIES {
@@ -356,16 +350,15 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         return Err(Failure::Child);
     }
     session.simple(Opcode::Close, entry.bootstrap_handle())?;
-    let memory = session
-        .submit(Submission::simple(Opcode::MemoryCreate, 0, 1))?
-        .value;
-    session.map(0, memory, PRIVATE, 1, flags::MAP_WRITE)?;
-    let mut page = Data::mapped(PRIVATE);
-    page.read(8, &mut marker);
+    let memory = session.memory(2)?;
+    let base = BOUNDARY - PAGE_BYTES as u64;
+    session.map(0, memory, base, 2, flags::MAP_WRITE)?;
+    let mut page = Data::mapped(BOUNDARY);
+    page.read(0, &mut marker);
     if marker != [0; 8] {
         return Err(Failure::Child);
     }
-    page.write(0, &(!role).to_le_bytes());
+    Data::mapped(base).write(0, &(!role).to_le_bytes());
     let before = draw(&mut session, &data)?;
     let generation = witness_rt::time_word(entry, timepage::constants::GENERATION);
     let identity = witness_rt::checkpoint();
@@ -391,15 +384,15 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     session.submit(Submission {
         handle: memory,
         second: memory,
-        offset: 8,
+        offset: PAGE_BYTES as u64,
         length: 8,
         ..Submission::simple(Opcode::MemoryCopy, 0, 0)
     })?;
-    page.read(8, &mut marker);
+    page.read(0, &mut marker);
     if u64::from_le_bytes(marker) != !role {
         return Err(Failure::Child);
     }
-    page.write(8, &identity.to_le_bytes());
+    page.write(0, &identity.to_le_bytes());
     let fresh = draw(&mut session, &data)?;
     if fresh == before {
         return Err(Failure::Child);
@@ -408,7 +401,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     if identity != 0 && witness_rt::checkpoint() != 0 {
         return Err(Failure::Child);
     }
-    page.read(8, &mut marker);
+    page.read(0, &mut marker);
     if u64::from_le_bytes(marker) != identity {
         return Err(Failure::Child);
     }
