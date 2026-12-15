@@ -12,6 +12,8 @@ pub const SLOTS: u16 = 32;
 #[verus_verify]
 pub const BLOCK_CHAIN: usize = 3;
 #[verus_verify]
+pub const STATUS_OK: u8 = 0;
+#[verus_verify]
 pub const SECTOR_BYTES: u32 = 512;
 #[verus_verify]
 pub const HEADER_BYTES: usize = 12;
@@ -43,29 +45,33 @@ pub fn published(first: u16, count: u16, used: u16) -> Option<bool> {
 
 #[verus_verify]
 #[derive(Clone, Copy, Debug)]
-pub enum Kind {
-    Block { reads: u32 },
+pub enum Kind<'a> {
+    Block {
+        reads: u32,
+        status: &'a [u8; SLOTS as usize],
+    },
     Receive,
     Transmit,
 }
 
 #[verus_verify]
 #[derive(Debug)]
-pub struct Used {
+pub struct Used<'a> {
     first: u16,
-    kind: Kind,
+    count: u16,
+    kind: Kind<'a>,
     pending: u32,
 }
 
 #[verus_verify]
-impl Used {
+impl<'a> Used<'a> {
     #[verus_spec(r =>
         ensures
             r.is_some() == (count <= SLOTS && (count > 0 || !(kind is Block))),
-            r matches Some(batch) ==> batch.geometry() == (first, kind)
+            r matches Some(batch) ==> batch.geometry() == (first, count, kind)
                 && forall|i: u32| #[trigger] batch.pending(i) == (i < count),
     )]
-    pub fn new(first: u16, count: u16, kind: Kind) -> Option<Self> {
+    pub fn new(first: u16, count: u16, kind: Kind<'a>) -> Option<Self> {
         if count > SLOTS || (count == 0 && matches!(kind, Kind::Block { .. })) {
             return None;
         }
@@ -75,9 +81,15 @@ impl Used {
         let pending = ((1u64 << count) - 1) as u32;
         Some(Self {
             first,
+            count,
             kind,
             pending,
         })
+    }
+
+    #[verus_spec(r => ensures r == self.geometry().1)]
+    pub fn count(&self) -> u16 {
+        self.count
     }
 
     #[verus_spec(r =>
@@ -87,6 +99,7 @@ impl Used {
             r matches Some((slot, _)) ==> proof::accepted_once(*old(self), *final(self), slot),
     )]
     pub fn accept(&mut self, entry: [u8; 8]) -> Option<(u16, usize)> {
+        proof! { use_type_invariant(&*self); }
         let [a, b, c, d, e, f, g, h] = entry;
         let head = word(a, b, c, d);
         let bytes = word(e, f, g, h);
@@ -109,13 +122,13 @@ impl Used {
             return None;
         }
         let payload = match self.kind {
-            Kind::Block { reads } => {
+            Kind::Block { reads, status } => {
                 let expected = if reads & bit != 0 {
                     SECTOR_BYTES + 1
                 } else {
                     1
                 };
-                if bytes != expected {
+                if bytes != expected || status[usize::from(slot)] != STATUS_OK {
                     return None;
                 }
                 bytes as usize - 1
@@ -137,6 +150,7 @@ impl Used {
         proof! {
             proof::lemma_slot(self.first, slot);
             proof::lemma_remove(self.pending, member);
+            proof::lemma_success(*self, slot);
         }
         self.pending &= !bit;
         Some((slot, payload))
@@ -145,9 +159,11 @@ impl Used {
     #[verus_spec(r =>
         ensures
             r == (forall|i: u32| !#[trigger] self.pending(i)),
+            r ==> forall|i: u32| i < self.geometry().1 ==> #[trigger] self.success(i),
     )]
     pub fn complete(&self) -> bool {
         proof! {
+            use_type_invariant(self);
             proof::lemma_complete(*self);
         }
         self.pending == 0

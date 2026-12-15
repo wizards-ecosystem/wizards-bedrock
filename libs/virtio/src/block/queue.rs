@@ -4,7 +4,7 @@ use virtio_queue::{BLOCK_CHAIN, Kind, SLOTS, Used, published};
 
 use crate::split::{self, DESCRIPTOR_BYTES, Memory, USED_ELEMENT_BYTES};
 
-use super::{REQUEST_BYTES, Request, SECTOR_BYTES, STATUS_OK};
+use super::{REQUEST_BYTES, Request, SECTOR_BYTES};
 
 pub const DEPTH: u16 = 128;
 pub const REQUESTS: usize = SLOTS as usize;
@@ -206,20 +206,31 @@ pub fn verify_batch(
     reads: u32,
     mut read: impl FnMut(usize, &mut [u8]) -> bool,
 ) -> bool {
-    let Some(mut batch) = Used::new(first, count, Kind::Block { reads }) else {
+    if !(1..=SLOTS).contains(&count) {
+        return false;
+    }
+    let mut status = [u8::MAX; REQUESTS];
+    let start = if count == SLOTS { 0 } else { Slot::at(first).0 };
+    let end = (start + usize::from(count)).min(REQUESTS);
+    let wrapped = usize::from(count) - (end - start);
+    fence(Ordering::Acquire);
+    if !read(STATUS + start, &mut status[start..end])
+        || (wrapped != 0 && !read(STATUS, &mut status[..wrapped]))
+    {
+        return false;
+    }
+    let kind = Kind::Block {
+        reads,
+        status: &status,
+    };
+    let Some(mut batch) = Used::new(first, count, kind) else {
         return false;
     };
-    fence(Ordering::Acquire);
-    for offset in 0..count {
+    for offset in 0..batch.count() {
         let mut element = [0; USED_ELEMENT_BYTES];
-        if !read(used_entry(first.wrapping_add(offset)), &mut element) {
-            return false;
-        }
-        let Some((slot, _)) = batch.accept(element) else {
-            return false;
-        };
-        let mut status = [u8::MAX];
-        if !read(Slot(usize::from(slot)).status(), &mut status) || status != [STATUS_OK] {
+        if !read(used_entry(first.wrapping_add(offset)), &mut element)
+            || batch.accept(element).is_none()
+        {
             return false;
         }
     }
