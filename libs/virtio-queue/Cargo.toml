@@ -1,0 +1,17 @@
+[package]
+name = "virtio-queue"
+description = "VirtIO split-ring completion tracking for block and network batches"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vstd.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.verus]
+verify = true

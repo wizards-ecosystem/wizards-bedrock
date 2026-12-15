@@ -1,10 +1,11 @@
 pub mod queue;
 
+pub use virtio_queue::SECTOR_BYTES;
+
 pub const READ_ONLY: u64 = 1 << 5;
 pub const FLUSH: u64 = 1 << 9;
 pub const MULTIQUEUE: u64 = 1 << 12;
 pub const NUM_QUEUES: u32 = 34;
-pub const SECTOR_BYTES: u32 = 512;
 pub const STATUS_OK: u8 = 0;
 pub const REQUEST_BYTES: u32 = 16;
 

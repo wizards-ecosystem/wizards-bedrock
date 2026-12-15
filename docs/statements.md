@@ -240,6 +240,11 @@ against them. A statement changes only together with the code it governs.
 
 ## Devices
 
+- **VirtIO completion.** The used index advances at most through the submitted
+  batch, including across wrap. Each accepted head belongs to a still-pending
+  member and reports a length valid for its direction. Rejection leaves the
+  pending set unchanged. Retirement requires every member and successful
+  status for every block operation.
 - **NVMe completion.** For a batch of 32 reads, an accepted completion names its queue and
   one still-pending command. The submission head can only advance through submitted entries,
   including across wrap. It must have passed the named command. Rejection changes no batch

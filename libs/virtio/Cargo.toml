@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 pci-config.workspace = true
+virtio-queue.workspace = true
 
 [lints]
 workspace = true

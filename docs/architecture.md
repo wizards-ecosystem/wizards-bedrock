@@ -1432,6 +1432,11 @@ A fresh client advances the remaining state from the checkpoint through
 the surviving receipt. The host independently checks the hash chain and all occupied disk slots.
 This workload has one ordered stream, deterministic effects and a nonwrapping 16-bit batch id.
 
+Verus checks the split-ring used index and the block, receive and transmit
+completion decoders in `virtio-queue`. Both executors use them. The caller
+supplies the submitted batch, reads device memory after publication and
+checks each block status before advancing the completed index.
+
 VirtIO network uses the same requester admission and drain with a separate device service.
 Each shard has receive and transmit queues with one MSI-X entry routed to the shard's
 processor. Every queue has 32 descriptors. The device reads descriptors, available rings and

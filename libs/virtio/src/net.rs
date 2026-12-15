@@ -1,8 +1,10 @@
 use core::sync::atomic::{Ordering, fence};
 
+use virtio_queue::{HEADER_BYTES, Kind, Used, published};
+pub use virtio_queue::{MAX_FRAME, MIN_FRAME, SLOTS as DEPTH};
+
 use crate::split::{self, DESCRIPTOR_BYTES, Memory, USED_ELEMENT_BYTES};
 
-pub const DEPTH: u16 = 32;
 pub const CONTROL_QUEUE: u64 = 1 << 17;
 pub const MULTIQUEUE: u64 = 1 << 22;
 pub const MAX_QUEUE_PAIRS: u32 = 8;
@@ -11,9 +13,6 @@ pub const AVAILABLE: usize = BATCH * DESCRIPTOR_BYTES;
 const USED_EVENT: usize = AVAILABLE + split::RING_ELEMENTS + BATCH * size_of::<u16>();
 const PAGE_BYTES: usize = 4096;
 const SLOT_BYTES: usize = PAGE_BYTES / 2;
-const HEADER_BYTES: usize = 12;
-pub const MIN_FRAME: usize = 14;
-pub const MAX_FRAME: usize = 1514;
 const BUFFER_BYTES: usize = HEADER_BYTES + MAX_FRAME;
 
 pub const PAIRS: usize = 2 + BATCH.div_ceil(PAGE_BYTES / SLOT_BYTES);
@@ -250,15 +249,17 @@ impl Queue {
         let used = self.direction.ring() + 1;
         let pending = self.submitted.wrapping_sub(self.completed);
         let next = memory.read_index(used).ok_or(Error::Memory)?;
-        match next.wrapping_sub(self.completed).cmp(&pending) {
-            core::cmp::Ordering::Less => return Ok(None),
-            core::cmp::Ordering::Greater => return Err(Error::Completion),
-            core::cmp::Ordering::Equal => {}
+        if !published(self.completed, pending, next).ok_or(Error::Completion)? {
+            return Ok(None);
         }
+        let kind = match self.direction {
+            Direction::Transmit => Kind::Transmit,
+            Direction::Receive => Kind::Receive,
+        };
+        let mut batch = Used::new(self.completed, pending, kind).ok_or(Error::Completion)?;
         fence(Ordering::Acquire);
         let count = usize::from(pending);
         let mut entries = [Packet { head: 0, bytes: 0 }; BATCH];
-        let mut seen = 0u32;
         for (index, entry) in entries[..count].iter_mut().enumerate() {
             let slot = self.completed.wrapping_add(index as u16) % DEPTH;
             let mut used_entry = [0; USED_ELEMENT_BYTES];
@@ -266,34 +267,11 @@ impl Queue {
             if !memory.read(used, offset, &mut used_entry) {
                 return Err(Error::Memory);
             }
-            let [head, bytes] = used_entry.as_chunks::<4>().0 else {
-                return Err(Error::Completion);
-            };
-            let head = u32::from_le_bytes(*head);
-            if head >= u32::from(DEPTH) {
-                return Err(Error::Completion);
-            }
-            let head = head as u16;
-            let member = head
-                .wrapping_add(DEPTH)
-                .wrapping_sub(self.completed % DEPTH)
-                % DEPTH;
-            let bit = 1 << member;
-            if member >= pending || seen & bit != 0 {
-                return Err(Error::Completion);
-            }
-            seen |= bit;
-            let bytes = u32::from_le_bytes(*bytes) as usize;
-            let bytes = match self.direction {
-                Direction::Transmit if bytes == 0 => 0,
-                Direction::Receive
-                    if (HEADER_BYTES + MIN_FRAME..=BUFFER_BYTES).contains(&bytes) =>
-                {
-                    bytes - HEADER_BYTES
-                }
-                _ => return Err(Error::Completion),
-            };
+            let (head, bytes) = batch.accept(used_entry).ok_or(Error::Completion)?;
             *entry = Packet { head, bytes };
+        }
+        if !batch.complete() {
+            return Err(Error::Completion);
         }
         self.completed = next;
         Ok(Some(Completed { entries, count }))

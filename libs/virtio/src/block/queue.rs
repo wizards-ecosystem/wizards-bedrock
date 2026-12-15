@@ -1,11 +1,13 @@
 use core::sync::atomic::{Ordering, fence};
 
+use virtio_queue::{BLOCK_CHAIN, Kind, SLOTS, Used, published};
+
 use crate::split::{self, DESCRIPTOR_BYTES, Memory, USED_ELEMENT_BYTES};
 
 use super::{REQUEST_BYTES, Request, SECTOR_BYTES, STATUS_OK};
 
 pub const DEPTH: u16 = 128;
-pub const REQUESTS: usize = 32;
+pub const REQUESTS: usize = SLOTS as usize;
 pub const PAIRS: usize = 1 + REQUESTS.div_ceil(SECTORS_PER_PAGE);
 pub const PAGES: usize = PAIRS * 2;
 pub const AVAILABLE: usize = DEPTH as usize * DESCRIPTOR_BYTES;
@@ -117,19 +119,16 @@ impl Queue {
             return None;
         }
         let used = memory.read_index(1)?;
-        if used == self.submitted {
-            if !verify_batch(batch.first, batch.count, batch.reads, |offset, bytes| {
-                memory.read(1, offset, bytes)
-            }) {
-                return None;
-            }
-            self.completed = used;
-            Some(true)
-        } else if used.wrapping_sub(batch.first) <= batch.count {
-            Some(false)
-        } else {
-            None
+        if !published(batch.first, batch.count, used)? {
+            return Some(false);
         }
+        if !verify_batch(batch.first, batch.count, batch.reads, |offset, bytes| {
+            memory.read(1, offset, bytes)
+        }) {
+            return None;
+        }
+        self.completed = used;
+        Some(true)
     }
 }
 
@@ -137,7 +136,6 @@ const SECTORS_PER_PAGE: usize = 4096 / SECTOR_BYTES as usize;
 const USED_EVENT: usize = AVAILABLE + split::RING_ELEMENTS + DEPTH as usize * size_of::<u16>();
 const REQUEST: usize = (USED_EVENT + size_of::<u16>()).next_multiple_of(REQUEST_BYTES as usize);
 const STATUS: usize = split::RING_ELEMENTS + DEPTH as usize * USED_ELEMENT_BYTES + size_of::<u16>();
-const DESCRIPTORS_PER_REQUEST: usize = 3;
 
 pub const fn available_entry(index: u16) -> usize {
     AVAILABLE + split::RING_ELEMENTS + (index % DEPTH) as usize * size_of::<u16>()
@@ -171,7 +169,7 @@ impl Slot {
     }
 
     pub const fn head(self) -> u16 {
-        (self.0 * DESCRIPTORS_PER_REQUEST) as u16
+        (self.0 * BLOCK_CHAIN) as u16
     }
 
     pub const fn descriptors_at(self) -> usize {
@@ -182,7 +180,7 @@ impl Slot {
         self,
         [outbound, inbound]: [u64; 2],
         payload: Option<(u64, bool)>,
-    ) -> [[u8; DESCRIPTOR_BYTES]; DESCRIPTORS_PER_REQUEST] {
+    ) -> [[u8; DESCRIPTOR_BYTES]; BLOCK_CHAIN] {
         let head = self.head();
         let header = split::descriptor(
             outbound + self.header() as u64,
@@ -208,44 +206,24 @@ pub fn verify_batch(
     reads: u32,
     mut read: impl FnMut(usize, &mut [u8]) -> bool,
 ) -> bool {
-    if !(1..=REQUESTS).contains(&usize::from(count)) {
+    let Some(mut batch) = Used::new(first, count, Kind::Block { reads }) else {
         return false;
-    }
+    };
     fence(Ordering::Acquire);
-    let first_slot = Slot::at(first).0;
-    let mut seen = 0;
     for offset in 0..count {
         let mut element = [0; USED_ELEMENT_BYTES];
         if !read(used_entry(first.wrapping_add(offset)), &mut element) {
             return false;
         }
-        let [a, b, c, d, e, f, g, h] = element;
-        let head = u32::from_le_bytes([a, b, c, d]) as usize;
-        let slot = Slot(head / DESCRIPTORS_PER_REQUEST);
-        if !head.is_multiple_of(DESCRIPTORS_PER_REQUEST) || slot.0 >= REQUESTS {
+        let Some((slot, _)) = batch.accept(element) else {
             return false;
-        }
-        let member = (slot.0 + REQUESTS - first_slot) % REQUESTS;
-        if member >= usize::from(count) {
-            return false;
-        }
-        let bit = 1 << member;
-        let bytes = if reads & bit != 0 {
-            SECTOR_BYTES + 1
-        } else {
-            1
         };
         let mut status = [u8::MAX];
-        if seen & bit != 0
-            || u32::from_le_bytes([e, f, g, h]) != bytes
-            || !read(slot.status(), &mut status)
-            || status != [STATUS_OK]
-        {
+        if !read(Slot(usize::from(slot)).status(), &mut status) || status != [STATUS_OK] {
             return false;
         }
-        seen |= bit;
     }
-    true
+    batch.complete()
 }
 
 pub fn verify_data(
