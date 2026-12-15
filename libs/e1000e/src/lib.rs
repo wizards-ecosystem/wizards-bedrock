@@ -4,11 +4,12 @@
 
 use core::sync::atomic::{Ordering, fence};
 
+use e1000e_queue::{Completion, Cursor, done, last_status};
+pub use e1000e_queue::{DESCRIPTOR_BYTES, DESCRIPTORS, MAX_FRAME_BYTES, MIN_FRAME_BYTES};
+
 pub mod register;
 
 pub const PCI_ID: (u16, u16) = (0x8086, 0x10d3);
-pub const DESCRIPTORS: usize = 64;
-pub const DESCRIPTOR_BYTES: usize = 16;
 pub const BUFFER_PAGES: usize = DESCRIPTORS / 2;
 pub const PAGES: usize = 2 + 2 * BUFFER_PAGES;
 pub const TX_RING_PAGE: usize = 0;
@@ -16,12 +17,7 @@ pub const RX_RING_PAGE: usize = 1;
 pub const TX_BUFFERS: usize = 2;
 pub const RX_BUFFERS: usize = TX_BUFFERS + BUFFER_PAGES;
 pub const BUFFER_BYTES: usize = 2048;
-pub const MAX_FRAME_BYTES: usize = 1514;
-pub const MIN_FRAME_BYTES: usize = 60;
 
-const DONE: u8 = 1;
-const RX_END: u8 = 1 << 1;
-const TX_ERRORS: u8 = 0x0e;
 const TX_COMMAND: u8 = (1 << 3) | (1 << 1) | 1;
 
 pub trait Memory {
@@ -52,8 +48,7 @@ pub struct Receive {
 #[derive(Debug)]
 struct Ring {
     buffers: [u64; BUFFER_PAGES],
-    head: usize,
-    tail: usize,
+    cursor: Cursor,
 }
 
 impl Ring {
@@ -66,17 +61,8 @@ impl Ring {
         }
         Ok(Self {
             buffers,
-            head: 0,
-            tail: 0,
+            cursor: Cursor::EMPTY,
         })
-    }
-
-    const fn capacity(&self) -> usize {
-        (DESCRIPTORS - 1 + self.head - self.tail) % DESCRIPTORS
-    }
-
-    const fn advance(index: usize, count: usize) -> usize {
-        (index + count) % DESCRIPTORS
     }
 
     fn descriptor(&self, index: usize) -> [u8; DESCRIPTOR_BYTES] {
@@ -94,27 +80,26 @@ impl Ring {
         &mut self,
         memory: &impl Memory,
         page: usize,
-    ) -> Result<Option<(usize, u8)>, Error> {
-        if self.head == self.tail {
+    ) -> Result<Option<Completion>, Error> {
+        let Some(offset) = self.cursor.front_status() else {
             return Ok(None);
-        }
-        let index = self.head;
+        };
         let mut status = [0];
-        if !memory.read(page, index * DESCRIPTOR_BYTES + 12, &mut status) {
+        if !memory.read(page, offset, &mut status) {
             return Err(Error::Memory);
         }
-        if status[0] & DONE == 0 {
+        let Some((next, completion)) = self.cursor.retire(status[0]) else {
             return Ok(None);
-        }
+        };
         fence(Ordering::Acquire);
-        self.head = Self::advance(self.head, 1);
-        Ok(Some((index, status[0])))
+        self.cursor = next;
+        Ok(Some(completion))
     }
 
-    fn publish(&mut self, count: usize) -> u32 {
+    fn publish(&mut self, next: Cursor) -> u32 {
         fence(Ordering::Release);
-        self.tail = Self::advance(self.tail, count);
-        self.tail as u32
+        self.cursor = next;
+        next.tail()
     }
 }
 
@@ -126,14 +111,12 @@ impl Transmit {
     }
 
     pub fn post(&mut self, memory: &mut impl Memory, frames: &[&[u8]]) -> Result<u32, Error> {
-        if frames.is_empty() || frames.len() > self.ring.capacity() {
-            return Err(Error::Capacity);
-        }
+        let next = self.ring.cursor.post(frames.len()).ok_or(Error::Capacity)?;
         for (member, frame) in frames.iter().enumerate() {
             if !(MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&frame.len()) {
                 return Err(Error::Frame);
             }
-            let index = Ring::advance(self.ring.tail, member);
+            let index = self.ring.cursor.available(member).ok_or(Error::Capacity)?;
             let mut descriptor = self.ring.descriptor(index);
             descriptor[8..10].copy_from_slice(&(frame.len() as u16).to_le_bytes());
             descriptor[11] = TX_COMMAND;
@@ -143,14 +126,14 @@ impl Transmit {
                 return Err(Error::Memory);
             }
         }
-        Ok(self.ring.publish(frames.len()))
+        Ok(self.ring.publish(next))
     }
 
     pub fn complete(&mut self, memory: &impl Memory) -> Result<bool, Error> {
-        let Some((_, status)) = self.ring.completion(memory, TX_RING_PAGE)? else {
+        let Some(entry) = self.ring.completion(memory, TX_RING_PAGE)? else {
             return Ok(false);
         };
-        if status & TX_ERRORS != 0 {
+        if !entry.transmitted() {
             return Err(Error::Transmit);
         }
         Ok(true)
@@ -173,17 +156,15 @@ impl Receive {
     }
 
     pub fn post(&mut self, memory: &mut impl Memory, count: usize) -> Result<u32, Error> {
-        if count == 0 || count > self.ring.capacity() {
-            return Err(Error::Capacity);
-        }
+        let next = self.ring.cursor.post(count).ok_or(Error::Capacity)?;
         for member in 0..count {
-            let index = Ring::advance(self.ring.tail, member);
+            let index = self.ring.cursor.available(member).ok_or(Error::Capacity)?;
             let descriptor = self.ring.descriptor(index);
             if !memory.write(RX_RING_PAGE, index * DESCRIPTOR_BYTES, &descriptor) {
                 return Err(Error::Memory);
             }
         }
-        Ok(self.ring.publish(count))
+        Ok(self.ring.publish(next))
     }
 
     pub fn complete(
@@ -191,23 +172,17 @@ impl Receive {
         memory: &impl Memory,
         frame: &mut [u8; MAX_FRAME_BYTES],
     ) -> Result<Received, Error> {
-        let Some((index, status)) = self.ring.completion(memory, RX_RING_PAGE)? else {
+        let Some(entry) = self.ring.completion(memory, RX_RING_PAGE)? else {
             return Ok(Received::Pending);
         };
+        let index = entry.index();
         let mut result = [0; 6];
         if !memory.read(RX_RING_PAGE, index * DESCRIPTOR_BYTES + 8, &mut result) {
             return Err(Error::Memory);
         }
-        let length = usize::from(u16::from_le_bytes([result[0], result[1]]));
-        let more = status & RX_END == 0;
-        let fragmented = core::mem::replace(&mut self.fragmented, more);
-        if fragmented
-            || more
-            || result[5] != 0
-            || !(MIN_FRAME_BYTES..=frame.len()).contains(&length)
-        {
+        let Some(length) = entry.received(&mut self.fragmented, result) else {
             return Ok(Received::Dropped);
-        }
+        };
         if !memory.read(
             RX_BUFFERS + index / 2,
             Ring::buffer_offset(index),
@@ -221,28 +196,28 @@ impl Receive {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Batch {
-    receive: u32,
-    transmit: u32,
+    receive: usize,
+    transmit: usize,
 }
 
 impl Batch {
     pub fn new(receive: u32, transmit: u32) -> Option<Self> {
-        (receive < DESCRIPTORS as u32 && transmit < DESCRIPTORS as u32)
-            .then_some(Self { receive, transmit })
+        Some(Self {
+            receive: last_status(receive)?,
+            transmit: last_status(transmit)?,
+        })
     }
 
-    // A tail names the first descriptor beyond the batch, including at wraparound.
     pub fn completed(
         self,
         mut read: impl FnMut(usize, usize, &mut [u8]) -> bool,
     ) -> Result<bool, Error> {
-        for (page, tail) in [(RX_RING_PAGE, self.receive), (TX_RING_PAGE, self.transmit)] {
-            let latest = Ring::advance(tail as usize, DESCRIPTORS - 1);
+        for (page, offset) in [(RX_RING_PAGE, self.receive), (TX_RING_PAGE, self.transmit)] {
             let mut status = [0];
-            if !read(page, latest * DESCRIPTOR_BYTES + 12, &mut status) {
+            if !read(page, offset, &mut status) {
                 return Err(Error::Memory);
             }
-            if status[0] & DONE == 0 {
+            if !done(status[0]) {
                 return Ok(false);
             }
         }
@@ -331,7 +306,9 @@ impl Pair {
 
 #[cfg(test)]
 mod tests {
-    use super::{Batch, DESCRIPTOR_BYTES, DESCRIPTORS, DONE, RX_RING_PAGE, TX_RING_PAGE};
+    use e1000e_queue::DONE;
+
+    use super::{Batch, DESCRIPTOR_BYTES, DESCRIPTORS, RX_RING_PAGE, TX_RING_PAGE};
 
     #[test]
     fn batched_wait_requires_both_completion_descriptors_after_wrap() {

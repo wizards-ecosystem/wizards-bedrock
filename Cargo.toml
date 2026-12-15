@@ -11,6 +11,7 @@ members = [
     "libs/checkpoint",
     "libs/dma-loan",
     "libs/e1000e",
+    "libs/e1000e-queue",
     "libs/eevdf",
     "libs/elf64",
     "libs/entropy",
@@ -70,6 +71,7 @@ default-members = [
     "libs/checkpoint",
     "libs/dma-loan",
     "libs/e1000e",
+    "libs/e1000e-queue",
     "libs/eevdf",
     "libs/elf64",
     "libs/entropy",
@@ -132,6 +134,7 @@ channel-state = { path = "libs/channel-state" }
 checkpoint = { path = "libs/checkpoint" }
 dma-loan = { path = "libs/dma-loan" }
 e1000e = { path = "libs/e1000e" }
+e1000e-queue = { path = "libs/e1000e-queue" }
 eevdf = { path = "libs/eevdf" }
 elf64 = { path = "libs/elf64" }
 entropy = { path = "libs/entropy" }

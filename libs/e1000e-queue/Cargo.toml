@@ -1,0 +1,17 @@
+[package]
+name = "e1000e-queue"
+description = "Intel 82574L legacy descriptor ownership and completion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vstd.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.verus]
+verify = true

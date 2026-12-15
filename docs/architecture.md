@@ -1450,6 +1450,10 @@ The bound process obtains each shard's eighteen DMA address pairs with `VirtioNe
 the generation. Retirement withdraws the doorbells, clears producer claims, and drains the
 DMA domain before reconnect can use the client's pages.
 
+Verus checks the 82574L cursor and descriptor results in `e1000e-queue`.
+The driver supplies the status and result bytes, orders DMA access and
+publishes the tail after writing every descriptor in the batch.
+
 The Intel 82574L path claims BAR0 and the MSI-X table while bus mastering is fenced. It
 uses one receive and one transmit ring with 64 legacy descriptors each. A 66-page
 client loan holds the two bidirectional descriptor pages, 32 read-only transmit pages

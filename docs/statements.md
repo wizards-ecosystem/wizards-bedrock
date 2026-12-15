@@ -240,6 +240,11 @@ against them. A statement changes only together with the code it governs.
 
 ## Devices
 
+- **82574L completion.** A post leaves one slot free and never overwrites an
+  outstanding descriptor. Only a done head retires. A successful transmit
+  carries no error and a delivered receive is a complete, error-free frame
+  within the buffer limits. A batch wait checks the descriptor immediately
+  before each tail, including when a tail wraps to zero.
 - **VirtIO completion.** The used index advances at most through the submitted
   batch, including across wrap. Each accepted head belongs to a still-pending
   member and reports a length valid for its direction. Rejection leaves the
