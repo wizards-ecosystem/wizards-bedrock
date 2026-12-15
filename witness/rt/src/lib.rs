@@ -510,6 +510,7 @@ impl Data {
         address
     }
 
+    #[inline]
     fn address(&self, at: usize, len: usize) -> usize {
         assert!(
             self.base <= usize::MAX - DATA_BYTES && at <= DATA_BYTES && len <= DATA_BYTES - at,
@@ -518,12 +519,14 @@ impl Data {
         self.base + at
     }
 
+    #[inline]
     pub fn write(&mut self, at: usize, bytes: &[u8]) {
         let mut target = ptr::with_exposed_provenance_mut::<u8>(self.address(at, bytes.len()));
         let (words, tail) = bytes.as_chunks::<8>();
         for word in words {
+            let value = UnalignedWord(u64::from_ne_bytes(*word));
             // SAFETY: each byte-aligned word lies inside the checked writable page.
-            unsafe { target.cast::<[u8; 8]>().write_volatile(*word) };
+            unsafe { target.cast::<UnalignedWord>().write_volatile(value) };
             target = target.wrapping_add(8);
         }
         for &byte in tail {
@@ -533,6 +536,7 @@ impl Data {
         }
     }
 
+    #[inline]
     pub fn read(&self, at: usize, into: &mut [u8]) {
         let mut source = ptr::with_exposed_provenance::<u8>(self.address(at, into.len()));
         let (words, tail) = into.as_chunks_mut::<8>();
