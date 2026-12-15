@@ -11,6 +11,13 @@ use crate::{Budgets, Creation, Descendants, Path};
 
 verus! {
 
+pub open spec fn all_threads_parked(budget: Budgets, spawns: u32, parked: u32) -> bool {
+    &&& parked > 0
+    &&& spawns == 0
+    &&& budget.spec_descendants() == budget.spec_limits().descendants
+    &&& budget.spec_threads() + parked == budget.spec_limits().threads
+}
+
 impl Path {
     // Tree: its path lists its ancestors and is at most 16 long.
     #[verifier::type_invariant]

@@ -148,6 +148,7 @@ const fn refused(refusal: Refusal) -> u32 {
         Refusal::NoQuota => status::NO_QUOTA,
         Refusal::NoAddress => status::NO_ADDRESS,
         Refusal::Dead => status::DEAD,
+        Refusal::Busy => status::BUSY,
         Refusal::Limit => status::LIMIT,
     }
 }

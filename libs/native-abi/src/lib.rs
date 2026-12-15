@@ -240,7 +240,7 @@ pub mod bootstrap {
 }
 
 pub mod entry {
-    pub const VERSION: u64 = 3;
+    pub const VERSION: u64 = 4;
 
     pub const BYTES: usize = 64;
 
@@ -636,6 +636,7 @@ pub mod witness {
         pub const E1000E: u64 = 44;
         pub const STORED_IMAGE: u64 = 50;
         pub const PRIVATE_PAGE: u64 = 51;
+        pub const CHECKPOINT: u64 = 52;
     }
 
     pub mod image_store {
@@ -692,6 +693,7 @@ pub enum Call {
     E1000eExchange,
     EventWait,
     EventSignal,
+    Checkpoint,
     Unknown(u64),
 }
 
@@ -717,6 +719,7 @@ impl Call {
             18 => Self::E1000eExchange,
             19 => Self::EventWait,
             20 => Self::EventSignal,
+            21 => Self::Checkpoint,
             other => Self::Unknown(other),
         }
     }
@@ -742,6 +745,7 @@ impl Call {
             Self::E1000eExchange => 18,
             Self::EventWait => 19,
             Self::EventSignal => 20,
+            Self::Checkpoint => 21,
             Self::Unknown(other) => other,
         }
     }

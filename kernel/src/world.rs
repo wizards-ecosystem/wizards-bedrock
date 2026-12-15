@@ -1,4 +1,5 @@
 mod create;
+mod freeze;
 pub(crate) mod registry;
 mod teardown;
 
@@ -8,7 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use entropy::{Local, NotReady};
 use handle_space::Mixer;
-use world_tree::{Budgets, Descendants, Limits, NodeRef, Path, WorldState};
+use world_tree::{Barrier, Budgets, Descendants, Limits, NodeRef, Path, WorldState};
 use wost::arch::current::cpu::CounterAccess;
 use wost::mm;
 use wost::mm::pool::{self, ArenaId, ColourMask, Refused};
@@ -26,6 +27,7 @@ use crate::thread::{Thread, ThreadContext};
 use crate::{info, random, rank, thread, timepage, warn};
 
 pub(crate) use create::{Refusal, Request, create};
+pub(crate) use freeze::{checkpoint, freeze, resume};
 pub(crate) use teardown::{KillRefusal, inspect, kill, kill_for, step};
 
 // The kernel keeps 1/32 of each colour for its heap, page tables and threads.
@@ -67,6 +69,7 @@ struct Life {
     budgets: Budgets,
     descendants: Descendants<WORDS>,
     spawns: u32,
+    barrier: Barrier,
 }
 
 pub(crate) struct World {
@@ -79,6 +82,8 @@ pub(crate) struct World {
     mask: ColourMask,
     limits: Limits,
     life: SpinLock<rank::Object, Life>,
+    resumed: AtomicU64,
+    parked: crate::wait::WaitQueue,
     ordinals: AtomicU64,
     spaces: AtomicU64,
     // Endpoints that lost their last reference under a pin, for the reaper to destroy.
@@ -136,7 +141,10 @@ impl World {
                 budgets: Budgets::new(limits),
                 descendants: Descendants::empty(),
                 spawns: 0,
+                barrier: Barrier::Gathering(0),
             }),
+            resumed: AtomicU64::new(0),
+            parked: crate::wait::WaitQueue::new(),
             ordinals: AtomicU64::new(0),
             spaces: AtomicU64::new(0),
             condemned: AtomicU64::new(crate::channel::NO_ENDPOINT),
@@ -199,6 +207,9 @@ impl World {
     // One thread against what the world kept of its threads limit; `false` past it.
     pub(crate) fn debit_thread(&self) -> bool {
         let mut life = self.life.lock_leaf();
+        if !life.barrier.admits() {
+            return false;
+        }
         match life.budgets.debit_threads(1) {
             Ok(budgets) => {
                 life.budgets = budgets;
@@ -271,16 +282,20 @@ pub(crate) struct Spawning {
     world: Hold<World>,
 }
 
-pub(crate) fn spawning(node: NodeRef) -> Option<Spawning> {
-    let world = registry::hold(node)?;
+pub(crate) fn spawning(node: NodeRef) -> Result<Spawning, crate::process::SpawnRefusal> {
+    use crate::process::SpawnRefusal;
+    let world = registry::hold(node).ok_or(SpawnRefusal::Dead)?;
     {
         let mut life = world.life.lock_leaf();
         if registry::state(node) != Some(WorldState::Live) {
-            return None;
+            return Err(SpawnRefusal::Dead);
+        }
+        if !life.barrier.admits() {
+            return Err(SpawnRefusal::Busy);
         }
         life.spawns += 1;
     }
-    Some(Spawning { world })
+    Ok(Spawning { world })
 }
 
 impl Deref for Spawning {

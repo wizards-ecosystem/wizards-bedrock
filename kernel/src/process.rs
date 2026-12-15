@@ -138,6 +138,14 @@ impl Process {
         &self.objects
     }
 
+    pub(crate) fn can_park(&self) -> bool {
+        let alone = {
+            let life = self.life.lock_leaf();
+            life.threads == 1 && life.ending.is_none()
+        };
+        alone && self.objects.ring.hold().is_some_and(|queue| queue.drained())
+    }
+
     // The first thread is bound and its space installed: from here the teardown owns both.
     pub(crate) fn commit(&self, space: Space, bootstrap: u64) {
         {

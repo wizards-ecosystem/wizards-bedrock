@@ -87,6 +87,11 @@ against them. A statement changes only together with the code it governs.
 
 ## Worlds
 
+- **Freeze.** A live leaf freezes only with at least one parked thread, every charged
+  thread parked and no spawn in progress. Each parks once per resume generation after
+  its ring has drained. No spawn or child joins while frozen. Resume advances the
+  generation before waking the waiters. Death also releases a parked thread.
+
 - **Tree.** A world is live, dying or dead. Its path lists its ancestors and is at most 16 long. Its
   descendant set holds exactly the worlds whose path contains it. Creating a world enters it into
   every ancestor's set or into none. Once a world is dying nothing joins its descendants, and every

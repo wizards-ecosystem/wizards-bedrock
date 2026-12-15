@@ -7,6 +7,7 @@ mod descendants;
 // The crate's only unverified code: Verus cannot check formatting.
 #[cfg_attr(verus_only, verifier::external)]
 mod fmt;
+mod freeze;
 mod path;
 mod process;
 pub mod proof;
@@ -20,6 +21,7 @@ use vstd::prelude::{verus_spec, verus_verify};
 pub use budgets::{Budget, BudgetRefusal, Budgets, Limits};
 pub use creation::{Creation, CreationEvent, CreationRefusal, CreationStep};
 pub use descendants::{DescendantRefusal, Descendants};
+pub use freeze::Barrier;
 pub use path::{MAX_DEPTH, Path, TooDeep};
 pub use process::{ProcessState, Status};
 pub use state::{Admission, Reclaimed, WorldEvent, WorldState};

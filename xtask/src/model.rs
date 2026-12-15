@@ -150,6 +150,13 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         "ProcessEvent.no-recheck.cfg",
         Some("NoLostSignal"),
     ),
+    ("Freeze.tla", "Freeze.cfg", None),
+    ("Freeze.tla", "Freeze.partial.cfg", Some("StableCut")),
+    ("Freeze.tla", "Freeze.active-spawn.cfg", Some("StableCut")),
+    ("Freeze.tla", "Freeze.busy-ring.cfg", Some("StableCut")),
+    ("Freeze.tla", "Freeze.no-recheck.cfg", Some("NoLostWake")),
+    ("Freeze.tla", "Freeze.missed-stop.cfg", Some("NoLostWake")),
+    ("Freeze.tla", "Freeze.stale-wake.cfg", Some("ExactArrivals")),
     ("ServiceLoan.tla", "ServiceLoan.cfg", None),
     (
         "ServiceLoan.tla",

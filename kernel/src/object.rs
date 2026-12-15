@@ -36,7 +36,7 @@ impl ObjectType {
                 .union(Rights::WRITE)
                 .union(Rights::EXECUTE)
                 .union(Rights::MAP),
-            Self::World => Rights::SPAWN.union(Rights::KILL),
+            Self::World => Rights::SPAWN.union(Rights::KILL).union(Rights::FREEZE),
             Self::Reply | Self::Console => Rights::WRITE,
             Self::Space => Rights::MAP,
             Self::Process => Rights::NONE,

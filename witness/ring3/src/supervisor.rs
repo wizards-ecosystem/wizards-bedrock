@@ -46,6 +46,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         )
     })?;
     crate::private_page::exercise(&mut program)?;
+    crate::checkpoint::exercise(&mut program)?;
     let endpoints = with_world(&mut program, CHILD_FRAMES_PER_COLOUR, handoff::take)?;
     with_world(
         &mut program,

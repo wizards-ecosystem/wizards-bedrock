@@ -165,7 +165,50 @@ pub fn call_with(call: Call, arguments: [u64; 5]) -> u64 {
     if call.number() == Call::ThreadBase.number() && arguments[0] < NONCANONICAL {
         fault_with(arguments[0]);
     }
+    if call.number() == Call::Checkpoint.number() {
+        return checkpoint();
+    }
     gate(call, arguments)
+}
+
+#[unsafe(naked)]
+pub extern "sysv64" fn checkpoint() -> u64 {
+    ::core::arch::naked_asm!(
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "sub rsp, 8",
+        "stmxcsr [rsp]",
+        "fnstcw [rsp + 4]",
+        "xor edi, edi",
+        "mov rax, {checkpoint}",
+        "pushfq",
+        "or qword ptr [rsp], {set}",
+        "popfq",
+        "int {gate}",
+        "pushfq",
+        "and qword ptr [rsp], {clear}",
+        "popfq",
+        "test rdi, rdi",
+        "cmovnz rax, rdi",
+        "ldmxcsr [rsp]",
+        "fldcw [rsp + 4]",
+        "add rsp, 8",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+        checkpoint = const Call::Checkpoint.number(),
+        gate = const GATE_VECTOR,
+        set = const ALIGNMENT_CHECK,
+        clear = const !ALIGNMENT_CHECK.cast_signed(),
+    )
 }
 
 pub fn set_thread_base(word: &'static u64) -> u64 {

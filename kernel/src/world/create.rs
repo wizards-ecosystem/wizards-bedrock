@@ -135,6 +135,9 @@ impl Child {
         };
         {
             let mut life = parent.life.lock_leaf();
+            if !life.barrier.admits() {
+                return CreationEvent::Halted(CreationRefusal::Budget);
+            }
             match life.budgets.debit_child(self.request.limits) {
                 Ok(budgets) => life.budgets = budgets,
                 Err(_) => return CreationEvent::Halted(CreationRefusal::Budget),

@@ -33,6 +33,7 @@ pub(crate) enum Refusal {
     NoAddress,
     // The world is not live, or ring 3 is closed.
     Dead,
+    Busy,
     // A world limit: no handle for the bootstrap endpoint, or no thread.
     Limit,
 }
@@ -69,7 +70,7 @@ pub(crate) fn spawn(
     {
         return Err(Refusal::Denied);
     }
-    let world = world::spawning(target).ok_or(Refusal::Dead)?;
+    let world = world::spawning(target)?;
     if world.handles() == 0 {
         return Err(Refusal::Limit);
     }

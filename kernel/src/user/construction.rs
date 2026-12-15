@@ -137,7 +137,7 @@ fn spawn_with(
     operand: u64,
 ) -> Result<Spawned, SpawnError> {
     let isolated = admission::isolation().map_err(SpawnError::Admission)?;
-    let world = world::spawning(world_ref).ok_or(SpawnError::NoWorld)?;
+    let world = world::spawning(world_ref).map_err(|_| SpawnError::NoWorld)?;
     let spawner = Spawner::root(context)?;
     let reservation = thread::reserve(context, world_ref).map_err(SpawnError::NoThread)?;
     let mut construction = ProcessConstruction {

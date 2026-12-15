@@ -1272,6 +1272,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   keeps its initializer through the last leaf and shootdown without retaining slab addresses in
   the child's arena. The same barrier protects the ancestor's scheduling account through
   descendant teardown before the later close-pins step (amends D-885).
+- **D-890** A native thread yields its continuation at a cooperative checkpoint. The
+  manager requests freeze and resume through the ring. Both operations answer immediately.
+  Saving the SysV preserved registers on the user stack leaves no kernel stack in the
+  continuation. The root holder needs the distinct FREEZE right. The life lock serializes
+  the last arrival with admission, freeze, resume and death. Each waiter tests its resume
+  generation again under the wait list lock.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's

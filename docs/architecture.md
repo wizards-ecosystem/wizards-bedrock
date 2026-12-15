@@ -818,15 +818,15 @@ worlds.
 
 ### The ring
 
-Each program has one ring, version 2: one page mapped at `0x0000200000000000`, and buffer 0, the
-data page, mapped on its own at `0x0000200000001000` (`kernel/src/queue.rs`, layout in
+Each program has one ring, version 3, and buffer 0. Each maps one page at the address
+in the entry block (`kernel/src/queue.rs`, layout in
 `native_abi::ring`). The queue is an object in its world's queue pool, and both pages are arena
 data frames of that world, mapped without ownership and kept alive by the mapping. The kernel
 reads ring memory once into a snapshot and acts only on copies.
 
 | Offset | Contents |
 |---|---|
-| 0 | header: version (`2`), submission count (4), completion count (8), submission head (16, kernel writes), submission tail (20, user writes), completion head (24, user writes), completion tail (28, kernel writes); bytes 32 to 63 zero |
+| 0 | header: version (`3`), submission count (4), completion count (8), submission head (16, kernel writes), submission tail (20, user writes), completion head (24, user writes), completion tail (28, kernel writes); bytes 32 to 63 zero |
 | 64 | 8 submissions of 64 bytes |
 | 576 | 16 completions of 32 bytes |
 
@@ -871,7 +871,7 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 15 | `Reserve` | records `argument` pages in space `handle` (0 for the caller's, `MAP`). A zero `offset` chooses a seeded range aligned to 2 to the power of `flags` pages (at most 9). A nonzero `offset` supplies a page-aligned address and requires zero `flags`. Returns the address or `NO_ADDRESS` |
 | 16 | `Map` | maps `length` pages of object `second` from byte `offset` (page aligned) at address `argument` in space `handle` (0 for the caller's, else a staged space with `MAP`); flag bit 0 `WRITE` takes a writer, bit 1 `EXECUTE` needs a sealed executable object, its `EXECUTE` right and lands inside a `Reserved` record, which it carves. Flag bit 2 `PRIVATE_WRITE` stages one page from a local sealed read-only initializer at offset 0 for a descendant spawn. Needs `MAP` and `READ`; rights are checked before state and address. Completes with the address, or `NO_ADDRESS` when the range is taken or not user memory, `LIMIT` past 64 records. An object of another world maps through one of its mapper slots: `LIMIT` when none is free, `DEAD` when the object or its world is ending |
 | 17 | `Unmap` | removes the whole mapping record at `argument` of `length` pages (`NOT_FOUND` otherwise) and completes after the flush that cleared its translations; only then does a writable record's writer go |
-| 18 | `WorldCreate` | makes a child of the caller's world from the 40-byte world descriptor in buffer 0 at `at` (8-byte aligned): version 2, frames per colour, colour mask (0 for the parent's), descendants, threads and handles per table, flags (bit 0 grants the raw time right) and precision in nanoseconds (`u64` at 32, 0 for the parent's). Completes with a world handle `DUPLICATE TRANSFER INSPECT SPAWN KILL`; `NO_MEMORY` when the parent cannot donate the frames, `LIMIT` past a budget, the depth, the parent's mask, or a precision finer than the parent's or not the root's times a power of two, `DENIED` for an unknown flag or a raw grant from a world without the right, `DEAD` when an ancestor is dying |
+| 18 | `WorldCreate` | makes a child of the caller's world from the 40-byte world descriptor in buffer 0 at `at` (8-byte aligned): version 2, frames per colour, colour mask (0 for the parent's), descendants, threads and handles per table, flags (bit 0 grants the raw time right) and precision in nanoseconds (`u64` at 32, 0 for the parent's). Completes with a world handle `DUPLICATE TRANSFER INSPECT SPAWN KILL FREEZE`; `NO_MEMORY` when the parent cannot donate the frames, `LIMIT` past a budget, the depth, the parent's mask, or a precision finer than the parent's or not the root's times a power of two, `DENIED` for an unknown flag or a raw grant from a world without the right, `DEAD` when an ancestor is dying |
 | 19 | `WorldKill` | needs `KILL`; completes once the world is gone and its frames are its heir's, after its descendants detach; `DEAD` for a world already dying, `DENIED` for the root, `NO_ROOM` past 8 waiting kills of one world. A cancel ends the wait, not the kill |
 | 20 | `WorldInspect` | `handle` names a world (`INSPECT`) or is 0 for the caller's; completes with reserved and used frames. With `WORLD_SERVICE` (bit 0), the root alone can read subtree CPU nanoseconds rounded down to its clock precision and `extra` holds submitted NVMe reads from file service and driver batches in 512-byte units |
 | 21 | `ProcessSpawn` | spawns a process from the 64-byte spawn descriptor in buffer `buffer` at `at` (8-byte aligned, `native_abi::spawn`) into the caller's world or a descendant (`SPAWN`); consumes the staged space and moves the bootstrap endpoint (both `TRANSFER`). Completes with a process handle `DUPLICATE TRANSFER WAIT INSPECT`; `DENIED` for a bad start or stack, `NO_QUOTA`, `NO_MEMORY`, `LIMIT`, `DEAD` |
@@ -891,6 +891,8 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 46 | `E1000eQueue` | binds generation `argument` and obtains the DMA pair at `offset` |
 | 47 | `ImageOpen` | requires `READ` on the store, takes exactly 32 SHA-256 bytes and returns a `READ DUPLICATE TRANSFER` image handle or `NOT_FOUND` |
 | 48 | `ImageRead` | requires `READ` on an image and reads up to 512 bytes at `offset` into the selected buffer, returning the byte count or zero at EOF |
+| 49 | `WorldFreeze` | root holder of `FREEZE` closes a live leaf to spawns once all its threads park. Returns the count or `BUSY` |
+| 50 | `WorldResume` | root holder of `FREEZE` opens a frozen leaf and releases the parked threads. Returns the count or `BUSY` |
 
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
 (4), `CANCELLED` (5), `NOT_FOUND` (6, no matching operation, mapping or image), `NO_ROOM` (7),
@@ -940,6 +942,7 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 18 | `E1000eExchange` | publishes both tails in `rsi` and `rdx` for generation `rdi`, waits for both last descriptors and returns the interrupt sequence. The relative timeout in `r10` must be positive and at most five seconds |
 | 19 | `EventWait` | returns the process event count if different from `rdi`, otherwise waits until the absolute world deadline in `rsi`. Zero in `rdi` always observes without waiting |
 | 20 | `EventSignal` | advances the count, wakes all process event waiters and returns the new count. Exhaustion returns `LIMIT` without wrapping |
+| 21 | `Checkpoint` | a non-root process parks its sole thread until resumed. Requires a drained ring and no registered buffers. Returns zero on resume or a negative ring status |
 
 Device calls authorize the caller against the queue lease and its generation. A waiter
 rechecks that lease when it wakes. Device and event calls return the negated ring status
@@ -989,7 +992,7 @@ it still contends for the ring's wait-list lock with them.
 ### Entry block and time page
 
 A program starts at its ELF entry with `RSP` 16-byte aligned on a 64-byte entry block: version
-(`u64` at 0, value `3`), the launcher's argument (`u64` at 8), the bootstrap handle (`u64` at 16),
+(`u64` at 0, value `4`), the launcher's argument (`u64` at 8), the bootstrap handle (`u64` at 16),
 the launcher's operand (`u64` at 24), the addresses of its ring (32), buffer 0 (40) and time page
 (48), and a zero `u64` at 56. The argument is also in `rdi`; every other general register is zero.
 
@@ -1623,6 +1626,10 @@ and `qualify-vmware` reads a VMware transcript the same way. The `FAILED` senten
 self-test name failures for the message only.
 
 ## 12. Models
+
+`models/Freeze.tla` checks two process slots, one child debit and two resumes. It checks
+that every charged thread is parked with a drained ring at freeze, and that resume
+and kill release waiters even if a wake races with registration or arrives late.
 
 `models/DmaLoan.tla` checks two successive targets, a sibling and two mapper slots.
 It admits a claim that finishes during retirement. Reuse needs a drain and cleared slots.

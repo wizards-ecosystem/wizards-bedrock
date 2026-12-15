@@ -33,6 +33,8 @@ impl Rights {
 
     pub const KILL: Self = Self(1 << 16);
 
+    pub const FREEZE: Self = Self(1 << 17);
+
     // An undefined bit refuses the whole word: masking would grant quietly.
     pub const fn from_bits(bits: u32) -> Option<Self> {
         if bits & !Self::ALL.0 != 0 {
@@ -54,7 +56,8 @@ impl Rights {
             | Self::ENUMERATE.0
             | Self::MODIFY.0
             | Self::SPAWN.0
-            | Self::KILL.0,
+            | Self::KILL.0
+            | Self::FREEZE.0,
     );
 
     pub const fn bits(self) -> u32 {

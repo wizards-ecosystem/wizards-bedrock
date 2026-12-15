@@ -12,7 +12,23 @@ const RIGHTS: Rights = Rights::DUPLICATE
     .union(Rights::TRANSFER)
     .union(Rights::INSPECT)
     .union(Rights::SPAWN)
+    .union(Rights::FREEZE)
     .union(Rights::KILL);
+
+pub(super) fn control(
+    mut process: Process<'_, '_>,
+    submission: Submission,
+    operation: fn(NodeRef) -> Result<u32, u32>,
+) -> Completion {
+    let token = submission.token;
+    if Some(process.here.world) != crate::world::root() {
+        return refuse(token, status::DENIED);
+    }
+    match resolve(&mut process, submission.handle, Rights::FREEZE).and_then(operation) {
+        Ok(count) => answer(token, u64::from(count)),
+        Err(status) => refuse(token, status),
+    }
+}
 
 // The new world is a child of the caller's, and the handle is the only way back to it.
 pub(super) fn create(

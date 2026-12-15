@@ -6,6 +6,7 @@
 mod block_driver;
 mod boot_directory;
 mod boot_program;
+mod checkpoint;
 mod e1000e;
 mod event;
 mod handoff;
@@ -98,6 +99,12 @@ enum Failure {
 }
 
 fn behave(entry: &Entry) -> u64 {
+    if entry.argument() == witness::behaviour::CHECKPOINT {
+        return match checkpoint::run(entry) {
+            Ok(status) => status,
+            Err(failure) => failure.exit_status(),
+        };
+    }
     if entry.argument() == witness::behaviour::PRIVATE_PAGE {
         return match private_page::run(entry) {
             Ok(()) => AGREED,
