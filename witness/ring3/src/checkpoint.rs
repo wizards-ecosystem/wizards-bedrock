@@ -20,6 +20,8 @@ const MARKER: usize = DATA_BYTES - size_of::<u64>();
 const DRAW_BYTES: usize = 32;
 const STACK_BASE: u64 = 0x4010_0000;
 const BOUNDARY: u64 = 1 << 30;
+const ALIAS_Y: u64 = BOUNDARY + 2 * PAGE_BYTES as u64;
+const ALIAS_X: u64 = BOUNDARY + 4 * PAGE_BYTES as u64;
 const WORKER: u64 = 0x434c_4f4e_4500;
 static READY: AtomicUsize = AtomicUsize::new(0);
 static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
@@ -218,17 +220,14 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
                 if snapshot.extra != PROCESSES as u64 {
                     return Err(Failure::Child);
                 }
-                match program.handle(Opcode::WorldSave, snapshot.value) {
-                    Err(Failure::Refused(Opcode::WorldSave, status::UNAVAILABLE)) => {}
-                    Err(error) => return Err(error),
-                    Ok(done) => {
-                        saved = Some(done.value);
-                        if done.extra == 0 {
-                            return Err(Failure::Child);
-                        }
-                    }
-                }
-                clone_all(program, world, processes, snapshot.value, &mut cohort)
+                clone_all(
+                    program,
+                    world,
+                    processes,
+                    snapshot.value,
+                    &mut cohort,
+                    &mut saved,
+                )
             })();
             result.and(program.handle(Opcode::Close, snapshot.value).map(|_| ()))
         },
@@ -314,34 +313,45 @@ fn clone_all(
     processes: [u64; PROCESSES],
     snapshot: u64,
     cohort: &mut Cohort,
+    saved: &mut Option<u64>,
 ) -> Result<(), Failure> {
     let copies = &mut cohort.copies;
-    let mut result = (|| {
-        issue(&mut program.session, snapshot, copies)?;
-        for copy in copies.iter().flatten() {
-            freeze(program, copy.world)?;
-        }
-        let copy = copies[0].ok_or(Failure::Child)?;
-        let changed = program.handle(Opcode::WorldSnapshot, copy.world)?.value;
-        let compared = compare(&mut program.session, snapshot, changed, copy.identity);
-        let closed = program.handle(Opcode::Close, changed);
-        compared?;
-        closed?;
-        let samples = &mut cohort.samples;
-        samples[0] = resume(program, source, 0, processes)?;
-        for (copy, draws) in copies.iter().flatten().zip(&mut samples[1..]) {
-            *draws = resume_copy(program, *copy)?;
-        }
-        let draws = samples.as_flattened();
-        if draws
-            .iter()
-            .enumerate()
-            .any(|(i, sample)| draws[..i].contains(sample))
-        {
-            return Err(Failure::Child);
-        }
-        Ok(())
-    })();
+    let mut result =
+        (|| {
+            issue(&mut program.session, snapshot, copies)?;
+            for copy in copies.iter().flatten() {
+                freeze(program, copy.world)?;
+            }
+            let copy = copies[0].ok_or(Failure::Child)?;
+            let changed = program.handle(Opcode::WorldSnapshot, copy.world)?.value;
+            let compared = compare(&mut program.session, snapshot, changed, copy.identity)
+                .and_then(|()| match program.handle(Opcode::WorldSave, changed) {
+                    Err(Failure::Refused(Opcode::WorldSave, status::UNAVAILABLE)) => Ok(()),
+                    Err(error) => Err(error),
+                    Ok(done) if done.extra != 0 => {
+                        *saved = Some(done.value);
+                        Ok(())
+                    }
+                    Ok(_) => Err(Failure::Child),
+                });
+            let closed = program.handle(Opcode::Close, changed);
+            compared?;
+            closed?;
+            let samples = &mut cohort.samples;
+            samples[0] = resume(program, source, 0, processes)?;
+            for (copy, draws) in copies.iter().flatten().zip(&mut samples[1..]) {
+                *draws = resume_copy(program, *copy)?;
+            }
+            let draws = samples.as_flattened();
+            if draws
+                .iter()
+                .enumerate()
+                .any(|(i, sample)| draws[..i].contains(sample))
+            {
+                return Err(Failure::Child);
+            }
+            Ok(())
+        })();
     for copy in copies.iter().flatten() {
         result = result.and(program.handle(Opcode::WorldKill, copy.world).map(|_| ()));
     }
@@ -447,10 +457,23 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     if marker != [0; 8] {
         return Err(Failure::Child);
     }
+    if role == 0 {
+        let object = session.memory(1)?;
+        let sealed = session
+            .submit(Submission {
+                handle: object,
+                flags: flags::SEAL_READ,
+                ..Submission::simple(Opcode::MemorySeal, 0, 0)
+            })?
+            .value;
+        session.map(0, sealed, ALIAS_Y, 1, 0)?;
+        session.map(0, sealed, ALIAS_X, 1, 0)?;
+        session.simple(Opcode::Close, sealed)?;
+    }
     Data::mapped(base).write(0, &(!role).to_le_bytes());
     let before = draw(&mut session, &data)?;
     let generation = witness_rt::time_word(entry, timepage::constants::GENERATION);
-    let identity = witness_rt::checkpoint();
+    let mut identity = witness_rt::checkpoint();
     data.read(MARKER, &mut marker);
     let current = witness_rt::time_word(entry, timepage::constants::GENERATION);
     if identity & witness::DRAWN != 0
@@ -460,8 +483,18 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     {
         return Err(Failure::Child);
     }
+    if role == 0 {
+        Data::mapped(ALIAS_X).read(0, &mut marker);
+        if marker != [0; 8] {
+            return Err(Failure::Child);
+        }
+        Data::mapped(ALIAS_Y).read(0, &mut marker);
+        if marker != [0; 8] {
+            return Err(Failure::Child);
+        }
+    }
     let delta = session.rekey_delta();
-    let memory = memory ^ delta;
+    let mut memory = memory ^ delta;
     if (identity == 0) != (delta == 0)
         || !matches!(
             session.simple(Opcode::Close, entry.bootstrap_handle() ^ delta),
@@ -482,13 +515,51 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         return Err(Failure::Child);
     }
     page.write(0, &identity.to_le_bytes());
-    let fresh = draw(&mut session, &data)?;
+    let mut fresh = draw(&mut session, &data)?;
     if fresh == before {
         return Err(Failure::Child);
     }
     data.write(MARKER, &(!identity).to_le_bytes());
-    if identity != 0 && witness_rt::checkpoint() != 0 {
-        return Err(Failure::Child);
+    if identity != 0 {
+        if role == 1 {
+            let object = session.memory(1)?;
+            let sealed = session
+                .submit(Submission {
+                    handle: object,
+                    flags: flags::SEAL_READ,
+                    ..Submission::simple(Opcode::MemorySeal, 0, 0)
+                })?
+                .value;
+            session.map(0, sealed, ALIAS_X, 1, 0)?;
+            session.simple(Opcode::Close, sealed)?;
+            Data::mapped(ALIAS_X).read(0, &mut marker);
+            if marker != [0; 8] {
+                return Err(Failure::Child);
+            }
+        }
+        let next = witness_rt::checkpoint();
+        if next != 0 {
+            let second_delta = session.rekey_delta();
+            if next == identity
+                || next & witness::DRAWN != 0
+                || second_delta == 0
+                || witness_rt::time_word(entry, timepage::constants::GENERATION) != next
+            {
+                return Err(Failure::Child);
+            }
+            memory ^= second_delta;
+            identity = next;
+            let previous = fresh;
+            fresh = draw(&mut session, &data)?;
+            if fresh == previous {
+                return Err(Failure::Child);
+            }
+            data.write(MARKER, &(!identity).to_le_bytes());
+            page.write(0, &identity.to_le_bytes());
+            if witness_rt::checkpoint() != 0 {
+                return Err(Failure::Child);
+            }
+        }
     }
     page.read(0, &mut marker);
     if u64::from_le_bytes(marker) != identity {

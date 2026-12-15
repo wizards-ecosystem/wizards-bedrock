@@ -162,8 +162,16 @@ impl Image {
     }
 
     fn sealed_at(&self, extent: Extent) -> Option<(Local<MemoryObject>, snapshot::Sealed)> {
-        self.records.get(0)?.0.iter().flatten().find_map(|record| {
-            let Backing::Object { memory, state, .. } = record.backing else {
+        let records = &self.records.get(0)?.0;
+        records.iter().enumerate().find_map(|(index, slot)| {
+            let record = slot.as_ref()?;
+            let backing = match record.backing {
+                Backing::Alias { position, .. } => {
+                    records[..index].get(position)?.as_ref()?.backing
+                }
+                backing => backing,
+            };
+            let Backing::Object { memory, state, .. } = backing else {
                 return None;
             };
             Some((memory, snapshot::Sealed::at(extent, record.extent, state)?))
