@@ -1498,8 +1498,10 @@ Verus checks DMA admission, mapper selection and retention in `dma-loan`. The ke
 supplies the actual borrower and every slot under the mapper lock. The driver and
 `wost` establish drain and flush completion. The `store-publication` transitions order
 the data flush, root write, root flush and acknowledgement. They also check retirement,
-allocation bounds and sparse zero reads. The adapter validates hashes and reports I/O
-completion. The `image-authority` proof binds a lookup to its reservation and digest
+allocation bounds and sparse zero reads. Recovery checks both root slots, their
+extents, padding, generation order and parent seal, and accepts a torn initial
+claim only against the expected root. The adapter computes the hashes, encodes
+that root and reports I/O completion. The `image-authority` proof binds a lookup to its reservation and digest
 and confines a read to its admitted range. Kernel code holds the immutable mount,
 charges the payer and drops a failed lookup's reservation.
 

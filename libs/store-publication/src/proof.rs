@@ -3,8 +3,15 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 #[cfg(verus_only)]
-use crate::{Action, Commit, FIRST_BLOCK, Header, Stage};
+use crate::recovery::Record;
+#[cfg(verus_only)]
+use crate::{
+    Action, BLOCK_BYTES, CHECKSUM, Commit, Corrupt, FIRST_BLOCK, Header, Initial, MAGIC, Recovery,
+    Selection, Stage,
+};
 use crate::{Allocation, Head};
+#[cfg(verus_only)]
+use vstd::bytes::spec_u64_from_le_bytes;
 
 verus! {
 
@@ -37,8 +44,141 @@ pub open(crate) spec fn retiring(h: Head) -> bool {
     h.retire
 }
 
+pub open spec fn zero(bytes: Seq<u8>) -> bool {
+    forall|i: int| 0 <= i < bytes.len() ==> #[trigger] bytes[i] == 0
+}
+
+pub open spec fn equal(a: Seq<u8>, b: Seq<u8>) -> bool {
+    &&& a.len() == b.len()
+    &&& forall|i: int| 0 <= i < a.len() ==> #[trigger] a[i] == #[trigger] b[i]
+}
+
+pub open spec fn intact(block: &[u8; BLOCK_BYTES], seal: [u8; 32]) -> bool {
+    equal(block@[CHECKSUM as int..], seal@)
+}
+
+pub open spec fn admissible(block: &[u8; BLOCK_BYTES], slot: u64, blocks: u64) -> bool {
+    let generation = spec_u64_from_le_bytes(block@[8..16]);
+    &&& equal(block@[..8], MAGIC@)
+    &&& generation % 2 == slot
+    &&& spec_u64_from_le_bytes(block@[16..24]) == blocks
+    &&& spec_u64_from_le_bytes(block@[24..32]) <= blocks
+    &&& spec_u64_from_le_bytes(block@[96..104]) == 0 ==> zero(block@[104..136])
+    &&& generation == 1 ==> zero(block@[64..96])
+    &&& zero_padding(block, 136)
+}
+
+pub(crate) open spec fn decoded(record: Record, block: &[u8; BLOCK_BYTES], seal: [u8; 32]) -> bool {
+    &&& record.header.generation == spec_u64_from_le_bytes(block@[8..16])
+    &&& record.header.tail == spec_u64_from_le_bytes(block@[24..32])
+    &&& record.header.owner@ == block@[32..64]
+    &&& record.header.index == spec_u64_from_le_bytes(block@[96..104])
+    &&& record.parent@ == block@[64..96]
+    &&& record.index_hash@ == block@[104..136]
+    &&& record.seal == seal
+}
+
+pub(crate) open spec fn linked(current: Record, old: Record) -> bool {
+    &&& equal(current.parent@, old.seal@)
+    &&& recoverable(current.header, Some(old.header))
+}
+
+pub(crate) open spec fn represents(
+    root: Option<Record>,
+    block: &[u8; BLOCK_BYTES],
+    seal: [u8; 32],
+) -> bool {
+    &&& root.is_some() == intact(block, seal)
+    &&& root matches Some(record) ==> decoded(record, block, seal)
+}
+
+pub open(crate) spec fn begins_recovery(
+    first: Recovery,
+    block: &[u8; BLOCK_BYTES],
+    seal: [u8; 32],
+    blocks: u64,
+) -> bool {
+    &&& first.blank == zero(block@)
+    &&& first.blocks == blocks
+    &&& represents(first.even, block, seal)
+}
+
+pub open(crate) spec fn finished_recovery(
+    first: Recovery,
+    block: &[u8; BLOCK_BYTES],
+    seal: [u8; 32],
+    r: Result<Selection, Corrupt>,
+) -> bool {
+    if intact(block, seal) && !admissible(block, 1, first.blocks) {
+        r.is_err()
+    } else {
+        exists|odd: Option<Record>| {
+            &&& #[trigger] represents(odd, block, seal)
+            &&& resolved(first, odd, block, r)
+        }
+    }
+}
+
+pub(crate) open spec fn active_root(s: Selection, current: Record, old: Option<Header>) -> bool {
+    match s {
+        Selection::Current { head, index_hash, seal } => {
+            &&& selected(head, current.header, old)
+            &&& index_hash == current.index_hash
+            &&& seal == current.seal
+        },
+        Selection::Initial(_) => false,
+    }
+}
+
+pub(crate) open spec fn resolved(
+    first: Recovery,
+    odd: Option<Record>,
+    block: &[u8; BLOCK_BYTES],
+    r: Result<Selection, Corrupt>,
+) -> bool {
+    match (first.even, odd) {
+        (Some(a), Some(b)) => {
+            &&& r.is_ok() == (linked(a, b) || linked(b, a))
+            &&& r matches Ok(s) ==> {
+                ||| linked(a, b) && active_root(s, a, Some(b.header))
+                ||| linked(b, a) && active_root(s, b, Some(a.header))
+            }
+        },
+        (Some(root), None) | (None, Some(root)) => {
+            &&& r.is_ok() == recoverable(root.header, None)
+            &&& r matches Ok(s) ==> active_root(s, root, None)
+        },
+        (None, None) => {
+            &&& r.is_ok() == (first.blank && zero_padding(block, 64))
+            &&& r matches Ok(s) ==> match s {
+                Selection::Initial(fragment) => initial_fields(fragment, block),
+                _ => false,
+            }
+        },
+    }
+}
+
+pub open spec fn zero_padding(block: &[u8; BLOCK_BYTES], start: usize) -> bool {
+    forall|i: int| start <= i < CHECKSUM ==> #[trigger] block@[i] == 0
+}
+
+pub open(crate) spec fn initial_fields(fragment: Initial, block: &[u8; BLOCK_BYTES]) -> bool {
+    &&& fragment.header@ == block@[..64]
+    &&& fragment.seal@ == block@[CHECKSUM as int..]
+}
+
+pub open(crate) spec fn blank(fragment: Initial) -> bool {
+    zero(fragment.header@) && zero(fragment.seal@)
+}
+
+pub open(crate) spec fn initial_matches(fragment: Initial, expected: &[u8; BLOCK_BYTES]) -> bool {
+    ||| blank(fragment)
+    ||| equal(fragment.header@, expected@[..64]) && zero(fragment.seal@)
+    ||| equal(fragment.seal@, expected@[CHECKSUM as int..]) && zero(fragment.header@)
+}
+
 pub open spec fn same_owner(a: Header, b: Header) -> bool {
-    forall|i: int| 0 <= i < 32 ==> #[trigger] a.owner@[i] == #[trigger] b.owner@[i]
+    equal(a.owner@, b.owner@)
 }
 
 pub open spec fn recoverable(h: Header, previous: Option<Header>) -> bool {

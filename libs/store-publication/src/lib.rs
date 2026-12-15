@@ -3,8 +3,10 @@
 
 mod allocation;
 pub mod proof;
+mod recovery;
 
 pub use allocation::Allocation;
+pub use recovery::{CHECKSUM, Corrupt, Initial, MAGIC, Recovery, Selection};
 
 #[cfg(verus_only)]
 use vstd::prelude::*;
@@ -38,7 +40,7 @@ impl Header {
         r.is_some() == proof::recoverable(self, previous),
         r matches Some(head) ==> proof::selected(head, self, previous),
     )]
-    pub fn recover(self, previous: Option<Self>) -> Option<Head> {
+    fn recover(self, previous: Option<Self>) -> Option<Head> {
         if !self.valid() {
             return None;
         }
