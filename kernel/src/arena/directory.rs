@@ -267,6 +267,23 @@ impl<B: Blank> Pages<B> {
         Self { directory }
     }
 
+    pub(crate) fn get(&self, index: u32) -> Option<&B> {
+        if index >= self.directory.fresh {
+            return None;
+        }
+        let mut entry = &self.directory.root;
+        for level in (1..=self.directory.depth).rev() {
+            let Entry::Node(page) = entry else {
+                return None;
+            };
+            entry = page.get(0, 0)?.entries.get(position(index, level))?;
+        }
+        let Entry::Occupied(page) = entry else {
+            return None;
+        };
+        page.get(0, 0)
+    }
+
     pub(crate) fn get_mut(&mut self, index: u32) -> Option<&mut B> {
         self.directory.get_mut(index)?.get_mut(0, 0)
     }

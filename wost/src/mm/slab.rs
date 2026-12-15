@@ -186,6 +186,14 @@ impl<T, const N: usize> ObjectPage<T, N> {
         })
     }
 
+    pub fn get(&self, slot: u16, generation: u32) -> Option<&T> {
+        if !self.slot_state().resolves(slot, generation) {
+            return None;
+        }
+        // SAFETY: the slot is live and the shared page borrow prevents mutation or removal.
+        Some(unsafe { &*self.object(usize::from(slot)) })
+    }
+
     pub fn get_mut(&mut self, slot: u16, generation: u32) -> Option<&mut T> {
         let at = self.unborrowed(slot, generation)?;
         // SAFETY: the slot is live, `&mut self` stops a new hold, and no hold borrows it.

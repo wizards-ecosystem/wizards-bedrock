@@ -59,7 +59,7 @@ pub(crate) struct Frozen {
 }
 
 impl Frozen {
-    pub(crate) fn save(&mut self, out: &mut impl Write) -> Result<(), u32> {
+    pub(crate) fn save(&self, out: &mut impl Write) -> Result<(), u32> {
         out.u64(self.continuation.entry)?;
         out.u64(self.continuation.stack)?;
         out.u64(self.continuation.base)?;
@@ -80,7 +80,7 @@ impl Frozen {
         };
         let event = input.u64()?;
         let ring = RingImage::load(context, owner, input)?;
-        let mut space = Image::load(context, owner, input)?;
+        let space = Image::load(context, owner, input)?;
         let addresses = space.shared_addresses()?;
         Ok(Self {
             continuation,
@@ -131,7 +131,7 @@ impl Frozen {
     }
 
     pub(crate) fn restore(
-        &mut self,
+        &self,
         context: &mut ThreadContext,
         owner: &World,
         world: &World,

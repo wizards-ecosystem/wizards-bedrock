@@ -1,8 +1,109 @@
+#[cfg(verus_only)]
+use crate::snapshot::{Access, Origin, Restore};
 use vstd::prelude::verus;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
 verus! {
+
+pub open spec fn snapshot_mapping(
+    state: crate::ObjectState,
+    access: Access,
+    first: u32,
+    pages: u64,
+    available: u32,
+) -> bool {
+    &&& 0 < pages
+    &&& first + pages <= available
+    &&& access == Access::Write ==> state == crate::ObjectState::Writable
+    &&& access == Access::Execute ==> state == crate::ObjectState::SealedExec
+}
+
+pub open spec fn snapshot_seal(origin: Origin) -> crate::ObjectState {
+    if origin == Origin::Object(crate::ObjectState::SealedExec) {
+        crate::ObjectState::SealedExec
+    } else {
+        crate::ObjectState::SealedRead
+    }
+}
+
+pub open spec fn restorable_mapping(
+    origin: Origin,
+    stored: crate::ObjectState,
+    access: Access,
+    first: u32,
+    pages: u64,
+    available: u32,
+) -> bool {
+    &&& stored == snapshot_seal(origin)
+    &&& match origin {
+        Origin::Object(state) => snapshot_mapping(state, access, first, pages, available),
+        Origin::Initializer => first == 0 && pages == 1 && available == 1 && access == Access::Write,
+    }
+}
+
+pub open spec fn restore_is_private_or_sealed(
+    origin: Origin,
+    stored: crate::ObjectState,
+    access: Access,
+    colours_match: bool,
+    plan: Restore,
+) -> bool {
+    &&& stored != crate::ObjectState::Writable
+    &&& match plan {
+        Restore::Share => colours_match && access != Access::Write
+            && origin == Origin::Object(stored)
+            && (access == Access::Execute ==> stored == crate::ObjectState::SealedExec),
+        Restore::CopyOnWrite => colours_match && origin == Origin::Initializer
+            && stored == crate::ObjectState::SealedRead && access == Access::Write,
+        Restore::Copy(state) => {
+            &&& origin == Origin::Object(state)
+                || (origin == Origin::Initializer && state == crate::ObjectState::Writable)
+            &&& !colours_match || origin == Origin::Object(crate::ObjectState::Writable)
+            &&& access == Access::Write ==> state == crate::ObjectState::Writable
+            &&& access == Access::Execute ==> state == crate::ObjectState::SealedExec
+        },
+    }
+}
+
+pub open spec fn hot(word: u64, bit: u64) -> bool {
+    word & (1u64 << bit) != 0
+}
+
+pub(crate) proof fn lemma_mark_page(word: u64, offset: u64)
+    requires
+        offset < 64,
+    ensures
+        forall|bit: u64| bit < 64 ==> #[trigger] hot(word | (1u64 << offset), bit)
+            == (bit == offset || hot(word, bit)),
+{
+    assert forall|bit: u64| bit < 64 implies #[trigger] hot(word | (1u64 << offset), bit)
+        == (bit == offset || hot(word, bit)) by {
+        assert(hot(word | (1u64 << offset), bit) == (bit == offset || hot(word, bit)))
+            by (bit_vector)
+            requires
+                offset < 64,
+                bit < 64,
+        ;
+    }
+}
+
+pub(crate) proof fn lemma_working_tail(word: u64, pages: u64)
+    requires
+        pages < 64,
+    ensures
+        word >> pages == 0 ==> forall|bit: u64| bit < 64 && #[trigger] hot(word, bit)
+            ==> bit < pages,
+{
+    assert forall|bit: u64| bit < 64 && #[trigger] hot(word, bit) && word >> pages == 0
+        implies bit < pages by {
+        assert(hot(word, bit) && word >> pages == 0 ==> bit < pages) by (bit_vector)
+            requires
+                pages < 64,
+                bit < 64,
+        ;
+    }
+}
 
 pub open spec fn state_moves_only_to_sealed(
     before: crate::ObjectState,

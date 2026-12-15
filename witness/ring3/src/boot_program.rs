@@ -541,6 +541,53 @@ impl Session {
         Ok(answer)
     }
 
+    pub(super) fn publish(&mut self, batch: &[Submission]) -> Result<u32, Failure> {
+        let used = self.next.wrapping_sub(self.ring.submission_head());
+        if batch.len() > ring::SUBMISSIONS.saturating_sub(used) as usize {
+            return Err(Failure::Ring);
+        }
+        let first = self.next;
+        for &request in batch {
+            self.ring.submit(
+                self.next,
+                Submission {
+                    token: self.next,
+                    ..request
+                },
+            );
+            self.next = self.next.wrapping_add(1);
+        }
+        self.ring.publish_submission_tail(self.next);
+        Ok(first)
+    }
+
+    pub(super) fn collect(
+        &mut self,
+        first: u32,
+        answers: &mut [Completion],
+    ) -> Result<(), Failure> {
+        if answers.len() > ring::COMPLETIONS as usize
+            || self.next.wrapping_sub(first) as usize != answers.len()
+            || self.ring.completion_tail() != self.next
+        {
+            return Err(Failure::Ring);
+        }
+        for (index, answer) in answers.iter_mut().enumerate() {
+            *answer = self.ring.completion(first.wrapping_add(index as u32));
+        }
+        self.ring.release_completion_head(self.next);
+        for (index, answer) in answers.iter().enumerate() {
+            if answer.token.wrapping_sub(first) as usize >= answers.len()
+                || answers[..index]
+                    .iter()
+                    .any(|other| other.token == answer.token)
+            {
+                return Err(Failure::Ring);
+            }
+        }
+        Ok(())
+    }
+
     // Only queue address queries complete inline in batches here. A deferred call runs alone.
     pub(super) fn submit_batch<const N: usize>(
         &mut self,
@@ -564,29 +611,12 @@ impl Session {
         }; N];
         let capacity = ring::SUBMISSIONS as usize;
         for (batch, out) in requests.chunks(capacity).zip(answers.chunks_mut(capacity)) {
-            let first = self.next;
-            for &request in batch {
-                self.ring.submit(
-                    self.next,
-                    Submission {
-                        token: self.next,
-                        ..request
-                    },
-                );
-                self.next = self.next.wrapping_add(1);
-            }
-            self.ring.publish_submission_tail(self.next);
+            let first = self.publish(batch)?;
             witness_rt::call(Call::RingEnter, 0);
             if N == 1 && self.ring.completion_tail() == first {
                 witness_rt::call(Call::RingWait, 0);
             }
-            if self.ring.completion_tail() != self.next {
-                return Err(Failure::Ring);
-            }
-            for (index, answer) in out.iter_mut().enumerate() {
-                *answer = self.ring.completion(first.wrapping_add(index as u32));
-            }
-            self.ring.release_completion_head(self.next);
+            self.collect(first, out)?;
             for (index, (answer, request)) in out.iter().zip(batch).enumerate() {
                 if answer.token != first.wrapping_add(index as u32) {
                     return Err(Failure::Ring);

@@ -157,6 +157,22 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
     ("Freeze.tla", "Freeze.no-recheck.cfg", Some("NoLostWake")),
     ("Freeze.tla", "Freeze.missed-stop.cfg", Some("NoLostWake")),
     ("Freeze.tla", "Freeze.stale-wake.cfg", Some("ExactArrivals")),
+    ("Clone.tla", "Clone.cfg", None),
+    ("Clone.tla", "Clone.stale-acquire.cfg", Some("ReadLifetime")),
+    (
+        "Clone.tla",
+        "Clone.uncounted-read.cfg",
+        Some("ReadLifetime"),
+    ),
+    (
+        "Clone.tla",
+        "Clone.early-release.cfg",
+        Some("BackingLifetime"),
+    ),
+    ("Clone.tla", "Clone.partial.cfg", Some("CompleteRestore")),
+    ("Clone.tla", "Clone.failed-entry.cfg", Some("EntryBarrier")),
+    ("Clone.tla", "Clone.no-recheck.cfg", Some("NoLostWake")),
+    ("Clone.tla", "Clone.missed-stop.cfg", Some("NoLostWake")),
     ("ServiceLoan.tla", "ServiceLoan.cfg", None),
     (
         "ServiceLoan.tla",

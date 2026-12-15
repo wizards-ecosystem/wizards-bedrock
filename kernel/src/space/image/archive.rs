@@ -1,3 +1,4 @@
+use memory_object::snapshot::{self, Origin};
 use memory_object::{Extent, ObjectState, RECORDS, Seal};
 use native_abi::limits::{PLACEMENT_START, USER_MAPPING_END};
 use native_abi::ring::status;
@@ -5,7 +6,10 @@ use wost::arch::current::paging::UserAccess;
 use wost::mm::pool;
 use x86_paging::PAGE_SIZE;
 
-use super::{BITS, Backing, Bitmap, COPY_CHUNK, Image, Page, Records, Saved, bit, reserve};
+use super::{
+    BITS, Backing, Bitmap, COPY_CHUNK, Image, Page, Records, Saved, check_mapping, reserve,
+    working_word, working_word_mut,
+};
 use crate::arena::{Local, Pages};
 use crate::memory::{Kind, MemoryObject, Payer, SealRefusal};
 use crate::thread::ThreadContext;
@@ -24,17 +28,17 @@ const GUARD: u8 = 9;
 const RESERVED: u8 = 10;
 
 impl Image {
-    pub(crate) fn save(&mut self, out: &mut impl Write) -> Result<(), u32> {
+    pub(crate) fn save(&self, out: &mut impl Write) -> Result<(), u32> {
         let owner = registry::hold(self.owner).ok_or(status::DEAD)?;
-        let records = self.records.get_mut(0).ok_or(status::DEAD)?;
+        let records = self.records.get(0).ok_or(status::DEAD)?;
         let count = records.0.iter().flatten().count();
         out.u8(u8::try_from(count).map_err(|_| status::LIMIT)?)?;
         for (position, record) in records.0.iter().flatten().enumerate() {
             record.save(&owner, &records.0[..position], out)?;
         }
         for page in words(working_pages(records)) {
-            let (word, _) = bit(&mut self.accessed, page).ok_or(status::DEAD)?;
-            out.u64(*word)?;
+            let word = working_word(&self.accessed, page).ok_or(status::DEAD)?;
+            out.u64(word)?;
         }
         Ok(())
     }
@@ -70,10 +74,9 @@ impl Image {
             .map_err(|_| status::NO_MEMORY)?;
         image.accessed = Pages::build(&mut frames, blocks);
         for page in words(pages) {
-            let (word, _) = bit(&mut image.accessed, page).ok_or(status::BAD_BUFFER)?;
+            let word = working_word_mut(&mut image.accessed, page).ok_or(status::BAD_BUFFER)?;
             *word = input.u64()?;
-            let valid = (pages - page).min(u64::from(u64::BITS));
-            if word.checked_shr(valid as u32).is_some_and(|high| high != 0) {
+            if !snapshot::valid_word(*word, pages - page) {
                 return Err(status::BAD_BUFFER);
             }
         }
@@ -81,8 +84,8 @@ impl Image {
         Ok(image)
     }
 
-    pub(crate) fn shared_addresses(&mut self) -> Result<[u64; 3], u32> {
-        let records = self.records.get_mut(0).ok_or(status::DEAD)?;
+    pub(crate) fn shared_addresses(&self) -> Result<[u64; 3], u32> {
+        let records = self.records.get(0).ok_or(status::DEAD)?;
         let mut addresses = [None; 3];
         for record in records.0.iter().flatten() {
             let Backing::Shared(page) = record.backing else {
@@ -263,22 +266,6 @@ impl Saved {
     }
 }
 
-fn check_mapping(
-    extent: Extent,
-    access: UserAccess,
-    first: u32,
-    pages: u32,
-    state: ObjectState,
-) -> Result<(), u32> {
-    if u64::from(first) + extent.pages() > u64::from(pages)
-        || (access == UserAccess::Write && state != ObjectState::Writable)
-        || (access == UserAccess::Execute && state != ObjectState::SealedExec)
-    {
-        return Err(status::BAD_BUFFER);
-    }
-    Ok(())
-}
-
 fn write_object(object: &MemoryObject, out: &mut impl Write) -> Result<(), u32> {
     let mut chunk = [0; COPY_CHUNK];
     for at in (0..object.bytes()).step_by(chunk.len()) {
@@ -310,7 +297,7 @@ fn read_object(
     });
     object.release_writer();
     loaded?;
-    let (seal, payer) = if state == ObjectState::SealedExec {
+    let (seal, payer) = if Origin::Object(state).seal() == ObjectState::SealedExec {
         (
             Seal::Execute,
             Some(Payer {

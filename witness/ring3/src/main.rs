@@ -819,6 +819,9 @@ fn map_lent(ring: &mut Session, data: &mut Data, served: u64) -> Result<(), Fail
 // The second thread: each call it receives is answered with its own descriptor, which echoes its
 // bytes and moves its handle back. A wrong answer ends the whole process, so the client sees it.
 fn serve_synchronously(argument: u64) -> u64 {
+    if let Some(worker) = checkpoint::worker(argument) {
+        return worker;
+    }
     let nic =
         witness::e1000e::WORKER..witness::e1000e::WORKER + witness::e1000e::GENERATIONS as u64;
     if nic.contains(&argument) {

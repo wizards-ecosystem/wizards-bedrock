@@ -1289,6 +1289,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   manager can release the original pages before restore. Keeping the receipt outside
   the device prevents a replacement index from choosing another continuation. The
   boot image reader and the world writer have distinct owners and exclusive mounts.
+- **D-893** A resident snapshot is immutable. Each reader takes a counted reference
+  before borrowing its pages and releases it after the borrow ends. This lets separate
+  ring entries restore from one image in parallel without holding a lock across frame
+  allocation. The single ring producer recycles submission slots after the kernel
+  publishes its head and matches completions by token.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's

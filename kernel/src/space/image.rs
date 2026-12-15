@@ -1,3 +1,4 @@
+use memory_object::snapshot::{self, Access, Origin, WORKING_WORDS};
 use memory_object::{Extent, ObjectState, RECORDS, Seal};
 use native_abi::ring::status;
 use world_tree::NodeRef;
@@ -52,23 +53,55 @@ enum Backing {
     Reserved,
 }
 
-const WORDS: usize = 256;
-const BITS: u64 = WORDS as u64 * u64::BITS as u64;
+const BITS: u64 = WORKING_WORDS as u64 * u64::BITS as u64;
 
 #[derive(Debug)]
-struct Bitmap([u64; WORDS]);
+struct Bitmap([u64; WORKING_WORDS]);
 
 impl Blank for Bitmap {
-    const BLANK: Self = Self([0; WORDS]);
+    const BLANK: Self = Self([0; WORKING_WORDS]);
 }
 
-fn bit(accessed: &mut Pages<Bitmap>, page: u64) -> Option<(&mut u64, u64)> {
-    let block = accessed.get_mut(u32::try_from(page / BITS).ok()?)?;
-    let word = (page % BITS) / u64::from(u64::BITS);
-    Some((
-        block.0.get_mut(word as usize)?,
-        1 << (page % u64::from(u64::BITS)),
-    ))
+fn working_word_mut(accessed: &mut Pages<Bitmap>, page: u64) -> Option<&mut u64> {
+    let (block, word) = snapshot::working_word(page)?;
+    accessed.get_mut(block)?.0.get_mut(word)
+}
+
+fn working_word(accessed: &Pages<Bitmap>, page: u64) -> Option<u64> {
+    let (block, word) = snapshot::working_word(page)?;
+    accessed.get(block)?.0.get(word).copied()
+}
+
+fn permission(access: UserAccess) -> Access {
+    match access {
+        UserAccess::Read => Access::Read,
+        UserAccess::Write => Access::Write,
+        UserAccess::Execute => Access::Execute,
+    }
+}
+
+fn check_mapping(
+    extent: Extent,
+    access: UserAccess,
+    first: u32,
+    pages: u32,
+    state: ObjectState,
+) -> Result<(), u32> {
+    snapshot::admits(state, permission(access), first, extent.pages(), pages)
+        .then_some(())
+        .ok_or(status::BAD_BUFFER)
+}
+
+impl Saved {
+    fn check_alias(self, object: &MemoryObject, first: u32) -> Result<(), u32> {
+        check_mapping(
+            self.extent,
+            self.access,
+            first,
+            object.pages(),
+            object.state(),
+        )
+    }
 }
 
 impl Image {
@@ -117,8 +150,9 @@ impl Image {
                 for at in record.extent.first()..record.extent.end() {
                     let (_, flags) = space.address.lookup(at * PAGE_SIZE).ok_or(status::BUSY)?;
                     if flags.contains(Flags::ACCESSED) {
-                        let (word, mask) = bit(&mut image.accessed, page).ok_or(status::LIMIT)?;
-                        *word |= mask;
+                        let word =
+                            working_word_mut(&mut image.accessed, page).ok_or(status::LIMIT)?;
+                        *word = snapshot::mark(*word, page);
                     }
                     page += 1;
                 }
@@ -136,11 +170,7 @@ impl Image {
                         if state == ObjectState::Writable {
                             exclusive(context, from, space, memory)?;
                         }
-                        let seal = if state == ObjectState::SealedExec {
-                            ObjectState::SealedExec
-                        } else {
-                            ObjectState::SealedRead
-                        };
+                        let seal = Origin::Object(state).seal();
                         let saved =
                             duplicate(context, from, owner, memory, source.pages(), seal, owner)?;
                         Backing::Object {
@@ -181,7 +211,7 @@ impl Image {
     }
 
     pub(crate) fn restore(
-        &mut self,
+        &self,
         context: &mut ThreadContext,
         owner: &World,
         to: &World,
@@ -191,7 +221,7 @@ impl Image {
             return Err(status::DENIED);
         }
         let usage = pool::usage(to.arena()).ok_or(status::DEAD)?;
-        let records = self.records.get_mut(0).ok_or(status::DEAD)?;
+        let records = self.records.get(0).ok_or(status::DEAD)?;
         let mut frames = AddressSpace::user_root_tables(isolated)
             .and_then(|n| n.checked_add(Space::frames_for()))
             .ok_or(status::NO_MEMORY)?;
@@ -220,7 +250,7 @@ impl Image {
             to,
             usage: &usage,
             tables: &mut tables,
-            accessed: &mut self.accessed,
+            accessed: &self.accessed,
             page: 0,
         };
         for &record in records.0.iter().flatten() {
@@ -345,7 +375,7 @@ struct Restore<'a> {
     to: &'a World,
     usage: &'a Usage,
     tables: &'a mut Earmark,
-    accessed: &'a mut Pages<Bitmap>,
+    accessed: &'a Pages<Bitmap>,
     page: u64,
 }
 
@@ -356,11 +386,13 @@ impl Restore<'_> {
                 memory,
                 first,
                 state,
-            } => self.object(memory, first, state)?,
+            } => self.object(space, record, memory, first, Origin::Object(state))?,
             Backing::Alias { position, first } => {
                 let prior = space.records().get(position).ok_or(status::DEAD)?;
                 match prior.value.target {
                     Target::Object { memory, .. } => {
+                        let object = self.to.memories.hold(memory).ok_or(status::DEAD)?;
+                        record.check_alias(&object, first)?;
                         self.to
                             .memories
                             .acquire(memory)
@@ -368,6 +400,12 @@ impl Restore<'_> {
                         Target::Object { memory, first }
                     }
                     Target::Snapshot { object, .. } => {
+                        let source = self
+                            .owner
+                            .memories
+                            .hold(object.memory)
+                            .ok_or(status::DEAD)?;
+                        record.check_alias(&source, first)?;
                         self.owner
                             .memories
                             .acquire(object.memory)
@@ -378,15 +416,7 @@ impl Restore<'_> {
                 }
             }
             Backing::Private(memory) => {
-                let source = Source::acquire(self.owner, memory).ok_or(status::LIMIT)?;
-                if source.shares_colour(self.context, self.to.arena()) {
-                    let spare = pool::earmark(self.context, self.to.arena(), 1)
-                        .map_err(|_| status::NO_MEMORY)?;
-                    space.private = Some(PrivatePage::Shared { source, spare });
-                    Target::Private
-                } else {
-                    self.object(memory, 0, ObjectState::Writable)?
-                }
+                self.object(space, record, memory, 0, Origin::Initializer)?
             }
             Backing::Guard => Target::Guard,
             Backing::Reserved => Target::Reserved,
@@ -449,32 +479,57 @@ impl Restore<'_> {
 
     fn object(
         &mut self,
+        space: &mut Space,
+        record: Saved,
         memory: Local<MemoryObject>,
         first: u32,
-        state: ObjectState,
+        origin: Origin,
     ) -> Result<Target, u32> {
         let image = self.owner.memories.hold(memory).ok_or(status::DEAD)?;
-        if state != ObjectState::Writable && self.shares_colours(&image) {
-            self.owner
-                .memories
-                .acquire(memory)
-                .map_err(|_| status::LIMIT)?;
-            let object = Foreign {
-                world: self.owner.node(),
-                memory,
-            };
-            return Ok(Target::Snapshot { object, first });
+        let eligible =
+            origin != Origin::Object(ObjectState::Writable) && self.shares_colours(&image);
+        let plan = origin
+            .restore(
+                image.state(),
+                permission(record.access),
+                first,
+                record.extent.pages(),
+                image.pages(),
+                eligible,
+            )
+            .ok_or(status::DENIED)?;
+        match plan {
+            snapshot::Restore::Share => {
+                self.owner
+                    .memories
+                    .acquire(memory)
+                    .map_err(|_| status::LIMIT)?;
+                let object = Foreign {
+                    world: self.owner.node(),
+                    memory,
+                };
+                Ok(Target::Snapshot { object, first })
+            }
+            snapshot::Restore::CopyOnWrite => {
+                let source = Source::acquire(self.owner, memory).ok_or(status::LIMIT)?;
+                let spare = pool::earmark(self.context, self.to.arena(), 1)
+                    .map_err(|_| status::NO_MEMORY)?;
+                space.private = Some(PrivatePage::Shared { source, spare });
+                Ok(Target::Private)
+            }
+            snapshot::Restore::Copy(state) => {
+                let memory = duplicate(
+                    self.context,
+                    self.owner,
+                    self.to,
+                    memory,
+                    image.pages(),
+                    state,
+                    self.owner,
+                )?;
+                Ok(Target::Object { memory, first })
+            }
         }
-        let memory = duplicate(
-            self.context,
-            self.owner,
-            self.to,
-            memory,
-            image.pages(),
-            state,
-            self.owner,
-        )?;
-        Ok(Target::Object { memory, first })
     }
 
     fn shares_colours(&mut self, image: &MemoryObject) -> bool {
@@ -492,12 +547,13 @@ impl Restore<'_> {
             .is_ok()
     }
 
-    fn hot(&mut self, offset: u64) -> Result<bool, u32> {
-        let (word, mask) = bit(self.accessed, self.page + offset).ok_or(status::LIMIT)?;
-        Ok(*word & mask != 0)
+    fn hot(&self, offset: u64) -> Result<bool, u32> {
+        let page = self.page.checked_add(offset).ok_or(status::LIMIT)?;
+        let word = working_word(self.accessed, page).ok_or(status::LIMIT)?;
+        Ok(snapshot::accessed(word, page))
     }
 
-    fn prefetch(&mut self, image: &MemoryObject, first: u32, pages: u64) -> Result<(), u32> {
+    fn prefetch(&self, image: &MemoryObject, first: u32, pages: u64) -> Result<(), u32> {
         for offset in 0..pages {
             if self.hot(offset)? && !image.read((u64::from(first) + offset) * PAGE_SIZE, &mut [0]) {
                 return Err(status::BAD_BUFFER);

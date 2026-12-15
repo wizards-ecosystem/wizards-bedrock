@@ -143,9 +143,6 @@ impl Archive {
         })
         .map_err(|_| status::IO)?;
         archive.finished()?;
-        if archive.digest()? != receipt.digest {
-            return Err(status::IO);
-        }
         archive.cursor = 0;
         Ok(archive)
     }

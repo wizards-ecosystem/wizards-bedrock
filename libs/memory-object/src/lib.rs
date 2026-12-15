@@ -9,6 +9,7 @@ mod placement;
 pub mod proof;
 mod quota;
 mod records;
+pub mod snapshot;
 mod state;
 
 pub use mapper::{MapperEvent, MapperRefusal, MapperSlot, MapperState};

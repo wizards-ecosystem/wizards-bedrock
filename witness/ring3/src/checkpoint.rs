@@ -1,5 +1,7 @@
-use native_abi::ring::{DATA_BYTES, Opcode, Submission, status};
-use native_abi::{Call, wait, witness};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use native_abi::ring::{Completion, DATA_BYTES, Opcode, Submission, flags, status};
+use native_abi::{Call, PAGE_BYTES, wait, witness};
 use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
@@ -16,6 +18,82 @@ const SAMPLE_BITS: u32 = ROLE_SHIFT - u16::BITS;
 const SAMPLE_MASK: u64 = (1 << SAMPLE_BITS) - 1;
 const MARKER: usize = DATA_BYTES - size_of::<u64>();
 const DRAW_BYTES: usize = 32;
+const STACK_BASE: u64 = 0x4010_0000;
+const WORKER: u64 = 0x434c_4f4e_4500;
+static READY: AtomicUsize = AtomicUsize::new(0);
+static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
+static DONE: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn worker(argument: u64) -> Option<u64> {
+    let index = argument.checked_sub(WORKER)?;
+    if index >= COPIES as u64 {
+        return None;
+    }
+    READY.fetch_add(1, Ordering::Release);
+    crate::event::signal();
+    if crate::event::until(TIMEOUT_NS, || {
+        PUBLISHED.load(Ordering::Acquire) > index as usize
+    })
+    .is_err()
+    {
+        return Some(1);
+    }
+    witness_rt::call(Call::RingEnter, 0);
+    DONE.fetch_add(1, Ordering::Release);
+    crate::event::signal();
+    Some(0)
+}
+
+fn issue(session: &mut Session, snapshot: u64) -> Result<[Completion; COPIES], Failure> {
+    let pages = STACK_PAGES * COPIES as u32;
+    let stack = session
+        .submit(Submission::simple(
+            Opcode::MemoryCreate,
+            0,
+            u64::from(pages),
+        ))?
+        .value;
+    session.map(0, stack, STACK_BASE, pages, flags::MAP_WRITE)?;
+    session.simple(Opcode::Close, stack)?;
+    for index in 0..COPIES {
+        session.submit(Submission {
+            offset: STACK_BASE + (index as u64 + 1) * u64::from(STACK_PAGES) * PAGE_BYTES as u64,
+            second: WORKER + index as u64,
+            ..Submission::simple(Opcode::ThreadCreate, 0, crate::thread_entry())
+        })?;
+    }
+    crate::event::until(TIMEOUT_NS, || READY.load(Ordering::Acquire) == COPIES)?;
+    let request = Submission {
+        handle: snapshot,
+        ..Submission::simple(Opcode::WorldClone, 0, 0)
+    };
+    let first = session.publish(&[request])?;
+    let start = witness_rt::call(Call::Uptime, 0);
+    let mut published = 1;
+    loop {
+        while published < COPIES && session.publish(&[request]).is_ok() {
+            published += 1;
+        }
+        if PUBLISHED.swap(published, Ordering::Release) != published {
+            crate::event::signal();
+        }
+        if published == COPIES {
+            break;
+        }
+        if witness_rt::call(Call::Uptime, 0).saturating_sub(start) >= TIMEOUT_NS {
+            return Err(Failure::Ring);
+        }
+    }
+    crate::event::until(TIMEOUT_NS, || DONE.load(Ordering::Acquire) == COPIES)?;
+    let mut answers = [Completion {
+        token: 0,
+        status: 0,
+        value: 0,
+        extra: 0,
+    }; COPIES];
+    session.collect(first, &mut answers)?;
+    Ok(answers)
+}
 
 #[derive(Clone, Copy)]
 struct CopyWorld {
@@ -127,12 +205,19 @@ fn clone_all(
 ) -> Result<(), Failure> {
     let mut copies = [None; COPIES];
     let mut result = (|| {
-        for index in 0..COPIES {
-            let done = program.handle(Opcode::WorldClone, snapshot)?;
-            copies[index] = Some(CopyWorld {
-                world: done.value,
-                identity: done.extra,
-            });
+        let answers = issue(&mut program.session, snapshot)?;
+        for (slot, done) in copies.iter_mut().zip(answers) {
+            if done.status == status::OK {
+                *slot = Some(CopyWorld {
+                    world: done.value,
+                    identity: done.extra,
+                });
+            }
+        }
+        for (index, done) in answers.into_iter().enumerate() {
+            if done.status != status::OK {
+                return Err(Failure::Refused(Opcode::WorldClone, done.status));
+            }
             if done.extra == 0
                 || done.extra & witness::DRAWN != 0
                 || copies[..index]

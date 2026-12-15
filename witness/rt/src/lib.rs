@@ -435,6 +435,12 @@ impl Ring {
         self.store(header::SUBMISSION_TAIL, tail);
     }
 
+    pub fn submission_head(&self) -> u32 {
+        let head = self.load(header::SUBMISSION_HEAD);
+        compiler_fence(Ordering::Acquire);
+        head
+    }
+
     pub fn completion_tail(&self) -> u32 {
         let tail = self.load(header::COMPLETION_TAIL);
         compiler_fence(Ordering::Acquire);

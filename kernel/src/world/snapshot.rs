@@ -5,7 +5,6 @@ use world_tree::{Limits, NodeRef, WorldState};
 use wost::arch::current::cpu::CounterAccess;
 use wost::mm::pool;
 use wost::mm::slab::Blank;
-use wost::sync::{Leaf, SpinLock};
 
 use super::archive::{Archive, Read, Receipt, Size, Write};
 use super::{Request, Time, World, registry};
@@ -40,6 +39,13 @@ impl<T> Set<T> {
     fn slot(&mut self, index: u32) -> Result<&mut Option<T>, u32> {
         Ok(&mut self.slots.get_mut(index).ok_or(status::NOT_FOUND)?.0)
     }
+
+    fn get(&self, index: u32) -> Result<&T, u32> {
+        self.slots
+            .get(index)
+            .and_then(|slot| slot.0.as_ref())
+            .ok_or(status::NOT_FOUND)
+    }
 }
 
 impl<T> Drop for Set<T> {
@@ -55,7 +61,7 @@ impl<T> Drop for Set<T> {
 pub(super) type Observations = Set<ObservationRef>;
 
 #[derive(Debug)]
-pub(crate) struct Snapshot(SpinLock<Leaf, Option<Backing>>);
+pub(crate) struct Snapshot(Backing);
 
 #[derive(Debug)]
 enum Backing {
@@ -137,9 +143,9 @@ pub(crate) fn capture(
     };
     let mut earmark =
         Pool::<Snapshot, 8>::earmark(context, owner.arena(), 1).map_err(|_| status::NO_MEMORY)?;
-    let snapshot = owner.snapshots.insert(&mut earmark, || {
-        Snapshot(SpinLock::new(Some(Backing::Resident(image))))
-    });
+    let snapshot = owner
+        .snapshots
+        .insert(&mut earmark, || Snapshot(Backing::Resident(image)));
     Ok((snapshot, count))
 }
 
@@ -181,9 +187,9 @@ pub(crate) fn save(
         archive.publish()
     })?;
     let bytes = receipt.bytes;
-    let snapshot = owner.snapshots.insert(&mut earmark, || {
-        Snapshot(SpinLock::new(Some(Backing::Stored(receipt))))
-    });
+    let snapshot = owner
+        .snapshots
+        .insert(&mut earmark, || Snapshot(Backing::Stored(receipt)));
     Ok((snapshot, bytes))
 }
 
@@ -197,7 +203,7 @@ pub(crate) fn load(
             return Err(status::DENIED);
         };
         let mut archive = Archive::recover(context, owner, receipt)?;
-        let mut image = Image::load(context, owner, &mut archive)?;
+        let image = Image::load(context, owner, &mut archive)?;
         archive.finished()?;
         drop(archive);
         image.instantiate(context, owner)
@@ -207,7 +213,7 @@ pub(crate) fn load(
 fn with_snapshot<T>(
     owner: &World,
     local: Local<Snapshot>,
-    operation: impl FnOnce(&mut Backing) -> Result<T, u32>,
+    operation: impl FnOnce(&Backing) -> Result<T, u32>,
 ) -> Result<T, u32> {
     owner
         .snapshots
@@ -215,17 +221,14 @@ fn with_snapshot<T>(
         .map_err(|_| status::BAD_HANDLE)?;
     let result = (|| {
         let snapshot = owner.snapshots.hold(local).ok_or(status::DEAD)?;
-        let mut image = snapshot.0.lock_leaf().take().ok_or(status::BUSY)?;
-        let result = operation(&mut image);
-        *snapshot.0.lock_leaf() = Some(image);
-        result
+        operation(&snapshot.0)
     })();
     release(owner, local);
     result
 }
 
 impl Image {
-    fn save(&mut self, out: &mut impl Write) -> Result<(), u32> {
+    fn save(&self, out: &mut impl Write) -> Result<(), u32> {
         out.bytes(b"WZWORLD1")?;
         out.u32(native_abi::ring::VERSION)?;
         out.u64(native_abi::entry::VERSION)?;
@@ -239,11 +242,7 @@ impl Image {
         out.u64(self.elapsed)?;
         out.u32(self.processes.count)?;
         for index in 0..self.processes.count {
-            self.processes
-                .slot(index)?
-                .as_mut()
-                .ok_or(status::DEAD)?
-                .save(out)?;
+            self.processes.get(index)?.save(out)?;
         }
         Ok(())
     }
@@ -306,7 +305,7 @@ impl Image {
     }
 
     fn instantiate(
-        &mut self,
+        &self,
         context: &mut ThreadContext,
         owner: &World,
     ) -> Result<(NodeRef, u64), u32> {
@@ -326,7 +325,7 @@ impl Image {
     }
 
     fn restore(
-        &mut self,
+        &self,
         context: &mut ThreadContext,
         owner: &World,
         node: NodeRef,
@@ -339,7 +338,7 @@ impl Image {
             .ok_or(status::DEAD)?
             .inherit(self.elapsed);
         for index in 0..self.processes.count {
-            let process = self.processes.slot(index)?.as_mut().ok_or(status::DEAD)?;
+            let process = self.processes.get(index)?;
             *observations.slot(index)? = Some(process.restore(context, owner, &world, identity)?);
         }
         *world.restored.lock_leaf() = Some(observations);
@@ -370,11 +369,9 @@ pub(crate) fn observation(
     let local = world
         .restored
         .lock_leaf()
-        .as_mut()
-        .ok_or(status::DENIED)?
-        .slot(index)?
         .as_ref()
-        .ok_or(status::NOT_FOUND)?
+        .ok_or(status::DENIED)?
+        .get(index)?
         .local();
     owner
         .observations

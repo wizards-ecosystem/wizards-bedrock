@@ -1658,6 +1658,10 @@ self-test name failures for the message only.
 
 ## 12. Models
 
+`models/Clone.tla` checks two readers racing the last handle close and immediate slot
+reuse. Both restore two processes. The model tracks the references through failed
+admission, wakeup, process death and the last translation flush.
+
 `models/Freeze.tla` checks two process slots, one child debit and two resumes. It checks
 that every charged thread is parked with a drained ring at freeze, and that resume
 and kill release waiters even if a wake races with registration or arrives late.
