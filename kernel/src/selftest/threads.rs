@@ -30,9 +30,21 @@ pub(super) fn every_enabled_state_component_survives_a_switch(context: &mut Thre
 
     let payload: [u8; 193] = core::array::from_fn(|index| index as u8);
     let digest = bedrock_sha256::digest(&payload);
+    let chunk = core::array::from_fn(|i| (i ^ (i >> 8)) as u8);
+    let mut reference = bedrock_sha256::Hasher::new();
+    let mut stream = bedrock_sha256::Hasher::with_accelerator(sha256::accelerator());
+    let prefix = &payload[..64];
+    if reference.update(prefix).is_err()
+        || reference.update(&chunk).is_err()
+        || stream.update(prefix).is_err()
+    {
+        return false;
+    }
     // Reading pops x87, so the probe is installed again for the switch.
     if !xstate::write_probe(MINE)
         || bedrock_sha256::digest_with(&payload, sha256::accelerator()) != digest
+        || stream.update_chunk(&chunk) != Ok(bedrock_sha256::digest(&chunk))
+        || stream.finish() != reference.finish()
         || xstate::read_probe() != Some(MINE)
         || !xstate::write_probe(MINE)
     {

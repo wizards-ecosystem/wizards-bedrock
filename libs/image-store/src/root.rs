@@ -57,7 +57,7 @@ impl Root {
         if blocks <= FIRST_BLOCK {
             return Err(Error::Capacity);
         }
-        medium.read(0, scratch)?;
+        medium.read_ahead(0, 1, scratch)?;
         let even = Recovery::even(scratch, digest(&scratch[..CHECKSUM]), blocks)
             .map_err(|_| Error::Corrupt)?;
         medium.read(1, scratch)?;

@@ -226,6 +226,10 @@ impl Medium for StoreMedium<'_> {
     }
 
     fn read(&mut self, block: u64, into: &mut Block) -> Result<(), Error> {
+        self.read_ahead(block, 0, into)
+    }
+
+    fn read_ahead(&mut self, block: u64, following: u64, into: &mut Block) -> Result<(), Error> {
         let transfer = self
             .partition
             .transfer(block, BLOCK_BYTES)
@@ -233,7 +237,7 @@ impl Medium for StoreMedium<'_> {
         let sector =
             transfer.lba() * (u64::from(self.controller.block_bytes) / SECTOR_BYTES as u64);
         let following = if self.read_ahead {
-            (self.blocks() - block - 1) * (BLOCK_BYTES / SECTOR_BYTES) as u64
+            following.min(self.blocks() - block - 1) * (BLOCK_BYTES / SECTOR_BYTES) as u64
         } else {
             0
         };

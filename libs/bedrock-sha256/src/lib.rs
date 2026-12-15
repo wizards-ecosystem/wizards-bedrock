@@ -18,7 +18,13 @@ const INITIAL_STATE: [u32; 8] = [
 
 const BLOCK_SIZE: usize = 64;
 
-pub type Accelerator = fn(&mut [u32; 8], &[[u8; BLOCK_SIZE]], &[u32; 64]);
+type Compressor<const N: usize> = fn(&mut [[u32; 8]; N], &[[u8; BLOCK_SIZE]], &[u32; 64]);
+
+#[derive(Clone, Copy, Debug)]
+pub struct Accelerator {
+    pub single: Compressor<1>,
+    pub pair: Compressor<2>,
+}
 
 pub fn digest(data: &[u8]) -> [u8; 32] {
     digest_with(data, None)
@@ -60,15 +66,48 @@ impl Hasher {
         }
     }
 
-    pub fn update(&mut self, data: &[u8]) -> Result<(), InputTooLarge> {
-        let additional = u64::try_from(data.len()).map_err(|_| InputTooLarge)?;
+    fn count(&mut self, len: usize) -> Result<(), InputTooLarge> {
+        let additional = u64::try_from(len).map_err(|_| InputTooLarge)?;
         self.bytes = self
             .bytes
             .checked_add(additional)
             .filter(|bytes| *bytes <= u64::MAX / 8)
             .ok_or(InputTooLarge)?;
+        Ok(())
+    }
+
+    pub fn update(&mut self, data: &[u8]) -> Result<(), InputTooLarge> {
+        self.count(data.len())?;
         self.absorb(data);
         Ok(())
+    }
+
+    pub fn update_chunk(&mut self, data: &[u8; 4096]) -> Result<[u8; 32], InputTooLarge> {
+        if self.buffered != 0 {
+            self.update(data)?;
+            return Ok(digest_with(data, self.accelerator));
+        }
+        let mut chunk = Self::with_accelerator(self.accelerator);
+        chunk.bytes = data.len() as u64;
+        if self.bytes == 0 {
+            self.update(data)?;
+            chunk.state = self.state;
+        } else {
+            self.count(data.len())?;
+            let mut states = [self.state, INITIAL_STATE];
+            let blocks = data.as_chunks::<BLOCK_SIZE>().0;
+            if let Some(accelerator) = self.accelerator {
+                (accelerator.pair)(&mut states, blocks, &ROUND_CONSTANTS);
+            } else {
+                for block in blocks {
+                    let schedule = expand(block);
+                    rounds(&mut states[0], &schedule);
+                    rounds(&mut states[1], &schedule);
+                }
+            }
+            [self.state, chunk.state] = states;
+        }
+        Ok(chunk.finish())
     }
 
     pub const fn bytes(&self) -> u64 {
@@ -92,7 +131,11 @@ impl Hasher {
         if !blocks.is_empty()
             && let Some(accelerate) = self.accelerator
         {
-            accelerate(&mut self.state, blocks, &ROUND_CONSTANTS);
+            (accelerate.single)(
+                core::array::from_mut(&mut self.state),
+                blocks,
+                &ROUND_CONSTANTS,
+            );
         } else {
             for block in blocks {
                 compress(&mut self.state, block);
@@ -144,6 +187,10 @@ impl core::fmt::Display for InputTooLarge {
 impl core::error::Error for InputTooLarge {}
 
 fn compress(state: &mut [u32; 8], block: &[u8; BLOCK_SIZE]) {
+    rounds(state, &expand(block));
+}
+
+fn expand(block: &[u8; BLOCK_SIZE]) -> [u32; 64] {
     let mut schedule = [0u32; 64];
     for (word, chunk) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
         *word = u32::from_be_bytes(*chunk);
@@ -157,6 +204,10 @@ fn compress(state: &mut [u32; 8], block: &[u8; BLOCK_SIZE]) {
             .wrapping_add(s1);
     }
 
+    schedule
+}
+
+fn rounds(state: &mut [u32; 8], schedule: &[u32; 64]) {
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     let rounds = schedule.as_chunks::<8>().0;
     let constants = ROUND_CONSTANTS.as_chunks::<8>().0;
@@ -243,5 +294,16 @@ mod tests {
                 assert_eq!(hasher.finish(), expected);
             }
         }
+        let chunk = core::array::from_fn(|i| (i ^ (i >> 8)) as u8);
+        let mut stream = Hasher::new();
+        let mut reference = Hasher::new();
+        for prefix in [0, 64, 1, 55, 7, 1] {
+            stream.update(&chunk[..prefix]).unwrap();
+            reference.update(&chunk[..prefix]).unwrap();
+            assert_eq!(stream.update_chunk(&chunk).unwrap(), digest(&chunk));
+            reference.update(&chunk).unwrap();
+            assert_eq!(stream.bytes(), reference.bytes());
+        }
+        assert_eq!(stream.finish(), reference.finish());
     }
 }

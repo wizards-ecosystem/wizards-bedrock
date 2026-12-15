@@ -54,6 +54,9 @@ impl core::error::Error for Error {}
 pub trait Medium {
     fn blocks(&self) -> u64;
     fn read(&mut self, block: u64, into: &mut Block) -> Result<(), Error>;
+    fn read_ahead(&mut self, block: u64, _following: u64, into: &mut Block) -> Result<(), Error> {
+        self.read(block, into)
+    }
     fn write(&mut self, block: u64, data: &Block) -> Result<(), Error>;
     fn flush(&mut self) -> Result<(), Error>;
 }
@@ -258,7 +261,7 @@ fn read(
     let mut position = offset;
     while written < count {
         let index = position / BLOCK_BYTES as u64;
-        reader.chunk(medium, index, scratch, &mut chunk)?;
+        reader.chunk(medium, index, scratch, &mut chunk, None)?;
         let start = (position % BLOCK_BYTES as u64) as usize;
         let n = (BLOCK_BYTES - start).min(count - written);
         into[written..written + n].copy_from_slice(&chunk[start..start + n]);

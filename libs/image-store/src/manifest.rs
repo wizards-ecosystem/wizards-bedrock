@@ -1,4 +1,4 @@
-use bedrock_sha256::{Accelerator, Hasher, digest};
+use bedrock_sha256::{Accelerator, Hasher, digest, digest_with};
 
 use crate::{
     BLOCK_BYTES, Block, Digest, Error, FIRST_BLOCK, MAX_IMAGE_BYTES, Medium, Reference, Value,
@@ -203,11 +203,10 @@ impl Reader {
         let mut present = 0;
         let mut hasher = Hasher::with_accelerator(self.accelerator);
         for index in 0..self.layout.chunks() {
-            if self.chunk(medium, index, scratch, data)? {
+            if self.chunk(medium, index, scratch, data, Some(&mut hasher))? {
                 present += 1;
             }
             let bytes = &data[..self.layout.chunk_bytes(index)];
-            hasher.update(bytes).map_err(|_| Error::Bounds)?;
             sink(index * BLOCK_BYTES as u64, bytes)?;
         }
         if hasher.finish() != digest {
@@ -233,6 +232,7 @@ impl Reader {
         chunk: u64,
         scratch: &mut Block,
         data: &mut Block,
+        stream: Option<&mut Hasher>,
     ) -> Result<bool, Error> {
         if chunk >= self.layout.chunks {
             return Err(Error::Bounds);
@@ -244,7 +244,11 @@ impl Reader {
             self.loaded_leaf = Some(leaf);
         }
         let reference = Reference::decode(entry(scratch, chunk % FANOUT));
+        let bytes = self.layout.chunk_bytes(chunk);
         if store_publication::read_sparse(reference.block, reference.hash, data) {
+            if let Some(stream) = stream {
+                stream.update(&data[..bytes]).map_err(|_| Error::Bounds)?;
+            }
             return Ok(false);
         }
         if !reference.present(self.tail)
@@ -252,9 +256,22 @@ impl Reader {
         {
             return Err(Error::Corrupt);
         }
-        reference.load_with(medium, data, self.accelerator)?;
-        let bytes = self.layout.chunk_bytes(chunk);
+        medium.read_ahead(reference.block, self.tail - reference.block - 1, data)?;
         if data[bytes..].iter().any(|&byte| byte != 0) {
+            return Err(Error::Corrupt);
+        }
+        let hash = match stream {
+            Some(stream) if bytes == BLOCK_BYTES => {
+                stream.update_chunk(data).map_err(|_| Error::Bounds)?
+            }
+            other => {
+                if let Some(stream) = other {
+                    stream.update(&data[..bytes]).map_err(|_| Error::Bounds)?;
+                }
+                digest_with(data, self.accelerator)
+            }
+        };
+        if hash != reference.hash {
             return Err(Error::Corrupt);
         }
         Ok(true)
@@ -293,7 +310,7 @@ impl Reader {
         if reference.block != self.layout.page(self.start, level, ordinal) {
             return Err(Error::Corrupt);
         }
-        reference.load(medium, scratch)?;
+        reference.load_with(medium, scratch, self.accelerator)?;
         let count = self.layout.entries(level, ordinal);
         if &scratch[..8] != MAGIC
             || usize::from(scratch[8]) != level

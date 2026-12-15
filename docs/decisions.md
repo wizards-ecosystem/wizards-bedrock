@@ -1340,6 +1340,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   local object. The last release returns the debit and drops the source
   reference after shootdown. The ancestor keeps its own charge until the
   last reference goes. Ineligible objects take the physical copy path.
+- **D-903** On a full data block, expand the SHA-256 schedule once for the
+  block and the image. The two chaining states and final padding remain
+  independent. The last partial block includes its zero padding only in the
+  block digest. A world read can prefetch the second root or data through
+  the published tail. A metadata reference alone requests one block.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's
