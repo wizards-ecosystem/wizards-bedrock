@@ -56,6 +56,7 @@ OPTIONS:
     --check           fmt only: do not rewrite
     --all             clean only: also remove the generated vm/ directory
     --shipped         vmware tasks: select the image users boot, not self-test
+    --vmx-smoke       vmware tasks: select the nested VMX exit witness
     --four-cpus       test-boot: repeat the self-test boot with four processors
     --per-cpu-pins    ipc-bench: use one world pin publication slot per processor
     --quiescent-pins  ipc-bench: reclaim after observing processor quiescence
@@ -145,6 +146,7 @@ struct Options {
     check: bool,
     all: bool,
     shipped: bool,
+    vmx_smoke: bool,
     four_cpus: bool,
     pins: Option<PinMode>,
     timings: bool,
@@ -170,6 +172,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
             "--check" => options.check = true,
             "--all" => options.all = true,
             "--shipped" => options.shipped = true,
+            "--vmx-smoke" => options.vmx_smoke = true,
             "--four-cpus" => options.four_cpus = true,
             "--timings" => options.timings = true,
             "--per-cpu-pins" | "--quiescent-pins" => {
@@ -214,6 +217,12 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     if options.shipped && !matches!(name, "vmware" | "qualify-vmware") {
         bail!("`--shipped` does not apply to `{name}`");
     }
+    if options.vmx_smoke && !matches!(name, "vmware" | "qualify-vmware") {
+        bail!("`--vmx-smoke` does not apply to `{name}`");
+    }
+    if options.vmx_smoke && options.shipped {
+        bail!("select only one VMware image");
+    }
     if options.four_cpus && name != "test-boot" {
         bail!("`--four-cpus` does not apply to `{name}`");
     }
@@ -234,7 +243,9 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
 
 fn task_named(name: &str, options: Options) -> Result<Task> {
     let profile = options.profile.unwrap_or_default();
-    let kernel = if options.shipped {
+    let kernel = if options.vmx_smoke {
+        Kernel::VmxSmoke
+    } else if options.shipped {
         Kernel::Shipped
     } else {
         Kernel::SelfTest

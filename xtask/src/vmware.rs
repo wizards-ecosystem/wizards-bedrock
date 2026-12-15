@@ -2,7 +2,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use boot_record::{Exit, Fact, Processors, Ran, Record};
+use boot_record::{Exit, Fact, Processors, Protections, Ran, Record};
 use native_abi::witness;
 use panic_record::OPEN_PREFIX;
 
@@ -24,6 +24,7 @@ const DISPLAY_NAME: &str = "The Wizard's Bedrock";
 const SERIAL_PREFIX: &str = "serial-";
 const SERIAL_SUFFIX: &str = ".log";
 const PROCESSORS: usize = 4;
+const VMX_SMOKE_MARKER: &str = "[info ] vmx-smoke: expected VM exit";
 const HEADS: u64 = 255;
 const SECTORS_PER_TRACK: u64 = 63;
 
@@ -60,11 +61,16 @@ pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
         Kernel::SelfTest => DISPLAY_NAME.to_string(),
         other => format!("{DISPLAY_NAME} ({})", other.label()),
     };
-    let vmx = render(
+    let processors = if kernel == Kernel::VmxSmoke {
+        1
+    } else {
+        PROCESSORS
+    };
+    let mut vmx = render(
         VMX_TEMPLATE,
         &[
             ("DISPLAY_NAME", display_name),
-            ("PROCESSORS", PROCESSORS.to_string()),
+            ("PROCESSORS", processors.to_string()),
             ("VMDK_NAME", VMDK_NAME.to_string()),
             ("NVME_VMDK_NAME", NVME_VMDK_NAME.to_string()),
             (
@@ -74,6 +80,9 @@ pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
             ("SERIAL_LOG", serial.clone()),
         ],
     )?;
+    if kernel == Kernel::VmxSmoke {
+        vmx.push_str("vhv.enable = \"TRUE\"\n");
+    }
     let vmx_path = directory.join(VMX_NAME);
     write(&vmx_path, vmx.as_bytes())?;
     let serial_log = directory.join(&serial);
@@ -168,14 +177,58 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
                 ],
             )?;
         }
+        Kernel::VmxSmoke => {
+            let verdicts = records
+                .iter()
+                .filter_map(|record| match *record {
+                    Record::Verdict(verdict) => Some(verdict),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let [verdict] = verdicts.as_slice() else {
+                bail!("the VMware transcript has {} VMX verdicts", verdicts.len());
+            };
+            ensure!(
+                verdict.expected == 1 && verdict.is_clean_pass(),
+                "the VMware VMX witness did not pass its exit check"
+            );
+            ensure!(
+                text.lines()
+                    .filter(|line| *line == VMX_SMOKE_MARKER)
+                    .count()
+                    == 1,
+                "the VMware VMX witness did not report exactly one expected VM exit"
+            );
+            require_records(
+                &records,
+                &[
+                    Record::Processors(Processors { online: 1 }),
+                    Record::Ran(Ran { processors: 1 }),
+                    Record::Fact(Fact::DmaFenceStrict),
+                    Record::Fact(Fact::IommuTranslating),
+                    Record::Protections(Protections {
+                        write_protect: true,
+                        smep: true,
+                        smap: true,
+                        umip: true,
+                        nx: true,
+                    }),
+                ],
+            )?;
+            println!(
+                "[xtask] VMware {} transcript {} verifies",
+                kernel.label(),
+                transcript.display()
+            );
+            return Ok(());
+        }
         Kernel::IpcBench(_)
         | Kernel::BlockBench
         | Kernel::E1000eWitness
         | Kernel::E1000eTimings
         | Kernel::NetBench
         | Kernel::NvmeBench
-        | Kernel::NetworkWitness
-        | Kernel::VmxSmoke => {
+        | Kernel::NetworkWitness => {
             bail!("special-purpose images are outside VMware release qualification")
         }
     }
@@ -273,9 +326,13 @@ fn print_checklist(kernel: Kernel) {
         | Kernel::NetBench
         | Kernel::E1000eWitness
         | Kernel::E1000eTimings
-        | Kernel::NetworkWitness
-        | Kernel::VmxSmoke => {
+        | Kernel::NetworkWitness => {
             println!("[xtask] this fixture requires the QEMU test harness");
+        }
+        Kernel::VmxSmoke => {
+            println!(
+                "[xtask] verify the nested VMX exit and one-check verdict in the fresh serial log"
+            );
         }
         Kernel::BlockBench => {
             println!("[xtask] look for `block-bench: kernel` in the fresh serial log");
