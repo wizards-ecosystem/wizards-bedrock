@@ -1805,6 +1805,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   quiescence, and bare metal refuses. The kernel's first act clears and reads back Bus Master Enable
   on every function before memory initialization; VMware's 440BX host bridge is kept as a
   non-requester and its PIIX4 ISA bridge is fenced by masking both 8237 controllers (D-392, D-426).
+- **D-905** Amend D-390 for the opt-in VMX smoke image: admit only the exact QEMU/KVM
+  `KVMKVMKVM` hypervisor leaf with the same strict `WZDH` machine. The launcher enables no Hyper-V
+  extensions, so KVM's signature remains at leaf `0x40000000`. The ordinary and release images
+  still refuse that platform. A separate KVM launch requests host VMX and exercises one guest exit;
+  it cannot substitute for the TCG phase gate or VMware qualification.
 
 ## Build, gate and release
 

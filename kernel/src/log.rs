@@ -6,7 +6,7 @@ use crate::dev;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum Level {
-    #[cfg(feature = "selftest")]
+    #[cfg(any(feature = "selftest", feature = "vmx-smoke"))]
     Error,
     Warn,
     Info,
@@ -16,7 +16,7 @@ pub(crate) enum Level {
 impl Level {
     const fn tag(self) -> &'static str {
         match self {
-            #[cfg(feature = "selftest")]
+            #[cfg(any(feature = "selftest", feature = "vmx-smoke"))]
             Self::Error => "error",
             Self::Warn => "warn ",
             Self::Info => "info ",

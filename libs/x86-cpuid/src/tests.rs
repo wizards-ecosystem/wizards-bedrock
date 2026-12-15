@@ -1,5 +1,31 @@
 use super::*;
 
+#[cfg(feature = "qemu-kvm")]
+#[test]
+fn only_the_pinned_kvm_signature_admits_the_nested_machine() {
+    let signature = CpuidLeaf::new(
+        0x4000_0001,
+        u32::from_le_bytes(*b"KVMK"),
+        u32::from_le_bytes(*b"VMKV"),
+        u32::from_le_bytes(*b"M\0\0\0"),
+    );
+    assert_eq!(
+        ExecutionEnvironment::read(HYPERVISOR_BIT, || signature).dma_handoff_platform(),
+        Some(DmaHandoffPlatform::QemuKvm)
+    );
+    assert_eq!(
+        ExecutionEnvironment::read(0, || signature).dma_handoff_platform(),
+        None
+    );
+    assert_eq!(
+        ExecutionEnvironment::read(HYPERVISOR_BIT, || {
+            CpuidLeaf::new(0x4000_0002, signature.ebx, signature.ecx, signature.edx)
+        })
+        .dma_handoff_platform(),
+        None
+    );
+}
+
 const IMMUNE: u64 = capability::MDS_NO
     | capability::TAA_NO
     | capability::SBDR_SSDP_NO

@@ -93,6 +93,11 @@ fn task_state_in(tables: *mut Tables) -> *mut TaskState {
         .cast()
 }
 
+#[cfg(feature = "vmx-smoke")]
+pub(super) fn current_task_state_base() -> u64 {
+    task_state_in(percpu::entry().tables()) as u64
+}
+
 /// # Safety
 ///
 /// `tables` must be writable for as long as the processor runs, referenced by nothing else and

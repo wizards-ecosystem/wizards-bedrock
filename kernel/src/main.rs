@@ -3,6 +3,9 @@
 // Denied, since `forbid` would refuse the `#[allow(unsafe_code)]` glue `wost::entry!` expands here.
 #![deny(unsafe_code)]
 
+#[cfg(all(feature = "selftest", feature = "vmx-smoke"))]
+compile_error!("the VMX smoke and standard self-test kernels are separate boot images");
+
 // Nothing may allocate before `mem::init` has run.
 extern crate alloc;
 
@@ -49,6 +52,8 @@ mod tmpfs;
 mod user;
 mod vfs;
 mod virtio_pci;
+#[cfg(feature = "vmx-smoke")]
+mod vmx_smoke;
 mod wait;
 mod world;
 
@@ -345,6 +350,9 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
 
     #[cfg(feature = "selftest")]
     selftest::run(context);
+
+    #[cfg(feature = "vmx-smoke")]
+    vmx_smoke::run(context);
 
     match restored {
         Ok(Some(bytes)) => {

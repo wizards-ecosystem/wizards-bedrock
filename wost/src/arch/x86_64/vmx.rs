@@ -1,0 +1,568 @@
+use core::arch::asm;
+use core::arch::x86_64::__cpuid_count;
+use core::fmt;
+
+use crate::mm::pool::{self, ArenaFrame, ArenaId, FrameKind};
+use crate::sync::ThreadContext;
+
+use super::interrupt;
+use super::msr;
+use super::segment;
+use super::table::TablePointer;
+
+const FEATURE_CONTROL: u32 = 0x3a;
+const VMX_BASIC: u32 = 0x480;
+const VMX_PIN_CONTROLS: u32 = 0x481;
+const VMX_PRIMARY_CONTROLS: u32 = 0x482;
+const VMX_EXIT_CONTROLS: u32 = 0x483;
+const VMX_ENTRY_CONTROLS: u32 = 0x484;
+const VMX_SECONDARY_CONTROLS: u32 = 0x48b;
+const VMX_EPT_CAPABILITIES: u32 = 0x48c;
+const VMX_TRUE_PIN_CONTROLS: u32 = 0x48d;
+const VMX_TRUE_PRIMARY_CONTROLS: u32 = 0x48e;
+const VMX_TRUE_EXIT_CONTROLS: u32 = 0x48f;
+const VMX_TRUE_ENTRY_CONTROLS: u32 = 0x490;
+const VMX_CR0_FIXED0: u32 = 0x486;
+const VMX_CR0_FIXED1: u32 = 0x487;
+const VMX_CR4_FIXED0: u32 = 0x488;
+const VMX_CR4_FIXED1: u32 = 0x489;
+const IA32_EFER: u32 = 0xc000_0080;
+const IA32_FS_BASE: u32 = 0xc000_0100;
+const IA32_GS_BASE: u32 = 0xc000_0101;
+const IA32_SYSENTER_CS: u32 = 0x174;
+const IA32_SYSENTER_ESP: u32 = 0x175;
+const IA32_SYSENTER_EIP: u32 = 0x176;
+const VMXE: u64 = 1 << 13;
+const EXTERNAL_INTERRUPT_EXITING: u32 = 1 << 0;
+const NMI_EXITING: u32 = 1 << 3;
+const ACTIVATE_SECONDARY: u32 = 1 << 31;
+const ENABLE_EPT: u32 = 1 << 1;
+const UNRESTRICTED_GUEST: u32 = 1 << 7;
+const HOST_ADDRESS_SIZE: u32 = 1 << 9;
+const EXIT_LOAD_EFER: u32 = 1 << 21;
+const ENTRY_LOAD_EFER: u32 = 1 << 15;
+const EXPECTED_EXIT: u64 = 18;
+const PIN_DEFAULTS: u32 = 0x0000_0016;
+const PRIMARY_DEFAULTS: u32 = 0x0401_e172;
+const EXIT_DEFAULTS: u32 = 0x0003_6dff;
+const ENTRY_DEFAULTS: u32 = 0x0000_11ff;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Failure {
+    Unsupported(&'static str),
+    NoMemory,
+    Instruction(&'static str, u64),
+    Vmwrite(u64),
+    UnexpectedExit(u64),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(reason) => write!(formatter, "unsupported {reason}"),
+            Self::NoMemory => formatter.write_str("no VMX frames"),
+            Self::Instruction(operation, flags) => {
+                write!(formatter, "{operation} failed with flags {flags:#x}")
+            }
+            Self::Vmwrite(field) => write!(formatter, "VMWRITE failed at {field:#x}"),
+            Self::UnexpectedExit(reason) => write!(formatter, "unexpected VM exit {reason:#x}"),
+        }
+    }
+}
+
+struct Pages {
+    vmxon: ArenaFrame,
+    vmcs: ArenaFrame,
+    pml4: ArenaFrame,
+    pdpt: ArenaFrame,
+    directory: ArenaFrame,
+    table: ArenaFrame,
+    guest: ArenaFrame,
+}
+
+impl Pages {
+    fn new(context: &mut ThreadContext, arena: ArenaId) -> Result<Self, Failure> {
+        let mut earmark = pool::earmark(context, arena, 7).map_err(|_| Failure::NoMemory)?;
+        let mut take = || earmark.take(FrameKind::ArenaData).ok_or(Failure::NoMemory);
+        Ok(Self {
+            vmxon: take()?,
+            vmcs: take()?,
+            pml4: take()?,
+            pdpt: take()?,
+            directory: take()?,
+            table: take()?,
+            guest: take()?,
+        })
+    }
+
+    fn prepare(&mut self, revision: u32) -> Result<u64, Failure> {
+        if !self.vmxon.write_at(0, &revision.to_le_bytes())
+            || !self.vmcs.write_at(0, &revision.to_le_bytes())
+            || !self
+                .pml4
+                .write_at(0, &(self.pdpt.address().get() | 7).to_le_bytes())
+            || !self
+                .pdpt
+                .write_at(0, &(self.directory.address().get() | 7).to_le_bytes())
+            || !self
+                .directory
+                .write_at(0, &(self.table.address().get() | 7).to_le_bytes())
+            || !self.table.write_at(
+                0,
+                &(self.guest.address().get() | 5 | (6 << 3)).to_le_bytes(),
+            )
+            || !self.guest.write_at(0, &[0x0f, 0x01, 0xc1])
+        {
+            return Err(Failure::NoMemory);
+        }
+        Ok(self.pml4.address().get() | 6 | (3 << 3))
+    }
+}
+
+struct Capabilities {
+    revision: u32,
+    pin: u32,
+    primary: u32,
+    secondary: u32,
+    exit: u32,
+    entry: u32,
+}
+
+impl Capabilities {
+    fn read(cr0: u64, cr4: u64) -> Result<Self, Failure> {
+        if __cpuid_count(1, 0).ecx & (1 << 5) == 0 {
+            return Err(Failure::Unsupported("VMX CPUID"));
+        }
+        if msr::read(FEATURE_CONTROL) & 5 != 5 {
+            return Err(Failure::Unsupported("locked VMX outside SMX"));
+        }
+        let basic = msr::read(VMX_BASIC);
+        let revision = basic as u32;
+        let bytes = (basic >> 32) & 0x1fff;
+        let memory_type = (basic >> 50) & 0xf;
+        if revision & (1 << 31) != 0 || bytes == 0 || bytes > 4096 || memory_type != 6 {
+            return Err(Failure::Unsupported("4 KiB write-back VMX regions"));
+        }
+        if basic & (1 << 48) != 0 {
+            return Err(Failure::Unsupported("64-bit VMX region addresses"));
+        }
+        let fixed = |value: u64, minimum: u32, maximum: u32| {
+            value & msr::read(minimum) == msr::read(minimum) && value & !msr::read(maximum) == 0
+        };
+        if !fixed(cr0, VMX_CR0_FIXED0, VMX_CR0_FIXED1)
+            || !fixed(cr4 | VMXE, VMX_CR4_FIXED0, VMX_CR4_FIXED1)
+        {
+            return Err(Failure::Unsupported("host control-register fixed bits"));
+        }
+        let true_controls = basic & (1 << 55) != 0;
+        let select = |old, newer| if true_controls { newer } else { old };
+        let pin = control(
+            select(VMX_PIN_CONTROLS, VMX_TRUE_PIN_CONTROLS),
+            EXTERNAL_INTERRUPT_EXITING | NMI_EXITING,
+        )?;
+        let primary = control(
+            select(VMX_PRIMARY_CONTROLS, VMX_TRUE_PRIMARY_CONTROLS),
+            ACTIVATE_SECONDARY,
+        )?;
+        let secondary = control(VMX_SECONDARY_CONTROLS, ENABLE_EPT | UNRESTRICTED_GUEST)?;
+        let ept = msr::read(VMX_EPT_CAPABILITIES);
+        let required_ept = (1 << 6) | (1 << 14) | (1 << 20) | (1 << 25);
+        if ept & required_ept != required_ept {
+            return Err(Failure::Unsupported("four-level write-back EPT and INVEPT"));
+        }
+        let exit = control(
+            select(VMX_EXIT_CONTROLS, VMX_TRUE_EXIT_CONTROLS),
+            HOST_ADDRESS_SIZE | EXIT_LOAD_EFER,
+        )?;
+        let entry = control(
+            select(VMX_ENTRY_CONTROLS, VMX_TRUE_ENTRY_CONTROLS),
+            ENTRY_LOAD_EFER,
+        )?;
+        if pin & !(EXTERNAL_INTERRUPT_EXITING | NMI_EXITING | PIN_DEFAULTS) != 0
+            || primary & !(ACTIVATE_SECONDARY | PRIMARY_DEFAULTS) != 0
+            || secondary != ENABLE_EPT | UNRESTRICTED_GUEST
+            || exit & !(HOST_ADDRESS_SIZE | EXIT_LOAD_EFER | EXIT_DEFAULTS) != 0
+            || entry & !(ENTRY_LOAD_EFER | ENTRY_DEFAULTS) != 0
+        {
+            return Err(Failure::Unsupported("unhandled mandatory VMX controls"));
+        }
+        Ok(Self {
+            revision,
+            pin,
+            primary,
+            secondary,
+            exit,
+            entry,
+        })
+    }
+}
+
+fn control(msr_index: u32, desired: u32) -> Result<u32, Failure> {
+    let allowed = msr::read(msr_index);
+    let mandatory = allowed as u32;
+    let permitted = (allowed >> 32) as u32;
+    if desired & !permitted != 0 || mandatory & !permitted != 0 {
+        return Err(Failure::Unsupported("requested VMX control"));
+    }
+    Ok(desired | mandatory)
+}
+
+fn cr0() -> u64 {
+    let value: u64;
+    // SAFETY: reading a control register in ring 0 has no side effect.
+    unsafe {
+        asm!("mov {value}, cr0", value = out(reg) value, options(nomem, nostack, preserves_flags));
+    };
+    value
+}
+
+fn cr4() -> u64 {
+    let value: u64;
+    // SAFETY: reading a control register in ring 0 has no side effect.
+    unsafe {
+        asm!("mov {value}, cr4", value = out(reg) value, options(nomem, nostack, preserves_flags));
+    };
+    value
+}
+
+fn write_cr4(value: u64) {
+    // SAFETY: the caller checked the VMX fixed bits and preserves every old CR4 bit except VMXE.
+    unsafe { asm!("mov cr4, {value}", value = in(reg) value, options(nostack, preserves_flags)) };
+}
+
+fn vmxon(address: u64) -> Result<(), Failure> {
+    let failed: u8;
+    // SAFETY: the caller owns a page-aligned VMXON region with the enumerated revision, has
+    // enabled CR4.VMXE on this processor, and retains that region until VMXOFF.
+    unsafe {
+        asm!(
+            "vmxon [{pointer}]",
+            "setbe {failed}",
+            pointer = in(reg) &address,
+            failed = lateout(reg_byte) failed,
+            options(nostack),
+        );
+    }
+    (failed == 0)
+        .then_some(())
+        .ok_or(Failure::Instruction("VMXON", u64::from(failed)))
+}
+
+fn vmclear(address: u64) -> Result<(), Failure> {
+    let failed: u8;
+    // SAFETY: the page is a live VMCS region held by the caller throughout VMX operation.
+    unsafe {
+        asm!(
+            "vmclear [{pointer}]",
+            "setbe {failed}",
+            pointer = in(reg) &address,
+            failed = lateout(reg_byte) failed,
+            options(nostack),
+        );
+    }
+    (failed == 0)
+        .then_some(())
+        .ok_or(Failure::Instruction("VMCLEAR", u64::from(failed)))
+}
+
+fn vmptrld(address: u64) -> Result<(), Failure> {
+    let failed: u8;
+    // SAFETY: the page is a cleared VMCS region held by the caller on this processor.
+    unsafe {
+        asm!(
+            "vmptrld [{pointer}]",
+            "setbe {failed}",
+            pointer = in(reg) &address,
+            failed = lateout(reg_byte) failed,
+            options(nostack),
+        );
+    }
+    (failed == 0)
+        .then_some(())
+        .ok_or(Failure::Instruction("VMPTRLD", u64::from(failed)))
+}
+
+fn vmwrite(field: u64, value: u64) -> Result<(), Failure> {
+    let failed: u8;
+    // SAFETY: a VMCS is current on this processor and each caller uses a defined writable field.
+    unsafe {
+        asm!(
+            "vmwrite {value}, {field}",
+            "setbe {failed}",
+            value = in(reg) value,
+            field = in(reg) field,
+            failed = lateout(reg_byte) failed,
+            options(nostack),
+        );
+    }
+    (failed == 0).then_some(()).ok_or(Failure::Vmwrite(field))
+}
+
+fn vmread(field: u64) -> Result<u64, Failure> {
+    let value: u64;
+    let failed: u8;
+    // SAFETY: a VMCS is current on this processor and the caller names a defined readable field.
+    unsafe {
+        asm!(
+            "vmread {value}, {field}",
+            "setbe {failed}",
+            value = lateout(reg) value,
+            field = in(reg) field,
+            failed = lateout(reg_byte) failed,
+            options(nostack),
+        );
+    }
+    (failed == 0)
+        .then_some(value)
+        .ok_or(Failure::Instruction("VMREAD", field))
+}
+
+fn invept(eptp: u64) -> Result<(), Failure> {
+    let descriptor = [eptp, 0u64];
+    let failed: u8;
+    // SAFETY: single-context INVEPT was enumerated and this descriptor names the EPT root that
+    // remains allocated until the invalidation completes.
+    unsafe {
+        asm!(
+            "invept {kind}, [{descriptor}]",
+            "setbe {failed}",
+            kind = in(reg) 1u64,
+            descriptor = in(reg) &descriptor,
+            failed = lateout(reg_byte) failed,
+            options(nostack),
+        );
+    }
+    (failed == 0)
+        .then_some(())
+        .ok_or(Failure::Instruction("INVEPT", u64::from(failed)))
+}
+
+fn vmxoff() {
+    // SAFETY: VMXON succeeded on this same processor and interrupts have remained disabled.
+    unsafe { asm!("vmxoff", options(nostack)) };
+}
+
+fn write_guest() -> Result<(), Failure> {
+    for index in 0..8 {
+        let access = match index {
+            1 => 0x9b,
+            6 => 1 << 16,
+            7 => 0x8b,
+            _ => 0x93,
+        };
+        vmwrite(0x800 + 2 * index, 0)?;
+        vmwrite(0x4800 + 2 * index, if index == 6 { 0 } else { 0xffff })?;
+        vmwrite(0x4814 + 2 * index, access)?;
+        vmwrite(0x6806 + 2 * index, 0)?;
+    }
+    for (field, value) in [
+        (0x2800, u64::MAX),
+        (0x2802, 0),
+        (0x2806, 0),
+        (0x4810, 0xffff),
+        (0x4812, 0xffff),
+        (0x4824, 0),
+        (0x4826, 0),
+        (0x482a, 0),
+        (0x6800, msr::read(VMX_CR0_FIXED0) & !((1 << 0) | (1 << 31))),
+        (0x6802, 0),
+        (0x6804, msr::read(VMX_CR4_FIXED0)),
+        (0x6816, 0),
+        (0x6818, 0),
+        (0x681a, 0x400),
+        (0x681c, 0x800),
+        (0x681e, 0),
+        (0x6820, 2),
+        (0x6822, 0),
+        (0x6824, 0),
+        (0x6826, 0),
+    ] {
+        vmwrite(field, value)?;
+    }
+    Ok(())
+}
+
+fn write_host(host_cr0: u64, host_cr4: u64) -> Result<(u16, u16), Failure> {
+    let mut gdt = TablePointer::empty();
+    let mut idt = TablePointer::empty();
+    let (cs, ss, tr, fs, gs, ds, es): (u16, u16, u16, u16, u16, u16, u16);
+    // SAFETY: these instructions read this processor's live descriptor tables and selectors.
+    unsafe {
+        asm!(
+            "sgdt [{gdt}]",
+            "sidt [{idt}]",
+            "mov {cs:x}, cs",
+            "mov {ss:x}, ss",
+            "str {tr:x}",
+            "mov {fs:x}, fs",
+            "mov {gs:x}, gs",
+            "mov {ds:x}, ds",
+            "mov {es:x}, es",
+            gdt = in(reg) &mut gdt,
+            idt = in(reg) &mut idt,
+            cs = out(reg) cs,
+            ss = out(reg) ss,
+            tr = out(reg) tr,
+            fs = out(reg) fs,
+            gs = out(reg) gs,
+            ds = out(reg) ds,
+            es = out(reg) es,
+            options(nostack),
+        );
+    }
+    if cs & 7 != 0 || ss & 7 != 0 || tr & 7 != 0 || fs != 0 || gs != 0 {
+        return Err(Failure::Unsupported("host segment selectors"));
+    }
+    for (field, value) in [
+        (0xc00, 0),
+        (0xc02, u64::from(cs)),
+        (0xc04, u64::from(ss)),
+        (0xc06, 0),
+        (0xc08, 0),
+        (0xc0a, 0),
+        (0xc0c, u64::from(tr)),
+        (0x2c02, msr::read(IA32_EFER)),
+        (0x4c00, msr::read(IA32_SYSENTER_CS)),
+        (0x6c00, host_cr0),
+        (0x6c02, super::cpu::page_table_register()),
+        (0x6c04, host_cr4),
+        (0x6c06, msr::read(IA32_FS_BASE)),
+        (0x6c08, msr::read(IA32_GS_BASE)),
+        (0x6c0a, segment::current_task_state_base()),
+        (0x6c0c, gdt.base()),
+        (0x6c0e, idt.base()),
+        (0x6c10, msr::read(IA32_SYSENTER_ESP)),
+        (0x6c12, msr::read(IA32_SYSENTER_EIP)),
+    ] {
+        vmwrite(field, value)?;
+    }
+    Ok((ds, es))
+}
+
+fn write_controls(capabilities: &Capabilities, eptp: u64) -> Result<(), Failure> {
+    for (field, value) in [
+        (0x201a, eptp),
+        (0x4000, u64::from(capabilities.pin)),
+        (0x4002, u64::from(capabilities.primary)),
+        (0x4004, 0),
+        (0x4006, 0),
+        (0x4008, 0),
+        (0x400a, 0),
+        (0x400c, u64::from(capabilities.exit)),
+        (0x400e, 0),
+        (0x4010, 0),
+        (0x4012, u64::from(capabilities.entry)),
+        (0x4014, 0),
+        (0x4016, 0),
+        (0x4018, 0),
+        (0x401a, 0),
+        (0x401e, u64::from(capabilities.secondary)),
+        (0x6000, 0),
+        (0x6002, 0),
+        (0x6004, 0),
+        (0x6006, 0),
+    ] {
+        vmwrite(field, value)?;
+    }
+    Ok(())
+}
+
+fn launch() -> bool {
+    let failed: u64;
+    // SAFETY: the current VMCS has complete checked guest, host and control state. The VM exit
+    // returns to label 2 with the same host stack and no guest instruction changed a register.
+    unsafe {
+        asm!(
+            "mov rax, rsp",
+            "vmwrite rax, r8",
+            "jbe 3f",
+            "lea rax, [rip + 2f]",
+            "vmwrite rax, r9",
+            "jbe 3f",
+            "vmlaunch",
+            "3:",
+            "mov r10, 1",
+            "jmp 4f",
+            "2:",
+            "xor r10, r10",
+            "4:",
+            in("r8") 0x6c14u64,
+            in("r9") 0x6c16u64,
+            lateout("r10") failed,
+            out("rax") _,
+            options(nostack),
+        );
+    }
+    failed == 0
+}
+
+fn restore_data_selectors(ds: u16, es: u16) {
+    // SAFETY: both selectors were loaded on this processor before VM entry, so restoring them
+    // after VMXOFF returns the thread's segment state to its prior value.
+    unsafe {
+        asm!(
+            "mov ds, {ds:x}",
+            "mov es, {es:x}",
+            ds = in(reg) ds,
+            es = in(reg) es,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+pub fn smoke(context: &mut ThreadContext, arena: ArenaId) -> Result<(), Failure> {
+    let mut pages = Pages::new(context, arena)?;
+    let exclusion = interrupt::disable();
+    let before_cr4 = cr4();
+    let before_cr0 = cr0();
+    let mut retain_pages = false;
+    let result = (|| {
+        let capabilities = Capabilities::read(before_cr0, before_cr4)?;
+        let eptp = pages.prepare(capabilities.revision)?;
+        write_cr4(before_cr4 | VMXE);
+        let vmxon_result = vmxon(pages.vmxon.address().get());
+        if vmxon_result.is_err() {
+            write_cr4(before_cr4);
+            return vmxon_result;
+        }
+        let mut loaded = false;
+        let mut attempted = false;
+        let mut data_selectors = None;
+        let result = (|| {
+            vmclear(pages.vmcs.address().get())?;
+            vmptrld(pages.vmcs.address().get())?;
+            loaded = true;
+            write_controls(&capabilities, eptp)?;
+            write_guest()?;
+            data_selectors = Some(write_host(before_cr0, before_cr4 | VMXE)?);
+            attempted = true;
+            if !launch() {
+                return Err(Failure::Instruction("VMLAUNCH", vmread(0x4400)?));
+            }
+            let reason = vmread(0x4402)?;
+            if reason != EXPECTED_EXIT {
+                return Err(Failure::UnexpectedExit(reason));
+            }
+            Ok(())
+        })();
+        let clear_error = loaded
+            .then(|| vmclear(pages.vmcs.address().get()).err())
+            .flatten();
+        let invalidation_error = attempted.then(|| invept(eptp).err()).flatten();
+        vmxoff();
+        write_cr4(before_cr4);
+        if let Some((ds, es)) = data_selectors {
+            restore_data_selectors(ds, es);
+        }
+        retain_pages = clear_error.is_some() || invalidation_error.is_some();
+        match clear_error.or(invalidation_error) {
+            Some(reason) => Err(reason),
+            None => result,
+        }
+    })();
+    if retain_pages {
+        core::mem::forget(pages);
+    }
+    exclusion.restore();
+    result
+}

@@ -34,6 +34,7 @@ CHECK TASKS:
 NOT IN CI:
     world-check       qualify sixteen world clones and an NVMe resume on both block sizes
     world-probe       run the same functional checks and report times without qualification
+    vmx-smoke         run an opt-in nested VMX exit witness under KVM
     ipc-bench         generate a channel throughput machine, or run it in QEMU with --
     qualify-drivers   run all six driver checks serially and report every failure
     recovery-check    require all six durable driver recoveries in under 50 ms
@@ -97,6 +98,7 @@ pub enum Task {
     StoreCheck,
     WorldCheck,
     WorldProbe,
+    VmxSmoke,
     Vmware {
         kernel: Kernel,
     },
@@ -260,6 +262,7 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "store-check" => Task::StoreCheck,
         "world-check" => Task::WorldCheck,
         "world-probe" => Task::WorldProbe,
+        "vmx-smoke" => Task::VmxSmoke,
         "vmware" => Task::Vmware { kernel },
         "qualify-vmware" => Task::QualifyVmware { kernel },
         "check" => Task::Check {

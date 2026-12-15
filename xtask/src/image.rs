@@ -21,6 +21,7 @@ const IPC_PER_CPU_IMAGE_MARKER: &str = "ipc-bench: per-cpu image marker v1";
 const IPC_QUIESCENT_IMAGE_MARKER: &str = "ipc-bench: quiescent image marker v1";
 const NETWORK_WITNESS_IMAGE_MARKER: &str = "network-witness: image marker v1";
 const BLOCK_BENCH_IMAGE_MARKER: &str = "block-bench: image marker v1";
+const VMX_SMOKE_IMAGE_MARKER: &str = "vmx-smoke: image marker v1";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PinMode {
@@ -41,6 +42,7 @@ pub enum Kernel {
     NetBench,
     NvmeBench,
     NetworkWitness,
+    VmxSmoke,
 }
 
 impl Kernel {
@@ -57,6 +59,7 @@ impl Kernel {
             Self::NetBench => &["net-bench"],
             Self::NvmeBench => &["nvme-bench"],
             Self::NetworkWitness => &["network-witness"],
+            Self::VmxSmoke => &["vmx-smoke"],
         }
     }
 
@@ -75,6 +78,7 @@ impl Kernel {
             ("net-bench: image marker v1", Self::NetBench),
             ("nvme-bench: image marker v1", Self::NvmeBench),
             (NETWORK_WITNESS_IMAGE_MARKER, Self::NetworkWitness),
+            (VMX_SMOKE_IMAGE_MARKER, Self::VmxSmoke),
         ] {
             let marker = marker.as_bytes();
             if bytes.windows(marker.len()).any(|window| window == marker) {
@@ -97,6 +101,7 @@ impl Kernel {
             Self::NetBench => "net-bench",
             Self::NvmeBench => "nvme-bench",
             Self::NetworkWitness => "network-witness",
+            Self::VmxSmoke => "vmx-smoke",
         }
     }
 }

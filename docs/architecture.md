@@ -1031,6 +1031,15 @@ based on the captured clock. Sealed pages with compatible colours remain shared.
 The private initializer stays copy-on-write. Ordinary writable objects copy eagerly.
 The kernel restores all processes before allowing any to return to user mode.
 
+### Virtual processor entry
+
+The opt-in VMX smoke image allocates one VMXON region, VMCS, four-level EPT and guest page from
+the root arena. It requires VMX, unrestricted guest execution, write-back EPT and single-context
+INVEPT. With interrupts disabled on one processor, it enters a read-execute real-mode guest that
+issues `VMCALL`, checks the exit reason, clears the VMCS and invalidates EPT before releasing its
+frames. VMX shutdown restores CR4 and the host selectors. An uncertain clear or invalidation
+retains the frames. The witness does not yet attach a virtual processor to a thread or boot Linux.
+
 ### Entry block and time page
 
 A program starts at its ELF entry with `RSP` 16-byte aligned on a 64-byte entry block: version
@@ -1316,10 +1325,12 @@ the surviving thread or process record. The reaper continues with the next entry
 
 ## 8. DMA isolation and PCI
 
-The kernel's first act, before memory initialization, is `iommu::secure_handoff`. It accepts only
-the CPU-identified QEMU TCG or VMware platform, because a device can rewrite RAM but cannot forge
-the hypervisor CPUID leaf. It requires a checksummed `WZDH` ACPI table, which `xtask` supplies to
-both machines, attesting CF8/CFC reach, static requesters and quiescence until this point. It then
+The kernel's first act, before memory initialization, is `iommu::secure_handoff`. Ordinary images
+accept only the CPU-identified QEMU TCG or VMware platform. The opt-in VMX smoke image also accepts
+the exact QEMU/KVM hypervisor leaf with the strict QEMU DMA fence. A device can rewrite RAM but
+cannot forge the hypervisor CPUID leaf. The handoff requires a checksummed `WZDH` ACPI table,
+which `xtask` supplies to each machine, attesting CF8/CFC reach, static requesters and quiescence
+until this point. It then
 clears and reads back Bus Master Enable on every function of segment 0; the walk owns the
 configuration ports for its length instead of holding their lock, so no claim starts during it.
 VMware's 440BX host bridge, whose BME bit is read-only, is kept as a qualified non-requester, and

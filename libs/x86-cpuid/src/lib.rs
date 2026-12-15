@@ -92,12 +92,16 @@ pub struct ExecutionEnvironment {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DmaHandoffPlatform {
     QemuTcg,
+    #[cfg(feature = "qemu-kvm")]
+    QemuKvm,
     Vmware,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ExecutionEnvironmentKind {
     QemuTcg,
+    #[cfg(feature = "qemu-kvm")]
+    QemuKvm,
     Vmware,
     Other,
 }
@@ -119,10 +123,24 @@ impl ExecutionEnvironment {
                 u32::from_le_bytes(*b"GTCG"),
             )
         {
-            Self {
+            return Self {
                 kind: ExecutionEnvironmentKind::QemuTcg,
-            }
-        } else if leaf
+            };
+        }
+        #[cfg(feature = "qemu-kvm")]
+        if leaf
+            == CpuidLeaf::new(
+                0x4000_0001,
+                u32::from_le_bytes(*b"KVMK"),
+                u32::from_le_bytes(*b"VMKV"),
+                u32::from_le_bytes(*b"M\0\0\0"),
+            )
+        {
+            return Self {
+                kind: ExecutionEnvironmentKind::QemuKvm,
+            };
+        }
+        if leaf
             == CpuidLeaf::new(
                 0x4000_0010,
                 u32::from_le_bytes(*b"VMwa"),
@@ -144,6 +162,8 @@ impl ExecutionEnvironment {
     pub const fn dma_handoff_platform(self) -> Option<DmaHandoffPlatform> {
         match self.kind {
             ExecutionEnvironmentKind::QemuTcg => Some(DmaHandoffPlatform::QemuTcg),
+            #[cfg(feature = "qemu-kvm")]
+            ExecutionEnvironmentKind::QemuKvm => Some(DmaHandoffPlatform::QemuKvm),
             ExecutionEnvironmentKind::Vmware => Some(DmaHandoffPlatform::Vmware),
             ExecutionEnvironmentKind::Other => None,
         }
@@ -294,6 +314,8 @@ pub const fn shared_kernel_mapping_reason(
         ExecutionEnvironmentKind::QemuTcg => Some(SharedKernelMappingReason {
             kind: SharedKernelMappingReasonKind::QemuTcg,
         }),
+        #[cfg(feature = "qemu-kvm")]
+        ExecutionEnvironmentKind::QemuKvm => None,
         ExecutionEnvironmentKind::Vmware | ExecutionEnvironmentKind::Other => None,
     }
 }

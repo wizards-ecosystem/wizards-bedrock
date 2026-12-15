@@ -13,6 +13,8 @@ workspace = true
 [features]
 # Enables controlled machine-test seams which never reach a shipped image.
 selftest = []
+vmx-smoke = ["selftest"]
+qemu-kvm = ["x86-cpuid/qemu-kvm"]
 
 [dependencies]
 bedrock-sha256.workspace = true

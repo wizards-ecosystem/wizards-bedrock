@@ -8,6 +8,7 @@ pub(crate) mod storage;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
+mod vmx;
 
 use core::time::Duration;
 use std::ffi::OsString;
@@ -26,6 +27,7 @@ use crate::qmp::Qmp;
 pub(crate) use self::boot::{boot_check, degraded_check, recovery_check};
 pub(crate) use self::selftest::run_selftest;
 pub(crate) use self::serial::read_record;
+pub(crate) use self::vmx::vmx_smoke;
 
 const DEFAULT_INSTALLATION: Option<&str> = if cfg!(windows) {
     Some(r"C:\Program Files\qemu")
@@ -86,8 +88,15 @@ enum Control {
     None,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Acceleration {
+    Tcg,
+    Kvm,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Installation {
+    acceleration: Acceleration,
     native_4k: bool,
     emulator: PathBuf,
     code_firmware: PathBuf,
@@ -101,11 +110,17 @@ impl Installation {
             .parent()
             .with_context(|| format!("{} has no parent directory", emulator.display()))?;
         Ok(Self {
+            acceleration: Acceleration::Tcg,
             native_4k: false,
             code_firmware: firmware("QEMU_FIRMWARE_CODE", directory, CODE_FIRMWARE)?,
             vars_firmware: firmware("QEMU_FIRMWARE_VARS", directory, VARS_FIRMWARE)?,
             emulator,
         })
+    }
+
+    fn nested(mut self) -> Self {
+        self.acceleration = Acceleration::Kvm;
+        self
     }
 
     fn command(
@@ -173,16 +188,23 @@ impl Installation {
 
         let code = self.code_firmware.to_string_lossy().replace(',', ",,");
         let mut command = Command::new(&self.emulator);
+        let (acceleration, cpu) = match self.acceleration {
+            Acceleration::Tcg => (
+                "tcg",
+                "max,hypervisor=on,tcg-cpuid=on,x-vendor-cpuid-only=off",
+            ),
+            Acceleration::Kvm => ("kvm", "host,hypervisor=on,vmx=on"),
+        };
         command
             .current_dir(run.path())
-            .args(["-no-user-config", "-accel", "tcg", "-machine", MACHINE_TYPE])
-            // The hypervisor leaf authenticates the ACPI handoff; leaf 4 gives TCG cache colours.
             .args([
-                "-cpu",
-                "max,hypervisor=on,tcg-cpuid=on,x-vendor-cpuid-only=off",
-                "-m",
-                "512M",
+                "-no-user-config",
+                "-accel",
+                acceleration,
+                "-machine",
+                MACHINE_TYPE,
             ])
+            .args(["-cpu", cpu, "-m", "512M"])
             .args(["-smp", &processors.count().to_string()]);
         if remapping == Remapping::Present {
             // Caching mode caches not-present DMA entries, so every mapping change is invalidated.
