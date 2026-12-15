@@ -53,6 +53,7 @@ const ENTRY_DEFAULTS: u32 = 0x0000_11ff;
 pub enum Failure {
     Unsupported(&'static str),
     NoMemory,
+    InvalidEptState,
     Instruction(&'static str, u64),
     Vmwrite(u64),
     UnexpectedExit(u64),
@@ -65,6 +66,7 @@ impl fmt::Display for Failure {
         match self {
             Self::Unsupported(reason) => write!(formatter, "unsupported {reason}"),
             Self::NoMemory => formatter.write_str("no VMX frames"),
+            Self::InvalidEptState => formatter.write_str("EPT ownership already transferred"),
             Self::Instruction(operation, flags) => {
                 write!(formatter, "{operation} failed with flags {flags:#x}")
             }
@@ -83,6 +85,10 @@ impl fmt::Display for Failure {
 struct Pages {
     vmxon: ArenaFrame,
     vmcs: ArenaFrame,
+    ept: Option<Ept>,
+}
+
+struct Ept {
     pml4: ArenaFrame,
     pdpt: ArenaFrame,
     directory: ArenaFrame,
@@ -90,27 +96,66 @@ struct Pages {
     guest: ArenaFrame,
 }
 
+struct ActiveEpt(Option<Ept>);
+
+impl ActiveEpt {
+    fn new(ept: Ept) -> Self {
+        Self(Some(ept))
+    }
+
+    fn retire(mut self, eptp: u64) -> Result<(), Failure> {
+        invept(eptp)?;
+        drop(self.0.take());
+        Ok(())
+    }
+}
+
+impl Drop for ActiveEpt {
+    fn drop(&mut self) {
+        if let Some(ept) = self.0.take() {
+            core::mem::forget(ept);
+        }
+    }
+}
+
 impl Pages {
     fn new(context: &mut ThreadContext, arena: ArenaId) -> Result<Self, Failure> {
         let mut earmark = pool::earmark(context, arena, 7).map_err(|_| Failure::NoMemory)?;
-        let mut take = || earmark.take(FrameKind::ArenaData).ok_or(Failure::NoMemory);
+        let mut take = |kind| earmark.take(kind).ok_or(Failure::NoMemory);
         Ok(Self {
-            vmxon: take()?,
-            vmcs: take()?,
-            pml4: take()?,
-            pdpt: take()?,
-            directory: take()?,
-            table: take()?,
-            guest: take()?,
+            vmxon: take(FrameKind::ArenaData)?,
+            vmcs: take(FrameKind::ArenaData)?,
+            ept: Some(Ept {
+                pml4: take(FrameKind::Table)?,
+                pdpt: take(FrameKind::Table)?,
+                directory: take(FrameKind::Table)?,
+                table: take(FrameKind::Table)?,
+                guest: take(FrameKind::ArenaData)?,
+            }),
         })
     }
 
     fn prepare(&mut self, revision: u32) -> Result<u64, Failure> {
         if !self.vmxon.write_at(0, &revision.to_le_bytes())
             || !self.vmcs.write_at(0, &revision.to_le_bytes())
-            || !self
-                .pml4
-                .write_at(0, &(self.pdpt.address().get() | 7).to_le_bytes())
+        {
+            return Err(Failure::NoMemory);
+        }
+        self.ept.as_mut().ok_or(Failure::InvalidEptState)?.prepare()
+    }
+
+    fn activate_ept(&mut self) -> Result<ActiveEpt, Failure> {
+        Ok(ActiveEpt::new(
+            self.ept.take().ok_or(Failure::InvalidEptState)?,
+        ))
+    }
+}
+
+impl Ept {
+    fn prepare(&mut self) -> Result<u64, Failure> {
+        if !self
+            .pml4
+            .write_at(0, &(self.pdpt.address().get() | 7).to_le_bytes())
             || !self
                 .pdpt
                 .write_at(0, &(self.directory.address().get() | 7).to_le_bytes())
@@ -563,7 +608,7 @@ pub fn smoke(context: &mut ThreadContext, arena: ArenaId) -> Result<(), Failure>
             return vmxon_result;
         }
         let mut loaded = false;
-        let mut attempted = false;
+        let mut active_ept = None;
         let mut data_selectors = None;
         let result = (|| {
             vmclear(pages.vmcs.address().get())?;
@@ -572,7 +617,7 @@ pub fn smoke(context: &mut ThreadContext, arena: ArenaId) -> Result<(), Failure>
             write_controls(&capabilities, eptp)?;
             write_guest()?;
             data_selectors = Some(write_host(before_cr0, before_cr4 | VMXE)?);
-            attempted = true;
+            active_ept = Some(pages.activate_ept()?);
             if !enter(false) {
                 return Err(Failure::Instruction("VMLAUNCH", vmread(0x4400)?));
             }
@@ -586,13 +631,21 @@ pub fn smoke(context: &mut ThreadContext, arena: ArenaId) -> Result<(), Failure>
         let clear_error = loaded
             .then(|| vmclear(pages.vmcs.address().get()).err())
             .flatten();
-        let invalidation_error = attempted.then(|| invept(eptp).err()).flatten();
+        let invalidation_error = active_ept.take().and_then(|active| {
+            if clear_error.is_some() {
+                let error = invept(eptp).err();
+                drop(active);
+                error
+            } else {
+                active.retire(eptp).err()
+            }
+        });
         vmxoff();
         write_cr4(before_cr4);
         if let Some((ds, es)) = data_selectors {
             restore_data_selectors(ds, es);
         }
-        retain_pages = clear_error.is_some() || invalidation_error.is_some();
+        retain_pages = clear_error.is_some();
         match clear_error.or(invalidation_error) {
             Some(reason) => Err(reason),
             None => result,

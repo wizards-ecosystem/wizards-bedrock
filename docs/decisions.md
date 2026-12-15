@@ -1814,6 +1814,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   its guest RIP and instruction length, advance RIP, then require a second `VMCALL` exit from the
   same VMCS. Each entry installs a current host stack and return RIP. This remains a VMX mechanism
   check and does not qualify a Linux guest or replace the phase gates.
+- **D-907** Keep EPT tables as charged `Table` tokens owned by a distinct EPT object, never as
+  native CR3 links. VM entry transfers that object to an active owner, which releases its frames
+  only after VMCS clear and single-context INVEPT succeed. An uncertain boundary retains frames
+  that hardware may still name. Guest RAM remains a separate charged data token.
 
 ## Build, gate and release
 

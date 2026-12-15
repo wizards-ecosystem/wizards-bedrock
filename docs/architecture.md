@@ -1033,14 +1033,16 @@ The kernel restores all processes before allowing any to return to user mode.
 
 ### Virtual processor entry
 
-The opt-in VMX smoke image allocates one VMXON region, VMCS, four-level EPT and guest page from
-the root arena. It requires VMX, unrestricted guest execution, write-back EPT and single-context
-INVEPT. With interrupts disabled on one processor, it enters a read-execute real-mode guest that
-issues `VMCALL`, checks the exit reason and instruction length, advances guest RIP, and resumes
-the same VMCS through a second `VMCALL`. Each entry installs its own host stack and return RIP.
-It clears the VMCS and invalidates EPT before releasing its frames. VMX shutdown restores CR4
-and the host selectors. An uncertain clear or invalidation
-retains the frames. The witness does not yet attach a virtual processor to a thread or boot Linux.
+The opt-in VMX smoke image allocates one VMXON region, VMCS, four EPT table frames and a guest
+page from the root arena. EPT tables remain charged `Table` tokens separate from native page-table
+links; the guest page is arena data. It requires VMX, unrestricted guest execution, write-back EPT
+and single-context INVEPT. With interrupts disabled on one processor, it enters a read-execute
+real-mode guest that issues `VMCALL`, checks the exit reason and instruction length, advances
+guest RIP, and resumes the same VMCS through a second `VMCALL`. Each entry installs its own host
+stack and return RIP.
+The active EPT owner releases its frames only after VMCS clear and INVEPT succeed. VMX shutdown
+restores CR4 and the host selectors. An uncertain clear or invalidation retains frames that hardware
+may still name. The witness does not yet attach a virtual processor to a thread or boot Linux.
 
 ### Entry block and time page
 
