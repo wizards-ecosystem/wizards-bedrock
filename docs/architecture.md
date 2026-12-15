@@ -1711,6 +1711,8 @@ is a hardware event. Cleanup has weak fairness.
 that every charged thread is parked with a drained ring at freeze. The capture guard
 holds that cut against resume while continuations are read and clears on success or
 failure. Resume and kill release waiters even if a wake races with registration or arrives late.
+`models/ParkRing.tla` checks the process-level checkpoint ordering when a sibling
+publishes ring work and exits before its thread charge is released.
 
 `models/DmaLoan.tla` checks two successive targets, a sibling and two mapper slots.
 It admits a claim that finishes during retirement. Reuse needs a drain and cleared slots.

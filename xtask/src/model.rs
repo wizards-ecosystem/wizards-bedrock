@@ -160,6 +160,12 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         "ProcessEvent.no-recheck.cfg",
         Some("NoLostSignal"),
     ),
+    ("ParkRing.tla", "ParkRing.cfg", None),
+    (
+        "ParkRing.tla",
+        "ParkRing.late-eligibility.cfg",
+        Some("FrozenDrained"),
+    ),
     ("Freeze.tla", "Freeze.cfg", None),
     ("Freeze.tla", "Freeze.partial.cfg", Some("StableCut")),
     ("Freeze.tla", "Freeze.active-spawn.cfg", Some("StableCut")),

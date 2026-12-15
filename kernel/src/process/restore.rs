@@ -24,6 +24,12 @@ pub(super) struct Continuation {
 
 impl Process {
     pub(crate) fn park(&self, registers: &UserRegisters<'_>) -> bool {
+        {
+            let life = self.life.lock_leaf();
+            if life.threads != 1 || life.ending.is_some() || life.continuation.is_some() {
+                return false;
+            }
+        }
         if !self
             .objects
             .ring
