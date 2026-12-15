@@ -139,9 +139,8 @@ impl Pending {
     }
 }
 
-// From the exiting thread, interrupts off, before it leaves its processor.
-pub(crate) fn submit(context: &mut ThreadContext, exited: ThreadRef) {
-    PENDING.lock(context).push_exit(Exited::Thread(exited));
+pub(crate) fn submit(exited: ThreadRef) {
+    PENDING.lock_ranked().push_exit(Exited::Thread(exited));
     request();
 }
 

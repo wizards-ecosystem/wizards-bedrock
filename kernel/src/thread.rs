@@ -1624,8 +1624,28 @@ fn spawn_placed(
     Ok(thread)
 }
 
-// The thread keeps its binding in its record; `arrange` admits it to its process before it can
-// run, and a refusal there undoes the thread.
+#[derive(Debug)]
+#[must_use = "an unstarted thread retires unless dispatched"]
+pub(crate) struct Unstarted(ThreadRef);
+
+impl Unstarted {
+    pub(crate) fn dispatch(self, cpu: Option<usize>) -> ThreadRef {
+        let thread = self.0;
+        core::mem::forget(self);
+        mark_runnable_on(thread, cpu);
+        thread
+    }
+}
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        let saved = interrupt::disable();
+        retire_unstarted(self.0);
+        crate::reaper::submit(self.0);
+        saved.restore();
+    }
+}
+
 pub(crate) fn spawn_in_space(
     context: &mut ThreadContext,
     name: &'static str,
@@ -1635,6 +1655,27 @@ pub(crate) fn spawn_in_space(
     reservation: Option<Reservation>,
     arrange: impl FnOnce(&mut ThreadContext) -> bool,
 ) -> Result<ThreadRef, SpaceSpawnError> {
+    prepare_in_space(
+        context,
+        name,
+        entry,
+        binding,
+        (owner, start),
+        reservation,
+        arrange,
+    )
+    .map(|thread| thread.dispatch(cpu))
+}
+
+pub(crate) fn prepare_in_space(
+    context: &mut ThreadContext,
+    name: &'static str,
+    entry: Entry,
+    binding: Binding,
+    (owner, start): (ProcessRef, Option<Start>),
+    reservation: Option<Reservation>,
+    arrange: impl FnOnce(&mut ThreadContext) -> bool,
+) -> Result<Unstarted, SpaceSpawnError> {
     let refused = |reason, binding| SpaceSpawnError {
         reason,
         authority: task::release_uninstalled(binding),
@@ -1686,8 +1727,7 @@ pub(crate) fn spawn_in_space(
         });
     }
     drop(held);
-    mark_runnable_on(thread, cpu);
-    Ok(thread)
+    Ok(Unstarted(thread))
 }
 
 pub(crate) fn current_start() -> Option<Start> {
@@ -2341,7 +2381,7 @@ fn depart(context: &mut ThreadContext, retiring: bool) -> ! {
     };
     let held = resolved(me);
     assert!(held.entry.is_some(), "the boot thread cannot exit");
-    crate::reaper::submit(context, me);
+    crate::reaper::submit(me);
     #[cfg(feature = "selftest")]
     if retiring {
         RETIREMENTS.fetch_add(1, Ordering::AcqRel);

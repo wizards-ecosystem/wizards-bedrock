@@ -154,7 +154,7 @@ impl Frozen {
         owner: &World,
         world: &World,
         identity: u64,
-    ) -> Result<ObservationRef, u32> {
+    ) -> Result<(ObservationRef, thread::Unstarted), u32> {
         let isolated = match crate::interrupts::user_isolation() {
             UserIsolation::Closed => return Err(status::DENIED),
             UserIsolation::Shared => false,
@@ -238,12 +238,12 @@ impl Frozen {
             stack,
             argument: identity,
         };
-        let spawned = thread::spawn_in_space(
+        let prepared = thread::prepare_in_space(
             context,
             "resume",
             resume,
             binding.with_counter(world.counter()),
-            (process, Some(start), None),
+            (process, Some(start)),
             Some(thread),
             |_| {
                 let Some((_, held)) = process.hold() else {
@@ -258,21 +258,22 @@ impl Frozen {
                 true
             },
         );
-        if let Err(failure) = spawned {
-            assert!(process.destroy(), "an unstarted clone was borrowed");
-            if let Some(space) = seat {
-                spawn::dismantle(context, world, space, Some(failure.authority));
+        match prepared {
+            Ok(thread) => Ok((observation, thread)),
+            Err(failure) => {
+                assert!(process.destroy(), "an unstarted clone was borrowed");
+                if let Some(space) = seat {
+                    spawn::dismantle(context, world, space, Some(failure.authority));
+                }
+                Err(status::NO_MEMORY)
             }
-            return Err(status::NO_MEMORY);
         }
-        Ok(observation)
     }
 }
 
 fn resume(context: &mut ThreadContext, arg: usize) {
     let ready = thread::current_process().and_then(|here| {
-        let (world, process) = here.hold()?;
-        world.await_restore(context, here);
+        let (_world, process) = here.hold()?;
         process.life.lock_leaf().continuation.take()
     });
     if !ready.is_some_and(|saved| task::set_thread_base(saved.base)) {

@@ -1,5 +1,3 @@
-use core::sync::atomic::Ordering;
-
 use native_abi::ring::status;
 use world_tree::archive::{self, Format, Header};
 use world_tree::{Installation, Limits, NodeRef, WorldState};
@@ -10,8 +8,8 @@ use wost::mm::slab::Blank;
 use super::archive::{Archive, Read, Receipt, Size, Write};
 use super::{Request, Time, World, registry};
 use crate::arena::{Local, Pages, Pool};
-use crate::process::{Frozen, Observation, ObservationRef, ProcessRef};
-use crate::thread::ThreadContext;
+use crate::process::{Frozen, Observation, ObservationRef};
+use crate::thread::{ThreadContext, Unstarted};
 
 #[derive(Debug)]
 struct Slot<T>(Option<T>);
@@ -75,7 +73,13 @@ impl<T> Drop for Set<T> {
     }
 }
 
-pub(super) type Observations = Set<ObservationRef>;
+#[derive(Debug)]
+pub(super) struct Restored {
+    observation: ObservationRef,
+    pending: Option<Unstarted>,
+}
+
+pub(super) type Observations = Set<Restored>;
 
 #[derive(Debug)]
 pub(crate) struct Snapshot(Backing);
@@ -360,30 +364,34 @@ impl Image {
     ) -> Result<u64, u32> {
         let identity = node.clone_identity().ok_or(status::LIMIT)?;
         let world = super::spawning(node).map_err(|_| status::DEAD)?;
-        world.restoring.store(true, Ordering::Release);
         registry::clock(node)
             .ok_or(status::DEAD)?
             .inherit(self.elapsed, identity);
         let count = self.processes.installation.installed();
         let observations =
             Set::build(context, &world, count, world.limits, |context, index, _| {
-                self.processes
+                let (observation, thread) = self
+                    .processes
                     .get(index)?
-                    .restore(context, owner, &world, identity)
+                    .restore(context, owner, &world, identity)?;
+                Ok(Restored {
+                    observation,
+                    pending: Some(thread),
+                })
             })?;
         *world.restored.lock_leaf() = Some(observations);
-        world.restoring.store(false, Ordering::Release);
-        world.parked.wake_all();
-        Ok(identity)
-    }
-}
-
-impl World {
-    pub(crate) fn await_restore(&self, context: &mut ThreadContext, here: ProcessRef) {
-        let ready = || !self.restoring.load(Ordering::Acquire);
-        while !ready() && !here.is_dying() {
-            self.parked.wait_unless(context, ready);
+        for index in 0..count {
+            let thread = world
+                .restored
+                .lock_leaf()
+                .as_mut()
+                .and_then(|set| set.slots.get_mut(index))
+                .and_then(|slot| slot.0.as_mut())
+                .and_then(|process| process.pending.take())
+                .unwrap_or_else(|| panic!("a committed restore lost its prepared thread"));
+            thread.dispatch(None);
         }
+        Ok(identity)
     }
 }
 
@@ -402,6 +410,7 @@ pub(crate) fn observation(
         .as_ref()
         .ok_or(status::DENIED)?
         .get(index)?
+        .observation
         .local();
     owner
         .observations
