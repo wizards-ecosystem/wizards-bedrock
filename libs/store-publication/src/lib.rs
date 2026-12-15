@@ -4,9 +4,11 @@
 mod allocation;
 pub mod proof;
 mod recovery;
+mod stream;
 
 pub use allocation::Allocation;
 pub use recovery::{CHECKSUM, Corrupt, Initial, MAGIC, Recovery, Selection};
+pub use stream::{Chunk, Stream};
 
 #[cfg(verus_only)]
 use vstd::prelude::*;

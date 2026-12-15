@@ -9,7 +9,7 @@ use core::fmt;
 
 use bedrock_sha256::{Accelerator, Hasher, digest, digest_with};
 pub use store_publication::BLOCK_BYTES;
-use store_publication::{Allocation, FIRST_BLOCK};
+use store_publication::{Allocation, Chunk, FIRST_BLOCK, Stream};
 
 use index::{Key, Value};
 use manifest::{Builder, Layout, Reader};
@@ -254,17 +254,17 @@ fn read(
     if offset >= image_len || into.is_empty() {
         return Ok(0);
     }
-    let mut chunk = [0; BLOCK_BYTES];
+    let mut data = [0; BLOCK_BYTES];
     let len = usize::try_from(image_len - offset).unwrap_or(usize::MAX);
     let count = len.min(into.len());
     let mut written = 0;
     let mut position = offset;
     while written < count {
-        let index = position / BLOCK_BYTES as u64;
-        reader.chunk(medium, index, scratch, &mut chunk, None)?;
-        let start = (position % BLOCK_BYTES as u64) as usize;
-        let n = (BLOCK_BYTES - start).min(count - written);
-        into[written..written + n].copy_from_slice(&chunk[start..start + n]);
+        let chunk = Chunk::containing(image_len, position).ok_or(Error::Bounds)?;
+        reader.chunk(medium, &chunk, scratch, &mut data, None)?;
+        let start = (position - chunk.offset) as usize;
+        let n = (chunk.bytes - start).min(count - written);
+        into[written..written + n].copy_from_slice(&data[start..start + n]);
         written += n;
         position += n as u64;
     }
@@ -394,20 +394,25 @@ impl Transaction {
         let mut manifest = [0; BLOCK_BYTES];
         let mut builder = Builder::new(layout, start);
         let mut hasher = Hasher::new();
-        for chunk in 0..layout.chunks() {
+        let mut stream = Stream::new(layout.len(), expected);
+        while let Some(chunk) = stream
+            .next_chunk(hasher.bytes())
+            .map_err(|_| Error::Bounds)?
+        {
             data.fill(0);
-            let bytes = layout.chunk_bytes(chunk);
-            source(chunk * BLOCK_BYTES as u64, &mut data[..bytes])?;
-            hasher.update(&data[..bytes]).map_err(|_| Error::Bounds)?;
+            source(chunk.offset, &mut data[..chunk.bytes])?;
+            hasher
+                .update(&data[..chunk.bytes])
+                .map_err(|_| Error::Bounds)?;
             let (reference, reused) = self.put_chunk(medium, &mut data, scratch)?;
             if reused {
                 publication.chunks_reused += 1;
             } else if reference != Reference::EMPTY {
                 publication.chunks_written += 1;
             }
-            builder.record(medium, chunk, reference, &mut manifest, scratch)?;
+            builder.record(medium, chunk.index, reference, &mut manifest, scratch)?;
         }
-        if hasher.finish() != expected {
+        if !stream.complete(hasher.bytes(), hasher.finish()) {
             return Err(Error::DigestMismatch);
         }
         let reference = builder.root();

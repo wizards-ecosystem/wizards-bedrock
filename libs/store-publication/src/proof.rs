@@ -9,11 +9,25 @@ use crate::{
     Action, BLOCK_BYTES, CHECKSUM, Commit, Corrupt, FIRST_BLOCK, Header, Initial, MAGIC, Recovery,
     Selection, Stage,
 };
-use crate::{Allocation, Head};
+use crate::{Allocation, Head, Stream};
 #[cfg(verus_only)]
 use vstd::bytes::spec_u64_from_le_bytes;
 
 verus! {
+
+impl Stream {
+    pub open(crate) spec fn length(self) -> u64 { self.len }
+
+    pub open(crate) spec fn expected(self) -> [u8; 32] { self.digest }
+
+    pub open(crate) spec fn prefix(self) -> u64 { self.covered }
+
+    #[verifier::type_invariant]
+    pub(crate) open spec fn aligned(self) -> bool {
+        &&& self.covered <= self.len
+        &&& self.covered < self.len ==> self.covered % (BLOCK_BYTES as u64) == 0
+    }
+}
 
 impl Head {
     #[verifier::type_invariant]

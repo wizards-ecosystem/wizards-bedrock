@@ -1,4 +1,5 @@
 use bedrock_sha256::{Accelerator, Hasher, digest, digest_with};
+use store_publication::{Chunk, Stream};
 
 use crate::{
     BLOCK_BYTES, Block, Digest, Error, FIRST_BLOCK, MAX_IMAGE_BYTES, Medium, Reference, Value,
@@ -50,17 +51,8 @@ impl Layout {
         self.len
     }
 
-    pub(super) const fn chunks(self) -> u64 {
-        self.chunks
-    }
-
     pub(super) const fn blocks(self) -> u64 {
         self.blocks
-    }
-
-    pub(super) fn chunk_bytes(self, chunk: u64) -> usize {
-        let offset = chunk * BLOCK_BYTES as u64;
-        (self.len - offset).min(BLOCK_BYTES as u64) as usize
     }
 
     fn page(self, start: u64, level: usize, ordinal: u64) -> u64 {
@@ -202,14 +194,17 @@ impl Reader {
     ) -> Result<u64, Error> {
         let mut present = 0;
         let mut hasher = Hasher::with_accelerator(self.accelerator);
-        for index in 0..self.layout.chunks() {
-            if self.chunk(medium, index, scratch, data, Some(&mut hasher))? {
+        let mut stream = Stream::new(self.len(), digest);
+        while let Some(chunk) = stream
+            .next_chunk(hasher.bytes())
+            .map_err(|_| Error::Corrupt)?
+        {
+            if self.chunk(medium, &chunk, scratch, data, Some(&mut hasher))? {
                 present += 1;
             }
-            let bytes = &data[..self.layout.chunk_bytes(index)];
-            sink(index * BLOCK_BYTES as u64, bytes)?;
+            sink(chunk.offset, &data[..chunk.bytes])?;
         }
-        if hasher.finish() != digest {
+        if !stream.complete(hasher.bytes(), hasher.finish()) {
             return Err(Error::Corrupt);
         }
         Ok(present)
@@ -229,22 +224,22 @@ impl Reader {
     pub(super) fn chunk(
         &mut self,
         medium: &mut impl Medium,
-        chunk: u64,
+        chunk: &Chunk,
         scratch: &mut Block,
         data: &mut Block,
         stream: Option<&mut Hasher>,
     ) -> Result<bool, Error> {
-        if chunk >= self.layout.chunks {
+        if chunk.index >= self.layout.chunks {
             return Err(Error::Bounds);
         }
-        let leaf = chunk / FANOUT;
+        let leaf = chunk.index / FANOUT;
         if self.loaded_leaf != Some(leaf) {
             self.loaded_leaf = None;
             self.load_leaf(medium, leaf, scratch)?;
             self.loaded_leaf = Some(leaf);
         }
-        let reference = Reference::decode(entry(scratch, chunk % FANOUT));
-        let bytes = self.layout.chunk_bytes(chunk);
+        let reference = Reference::decode(entry(scratch, chunk.index % FANOUT));
+        let bytes = chunk.bytes;
         if store_publication::read_sparse(reference.block, reference.hash, data) {
             if let Some(stream) = stream {
                 stream.update(&data[..bytes]).map_err(|_| Error::Bounds)?;
