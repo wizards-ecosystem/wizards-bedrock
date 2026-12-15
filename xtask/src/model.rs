@@ -173,6 +173,32 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
     ("Clone.tla", "Clone.failed-entry.cfg", Some("EntryBarrier")),
     ("Clone.tla", "Clone.no-recheck.cfg", Some("NoLostWake")),
     ("Clone.tla", "Clone.missed-stop.cfg", Some("NoLostWake")),
+    ("Inherited.tla", "Inherited.cfg", None),
+    (
+        "Inherited.tla",
+        "Inherited.alias-release.cfg",
+        Some("SourceLifetime"),
+    ),
+    (
+        "Inherited.tla",
+        "Inherited.alias-debit.cfg",
+        Some("Charges"),
+    ),
+    (
+        "Inherited.tla",
+        "Inherited.failed-credit.cfg",
+        Some("Charges"),
+    ),
+    (
+        "Inherited.tla",
+        "Inherited.before-flush.cfg",
+        Some("FlushBarrier"),
+    ),
+    (
+        "Inherited.tla",
+        "Inherited.early-drain.cfg",
+        Some("SourceLifetime"),
+    ),
     ("ServiceLoan.tla", "ServiceLoan.cfg", None),
     (
         "ServiceLoan.tla",

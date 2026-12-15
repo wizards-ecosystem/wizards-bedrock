@@ -1701,6 +1701,11 @@ self-test name failures for the message only.
 reuse. Both restore two processes. The model tracks the references through failed
 admission, wakeup, process death and the last translation flush.
 
+`models/Inherited.tla` starts with one sealed executable and two eligible
+descendants. It checks quota refunds, two aliases per child, failed assembly
+and parent death through the last flush and source slot reuse. Flush completion
+is a hardware event. Cleanup has weak fairness.
+
 `models/Freeze.tla` checks two process slots, one child debit and two resumes. It checks
 that every charged thread is parked with a drained ring at freeze, and that resume
 and kill release waiters even if a wake races with registration or arrives late.
