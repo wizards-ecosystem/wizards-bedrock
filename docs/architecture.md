@@ -444,15 +444,15 @@ with one 4 KiB leaf per frame and the rest with 2 MiB pages wherever alignment a
 direct-map leaf is non-executable, the image's frames included, and `activate` refuses a usable
 frame without its own 4 KiB writable leaf.
 
-W^X holds per frame. Sealing a frame (`USegment::seal`, `ArenaFrame::seal`) consumes its only
+W^X holds per frame. Sealing a frame (`USegment::seal`, `ArenaFrame::seal_batch`) consumes its only
 handle, marks its record sealed and rewrites its direct-map leaf read-only, the one present entry
 that ever changes in place (`paging/direct.rs`). A sealed frame becomes writable again only when it
-is released: the record goes free first, then the leaf turns writable, then the frame is zeroed.
-Each change returns a `paging::Flush`. A downgrade to read-only reaches every other online
-processor, and a seal hands back an `mm::Sealing` that can be read but yields its `SealedSegment` or
-`SealedFrame` only once its flush has completed; a caller that seals many frames under a lock merges
-their flushes, waits once after the lock and then finishes each. A release back to writable needs
-none: a write through a stale read-only entry faults, and `paging::stale_kernel_write` finds the
+is released. The record goes free first, then the leaf turns writable, then the frame is zeroed.
+Each batch rewrites up to eight arena leaves before one kernel shootdown. Every `mm::Sealing`
+in the batch carries the same flush, including prior mapping barriers. Pending frames can
+be read but cannot be mapped writable or executable. The object merges its batches, waits
+after dropping the lock and then finishes each seal. A release back to writable needs no
+remote flush. A write through a stale read-only entry faults, and `paging::stale_kernel_write` finds the
 live leaf writable and resumes.
 
 Each processor can retain six PCID pairs for paired address spaces. Tag zero serves the kernel and

@@ -7,13 +7,14 @@ use super::{
     AddressSpace, Flush, MapError, NOT_THE_CALLERS, Reach, TableRoot, clear_mapping_slot, leaf_in,
     protected_stack_overlap,
 };
-use crate::mm::PhysicalAddress;
 use crate::mm::pool::{ArenaFrame, ArenaId, Earmark, FrameKind, Mappings, SealedFrame};
+use crate::mm::{PhysicalAddress, Sealing};
 use crate::sync::ThreadContext;
 
 #[derive(Clone, Copy, Debug)]
 pub enum FrameRef<'frame> {
     Writable(&'frame ArenaFrame),
+    Sealing(&'frame Sealing<SealedFrame>),
     Sealed(&'frame SealedFrame),
 }
 
@@ -21,6 +22,7 @@ impl<'frame> FrameRef<'frame> {
     const fn address(self) -> PhysicalAddress {
         match self {
             Self::Writable(frame) => frame.address(),
+            Self::Sealing(frame) => frame.sealed().address(),
             Self::Sealed(frame) => frame.address(),
         }
     }
@@ -28,6 +30,7 @@ impl<'frame> FrameRef<'frame> {
     const fn kind(self) -> FrameKind {
         match self {
             Self::Writable(frame) => frame.kind(),
+            Self::Sealing(frame) => frame.sealed().kind(),
             Self::Sealed(frame) => frame.kind(),
         }
     }
@@ -35,6 +38,7 @@ impl<'frame> FrameRef<'frame> {
     const fn mappings(self) -> &'frame Mappings {
         match self {
             Self::Writable(frame) => frame.mappings(),
+            Self::Sealing(frame) => frame.sealed().mappings(),
             Self::Sealed(frame) => frame.mappings(),
         }
     }
@@ -79,13 +83,12 @@ impl FrameRun<'_> {
     pub fn map(&mut self, frame: FrameRef<'_>) -> Result<(), MapError> {
         let at = self.next;
         let flags = match (frame, self.access) {
-            (FrameRef::Writable(_), UserAccess::Execute)
-            | (FrameRef::Sealed(_), UserAccess::Write) => {
-                return Err(MapError::WriteExecute(at));
-            }
             (_, UserAccess::Read) => Flags::USER.union(Flags::NO_EXECUTE),
-            (_, UserAccess::Write) => Flags::USER.union(Flags::NO_EXECUTE).union(Flags::WRITABLE),
-            (_, UserAccess::Execute) => Flags::USER,
+            (FrameRef::Writable(_), UserAccess::Write) => {
+                Flags::USER.union(Flags::NO_EXECUTE).union(Flags::WRITABLE)
+            }
+            (FrameRef::Sealed(_), UserAccess::Execute) => Flags::USER,
+            _ => return Err(MapError::WriteExecute(at)),
         };
         if at >= self.end || frame.kind() != FrameKind::ArenaData {
             return Err(MapError::NotYours(at));

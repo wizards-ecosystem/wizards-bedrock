@@ -410,6 +410,8 @@ impl Drop for Earmark {
     }
 }
 
+pub const SEAL_BATCH: usize = 8;
+
 // Writable, charged to its arena, and reached only through the direct map.
 #[derive(Debug)]
 pub struct ArenaFrame {
@@ -520,29 +522,38 @@ impl ArenaFrame {
     }
 
     // A writable user mapping holds a count, so a frame with none left has only flushes to await.
-    pub fn seal(self, flush: &mut Flush) -> Sealing<SealedFrame> {
-        assert!(
-            self.kind != FrameKind::Table,
-            "a page-table frame is never sealed"
-        );
-        let frame = ManuallyDrop::new(self);
-        let (readable, ever, awaited) = frame.mappings.seal();
-        let mut own = {
+    pub fn seal_batch(
+        frames: [Option<Self>; SEAL_BATCH],
+        flush: &mut Flush,
+    ) -> [Option<Sealing<SealedFrame>>; SEAL_BATCH] {
+        let mut awaited = Flush::none();
+        let sealed = frames.map(|slot| {
+            slot.map(|frame| {
+                assert!(
+                    frame.kind != FrameKind::Table,
+                    "a page-table frame is never sealed"
+                );
+                let frame = ManuallyDrop::new(frame);
+                let (readable, ever, prior) = frame.mappings.seal();
+                awaited.merge(prior);
+                SealedFrame {
+                    frame: frame.frame,
+                    arena: frame.arena,
+                    kind: frame.kind,
+                    mappings: Mappings::carrying(readable, ever),
+                }
+            })
+        });
+        {
             let _guard = FRAMES.lock_leaf();
-            table::seal(frame.frame);
-            set_direct_access(frame.address(), DirectAccess::ReadOnly)
-        };
-        own.merge(awaited);
-        flush.merge(own.duplicate());
-        Sealing::new(
-            SealedFrame {
-                frame: frame.frame,
-                arena: frame.arena,
-                kind: frame.kind,
-                mappings: Mappings::carrying(readable, ever),
-            },
-            own,
-        )
+            let addresses = sealed.iter().flatten().map(|frame| {
+                table::seal(frame.frame);
+                frame.address()
+            });
+            awaited.merge(set_direct_access(addresses, DirectAccess::ReadOnly));
+        }
+        flush.merge(awaited.duplicate());
+        sealed.map(|slot| slot.map(|frame| Sealing::new(frame, awaited.duplicate())))
     }
 }
 
@@ -631,7 +642,7 @@ fn release_sealed(frame: usize, arena: ArenaId, flush: &mut Flush) {
         );
         table::release(frame);
         flush.merge(set_direct_access(
-            frame_address(frame),
+            [frame_address(frame)],
             DirectAccess::Writable,
         ));
     }

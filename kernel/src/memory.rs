@@ -201,7 +201,7 @@ impl Frame {
         match self {
             Self::Writable(frame) => into.copy_words_from(frame, 0..PAGE_BYTES),
             Self::Dma(frame) => frame.copy_to(into),
-            Self::Sealing(frame) => frame.sealed().copy_to(into),
+            Self::Sealing(frame) => frame.copy_to(into),
             Self::Sealed(frame) => frame.copy_to(into),
         }
     }
@@ -210,7 +210,7 @@ impl Frame {
         match self {
             Self::Writable(frame) => frame.read_at(offset, bytes),
             Self::Dma(frame) => frame.read_at(offset, bytes),
-            Self::Sealing(frame) => frame.sealed().read_at(offset, bytes),
+            Self::Sealing(frame) => frame.read_at(offset, bytes),
             Self::Sealed(frame) => frame.read_at(offset, bytes),
         }
     }
@@ -606,12 +606,23 @@ impl MemoryObject {
         let mut flush = Flush::none();
         {
             let mut blocks = lock.lock(context);
-            for page in 0..self.pages {
-                let slot = slot_mut(&mut blocks, page);
-                let Some(Frame::Writable(frame)) = slot.take() else {
-                    panic!("a memory object sealed a page that was not writable");
-                };
-                *slot = Some(Frame::Sealing(frame.seal(&mut flush)));
+            for start in (0..self.pages).step_by(pool::SEAL_BATCH) {
+                let frames = core::array::from_fn(|i| {
+                    let page = start + i as u32;
+                    if page >= self.pages {
+                        return None;
+                    }
+                    let Some(Frame::Writable(frame)) = slot_mut(&mut blocks, page).take() else {
+                        panic!("a memory object sealed a page that was not writable");
+                    };
+                    Some(frame)
+                });
+                let sealed = ArenaFrame::seal_batch(frames, &mut flush);
+                for (i, frame) in sealed.into_iter().enumerate() {
+                    if let Some(frame) = frame {
+                        *slot_mut(&mut blocks, start + i as u32) = Some(Frame::Sealing(frame));
+                    }
+                }
             }
         }
         flush.wait(context);
@@ -653,7 +664,7 @@ impl MemoryObject {
                     Frame::Writable(frame) => FrameRef::Writable(frame),
                     Frame::Dma(frame) => frame.frame_ref(),
                     Frame::Sealed(frame) => FrameRef::Sealed(frame),
-                    Frame::Sealing(frame) => FrameRef::Sealed(frame.sealed()),
+                    Frame::Sealing(frame) => FrameRef::Sealing(frame),
                 };
                 visit(index, frame)?;
             }

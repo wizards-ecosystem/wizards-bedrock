@@ -416,6 +416,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   only be read (amends D-478). The caller merges the seal's flush into its own, so a memory object
   seals every page under its object lock, waits once after the lock and finishes each page. A seal
   that waited before returning would wait under that spin lock.
+- **D-904** Amend D-495 to seal arena frames in batches of eight. Keep the
+  batch on the kernel stack. Update every leaf and invalidate locally before
+  issuing one kernel shootdown for the batch. A pending frame allows only
+  read access until its own batch and all prior mapping barriers complete.
+  The merged wait covers the union of processors at the latest generation.
 - **D-496** Nothing under the kernel space's spin lock waits for a shootdown (amends D-577). A
   mapping links every table it needs before it writes a leaf, so a refusal leaves empty tables in
   the space until reclaim and has no leaf to clear; `map_stack` checks the guard before it maps;

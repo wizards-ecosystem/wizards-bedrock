@@ -13,11 +13,37 @@ pub(crate) enum DirectAccess {
 // Rewrites a managed frame's 4 KiB direct-map leaf, the one present entry that may change in place.
 // Only a downgrade needs other processors: a stale read-only entry faults and `stale_kernel_write`
 // resumes the write.
-pub(crate) fn set_direct_access(physical: PhysicalAddress, access: DirectAccess) -> Flush {
+pub(crate) fn set_direct_access(
+    frames: impl IntoIterator<Item = PhysicalAddress>,
+    access: DirectAccess,
+) -> Flush {
     assert!(
         is_active(),
         "a direct-map leaf changed before our tables were live"
     );
+    let disabled = interrupt::disable();
+    let reload = access == DirectAccess::ReadOnly && cpu::page_table_context_ids_enabled();
+    let mut changed = false;
+    for physical in frames {
+        let address = rewrite(physical, access);
+        changed = true;
+        if !reload {
+            cpu::invalidate_page(address);
+        }
+    }
+    let flush = if changed && access == DirectAccess::ReadOnly {
+        if reload {
+            cpu::reload_page_table();
+        }
+        flush::kernel()
+    } else {
+        Flush::none()
+    };
+    disabled.restore();
+    flush
+}
+
+fn rewrite(physical: PhysicalAddress, access: DirectAccess) -> CanonicalAddress {
     let Some(address) = mm::direct_map()
         .and_then(|direct| direct.virtual_address(physical.get()))
         .and_then(CanonicalAddress::new)
@@ -38,22 +64,6 @@ pub(crate) fn set_direct_access(physical: PhysicalAddress, access: DirectAccess)
     };
     let entry = Entry::page(Level::Pt, physical.get(), flags)
         .unwrap_or_else(|reason| panic!("a frame address failed to encode: {reason:?}"));
-    let disabled = interrupt::disable();
     slot.write(entry);
-    let flush = match access {
-        DirectAccess::Writable => {
-            cpu::invalidate_page(address);
-            Flush::none()
-        }
-        DirectAccess::ReadOnly => {
-            if cpu::page_table_context_ids_enabled() {
-                cpu::reload_page_table();
-            } else {
-                cpu::invalidate_page(address);
-            }
-            flush::kernel()
-        }
-    };
-    disabled.restore();
-    flush
+    address
 }

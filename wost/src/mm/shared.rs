@@ -8,7 +8,7 @@ use ring_proto::SharedLayout;
 use super::direct::DirectSpan;
 use super::dma::DmaSegment;
 use super::frame::{Segment, release_sealed_run, seal_run};
-use super::pool::{ArenaFrame, FrameKind};
+use super::pool::{ArenaFrame, FrameKind, SealedFrame};
 use super::{PhysicalAddress, direct_pointer};
 use crate::arch::current::paging::{Flush, FrameRef};
 use crate::arch::current::shared_memory;
@@ -76,16 +76,28 @@ impl<T> Sealing<T> {
         Self { sealed, flush }
     }
 
-    pub const fn sealed(&self) -> &T {
-        &self.sealed
-    }
-
     pub fn finish(self) -> Result<T, Self> {
         if self.flush.is_complete() {
             Ok(self.sealed)
         } else {
             Err(self)
         }
+    }
+}
+
+impl Sealing<SealedFrame> {
+    pub(crate) const fn sealed(&self) -> &SealedFrame {
+        &self.sealed
+    }
+
+    #[must_use]
+    pub fn read_at(&self, at: usize, into: &mut [u8]) -> bool {
+        self.sealed.read_at(at, into)
+    }
+
+    #[must_use]
+    pub fn copy_to(&self, into: &mut ArenaFrame) -> bool {
+        self.sealed.copy_to(into)
     }
 }
 

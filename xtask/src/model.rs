@@ -199,6 +199,32 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         "Inherited.early-drain.cfg",
         Some("SourceLifetime"),
     ),
+    ("SealBatch.tla", "SealBatch.cfg", None),
+    (
+        "SealBatch.tla",
+        "SealBatch.short-local.cfg",
+        Some("ReadOnly"),
+    ),
+    (
+        "SealBatch.tla",
+        "SealBatch.missed-cpu.cfg",
+        Some("ReadOnly"),
+    ),
+    (
+        "SealBatch.tla",
+        "SealBatch.issue-first.cfg",
+        Some("ReadOnly"),
+    ),
+    (
+        "SealBatch.tla",
+        "SealBatch.newest-ack.cfg",
+        Some("ReadOnly"),
+    ),
+    (
+        "SealBatch.tla",
+        "SealBatch.oldest-wait.cfg",
+        Some("ReadOnly"),
+    ),
     ("ServiceLoan.tla", "ServiceLoan.cfg", None),
     (
         "ServiceLoan.tla",

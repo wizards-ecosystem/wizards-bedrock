@@ -174,13 +174,11 @@ pub(crate) fn is_sealed(frame: PhysicalAddress) -> bool {
 // Seals each frame's record, then drops its direct-map leaf to read-only.
 pub(crate) fn seal_run(segment: &Segment, flush: &mut Flush) {
     let _frames = FRAMES.lock_leaf();
-    for frame in segment.indices() {
+    let frames = segment.indices().map(|frame| {
         table::seal(frame);
-        flush.merge(set_direct_access(
-            frame_address(frame),
-            DirectAccess::ReadOnly,
-        ));
-    }
+        frame_address(frame)
+    });
+    flush.merge(set_direct_access(frames, DirectAccess::ReadOnly));
 }
 
 // The record goes free before the leaf turns writable, so no sealed frame is ever writable.
@@ -195,7 +193,7 @@ pub(crate) fn release_sealed_run(segment: Segment, flush: &mut Flush) {
                 "frame {frame} was released as sealed while it is {previous:?}"
             );
             flush.merge(set_direct_access(
-                frame_address(frame),
+                [frame_address(frame)],
                 DirectAccess::Writable,
             ));
         }
