@@ -1,5 +1,5 @@
 use memory_object::{
-    Extent, ObjectState, PLACEMENT_SAMPLES, Record, RecordRefusal, Records, Seal, place,
+    Extent, ObjectState, PLACEMENT_SAMPLES, Record, RecordRefusal, Records, place,
 };
 use native_abi::limits::{PLACEMENT_START, USER_MAPPING_END};
 use world_tree::NodeRef;
@@ -697,7 +697,6 @@ impl Space {
         let mut plan = CopyPlan {
             frames: 0,
             states: [None; memory_object::RECORDS],
-            charges: [None; memory_object::RECORDS],
             private,
         };
         let mut seen = [None; memory_object::RECORDS];
@@ -728,10 +727,11 @@ impl Space {
             } else {
                 object.state()
             };
-            if state == ObjectState::SealedExec {
-                plan.charges[position] = Some((object.charged()?, object.pages()));
-            }
-            plan.states[position] = Some(state);
+            plan.states[position] = Some(match state {
+                ObjectState::Writable => CopyState::Writable,
+                ObjectState::SealedRead => CopyState::Read,
+                ObjectState::SealedExec => CopyState::Execute(object.charged()?, object.pages()),
+            });
         }
         Some(plan)
     }
@@ -789,20 +789,7 @@ impl Space {
                             let Some(state) = plan.states[position] else {
                                 panic!("a copy met an object its plan did not see");
                             };
-                            let charge = plan.charges[position];
-                            let inherited = charge.and_then(|debit| {
-                                MemoryObject::inherit_executable(from, to, memory, debit)
-                            });
-                            let copied = match inherited {
-                                Some(object) => to.memories.insert(earmark, || object),
-                                None => copy_object(
-                                    context,
-                                    (from, to),
-                                    earmark,
-                                    memory,
-                                    (state, charge.map(|(payer, _)| payer)),
-                                ),
-                            };
+                            let copied = copy_object(context, (from, to), earmark, memory, state);
                             copies[position] = Some((original, copied));
                             copied
                         }
@@ -875,9 +862,24 @@ impl Space {
 #[derive(Debug)]
 pub(crate) struct CopyPlan {
     pub(crate) frames: u32,
-    pub(crate) states: [Option<ObjectState>; memory_object::RECORDS],
-    pub(crate) charges: [Option<(NodeRef, u32)>; memory_object::RECORDS],
+    states: [Option<CopyState>; memory_object::RECORDS],
     private: Option<(usize, Source)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CopyState {
+    Writable,
+    Read,
+    Execute(NodeRef, u32),
+}
+
+impl CopyPlan {
+    pub(crate) fn charges(&self) -> impl Iterator<Item = (NodeRef, u32)> + Clone {
+        self.states.iter().filter_map(|state| match *state {
+            Some(CopyState::Execute(payer, pages)) => Some((payer, pages)),
+            _ => None,
+        })
+    }
 }
 
 // A fresh object in `to` with the contents of `memory` in `from`, in the state its plan debited for.
@@ -886,16 +888,21 @@ fn copy_object(
     (from, to): (&World, &World),
     earmark: &mut Earmark,
     memory: Local<MemoryObject>,
-    (state, charged): (ObjectState, Option<NodeRef>),
+    state: CopyState,
 ) -> Local<MemoryObject> {
+    if let CopyState::Execute(payer, pages) = state
+        && let Some(object) = MemoryObject::inherit_executable(from, to, memory, (payer, pages))
+    {
+        return to.memories.insert(earmark, || object);
+    }
     let Some(original) = from.memories.hold(memory) else {
         panic!("a staged record outlived the object it holds");
     };
     let object = original.copy_into(earmark);
     let sealed = match state {
-        ObjectState::Writable => Ok(()),
-        ObjectState::SealedRead => object.seal_charged(context, Seal::Read, None),
-        ObjectState::SealedExec => object.seal_charged(context, Seal::Execute, charged),
+        CopyState::Writable => Ok(()),
+        CopyState::Read => object.seal_charged(context, None),
+        CopyState::Execute(payer, _) => object.seal_charged(context, Some(payer)),
     };
     assert!(sealed.is_ok(), "a fresh copy refused its seal");
     let object = object.into_backing();

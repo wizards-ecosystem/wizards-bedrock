@@ -294,15 +294,16 @@ pub open spec fn restore_is_private_or_sealed(
 ) -> bool {
     &&& stored != crate::ObjectState::Writable
     &&& match plan {
-        Restore::Share => colours_match && access != Access::Write
+        Restore::ShareRead => colours_match && access == Access::Read
             && origin == Origin::Object(stored)
-            && (access == Access::Execute ==> stored == crate::ObjectState::SealedExec),
+            && stored == crate::ObjectState::SealedRead,
         Restore::CopyOnWrite => colours_match && origin == Origin::Initializer
             && stored == crate::ObjectState::SealedRead && access == Access::Write,
         Restore::Copy(state) => {
             &&& origin == Origin::Object(state)
                 || (origin == Origin::Initializer && state == crate::ObjectState::Writable)
             &&& !colours_match || origin == Origin::Object(crate::ObjectState::Writable)
+                || origin == Origin::Object(crate::ObjectState::SealedExec)
             &&& access == Access::Write ==> state == crate::ObjectState::Writable
             &&& access == Access::Execute ==> state == crate::ObjectState::SealedExec
         },

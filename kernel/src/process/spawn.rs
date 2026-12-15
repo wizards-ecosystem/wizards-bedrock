@@ -116,11 +116,11 @@ pub(crate) fn spawn(
     let frames = frames_for(&world, isolated, plan.frames, true).ok_or(Refusal::NoMemory)?;
     let mut earmark =
         frames::earmark(context, world.arena(), frames).map_err(|_| Refusal::NoMemory)?;
-    if !debit(&plan.charges) {
+    if !debit(plan.charges()) {
         return Err(Refusal::NoQuota);
     }
     let thread = thread::reserve(context, target).map_err(|reason| {
-        credit(&plan.charges);
+        credit(plan.charges());
         thread_refusal(reason)
     })?;
     let address = if isolated {
@@ -129,7 +129,7 @@ pub(crate) fn spawn(
         AddressSpace::for_user(&mut earmark)
     };
     let Ok(address) = address else {
-        credit(&plan.charges);
+        credit(plan.charges());
         return Err(Refusal::NoMemory);
     };
     // From here each copy's quota goes back when the copy does.
@@ -177,23 +177,19 @@ fn frames_for(world: &World, isolated: bool, copy: u32, copied: bool) -> Option<
 }
 
 // Every sealed executable copy is charged where its original was, or none is.
-fn debit(charges: &[Option<(NodeRef, u32)>]) -> bool {
-    for (at, &(world, pages)) in charges
-        .iter()
-        .enumerate()
-        .filter_map(|(at, charge)| Some((at, charge.as_ref()?)))
-    {
+fn debit(charges: impl Iterator<Item = (NodeRef, u32)> + Clone) -> bool {
+    for (at, (world, pages)) in charges.clone().enumerate() {
         let debited = registry::hold(world).is_some_and(|world| world.code.debit(pages).is_ok());
         if !debited {
-            credit(&charges[..at]);
+            credit(charges.take(at));
             return false;
         }
     }
     true
 }
 
-fn credit(charges: &[Option<(NodeRef, u32)>]) {
-    for &(world, pages) in charges.iter().flatten() {
+fn credit(charges: impl Iterator<Item = (NodeRef, u32)>) {
+    for (world, pages) in charges {
         if let Some(world) = registry::hold(world) {
             world.code.credit(pages);
         }

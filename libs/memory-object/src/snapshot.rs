@@ -24,7 +24,7 @@ pub enum Origin {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Restore {
     Copy(ObjectState),
-    Share,
+    ShareRead,
     CopyOnWrite,
 }
 
@@ -90,8 +90,8 @@ impl Origin {
                 if !admits(state, access, first, pages, available) {
                     return None;
                 }
-                if colours_match && !matches!(state, ObjectState::Writable) {
-                    Some(Restore::Share)
+                if colours_match && matches!(state, ObjectState::SealedRead) {
+                    Some(Restore::ShareRead)
                 } else {
                     Some(Restore::Copy(state))
                 }

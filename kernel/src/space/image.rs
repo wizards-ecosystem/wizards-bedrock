@@ -7,7 +7,7 @@ use wost::mm::pool::{self, Earmark};
 use wost::mm::slab::Blank;
 use x86_paging::{Flags, PAGE_SIZE, tables_for};
 
-use super::{Mapping, Page, PrivatePage, Source, Space, Target, copy_object, release};
+use super::{CopyState, Mapping, Page, PrivatePage, Source, Space, Target, copy_object, release};
 use crate::arena::{Local, Pages};
 use crate::memory::{self, COPY_CHUNK, Foreign, Kind, MemoryObject};
 use crate::thread::ThreadContext;
@@ -432,18 +432,20 @@ fn duplicate(
     payer: &World,
 ) -> Result<Local<MemoryObject>, u32> {
     let mut earmark = reserve(context, to, pages)?;
-    let charged = if state == ObjectState::SealedExec {
-        payer.code.debit(pages).map_err(|_| status::NO_QUOTA)?;
-        Some(payer.node())
-    } else {
-        None
+    let state = match state {
+        ObjectState::Writable => CopyState::Writable,
+        ObjectState::SealedRead => CopyState::Read,
+        ObjectState::SealedExec => {
+            payer.code.debit(pages).map_err(|_| status::NO_QUOTA)?;
+            CopyState::Execute(payer.node(), pages)
+        }
     };
     Ok(copy_object(
         context,
         (from, to),
         &mut earmark,
         memory,
-        (state, charged),
+        state,
     ))
 }
 
@@ -543,7 +545,20 @@ impl Restore<'_> {
         }
         let at = record.extent.first() * PAGE_SIZE;
         match target {
-            Target::Object { .. } => space.fill(self.context, self.to, self.tables, at),
+            Target::Object { memory, first } => {
+                let object = self.to.memories.hold(memory).ok_or(status::DEAD)?;
+                if object.state() == ObjectState::SealedExec {
+                    self.prefetch(&object, first, record.extent.pages())?;
+                }
+                space.fill_from(
+                    self.context,
+                    &object,
+                    self.tables,
+                    record.extent,
+                    record.access,
+                    first,
+                )
+            }
             Target::Snapshot { object, first } => {
                 let source = self
                     .owner
@@ -608,8 +623,10 @@ impl Restore<'_> {
         origin: Origin,
     ) -> Result<Target, u32> {
         let image = self.owner.memories.hold(memory).ok_or(status::DEAD)?;
-        let eligible =
-            origin != Origin::Object(ObjectState::Writable) && image.within(self.to.colours());
+        let eligible = matches!(
+            origin,
+            Origin::Initializer | Origin::Object(ObjectState::SealedRead)
+        ) && image.within(self.to.colours());
         let plan = origin
             .restore(
                 image.state(),
@@ -621,7 +638,7 @@ impl Restore<'_> {
             )
             .ok_or(status::DENIED)?;
         match plan {
-            snapshot::Restore::Share => {
+            snapshot::Restore::ShareRead => {
                 self.owner
                     .memories
                     .acquire(memory)

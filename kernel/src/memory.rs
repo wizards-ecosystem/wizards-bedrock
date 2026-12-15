@@ -579,7 +579,7 @@ impl MemoryObject {
         {
             return Err(SealRefusal::NoQuota);
         }
-        if let Err(refusal) = self.seal_charged(context, seal, payer.map(|payer| payer.world)) {
+        if let Err(refusal) = self.seal_charged(context, payer.map(|payer| payer.world)) {
             if let Some(payer) = payer {
                 payer.quota.credit(self.pages);
             }
@@ -592,9 +592,13 @@ impl MemoryObject {
     pub(crate) fn seal_charged(
         &self,
         context: &mut ThreadContext,
-        seal: Seal,
         charged: Option<NodeRef>,
     ) -> Result<(), StateRefusal> {
+        let seal = if charged.is_some() {
+            Seal::Execute
+        } else {
+            Seal::Read
+        };
         {
             let mut slot = self.charged.lock_leaf();
             self.transition(|word| word.seal(seal))?;
