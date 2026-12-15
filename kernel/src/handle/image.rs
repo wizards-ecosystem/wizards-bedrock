@@ -179,10 +179,7 @@ impl TableImage {
             table.drain(world);
             return Err(reason);
         }
-        Ok(TableRef {
-            world: world.node(),
-            table: world.tables.insert(earmark, || table),
-        })
+        Ok(TableRef::insert(earmark, world.node(), world, table))
     }
 
     fn populate(&self, table: &mut Table, world: &World, space: &mut Space) -> Result<(), u32> {

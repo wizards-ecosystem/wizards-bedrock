@@ -384,6 +384,10 @@ pub(crate) struct TableRef {
 impl TableRef {
     pub(crate) fn create(earmark: &mut Earmark, world_ref: NodeRef, world: &World) -> Self {
         let table = Table::new(earmark, world.mixer(), world.handles());
+        Self::insert(earmark, world_ref, world, table)
+    }
+
+    fn insert(earmark: &mut Earmark, world_ref: NodeRef, world: &World, table: Table) -> Self {
         Self {
             world: world_ref,
             table: world.tables.insert(earmark, || table),
