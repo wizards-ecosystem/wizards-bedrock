@@ -1,8 +1,8 @@
 # Architecture
 
-This document describes the kernel as the code builds it today: one x86_64 processor booted by
-Limine under UEFI on QEMU or VMware Workstation. `docs/roadmap.md` holds the plan for what changes
-next, and `docs/decisions.md` the reasons behind individual choices.
+Limine boots Bedrock under UEFI on x86_64 in QEMU or VMware Workstation. The boot processor
+brings up the other processors before the first user address space fixes the online set.
+`docs/roadmap.md` holds the plan and `docs/decisions.md` the reasons behind individual choices.
 
 ## 1. Crates and the unsafe rule
 
@@ -1428,7 +1428,9 @@ The driver still verifies every descriptor and frame in ring 3. Teardown
 fences the requester, disables its engines and interrupts, then drains and retires
 its DMA mappings before the client can lend the pages again.
 
-`cargo xtask e1000e-check --timings` adds a diagnostic build. For each timed sample it
+`cargo xtask e1000e-check` runs eight warmup batches and 512 timed batches of 32 frames
+on each of four processors in turn for each mode. The gate takes the median of the four
+paired throughput ratios. `--timings` adds a diagnostic build. For each timed sample it
 reports the count, mean and maximum for tail publication, publication start to the last
 interrupt observed before completion, device handler entry to waiter wake and wake to the
 return from the kernel wait. The publication-to-interrupt interval includes emulation
@@ -1596,13 +1598,13 @@ QMP drives controlled boots over bounded exchanges.
 `cargo xtask vmware` generates `vm/self-test/` or `vm/shipped/` with the same devices in VMware form
 and four virtual CPUs.
 
-Checks that need a machine are compiled into the kernel under the `selftest` feature
-(`kernel/src/selftest.rs`) and report a verdict through QEMU's `isa-debug-exit` port. The feature
-never ships in an image. `cargo xtask ci` is the gate: formatting, clippy, host tests, the supply
-chain and vendored digests, the self-test kernel in release and debug, a shipped boot that must
-settle with no panic, record the witness's exit with status 0 and consume an injected key, and
-degraded boots
-without x2APIC and without an IOMMU. `README.md` lists the steps and the tasks outside the gate.
+The `selftest` feature builds the in-kernel checks in `kernel/src/selftest.rs`. They write a
+serial verdict and signal QEMU through its `isa-debug-exit` port. The shipped kernel omits them.
+`cargo xtask ci` checks formatting, Clippy, host tests, the supply chain and vendored digests.
+It boots the self-test kernel in release and debug. The shipped kernel must settle without
+a panic, record the witness's exit with status 0 and consume an injected key. The gate also
+checks recovery after VM loss, degraded boots without x2APIC and without an IOMMU, and the NVMe
+store on both block sizes. `README.md` lists the steps and the tasks outside the gate.
 
 The gate judges a boot only by boot records (`libs/boot-record`), the panic record and the exit
 code. A boot record is one serial line, `[info ] record v7 <kind> <key>=<value>...`, that the
@@ -1669,18 +1671,28 @@ notifications to two waiters. Removing the final count check strands a sleeper.
 generation reuse and payer death. Its unchecked-ancestor mutation admits a charge after the
 middle call ends. It abstracts each validation as one sample and does not model the elapsed
 interval between scheduler charges.
-`models/Rehome.tla` checks the endpoint re-home over one channel whose ends both move, bounce and
-lose the world they left, racing writes, closes and world deaths: at rest each live end names its
-peer's current record or reports peer closed with its peer dead, each entry is in exactly one
-place, no two re-homes wait on each other, each walk is bounded, no write answers peer closed while
-both ends live, each write moves on through a bounded number of records and answers busy only
-after the peer began a re-home, and every re-home and write ends.
-Each `*.cfg` named after a mutation must violate its named invariant.
-`cargo xtask model-check` runs them with the digest-pinned `tools/tla/tla2tools.jar`, including
-a two-world re-home with one move per end, and the frozen-commit and write-once mutations.
-Liveness runs after the state graph is complete. Each invocation keeps its transcripts and
-checkpoints under its own `target/model-check` directory.
-The larger re-home configurations remain separate. From `models/` run
+
+`models/Rehome.tla` models both ends of one channel moving while writes, closes and world
+teardown race. At rest each live end names its peer's current record or reports its dead peer
+closed. Each entry is in exactly one place. No two moves wait on each other. Both moves and
+writes follow a bounded number of records. While both ends live, a write cannot report its
+peer closed. A write can answer busy only if the peer began a move during the write.
+
+`cargo xtask model-check` uses the digest-pinned `tools/tla/tla2tools.jar`. Each mutation in
+`xtask/src/model.rs` must violate its named invariant. The Rehome cases include frozen-commit,
+write-once and `Rehome.small.cfg`. Only the small configuration has completed the liveness
+checks for peer closure and termination of every move and write. It covers two worlds and one
+move per end. TLC checks liveness after completing the state graph. Each invocation keeps
+transcripts and checkpoints under its own `target/model-check` directory.
+
+Both wider searches stopped without a verdict on December 14, 2026.
+The three-world safety run at `8d9c7f07` used
+`Rehome.cfg` without its temporal properties. It reached depth 32 with 880,221,421 distinct
+states and 242,030,235 queued. The `Rehome.bounce.cfg` run at `2bb946d8` predates the state
+reduction in D-884. It reached depth 33 with 1,129,745,928 distinct states and 323,305,435
+queued. Neither reported a violation through those observations.
+
+To run the full three-world configuration including liveness, run from `models/`
 `java -XX:+UseParallelGC -cp ../tools/tla/tla2tools.jar tlc2.TLC -config Rehome.cfg Rehome.tla`.
 Repeat for `Rehome.bounce.cfg`, `Rehome.no-recheck.cfg`, `Rehome.tip-teardown.cfg` and
 `Rehome.write-uncapped.cfg`. The last three must violate `Bound`, `Link` and `WriteBound`

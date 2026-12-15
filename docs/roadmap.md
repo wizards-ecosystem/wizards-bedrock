@@ -182,7 +182,17 @@ chosen later.
 
 ## 7. Where the code stands
 
-What exists today that each phase must replace or build on; `docs/architecture.md` has the detail.
+Bedrock qualified through Phase 10 on December 14, 2026. Phase 11 starts with world
+snapshot, clone and resume. The store can already recover a sealed image by digest.
+A running world's threads, rings and handles still have to be captured together.
+
+At `c4b0202d`, `cargo xtask ci`, the four-CPU release boot and all six driver checks
+passed on QEMU. The release and debug self-tests and the four-CPU boot each passed 46/46.
+Fresh Workstation boots of both images passed `qualify-vmware`. The self-test passed 46/46
+and the shipped terminal answered `help` and `ls`. The 12 Verus roots were unchanged from
+`8d9c7f07`. The standard TLC results combine the unchanged cases from `9d38b89a` with
+the current IdleRoot and ProcessExit runs. The wider Rehome searches remain inconclusive
+as recorded in `docs/architecture.md`.
 
 Phase 7:
 - The root world exists with its arena, record and object pools, and each process with its handle
@@ -306,6 +316,10 @@ Phase 9:
 - Qualification requires all device comparisons within the ten percent band. The four-pair
   TAP run and VMware qualification need their respective hosts. The 82574L check has one
   active hardware pair and cannot demonstrate four concurrent pairs.
+- All six checks passed again on December 14 at `436b161b` after the TAP relay lifetime
+  fix. Median fenced throughput relative to the kernel was 101.1% for the 82574L, 95.90%
+  for VirtIO block, 95.01% and 94.92% for NVMe with 512-byte and 4 KiB blocks, and 103.34%
+  for four-pair VirtIO network. All six recoveries took 24 to 36 ms. These are QEMU results.
 
 Phase 10:
 - The normal NVMe path bounds reads by MDTS and uses PRP lists for 512-byte and 4 KiB blocks
