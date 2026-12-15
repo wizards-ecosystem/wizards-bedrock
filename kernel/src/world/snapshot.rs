@@ -1,6 +1,7 @@
 use core::sync::atomic::Ordering;
 
 use native_abi::ring::status;
+use world_tree::archive::{self, Format, Header};
 use world_tree::{Installation, Limits, NodeRef, WorldState};
 use wost::arch::current::cpu::CounterAccess;
 use wost::mm::pool;
@@ -265,22 +266,24 @@ fn with_snapshot<T>(
     result
 }
 
+const FORMAT: Format = Format {
+    ring: native_abi::ring::VERSION,
+    entry: native_abi::entry::VERSION,
+};
+
 impl Image {
     fn save(&self, out: &mut impl Write) -> Result<(), u32> {
-        out.bytes(b"WZWORLD4")?;
-        out.u32(native_abi::ring::VERSION)?;
-        out.u64(native_abi::entry::VERSION)?;
-        out.u32(self.request.per_colour)?;
-        out.u64(self.request.mask)?;
-        out.u32(self.request.limits.descendants)?;
-        out.u32(self.request.limits.threads)?;
-        out.u32(self.request.limits.handles)?;
-        out.u64(self.request.time.precision_ns)?;
-        out.u8(u8::from(self.request.time.counter == CounterAccess::Raw))?;
-        out.u64(self.elapsed)?;
-        let count = self.processes.installation.installed();
-        out.u32(count)?;
-        for index in 0..count {
+        let header = Header {
+            per_colour: self.request.per_colour,
+            mask: self.request.mask,
+            limits: self.request.limits,
+            precision_ns: self.request.time.precision_ns,
+            raw_counter: self.request.time.counter == CounterAccess::Raw,
+            elapsed: self.elapsed,
+            processes: self.processes.installation.installed(),
+        };
+        out.bytes(&FORMAT.encode(header).ok_or(status::BAD_BUFFER)?)?;
+        for index in 0..header.processes {
             self.processes
                 .get(index)?
                 .save(out, self.processes.preceding(index)?)?;
@@ -293,36 +296,25 @@ impl Image {
         owner: &World,
         input: &mut impl Read,
     ) -> Result<Self, u32> {
-        let mut magic = [0; 8];
-        input.bytes(&mut magic)?;
-        if magic != *b"WZWORLD4"
-            || input.u32()? != native_abi::ring::VERSION
-            || input.u64()? != native_abi::entry::VERSION
-        {
+        let mut bytes = [0; archive::BYTES];
+        input.bytes(&mut bytes)?;
+        let Header {
+            per_colour,
+            mask,
+            limits,
+            precision_ns,
+            raw_counter,
+            elapsed,
+            processes: count,
+        } = FORMAT.decode(&bytes).ok_or(status::BAD_BUFFER)?;
+        if !crate::timepage::is_ladder_precision(precision_ns) {
             return Err(status::BAD_BUFFER);
         }
-        let per_colour = input.u32()?;
-        let mask = input.u64()?;
-        let limits = Limits {
-            descendants: input.u32()?,
-            threads: input.u32()?,
-            handles: input.u32()?,
+        let counter = if raw_counter {
+            CounterAccess::Raw
+        } else {
+            CounterAccess::Trapped
         };
-        let precision_ns = input.u64()?;
-        let counter = match input.u8()? {
-            0 => CounterAccess::Trapped,
-            1 => CounterAccess::Raw,
-            _ => return Err(status::BAD_BUFFER),
-        };
-        let elapsed = input.u64()?;
-        let count = input.u32()?;
-        if per_colour == 0
-            || mask == 0
-            || !crate::timepage::is_ladder_precision(precision_ns)
-            || !elapsed.is_multiple_of(precision_ns)
-        {
-            return Err(status::BAD_BUFFER);
-        }
         let request = Request {
             per_colour,
             mask,

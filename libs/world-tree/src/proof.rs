@@ -3,6 +3,8 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 #[cfg(verus_only)]
+use crate::archive::{BYTES, Format, Header, MAGIC};
+#[cfg(verus_only)]
 use crate::{
     BudgetRefusal, CreationEvent, CreationStep, DescendantRefusal, Limits, NodeRef, ProcessState,
     ProcessStep, Progress, WorldEvent, WorldState, WorldStep,
@@ -10,6 +12,75 @@ use crate::{
 use crate::{Budgets, Creation, Descendants, Installation, Path};
 
 verus! {
+
+pub open spec fn word(b: Seq<u8>) -> u32
+    recommends b.len() == 4,
+{
+    (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24)
+}
+
+pub open spec fn wide(b: Seq<u8>) -> u64
+    recommends b.len() == 8,
+{
+    (word(b[0..4]) as u64) | ((word(b[4..8]) as u64) << 32)
+}
+
+pub proof fn lemma_word(x: u32)
+    ensures
+        (x as u8 as u32) | (((x >> 8) as u8 as u32) << 8)
+            | (((x >> 16) as u8 as u32) << 16) | (((x >> 24) as u8 as u32) << 24) == x,
+{
+    assert((x as u8 as u32) | (((x >> 8) as u8 as u32) << 8)
+        | (((x >> 16) as u8 as u32) << 16) | (((x >> 24) as u8 as u32) << 24) == x) by (bit_vector);
+}
+
+pub proof fn lemma_wide(x: u64)
+    ensures (x as u32 as u64) | (((x >> 32) as u32 as u64) << 32) == x,
+{
+    assert((x as u32 as u64) | (((x >> 32) as u32 as u64) << 32) == x) by (bit_vector);
+}
+
+pub open spec fn valid_header(h: Header) -> bool {
+    &&& h.per_colour > 0
+    &&& h.mask != 0
+    &&& h.precision_ns > 0
+    &&& h.elapsed % h.precision_ns == 0
+    &&& 0 < h.processes <= h.limits.threads
+}
+
+pub open(crate) spec fn decode_header(format: Format, bytes: [u8; BYTES]) -> Option<Header> {
+    let b = bytes@;
+    let h = Header {
+        per_colour: word(b[20..24]),
+        mask: wide(b[24..32]),
+        limits: Limits {
+            descendants: word(b[32..36]),
+            threads: word(b[36..40]),
+            handles: word(b[40..44]),
+        },
+        precision_ns: wide(b[44..52]),
+        raw_counter: b[52] == 1,
+        elapsed: wide(b[53..61]),
+        processes: word(b[61..65]),
+    };
+    let admitted = {
+        &&& forall|i: int| 0 <= i < 8 ==> #[trigger] b[i] == MAGIC@[i]
+        &&& word(b[8..12]) == format.ring
+        &&& wide(b[12..20]) == format.entry
+        &&& b[52] <= 1
+        &&& valid_header(h)
+    };
+    if admitted { Some(h) } else { None }
+}
+
+pub proof fn lemma_version_pinned(f: Format, other: Format, b: [u8; BYTES])
+    requires
+        decode_header(f, b).is_some(),
+        f != other,
+    ensures
+        decode_header(other, b).is_none(),
+{
+}
 
 pub open spec fn clone_identity(node: NodeRef) -> int {
     node.node * 0x1_0000_0000 + node.generation
