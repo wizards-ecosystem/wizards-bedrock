@@ -7,7 +7,7 @@ mod root;
 
 use core::fmt;
 
-use bedrock_sha256::{Hasher, digest};
+use bedrock_sha256::{Accelerator, Hasher, digest, digest_with};
 pub use store_publication::BLOCK_BYTES;
 use store_publication::{Allocation, FIRST_BLOCK};
 
@@ -163,13 +163,23 @@ impl<'a, M: Medium> Store<'a, M> {
         len: u64,
         sink: impl FnMut(u64, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.read_into_with(digest, len, sink, None)
+    }
+
+    pub fn read_into_with(
+        &mut self,
+        digest: Digest,
+        len: u64,
+        sink: impl FnMut(u64, &[u8]) -> Result<(), Error>,
+        accelerator: Option<Accelerator>,
+    ) -> Result<(), Error> {
         let mut scratch = [0; BLOCK_BYTES];
         let root = self.current(&mut scratch)?;
         let reader = image(self.medium, root, digest, &mut scratch)?;
         if reader.len() != len {
             return Err(Error::DigestMismatch);
         }
-        reader.stream(
+        reader.with_accelerator(accelerator).stream(
             self.medium,
             digest,
             sink,
@@ -292,8 +302,17 @@ impl Reference {
     }
 
     fn load(self, medium: &mut impl Medium, into: &mut Block) -> Result<(), Error> {
+        self.load_with(medium, into, None)
+    }
+
+    fn load_with(
+        self,
+        medium: &mut impl Medium,
+        into: &mut Block,
+        accelerator: Option<Accelerator>,
+    ) -> Result<(), Error> {
         medium.read(self.block, into)?;
-        if digest(into) != self.hash {
+        if digest_with(into, accelerator) != self.hash {
             return Err(Error::Corrupt);
         }
         Ok(())

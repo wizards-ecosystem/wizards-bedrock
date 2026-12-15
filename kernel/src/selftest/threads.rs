@@ -1,7 +1,7 @@
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use wost::arch::current::{task, xstate};
+use wost::arch::current::{sha256, task, xstate};
 
 use super::clocks::spins_until;
 use super::runs_until;
@@ -28,8 +28,11 @@ pub(super) fn every_enabled_state_component_survives_a_switch(context: &mut Thre
         return xstate::bytes() == 0 && xstate::extended_control() == 0;
     }
 
+    let payload: [u8; 193] = core::array::from_fn(|index| index as u8);
+    let digest = bedrock_sha256::digest(&payload);
     // Reading pops x87, so the probe is installed again for the switch.
     if !xstate::write_probe(MINE)
+        || bedrock_sha256::digest_with(&payload, sha256::accelerator()) != digest
         || xstate::read_probe() != Some(MINE)
         || !xstate::write_probe(MINE)
     {

@@ -587,6 +587,15 @@ fn cpuid(leaf: u32, sub_leaf: u32) -> CpuidResult {
     }
 }
 
+pub(super) fn supports_sha256() -> bool {
+    const SSSE3: u32 = 1 << 9;
+    const SSE41: u32 = 1 << 19;
+    const SHA: u32 = 1 << 29;
+    max_leaf(0) >= 7
+        && cpuid(1, 0).ecx & (SSSE3 | SSE41) == SSSE3 | SSE41
+        && cpuid(7, 0).ebx & SHA != 0
+}
+
 fn read_cr0() -> u64 {
     let value: u64;
     // SAFETY: reading a control register in ring 0 has no preconditions and no effects.

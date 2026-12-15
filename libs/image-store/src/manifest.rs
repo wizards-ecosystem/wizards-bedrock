@@ -1,4 +1,4 @@
-use bedrock_sha256::{Hasher, digest};
+use bedrock_sha256::{Accelerator, Hasher, digest};
 
 use crate::{
     BLOCK_BYTES, Block, Digest, Error, FIRST_BLOCK, MAX_IMAGE_BYTES, Medium, Reference, Value,
@@ -147,6 +147,7 @@ impl Builder {
 
 #[derive(Debug)]
 pub(super) struct Reader {
+    accelerator: Option<Accelerator>,
     layout: Layout,
     root: Reference,
     start: u64,
@@ -178,7 +179,13 @@ impl Reader {
             start,
             tail,
             loaded_leaf: None,
+            accelerator: None,
         })
+    }
+
+    pub(super) fn with_accelerator(mut self, accelerator: Option<Accelerator>) -> Self {
+        self.accelerator = accelerator;
+        self
     }
 
     pub(super) const fn len(&self) -> u64 {
@@ -194,7 +201,7 @@ impl Reader {
         data: &mut Block,
     ) -> Result<u64, Error> {
         let mut present = 0;
-        let mut hasher = Hasher::new();
+        let mut hasher = Hasher::with_accelerator(self.accelerator);
         for index in 0..self.layout.chunks() {
             if self.chunk(medium, index, scratch, data)? {
                 present += 1;
@@ -245,7 +252,7 @@ impl Reader {
         {
             return Err(Error::Corrupt);
         }
-        reference.load(medium, data)?;
+        reference.load_with(medium, data, self.accelerator)?;
         let bytes = self.layout.chunk_bytes(chunk);
         if data[bytes..].iter().any(|&byte| byte != 0) {
             return Err(Error::Corrupt);

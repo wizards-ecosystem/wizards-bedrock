@@ -378,6 +378,12 @@ pub(super) fn on_entry_area() -> bool {
     (WINDOW..WINDOW + WINDOW_BYTES).contains(&this)
 }
 
+pub(super) fn covers_frozen_areas(mask: u64) -> bool {
+    let claimed = CLAIMED.load(Ordering::Acquire);
+    let count = claimed & !FROZEN;
+    claimed & FROZEN != 0 && count != 0 && mask.trailing_ones() as usize >= count
+}
+
 pub(super) fn freeze_areas() -> usize {
     let seen = CLAIMED.load(Ordering::Acquire);
     if seen & FROZEN != 0 {

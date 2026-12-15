@@ -102,6 +102,7 @@ pub fn init() -> Option<Extended> {
         SaveForm::Standard
     };
     FORM.store(form as u8, Ordering::Release);
+    super::sha256::register();
     Some(Extended {
         bytes,
         mask,
@@ -126,6 +127,7 @@ pub fn join() -> bool {
     // SAFETY: the same components the boot processor enabled, each reported available here, with
     // `CR4.OSXSAVE` just set.
     unsafe { set_extended_control(mask) };
+    super::sha256::register();
     true
 }
 

@@ -18,8 +18,14 @@ const INITIAL_STATE: [u32; 8] = [
 
 const BLOCK_SIZE: usize = 64;
 
+pub type Accelerator = fn(&mut [u32; 8], &[[u8; BLOCK_SIZE]], &[u32; 64]);
+
 pub fn digest(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Hasher::new();
+    digest_with(data, None)
+}
+
+pub fn digest_with(data: &[u8], accelerator: Option<Accelerator>) -> [u8; 32] {
+    let mut hasher = Hasher::with_accelerator(accelerator);
     let byte_length = data.len() as u128;
     assert!(
         byte_length <= u128::from(u64::MAX / 8),
@@ -33,6 +39,7 @@ pub fn digest(data: &[u8]) -> [u8; 32] {
 #[derive(Debug)]
 pub struct Hasher {
     state: [u32; 8],
+    accelerator: Option<Accelerator>,
     buffer: [u8; BLOCK_SIZE],
     buffered: usize,
     bytes: u64,
@@ -40,8 +47,13 @@ pub struct Hasher {
 
 impl Hasher {
     pub const fn new() -> Self {
+        Self::with_accelerator(None)
+    }
+
+    pub const fn with_accelerator(accelerator: Option<Accelerator>) -> Self {
         Self {
             state: INITIAL_STATE,
+            accelerator,
             buffer: [0; BLOCK_SIZE],
             buffered: 0,
             bytes: 0,
@@ -77,8 +89,14 @@ impl Hasher {
         }
 
         let (blocks, remainder) = data.as_chunks::<BLOCK_SIZE>();
-        for block in blocks {
-            compress(&mut self.state, block);
+        if !blocks.is_empty()
+            && let Some(accelerate) = self.accelerator
+        {
+            accelerate(&mut self.state, blocks, &ROUND_CONSTANTS);
+        } else {
+            for block in blocks {
+                compress(&mut self.state, block);
+            }
         }
         self.buffer[..remainder.len()].copy_from_slice(remainder);
         self.buffered = remainder.len();

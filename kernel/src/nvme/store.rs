@@ -197,7 +197,12 @@ pub(crate) fn load_world(
     with_world_store(|medium| {
         medium.controller.data.invalidate();
         medium.read_ahead = true;
-        Store::open(medium, WORLD_STORE_OWNER)?.read_into(digest, bytes, sink)
+        Store::open(medium, WORLD_STORE_OWNER)?.read_into_with(
+            digest,
+            bytes,
+            sink,
+            wost::arch::current::sha256::accelerator(),
+        )
     })
 }
 

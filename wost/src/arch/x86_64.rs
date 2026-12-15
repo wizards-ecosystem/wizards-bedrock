@@ -10,6 +10,7 @@ pub mod percpu;
 pub mod pic;
 pub mod port;
 pub mod segment;
+pub mod sha256;
 pub(crate) mod shared_memory;
 mod table;
 pub mod task;

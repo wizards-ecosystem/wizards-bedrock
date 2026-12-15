@@ -228,6 +228,10 @@ Extended state is saved eagerly on every switch into an area of the thread's tas
 `XCR0` enables the x87, SSE and AVX components the processor has, and a fresh thread starts from the
 architectural zero image. Each switch also reloads the data selectors and the `FS` base. Without
 extended state ring 3 stays closed. The kernel itself is built `+soft-float`.
+The store's SHA-256 reader can use a whole-block compressor in `wost` once every
+processor in the frozen set reports SHA, SSSE3 and SSE4.1. It saves and restores
+the XMM registers it uses. Both the chunk and image digests are checked with
+either compressor.
 
 `libs/x86-cpuid` decodes `IA32_ARCH_CAPABILITIES` and decides the speculation posture; an absent
 capability word never counts as immunity. Boot enables enhanced IBRS where it is offered. The

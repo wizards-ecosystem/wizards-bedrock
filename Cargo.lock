@@ -754,6 +754,7 @@ name = "wost"
 version = "0.5.0"
 dependencies = [
  "address",
+ "bedrock-sha256",
  "e1000e",
  "frame-space",
  "limine",

@@ -1329,6 +1329,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   enough for its trailer and the stream footer. Forward compaction and backward
   expansion each need one chunk of scratch. The kernel sizes the allocation
   from its receipt before taking any length from the device.
+- **D-901** Select SHA instructions for whole blocks only when every processor
+  in the frozen set supports SHA, SSSE3 and SSE4.1 with isolated extended state.
+  A stream can migrate during compression. Preserve its live vector registers
+  and keep buffering, padding and the scalar fallback in `bedrock-sha256`.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's

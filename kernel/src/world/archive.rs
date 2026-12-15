@@ -175,7 +175,7 @@ impl Archive {
     }
 
     fn digest(&self) -> Result<[u8; 32], u32> {
-        let mut hash = Hasher::new();
+        let mut hash = Hasher::with_accelerator(wost::arch::current::sha256::accelerator());
         while hash.bytes() < self.bytes {
             let len = (self.bytes - hash.bytes()).min(CHUNK as u64);
             let bytes = self.prefix(hash.bytes(), len as usize)?;
