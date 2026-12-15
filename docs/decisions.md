@@ -1324,6 +1324,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   the count and first position of changed bytes. Live ring, data and clock
   mappings have no comparable saved memory object. Store receipts grant
   restore only.
+- **D-900** Compact zero lines after page deduplication so dictionary references
+  keep their original offsets. A compact chunk saves at least one 64-byte line,
+  enough for its trailer and the stream footer. Forward compaction and backward
+  expansion each need one chunk of scratch. The kernel sizes the allocation
+  from its receipt before taking any length from the device.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's

@@ -900,7 +900,7 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 55 | `WorldLoad` | root restores a receipt with `SPAWN` into a fresh child. Returns the world handle and continuation identity |
 | 56 | `WorldDiff` | root compares a page at aligned virtual address `offset` in process ordinal `argument` with `INSPECT` on both resident snapshots (`handle`, `second`). Returns the differing byte count and first differing offset, or 0 and 4096 for equality |
 
-The receipt pins the digest and length. The archive binds the native entry and ring versions,
+The receipt pins the digest, stored length and expanded length. The archive binds the native entry and ring versions,
 resource limits, clock policy and elapsed time to the saved process set. Each process carries its
 continuation, event counter, handle slots, drained ring, memory records, bytes and working set.
 Restore checks the entire stream before admitting a child. A sealed object at the same extent
@@ -908,6 +908,14 @@ as in the preceding process can refer to that backing after a full byte comparis
 Other pages encode as zero, a literal or a reference to a byte-identical earlier literal in a
 bounded dictionary. The manager can close the resident snapshot and retire its source before
 loading a receipt. Only the `Worlds` NVMe lease admits this writer.
+
+After page deduplication, a complete 3,968-byte chunk can omit zero 64-byte
+lines. Its retained lines precede a little-endian trailer with the preceding
+sparse chunk number (one-based, zero ends the chain), byte count (both u32)
+and omission mask (u64, first line in bit 61). Dense chunks and the final
+partial chunk stay verbatim. A shorter stream ends with `WZSPARS1`, expanded
+length (u64) and last sparse chunk number (u32). Restore validates both digest
+levels before expanding backward in the space the receipt reserved.
 
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
 (4), `CANCELLED` (5), `NOT_FOUND` (6, no matching operation, mapping or image), `NO_ROOM` (7),

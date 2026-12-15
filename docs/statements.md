@@ -101,6 +101,8 @@ against them. A statement changes only together with the code it governs.
 
 - **Store resume.** A receipt names exactly the bytes of one published snapshot.
   Loading it requires the same volume owner, length, digest and ABI versions.
+  Sparse expansion must reproduce every omitted zero and every retained byte
+  without overwriting unread input or exceeding the receipt's expanded size.
   Failure exposes no partial world. The table mixer crosses the store. World keys,
   generator state and process references stay out of the archive.
 

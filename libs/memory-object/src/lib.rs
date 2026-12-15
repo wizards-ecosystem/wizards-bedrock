@@ -11,6 +11,7 @@ pub mod proof;
 mod quota;
 mod records;
 pub mod snapshot;
+pub mod sparse;
 mod state;
 
 pub use mapper::{MapperEvent, MapperRefusal, MapperSlot, MapperState};

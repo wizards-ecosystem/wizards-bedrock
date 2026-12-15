@@ -8,6 +8,54 @@ use vstd::prelude::*;
 
 verus! {
 
+pub open spec fn mask_limit(i: int) -> int {
+    (1u64 << (i as u64)) as int
+}
+
+pub(crate) proof fn lemma_mask_limit(i: u64)
+    requires i < 62,
+    ensures
+        mask_limit(i + 1) == 2 * mask_limit(i as int),
+        mask_limit(i + 1) <= u64::MAX,
+{
+    assert((1u64 << (i + 1)) == 2 * (1u64 << i)) by (bit_vector)
+        requires i < 62;
+}
+
+pub open spec fn zero_line() -> Seq<u8> {
+    Seq::new(64, |_: int| 0u8)
+}
+
+pub open spec fn join_lines(prefix: Option<Seq<u8>>, suffix: Seq<u8>) -> Option<Seq<u8>> {
+    match prefix {
+        Some(bytes) => Some(bytes + suffix),
+        None => None,
+    }
+}
+
+pub(crate) proof fn lemma_join_lines(prefix: Option<Seq<u8>>, line: Seq<u8>, suffix: Seq<u8>)
+    ensures join_lines(join_lines(prefix, line), suffix) == join_lines(prefix, line + suffix),
+{
+    if let Some(bytes) = prefix {
+        assert((bytes + line) + suffix =~= bytes + (line + suffix));
+    }
+}
+
+pub open spec fn expand_lines(mask: int, data: Seq<u8>, lines: int) -> Option<Seq<u8>>
+    decreases lines,
+{
+    if lines <= 0 {
+        if mask == 0 && data.len() == 0 { Some(seq![]) } else { None }
+    } else if mask % 2 == 1 {
+        join_lines(expand_lines(mask / 2, data, lines - 1), zero_line())
+    } else if data.len() < 64 {
+        None
+    } else {
+        let cut = data.len() - 64;
+        join_lines(expand_lines(mask / 2, data.take(cut), lines - 1), data.skip(cut))
+    }
+}
+
 impl crate::archive::Dictionary {
     pub open(crate) spec fn view(&self) -> Seq<u64> {
         self.slots@
