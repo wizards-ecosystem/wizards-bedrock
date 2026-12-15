@@ -272,9 +272,22 @@ impl Pair {
             .receive
             .post(memory, frames.len())
             .map_err(ExchangeError::Ring)?;
+        let batch = if frames.is_empty() {
+            None
+        } else {
+            Some(Batch::new(receive, tail).ok_or(ExchangeError::Ring(Error::Capacity))?)
+        };
         let mut sequence = signal
             .publish(receive, tail)
             .map_err(ExchangeError::Signal)?;
+        if let Some(batch) = batch {
+            while !batch
+                .completed(|page, offset, status| memory.read(page, offset, status))
+                .map_err(ExchangeError::Ring)?
+            {
+                sequence = signal.wait(sequence).map_err(ExchangeError::Signal)?;
+            }
+        }
         for _ in frames {
             while !self
                 .transmit
