@@ -87,6 +87,11 @@ against them. A statement changes only together with the code it governs.
 
 ## Worlds
 
+- **Copy.** A snapshot contains only a frozen leaf's admitted state. An unsupported
+  reference refuses capture. All continuations in a clone see the same fresh identity
+  and start after every process is installed. Writable pages and rings are private.
+  Each shared backing survives the last translation that can reach it.
+
 - **Freeze.** A live leaf freezes only with at least one parked thread, every charged
   thread parked and no spawn in progress. Each parks once per resume generation after
   its ring has drained. No spawn or child joins while frozen. Resume advances the

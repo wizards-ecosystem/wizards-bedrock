@@ -1,0 +1,506 @@
+use memory_object::{Extent, ObjectState, RECORDS, Seal};
+use native_abi::ring::status;
+use world_tree::NodeRef;
+use wost::arch::current::paging::{AddressSpace, FrameRef, MapError, UserAccess};
+use wost::mm::pool::{self, Earmark, Usage};
+use wost::mm::slab::Blank;
+use x86_paging::{Flags, PAGE_SIZE, tables_for};
+
+use super::{COPY_CHUNK, Mapping, Page, PrivatePage, Source, Space, Target, copy_object, release};
+use crate::arena::{Local, Pages};
+use crate::memory::{self, Foreign, Kind, MemoryObject};
+use crate::thread::ThreadContext;
+use crate::world::{self, MemoryPool, World, registry};
+
+#[derive(Debug)]
+pub(crate) struct Image {
+    owner: NodeRef,
+    records: Pages<Records>,
+    accessed: Pages<Bitmap>,
+}
+
+#[derive(Debug)]
+struct Records([Option<Saved>; RECORDS]);
+
+impl Blank for Records {
+    const BLANK: Self = Self([None; RECORDS]);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Saved {
+    extent: Extent,
+    access: UserAccess,
+    backing: Backing,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Backing {
+    Object {
+        memory: Local<MemoryObject>,
+        first: u32,
+        state: ObjectState,
+    },
+    Alias {
+        position: usize,
+        first: u32,
+    },
+    Private(Local<MemoryObject>),
+    Shared(Page),
+    Guard,
+    Reserved,
+}
+
+const WORDS: usize = 256;
+const BITS: u64 = WORDS as u64 * u64::BITS as u64;
+
+#[derive(Debug)]
+struct Bitmap([u64; WORDS]);
+
+impl Blank for Bitmap {
+    const BLANK: Self = Self([0; WORDS]);
+}
+
+fn bit(accessed: &mut Pages<Bitmap>, page: u64) -> Option<(&mut u64, u64)> {
+    let block = accessed.get_mut(u32::try_from(page / BITS).ok()?)?;
+    let word = (page % BITS) / u64::from(u64::BITS);
+    Some((
+        block.0.get_mut(word as usize)?,
+        1 << (page % u64::from(u64::BITS)),
+    ))
+}
+
+impl Image {
+    pub(crate) fn capture(
+        context: &mut ThreadContext,
+        from: &World,
+        owner: &World,
+        space: &mut Space,
+    ) -> Result<Self, u32> {
+        if world::root() != Some(owner.node()) || !from.scheduler_path().contains(owner.node()) {
+            return Err(status::DENIED);
+        }
+        let mut pages = 0u64;
+        for position in 0..space.records().count() {
+            let record = space.records().get(position).ok_or(status::DEAD)?;
+            match record.value.target {
+                Target::Object { .. } | Target::Snapshot { .. } | Target::Private => {
+                    pages = pages
+                        .checked_add(record.extent.pages())
+                        .ok_or(status::LIMIT)?;
+                }
+                Target::Shared(_) | Target::Reserved | Target::Guard => {}
+                Target::Foreign { .. } | Target::Template(_) => return Err(status::DENIED),
+            }
+        }
+        let blocks = u32::try_from(pages.div_ceil(BITS)).map_err(|_| status::LIMIT)?;
+        let frames = Pages::<Records>::frames_for(1) + Pages::<Bitmap>::frames_for(blocks);
+        let mut earmark =
+            pool::earmark(context, owner.arena(), frames).map_err(|_| status::NO_MEMORY)?;
+        let mut image = Self {
+            owner: owner.node(),
+            records: Pages::build(&mut earmark, 1),
+            accessed: Pages::build(&mut earmark, blocks),
+        };
+        let records = image.records.get_mut(0).ok_or(status::DEAD)?;
+        let mut page = 0;
+        for (position, slot) in records.0.iter_mut().enumerate() {
+            let Some(record) = space.records().get(position) else {
+                break;
+            };
+            let target = record.value.target;
+            if matches!(
+                target,
+                Target::Object { .. } | Target::Snapshot { .. } | Target::Private
+            ) {
+                for at in record.extent.first()..record.extent.end() {
+                    let (_, flags) = space.address.lookup(at * PAGE_SIZE).ok_or(status::BUSY)?;
+                    if flags.contains(Flags::ACCESSED) {
+                        let (word, mask) = bit(&mut image.accessed, page).ok_or(status::LIMIT)?;
+                        *word |= mask;
+                    }
+                    page += 1;
+                }
+            }
+            let backing = match target {
+                Target::Object { memory, first } => {
+                    if let Some(position) = alias(space, memory, position) {
+                        Backing::Alias { position, first }
+                    } else {
+                        let source = from.memories.hold(memory).ok_or(status::DEAD)?;
+                        if source.kind() != Kind::Sealable {
+                            return Err(status::DENIED);
+                        }
+                        let state = source.state();
+                        if state == ObjectState::Writable {
+                            exclusive(context, from, space, memory)?;
+                        }
+                        let seal = if state == ObjectState::SealedExec {
+                            ObjectState::SealedExec
+                        } else {
+                            ObjectState::SealedRead
+                        };
+                        let saved =
+                            duplicate(context, from, owner, memory, source.pages(), seal, owner)?;
+                        Backing::Object {
+                            memory: saved,
+                            first,
+                            state,
+                        }
+                    }
+                }
+                Target::Snapshot { object, first } if object.world == owner.node() => {
+                    let state = object.reach().ok_or(status::DEAD)?.state();
+                    owner
+                        .memories
+                        .acquire(object.memory)
+                        .map_err(|_| status::LIMIT)?;
+                    Backing::Object {
+                        memory: object.memory,
+                        first,
+                        state,
+                    }
+                }
+                Target::Private => {
+                    let page = space.private.as_ref().ok_or(status::DEAD)?;
+                    Backing::Private(save_private(context, owner, page)?)
+                }
+                Target::Shared(page) => Backing::Shared(page),
+                Target::Guard => Backing::Guard,
+                Target::Reserved => Backing::Reserved,
+                _ => return Err(status::DENIED),
+            };
+            *slot = Some(Saved {
+                extent: record.extent,
+                access: record.value.access,
+                backing,
+            });
+        }
+        Ok(image)
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        context: &mut ThreadContext,
+        owner: &World,
+        to: &World,
+        isolated: bool,
+    ) -> Result<Space, u32> {
+        if self.owner != owner.node() || !to.scheduler_path().contains(self.owner) {
+            return Err(status::DENIED);
+        }
+        let usage = pool::usage(to.arena()).ok_or(status::DEAD)?;
+        let records = self.records.get_mut(0).ok_or(status::DEAD)?;
+        let mut frames = AddressSpace::user_root_tables(isolated)
+            .and_then(|n| n.checked_add(Space::frames_for()))
+            .ok_or(status::NO_MEMORY)?;
+        for record in records.0.iter().flatten() {
+            if !matches!(
+                record.backing,
+                Backing::Shared(_) | Backing::Guard | Backing::Reserved
+            ) {
+                let tables =
+                    u32::try_from(tables_for(record.extent.pages())).map_err(|_| status::LIMIT)?;
+                frames = frames.checked_add(tables).ok_or(status::NO_MEMORY)?;
+            }
+        }
+        let mut tables =
+            pool::earmark(context, to.arena(), frames).map_err(|_| status::NO_MEMORY)?;
+        let address = if isolated {
+            AddressSpace::for_user_isolated(&mut tables)
+        } else {
+            AddressSpace::for_user(&mut tables)
+        }
+        .map_err(|_| status::NO_MEMORY)?;
+        let mut space = Space::new(address, to.placement_seed(), &mut tables);
+        let mut restore = Restore {
+            context,
+            owner,
+            to,
+            usage: &usage,
+            tables: &mut tables,
+            accessed: &mut self.accessed,
+            page: 0,
+        };
+        for &record in records.0.iter().flatten() {
+            if let Err(reason) = restore.install(&mut space, record) {
+                space.clear(context, to);
+                if let Err(error) = space.address.reclaim(None) {
+                    panic!("an unpublished snapshot space refused reclamation: {error}");
+                }
+                return Err(reason);
+            }
+        }
+        Ok(space)
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        let owner =
+            registry::hold(self.owner).unwrap_or_else(|| panic!("the snapshot owner disappeared"));
+        if let Some(records) = self.records.get_mut(0) {
+            for record in records.0.iter().flatten() {
+                if let Backing::Object { memory, .. } | Backing::Private(memory) = record.backing {
+                    memory::release(&owner, memory);
+                }
+            }
+        }
+    }
+}
+
+fn alias(space: &mut Space, memory: Local<MemoryObject>, before: usize) -> Option<usize> {
+    let records = space.records();
+    (0..before.min(records.count())).find(|&i| {
+        records.get(i).is_some_and(
+            |record| matches!(record.value.target, Target::Object { memory: m, .. } if m == memory),
+        )
+    })
+}
+
+fn exclusive(
+    context: &mut ThreadContext,
+    from: &World,
+    space: &Space,
+    memory: Local<MemoryObject>,
+) -> Result<(), u32> {
+    let mut last = None;
+    while let Some(key) = from.processes.after(last) {
+        last = Some(key);
+        let process = from.processes.hold(key).ok_or(status::BUSY)?;
+        if process.is_ending() {
+            return Err(status::BUSY);
+        }
+        if process.launch().root == space.address.root() {
+            continue;
+        }
+        let shared = process
+            .with_space(context, |_, other| alias(other, memory, RECORDS).is_some())
+            .ok_or(status::BUSY)?;
+        if shared {
+            return Err(status::DENIED);
+        }
+    }
+    Ok(())
+}
+
+fn reserve(context: &mut ThreadContext, world: &World, pages: u32) -> Result<Earmark, u32> {
+    let frames = MemoryPool::frames_for(1)
+        .and_then(|pool| pool.checked_add(MemoryObject::frames_for(pages, 0)?))
+        .ok_or(status::NO_MEMORY)?;
+    pool::earmark(context, world.arena(), frames).map_err(|_| status::NO_MEMORY)
+}
+
+fn duplicate(
+    context: &mut ThreadContext,
+    from: &World,
+    to: &World,
+    memory: Local<MemoryObject>,
+    pages: u32,
+    state: ObjectState,
+    payer: &World,
+) -> Result<Local<MemoryObject>, u32> {
+    let mut earmark = reserve(context, to, pages)?;
+    let charged = if state == ObjectState::SealedExec {
+        payer.code.debit(pages).map_err(|_| status::NO_QUOTA)?;
+        Some(payer.node())
+    } else {
+        None
+    };
+    Ok(copy_object(
+        context,
+        (from, to),
+        &mut earmark,
+        memory,
+        (state, charged),
+    ))
+}
+
+fn save_private(
+    context: &mut ThreadContext,
+    owner: &World,
+    page: &PrivatePage,
+) -> Result<Local<MemoryObject>, u32> {
+    let mut earmark = reserve(context, owner, 1)?;
+    let object = MemoryObject::new(&mut earmark, Kind::Sealable, 1, 0);
+    object.acquire_writer().map_err(|_| status::BUSY)?;
+    let mut chunk = [0; COPY_CHUNK];
+    let copied = (0..PAGE_SIZE as usize).step_by(chunk.len()).all(|offset| {
+        page.read_at(context, offset, &mut chunk) && object.write(offset as u64, &chunk)
+    });
+    object.release_writer();
+    if !copied {
+        return Err(status::BAD_BUFFER);
+    }
+    object
+        .seal(context, Seal::Read, None)
+        .map_err(|_| status::BUSY)?;
+    Ok(owner.memories.insert(&mut earmark, || object))
+}
+
+struct Restore<'a> {
+    context: &'a mut ThreadContext,
+    owner: &'a World,
+    to: &'a World,
+    usage: &'a Usage,
+    tables: &'a mut Earmark,
+    accessed: &'a mut Pages<Bitmap>,
+    page: u64,
+}
+
+impl Restore<'_> {
+    fn install(&mut self, space: &mut Space, record: Saved) -> Result<(), u32> {
+        let target = match record.backing {
+            Backing::Object {
+                memory,
+                first,
+                state,
+            } => self.object(memory, first, state)?,
+            Backing::Alias { position, first } => {
+                let prior = space.records().get(position).ok_or(status::DEAD)?;
+                match prior.value.target {
+                    Target::Object { memory, .. } => {
+                        self.to
+                            .memories
+                            .acquire(memory)
+                            .map_err(|_| status::LIMIT)?;
+                        Target::Object { memory, first }
+                    }
+                    Target::Snapshot { object, .. } => {
+                        self.owner
+                            .memories
+                            .acquire(object.memory)
+                            .map_err(|_| status::LIMIT)?;
+                        Target::Snapshot { object, first }
+                    }
+                    _ => return Err(status::DENIED),
+                }
+            }
+            Backing::Private(memory) => {
+                let source = Source::acquire(self.owner, memory).ok_or(status::LIMIT)?;
+                if source.shares_colour(self.context, self.to.arena()) {
+                    let spare = pool::earmark(self.context, self.to.arena(), 1)
+                        .map_err(|_| status::NO_MEMORY)?;
+                    space.private = Some(PrivatePage::Shared { source, spare });
+                    Target::Private
+                } else {
+                    self.object(memory, 0, ObjectState::Writable)?
+                }
+            }
+            Backing::Guard => Target::Guard,
+            Backing::Reserved => Target::Reserved,
+            Backing::Shared(page) => Target::Shared(page),
+        };
+        if let Target::Object { memory, .. } = target
+            && record.access == UserAccess::Write
+            && !self
+                .to
+                .memories
+                .hold(memory)
+                .is_some_and(|object| object.acquire_writer().is_ok())
+        {
+            memory::release(self.to, memory);
+            return Err(status::BUSY);
+        }
+        let mapping = Mapping {
+            access: record.access,
+            target,
+        };
+        if space.records().insert(record.extent, mapping).is_err() {
+            release(self.to, mapping);
+            return Err(status::NO_ADDRESS);
+        }
+        let at = record.extent.first() * PAGE_SIZE;
+        match target {
+            Target::Object { .. } => space.fill(self.context, self.to, self.tables, at),
+            Target::Snapshot { object, first } => {
+                let source = self
+                    .owner
+                    .memories
+                    .hold(object.memory)
+                    .ok_or(status::DEAD)?;
+                self.prefetch(&source, first, record.extent.pages())?;
+                space.fill_from(
+                    self.context,
+                    &source,
+                    self.tables,
+                    record.extent,
+                    record.access,
+                    first,
+                )
+            }
+            Target::Private => {
+                let private = space.private.as_ref().ok_or(status::DEAD)?;
+                if self.hot(0)? && !private.read_at(self.context, 0, &mut [0]) {
+                    return Err(status::BAD_BUFFER);
+                }
+                private.fill(self.context, &mut space.address, self.tables, at)
+            }
+            _ => return Ok(()),
+        }
+        .map_err(|error| match error {
+            MapError::OutOfMemory => status::NO_MEMORY,
+            _ => status::NO_ADDRESS,
+        })?;
+        self.page += record.extent.pages();
+        Ok(())
+    }
+
+    fn object(
+        &mut self,
+        memory: Local<MemoryObject>,
+        first: u32,
+        state: ObjectState,
+    ) -> Result<Target, u32> {
+        let image = self.owner.memories.hold(memory).ok_or(status::DEAD)?;
+        if state != ObjectState::Writable && self.shares_colours(&image) {
+            self.owner
+                .memories
+                .acquire(memory)
+                .map_err(|_| status::LIMIT)?;
+            let object = Foreign {
+                world: self.owner.node(),
+                memory,
+            };
+            return Ok(Target::Snapshot { object, first });
+        }
+        let memory = duplicate(
+            self.context,
+            self.owner,
+            self.to,
+            memory,
+            image.pages(),
+            state,
+            self.owner,
+        )?;
+        Ok(Target::Object { memory, first })
+    }
+
+    fn shares_colours(&mut self, image: &MemoryObject) -> bool {
+        let colours = u64::from(pool::colours());
+        image
+            .frames(self.context, 0, u64::from(image.pages()), |_, frame| {
+                let FrameRef::Sealed(frame) = frame else {
+                    return Err(());
+                };
+                let colour = frame.address().get() / PAGE_SIZE % colours;
+                (self.usage.reserved_in(colour as usize) != 0)
+                    .then_some(())
+                    .ok_or(())
+            })
+            .is_ok()
+    }
+
+    fn hot(&mut self, offset: u64) -> Result<bool, u32> {
+        let (word, mask) = bit(self.accessed, self.page + offset).ok_or(status::LIMIT)?;
+        Ok(*word & mask != 0)
+    }
+
+    fn prefetch(&mut self, image: &MemoryObject, first: u32, pages: u64) -> Result<(), u32> {
+        for offset in 0..pages {
+            if self.hot(offset)? && !image.read((u64::from(first) + offset) * PAGE_SIZE, &mut [0]) {
+                return Err(status::BAD_BUFFER);
+            }
+        }
+        Ok(())
+    }
+}

@@ -14,9 +14,11 @@ use crate::memory::{self, Claim, Foreign, MemoryObject};
 use crate::thread::ThreadContext;
 use crate::world::{MemoryPool, World};
 
+mod image;
 mod private;
 pub(crate) mod staged;
 
+pub(crate) use image::Image;
 use private::{PrivatePage, Source};
 pub(crate) use staged::{Absent, Staged};
 
@@ -34,6 +36,11 @@ pub(crate) enum Target {
     },
     Template(Local<MemoryObject>),
     Private,
+    // A strong reference to the ancestor's sealed object, released only after shootdown.
+    Snapshot {
+        object: Foreign,
+        first: u32,
+    },
     // Weak: another world's object through the slot its owner prepaid, and a writer while it maps
     // `Write`. The owner takes the record down before the object's frames go.
     Foreign {
@@ -271,6 +278,7 @@ impl Space {
             Target::Object { first, .. } | Target::Foreign { first, .. } => first,
             Target::Template(_)
             | Target::Private
+            | Target::Snapshot { .. }
             | Target::Shared(_)
             | Target::Guard
             | Target::Reserved => {
@@ -405,7 +413,11 @@ impl Space {
             .value;
         if !matches!(
             mapping.target,
-            Target::Object { .. } | Target::Foreign { .. } | Target::Private | Target::Template(_)
+            Target::Object { .. }
+                | Target::Foreign { .. }
+                | Target::Snapshot { .. }
+                | Target::Private
+                | Target::Template(_)
         ) {
             return Err(UnmapRefusal::NotAnObject);
         }
@@ -457,7 +469,7 @@ impl Space {
                 };
                 self.clear_object(context, &object, extent, first)
             }
-            Target::Foreign { object, first, .. } => {
+            Target::Foreign { object, first, .. } | Target::Snapshot { object, first } => {
                 let Some(object) = object.reach() else {
                     panic!("a foreign mapping outlived the object it maps");
                 };
@@ -576,14 +588,18 @@ impl Space {
         stack: u64,
         below: u64,
     ) -> bool {
-        let executable = self
-            .object_record(entry)
-            .is_some_and(|(_, access, memory, _)| {
-                access == UserAccess::Execute
-                    && world
-                        .memories
-                        .hold(memory)
-                        .is_some_and(|object| object.state() == ObjectState::SealedExec)
+        let executable = Extent::new(entry / PAGE_SIZE, 1)
+            .and_then(|page| self.records().covering(page))
+            .filter(|record| record.value.access == UserAccess::Execute)
+            .is_some_and(|record| match record.value.target {
+                Target::Object { memory, .. } => world
+                    .memories
+                    .hold(memory)
+                    .is_some_and(|object| object.state() == ObjectState::SealedExec),
+                Target::Snapshot { object, .. } => object
+                    .reach()
+                    .is_some_and(|object| object.state() == ObjectState::SealedExec),
+                _ => false,
             });
         let lowest = stack
             .checked_sub(below)
@@ -606,7 +622,10 @@ impl Space {
             records.get(position).is_some_and(|record| {
                 !matches!(
                     record.value.target,
-                    Target::Foreign { .. } | Target::Shared(_) | Target::Private
+                    Target::Foreign { .. }
+                        | Target::Shared(_)
+                        | Target::Private
+                        | Target::Snapshot { .. }
                 )
             })
         });
@@ -785,7 +804,10 @@ impl Space {
                     }
                 }
                 Target::Reserved | Target::Guard => record.value.target,
-                Target::Foreign { .. } | Target::Shared(_) | Target::Private => {
+                Target::Foreign { .. }
+                | Target::Shared(_)
+                | Target::Private
+                | Target::Snapshot { .. } => {
                     panic!("a staged space held a record no copy carries")
                 }
             };
@@ -892,6 +914,11 @@ fn release(world: &World, mapping: Mapping) {
             memory::release(world, memory);
         }
         Target::Template(memory) => memory::release(world, memory),
+        Target::Snapshot { object, .. } => {
+            let owner = crate::world::registry::hold(object.world)
+                .unwrap_or_else(|| panic!("a snapshot mapping outlived its ancestor"));
+            memory::release(&owner, object.memory);
+        }
         Target::Foreign { object, claim, .. } => {
             let Some(object) = object.reach() else {
                 panic!("a foreign mapping outlived the object it maps");

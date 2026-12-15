@@ -24,6 +24,7 @@ pub(crate) enum ObjectType {
     Input,
     ImageStore,
     StoredImage,
+    Snapshot,
 }
 
 impl ObjectType {
@@ -40,6 +41,7 @@ impl ObjectType {
             Self::Reply | Self::Console => Rights::WRITE,
             Self::Space => Rights::MAP,
             Self::Process => Rights::NONE,
+            Self::Snapshot => Rights::SPAWN,
             Self::CodeQuota => Rights::MODIFY,
         }
     }
@@ -59,6 +61,7 @@ impl ObjectType {
             10 => Self::Input,
             11 => Self::ImageStore,
             12 => Self::StoredImage,
+            13 => Self::Snapshot,
             _ => return None,
         })
     }
@@ -98,6 +101,7 @@ pub(crate) enum ObjectRef {
     Input,
     ImageStore,
     StoredImage(image_store::Digest),
+    Snapshot(Local<crate::world::snapshot::Snapshot>),
     // An object whose world died in transit, or that may not enter its holder's world: every use
     // answers `DEAD`.
     Dead(ObjectType),
@@ -119,6 +123,7 @@ impl ObjectRef {
             Self::Input => ObjectType::Input,
             Self::ImageStore => ObjectType::ImageStore,
             Self::StoredImage(_) => ObjectType::StoredImage,
+            Self::Snapshot(_) => ObjectType::Snapshot,
             Self::Dead(kind) => *kind,
         }
     }
@@ -139,6 +144,7 @@ impl ObjectRef {
             | Self::Input
             | Self::ImageStore
             | Self::StoredImage(_)
+            | Self::Snapshot(_)
             | Self::Dead(_) => None,
         }
     }
@@ -159,6 +165,7 @@ impl ObjectRef {
             | Self::Input
             | Self::ImageStore
             | Self::StoredImage(_)
+            | Self::Snapshot(_)
             | Self::Dead(_) => None,
         }
     }
@@ -195,6 +202,7 @@ impl ObjectRef {
             Self::Console => (15, [0; 3]),
             Self::Input => (16, [0; 3]),
             Self::ImageStore => (17, [0; 3]),
+            Self::Snapshot(image) => (19, [image.to_bits(), 0, 0]),
             Self::StoredImage(digest) => {
                 // An immutable image has no world-local reference to release.
                 bytes[0] = 18;
@@ -262,6 +270,7 @@ impl ObjectRef {
             16 => Self::Input,
             17 => Self::ImageStore,
             18 => Self::StoredImage(bytes[8..].try_into().ok()?),
+            19 => Self::Snapshot(Local::from_bits(first)),
             _ => return None,
         };
         let origin = if matches!(object, Self::StoredImage(_)) {
@@ -295,7 +304,7 @@ impl ObjectRef {
             | Self::ImageStore
             | Self::StoredImage(_)
             | Self::Dead(_) => true,
-            Self::Reply(_) | Self::Input => false,
+            Self::Reply(_) | Self::Input | Self::Snapshot(_) => false,
         }
     }
 
@@ -308,6 +317,7 @@ impl ObjectRef {
             Self::Space(staged) => space::staged::release(world, staged),
             Self::Process(observation) => process::release(world, observation),
             Self::Input => crate::input::release(),
+            Self::Snapshot(local) => crate::world::snapshot::release(world, local),
             Self::File(_)
             | Self::Directory(_)
             | Self::ForeignMemory(_)

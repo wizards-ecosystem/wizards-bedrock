@@ -818,7 +818,7 @@ worlds.
 
 ### The ring
 
-Each program has one ring, version 3, and buffer 0. Each maps one page at the address
+Each program has one ring, version 4, and buffer 0. Each maps one page at the address
 in the entry block (`kernel/src/queue.rs`, layout in
 `native_abi::ring`). The queue is an object in its world's queue pool, and both pages are arena
 data frames of that world, mapped without ownership and kept alive by the mapping. The kernel
@@ -826,7 +826,7 @@ reads ring memory once into a snapshot and acts only on copies.
 
 | Offset | Contents |
 |---|---|
-| 0 | header: version (`3`), submission count (4), completion count (8), submission head (16, kernel writes), submission tail (20, user writes), completion head (24, user writes), completion tail (28, kernel writes); bytes 32 to 63 zero |
+| 0 | header: version (`4`), submission count (4), completion count (8), submission head (16, kernel writes), submission tail (20, user writes), completion head (24, user writes), completion tail (28, kernel writes); bytes 32 to 63 zero |
 | 64 | 8 submissions of 64 bytes |
 | 576 | 16 completions of 32 bytes |
 
@@ -893,6 +893,9 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 48 | `ImageRead` | requires `READ` on an image and reads up to 512 bytes at `offset` into the selected buffer, returning the byte count or zero at EOF |
 | 49 | `WorldFreeze` | root holder of `FREEZE` closes a live leaf to spawns once all its threads park. Returns the count or `BUSY` |
 | 50 | `WorldResume` | root holder of `FREEZE` opens a frozen leaf and releases the parked threads. Returns the count or `BUSY` |
+| 51 | `WorldSnapshot` | root captures a frozen direct child with `FREEZE SPAWN INSPECT`. Returns the snapshot handle and process count |
+| 52 | `WorldClone` | root instantiates a snapshot with `SPAWN`. Returns a new world handle and the identity seen at the continuation |
+| 53 | `WorldProcess` | root acquires a process observation by zero-based index in a clone with `INSPECT` |
 
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
 (4), `CANCELLED` (5), `NOT_FOUND` (6, no matching operation, mapping or image), `NO_ROOM` (7),
@@ -942,7 +945,7 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 18 | `E1000eExchange` | publishes both tails in `rsi` and `rdx` for generation `rdi`, waits for both last descriptors and returns the interrupt sequence. The relative timeout in `r10` must be positive and at most five seconds |
 | 19 | `EventWait` | returns the process event count if different from `rdi`, otherwise waits until the absolute world deadline in `rsi`. Zero in `rdi` always observes without waiting |
 | 20 | `EventSignal` | advances the count, wakes all process event waiters and returns the new count. Exhaustion returns `LIMIT` without wrapping |
-| 21 | `Checkpoint` | a non-root process parks its sole thread until resumed. Requires a drained ring and no registered buffers. Returns zero on resume or a negative ring status |
+| 21 | `Checkpoint` | a non-root process parks its sole thread until resumed. Requires a drained ring and no registered buffers. Returns zero on resume, the new identity in a clone or a negative ring status |
 
 Device calls authorize the caller against the queue lease and its generation. A waiter
 rechecks that lease when it wakes. Device and event calls return the negated ring status
@@ -988,6 +991,17 @@ and marks the ring; the first thread to leave its wait after that serves every r
 the other waiters in its own context. A linked thread always reaches that step, woken, timed out or
 stopped, so the one wake is not lost. The waker's own work is the same however many threads wait;
 it still contends for the ring's wait-list lock with them.
+
+### Native snapshots
+
+A snapshot holds the process continuations, event counters, sealed backing objects,
+accessed-page bitmaps, ring contents and buffer 0 in the root arena. It admits
+one thread per process, empty handle tables, no registered buffers and no foreign
+or cross-process writable mappings. Capture refuses other states. Clones retain the
+original virtual addresses. Each gets new tables, a new key and stream, and an epoch
+based on the captured clock. Sealed pages with compatible colours remain shared.
+The private initializer stays copy-on-write. Ordinary writable objects copy eagerly.
+The kernel restores all processes before allowing any to return to user mode.
 
 ### Entry block and time page
 

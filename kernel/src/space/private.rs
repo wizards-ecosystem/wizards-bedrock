@@ -61,6 +61,20 @@ impl Drop for Source {
 }
 
 impl PrivatePage {
+    pub(super) fn read_at(
+        &self,
+        context: &mut ThreadContext,
+        offset: usize,
+        into: &mut [u8],
+    ) -> bool {
+        match self {
+            Self::Shared { source, .. } => {
+                source.with_frame(context, |frame| frame.read_at(offset, into))
+            }
+            Self::Owned(frame) => frame.read_at(offset, into),
+        }
+    }
+
     pub(super) fn fill(
         &self,
         context: &mut ThreadContext,

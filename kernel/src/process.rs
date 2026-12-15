@@ -1,5 +1,6 @@
 mod loader;
 mod observation;
+mod restore;
 mod spawn;
 mod teardown;
 
@@ -28,6 +29,7 @@ pub(crate) use observation::Rites;
 pub(crate) use observation::{
     Observation, ObservationRef, Observer, Waiter, Watched, ending, release,
 };
+pub(crate) use restore::Frozen;
 pub(crate) use spawn::{Begin, Refusal as SpawnRefusal, spawn};
 
 // A process's table and queue in its world; each goes when its last reference does.
@@ -69,6 +71,7 @@ struct Life {
     threads: u32,
     // The first entry of its table, placed as its first thread was admitted.
     bootstrap: u64,
+    continuation: Option<restore::Continuation>,
     // Taken while the table and ring still live; observable only once the record is gone.
     #[cfg(feature = "selftest")]
     rites: Option<Rites>,
@@ -114,6 +117,7 @@ impl Process {
                 threads: 0,
                 reap_next: None,
                 bootstrap: 0,
+                continuation: None,
                 #[cfg(feature = "selftest")]
                 rites: None,
             }),
@@ -136,14 +140,6 @@ impl Process {
 
     pub(crate) const fn objects(&self) -> &Objects {
         &self.objects
-    }
-
-    pub(crate) fn can_park(&self) -> bool {
-        let alone = {
-            let life = self.life.lock_leaf();
-            life.threads == 1 && life.ending.is_none()
-        };
-        alone && self.objects.ring.hold().is_some_and(|queue| queue.drained())
     }
 
     // The first thread is bound and its space installed: from here the teardown owns both.

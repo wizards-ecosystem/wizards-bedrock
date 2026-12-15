@@ -101,7 +101,8 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
         }
         Call::RingEnter => registers.set_return(serve_ring(context)),
         Call::Checkpoint => {
-            registers.set_return(status_or_value(crate::world::checkpoint(context)));
+            let result = crate::world::checkpoint(context, registers);
+            registers.set_return(status_or_value(result));
         }
         Call::RingWait => registers.set_return(wait_ring(context)),
         Call::Uptime => registers.set_return(

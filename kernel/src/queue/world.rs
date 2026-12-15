@@ -1,11 +1,12 @@
 use native_abi::Rights;
-use native_abi::ring::{Completion, Submission, status};
+use native_abi::ring::{Completion, Opcode, Submission, status};
 use native_abi::world::{BYTES, VERSION, flags, offset};
 use world_tree::{Limits, NodeRef};
 use wost::arch::current::cpu::CounterAccess;
 
 use super::{PendingKind, Process, Queue, answer, refuse, unresolved};
 use crate::object::ObjectRef;
+use crate::world::snapshot;
 use crate::world::{KillRefusal, Killer, Refusal, Request, Time};
 
 const RIGHTS: Rights = Rights::DUPLICATE
@@ -14,6 +15,67 @@ const RIGHTS: Rights = Rights::DUPLICATE
     .union(Rights::SPAWN)
     .union(Rights::FREEZE)
     .union(Rights::KILL);
+
+pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> Completion {
+    let token = submission.token;
+    if crate::world::root() != Some(process.here.world) {
+        return refuse(token, status::DENIED);
+    }
+    let start = crate::time::now_ns();
+    let Ok(slot) = process.table_ref.reserve_slot() else {
+        return refuse(token, status::NO_HANDLE_SLOT);
+    };
+    let result = match submission.opcode {
+        Opcode::WorldSnapshot => {
+            let wanted = Rights::FREEZE.union(Rights::SPAWN).union(Rights::INSPECT);
+            resolve(&mut process, submission.handle, wanted)
+                .and_then(|node| snapshot::capture(process.context, process.world, node))
+                .map(|(local, count)| (ObjectRef::Snapshot(local), Rights::SPAWN, u64::from(count)))
+        }
+        Opcode::WorldClone => {
+            let local = match process.table.resolve(process.context, submission.handle) {
+                Ok((ObjectRef::Snapshot(local), rights)) if rights.contains(Rights::SPAWN) => local,
+                Ok(_) => return refuse(token, status::DENIED),
+                Err(error) => return refuse(token, unresolved(error)),
+            };
+            snapshot::instantiate(process.context, process.world, local)
+                .map(|(node, identity)| (ObjectRef::World(node), RIGHTS, identity))
+        }
+        Opcode::WorldProcess => {
+            let Ok(index) = u32::try_from(submission.argument) else {
+                return refuse(token, status::NOT_FOUND);
+            };
+            resolve(&mut process, submission.handle, Rights::INSPECT)
+                .and_then(|node| snapshot::observation(process.world, node, index))
+                .map(|local| (ObjectRef::Process(local), super::process::PROCESS_RIGHTS, 0))
+        }
+        _ => Err(status::UNKNOWN_OPCODE),
+    };
+    let (object, rights, extra) = match result {
+        Ok(result) => result,
+        Err(reason) => return refuse(token, reason),
+    };
+    match slot.install(process.context, object, rights, rights) {
+        Ok(handle) => {
+            if submission.opcode == Opcode::WorldClone {
+                let elapsed = crate::time::now_ns().saturating_sub(start);
+                crate::info!("world: cloned in {elapsed} ns");
+            }
+            Completion {
+                extra,
+                ..answer(token, handle)
+            }
+        }
+        Err(_) => {
+            if let ObjectRef::World(node) = object {
+                crate::world::kill(node);
+            } else {
+                object.release(process.world);
+            }
+            refuse(token, status::BAD_HANDLE)
+        }
+    }
+}
 
 pub(super) fn control(
     mut process: Process<'_, '_>,

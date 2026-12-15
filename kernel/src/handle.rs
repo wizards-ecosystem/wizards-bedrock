@@ -118,6 +118,10 @@ impl Table {
         self.capacity as usize
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.counts.load(Ordering::Acquire) == Quota::EMPTY
+    }
+
     #[cfg(feature = "selftest")]
     pub(crate) fn live(&self) -> usize {
         Quota::live(self.counts.load(Ordering::Acquire)) as usize

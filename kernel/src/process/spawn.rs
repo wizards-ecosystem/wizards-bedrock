@@ -201,7 +201,7 @@ fn credit(charges: &[Option<(NodeRef, u32)>]) {
 }
 
 // A copy no process took: its records and tables go back to the target world.
-fn dismantle(
+pub(super) fn dismantle(
     context: &mut ThreadContext,
     world: &World,
     mut copy: Space,

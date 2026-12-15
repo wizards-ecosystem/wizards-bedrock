@@ -154,6 +154,10 @@ impl ObservationRef {
         }
     }
 
+    pub(crate) const fn local(&self) -> Local<Observation> {
+        self.observation
+    }
+
     // The strong reference becomes a process handle's.
     pub(crate) fn into_handle(self) -> Local<Observation> {
         let observation = self.observation;

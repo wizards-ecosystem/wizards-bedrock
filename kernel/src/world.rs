@@ -1,6 +1,7 @@
 mod create;
 mod freeze;
 pub(crate) mod registry;
+pub(crate) mod snapshot;
 mod teardown;
 
 use core::fmt;
@@ -70,6 +71,7 @@ struct Life {
     descendants: Descendants<WORDS>,
     spawns: u32,
     barrier: Barrier,
+    capturing: bool,
 }
 
 pub(crate) struct World {
@@ -84,6 +86,9 @@ pub(crate) struct World {
     life: SpinLock<rank::Object, Life>,
     resumed: AtomicU64,
     parked: crate::wait::WaitQueue,
+    restoring: AtomicBool,
+    restored: SpinLock<Leaf, Option<snapshot::Observations>>,
+    pub(crate) snapshots: Pool<snapshot::Snapshot, 8>,
     ordinals: AtomicU64,
     spaces: AtomicU64,
     // Endpoints that lost their last reference under a pin, for the reaper to destroy.
@@ -142,9 +147,13 @@ impl World {
                 descendants: Descendants::empty(),
                 spawns: 0,
                 barrier: Barrier::Gathering(0),
+                capturing: false,
             }),
             resumed: AtomicU64::new(0),
             parked: crate::wait::WaitQueue::new(),
+            restoring: AtomicBool::new(false),
+            restored: SpinLock::new(None),
+            snapshots: Pool::new(),
             ordinals: AtomicU64::new(0),
             spaces: AtomicU64::new(0),
             condemned: AtomicU64::new(crate::channel::NO_ENDPOINT),
@@ -239,6 +248,9 @@ impl World {
     // Every object page goes back to the arena, before the record drops in its slot; a live object
     // here outlived each of its holders.
     fn release(&self) {
+        let restored = self.restored.lock_leaf().take();
+        drop(restored);
+        self.snapshots.close();
         self.tables.close();
         self.queues.close();
         self.files.assert_empty();

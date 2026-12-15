@@ -600,6 +600,7 @@ fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
             ObjectRef::ForeignMemory(_)
             | ObjectRef::Space(_)
             | ObjectRef::Process(_)
+            | ObjectRef::Snapshot(_)
             | ObjectRef::ImageStore
             | ObjectRef::Console
             | ObjectRef::Input => false,

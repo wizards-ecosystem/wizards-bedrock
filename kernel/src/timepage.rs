@@ -120,6 +120,13 @@ impl WorldClock {
         host_ns.saturating_sub(self.origin_ns.load(Ordering::Acquire))
     }
 
+    pub(crate) fn inherit(&self, elapsed: u64) {
+        let now = time::now_ns();
+        let origin = (now - now % self.precision_ns()).saturating_sub(elapsed);
+        self.origin_ns.store(origin, Ordering::Release);
+        self.now_ns();
+    }
+
     pub(crate) fn refresh_interval_ns(&self) -> u64 {
         self.precision_ns().max(MIN_REFRESH_NS)
     }

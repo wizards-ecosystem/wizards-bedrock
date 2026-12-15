@@ -3,19 +3,13 @@ use native_abi::ring::{
     SUBMISSIONS, Submission, header,
 };
 
+mod image;
+
+pub(crate) use image::RingImage;
+
 use super::{Queue, RingPages};
 
 impl Queue {
-    pub(crate) fn drained(&self) -> bool {
-        if !self.is_quiet() || self.buffers.lock_leaf().iter().any(Option::is_some) {
-            return false;
-        }
-        let ring = self.ring.lock_leaf();
-        ring.protocol.outstanding() == 0
-            && ring.protocol.submissions().head() == load_index(&ring.pages, header::SUBMISSION_TAIL)
-            && ring.protocol.completions().tail() == load_index(&ring.pages, header::COMPLETION_HEAD)
-    }
-
     pub(super) fn read_data(&self, submission: &Submission, into: &mut [u8]) -> Option<usize> {
         let (at, len) = buffer_bounds(submission)?;
         if len > into.len() {

@@ -1,0 +1,222 @@
+use core::sync::atomic::Ordering;
+
+use native_abi::ring::status;
+use wost::arch::current::interrupt::UserRegisters;
+use wost::arch::current::task;
+use wost::mm::pool;
+
+use super::{Objects, ObservationRef, Process, ProcessRef, spawn};
+use crate::handle::{Table, TableRef};
+use crate::interrupts::UserIsolation;
+use crate::queue::{QueueRef, RingImage};
+use crate::space::Image;
+use crate::thread::{self, Start, ThreadContext};
+use crate::user::Launch;
+use crate::world::{ObservationPool, ProcessPool, TablePool, World, registry};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Continuation {
+    entry: u64,
+    stack: u64,
+    base: u64,
+}
+
+impl Process {
+    pub(crate) fn park(&self, registers: &UserRegisters<'_>) -> bool {
+        if !self
+            .objects
+            .ring
+            .hold()
+            .is_some_and(|queue| queue.drained())
+        {
+            return false;
+        }
+        let mut life = self.life.lock_leaf();
+        if life.threads != 1 || life.ending.is_some() || life.continuation.is_some() {
+            return false;
+        }
+        life.continuation = Some(Continuation {
+            entry: registers.instruction_pointer(),
+            stack: registers.stack_pointer(),
+            base: task::read_thread_base(),
+        });
+        true
+    }
+
+    pub(crate) fn unpark(&self) {
+        self.life.lock_leaf().continuation = None;
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Frozen {
+    continuation: Continuation,
+    ring: RingImage,
+    addresses: [u64; 3],
+    space: Image,
+    event: u64,
+}
+
+impl Frozen {
+    pub(crate) fn capture(
+        context: &mut ThreadContext,
+        owner: &World,
+        from: &World,
+        process: &Process,
+    ) -> Result<Self, u32> {
+        let continuation = process.life.lock_leaf().continuation.ok_or(status::BUSY)?;
+        if !process
+            .objects
+            .table
+            .hold()
+            .is_some_and(|(_, table)| table.is_empty())
+        {
+            return Err(status::DENIED);
+        }
+        let ring = process
+            .objects
+            .ring
+            .hold()
+            .ok_or(status::DEAD)?
+            .capture(context, owner)?;
+        let space = process
+            .with_space(context, |context, space| {
+                if !space.admits_thread(from, continuation.entry, continuation.stack) {
+                    return Err(status::DENIED);
+                }
+                Image::capture(context, from, owner, space)
+            })
+            .ok_or(status::BUSY)??;
+        let launch = process.launch;
+        Ok(Self {
+            continuation,
+            ring,
+            addresses: [launch.ring, launch.data, launch.time],
+            space,
+            event: process.event.load(Ordering::Acquire),
+        })
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        context: &mut ThreadContext,
+        owner: &World,
+        world: &World,
+        identity: u64,
+    ) -> Result<ObservationRef, u32> {
+        let isolated = match crate::interrupts::user_isolation() {
+            UserIsolation::Closed => return Err(status::DENIED),
+            UserIsolation::Shared => false,
+            UserIsolation::Paired => true,
+        };
+        let node = world.node();
+        let thread = thread::reserve(context, node).map_err(|_| status::NO_MEMORY)?;
+        let mut observer =
+            ObservationPool::earmark(context, owner.arena(), 1).map_err(|_| status::NO_MEMORY)?;
+        let frames = TablePool::frames_for(1)
+            .and_then(|n| n.checked_add(Table::frames_for(world.handles())))
+            .and_then(|n| n.checked_add(QueueRef::frames_for()?))
+            .and_then(|n| n.checked_add(ProcessPool::frames_for(1)?))
+            .and_then(|n| n.checked_add(u32::try_from(3 * x86_paging::tables_for(1)).ok()?))
+            .ok_or(status::NO_MEMORY)?;
+        let mut earmark =
+            pool::earmark(context, world.arena(), frames).map_err(|_| status::NO_MEMORY)?;
+        let time_page = registry::clock(node)
+            .and_then(crate::timepage::WorldClock::frame)
+            .ok_or(status::DEAD)?;
+        let shared = self.ring.restore(&mut earmark)?;
+        let (ring_page, data_page) = shared.frames();
+        let mut space = self.space.restore(context, owner, world, isolated)?;
+        let Continuation { entry, stack, .. } = self.continuation;
+        if !space.admits_thread(world, entry, stack) {
+            spawn::dismantle(context, world, space, None);
+            return Err(status::DENIED);
+        }
+        for (at, page) in self
+            .addresses
+            .into_iter()
+            .zip([ring_page, data_page, time_page])
+        {
+            if space.share(&mut earmark, at, page).is_err() {
+                spawn::dismantle(context, world, space, None);
+                return Err(status::NO_MEMORY);
+            }
+        }
+        let Ok(binding) = space.address().bind() else {
+            spawn::dismantle(context, world, space, None);
+            return Err(status::NO_MEMORY);
+        };
+        let [ring, data, time] = self.addresses;
+        let launch = Launch {
+            entry,
+            stack,
+            argument: identity,
+            operand: 0,
+            bootstrap_handle: 0,
+            which: identity,
+            root: space.address().root(),
+            ring,
+            data,
+            time,
+        };
+        let objects = Objects {
+            ring: QueueRef::create(&mut earmark, node, world, shared),
+            table: TableRef::create(&mut earmark, node, world),
+        };
+        let observation = ObservationRef::create(&mut observer, owner.node(), owner);
+        let process = ProcessRef::create(
+            &mut earmark,
+            node,
+            world,
+            launch,
+            observation.observer(),
+            objects,
+        );
+        let mut seat = Some(space);
+        let start = Start {
+            entry,
+            stack,
+            argument: identity,
+        };
+        let spawned = thread::spawn_in_space(
+            context,
+            "resume",
+            resume,
+            binding.with_counter(world.counter()),
+            (process, Some(start), None),
+            Some(thread),
+            |_| {
+                let Some((_, held)) = process.hold() else {
+                    return false;
+                };
+                let Some(space) = seat.take() else {
+                    return false;
+                };
+                held.commit(space, 0);
+                held.life.lock_leaf().continuation = Some(self.continuation);
+                held.event.store(self.event, Ordering::Release);
+                true
+            },
+        );
+        if let Err(failure) = spawned {
+            assert!(process.destroy(), "an unstarted clone was borrowed");
+            if let Some(space) = seat {
+                spawn::dismantle(context, world, space, Some(failure.authority));
+            }
+            return Err(status::NO_MEMORY);
+        }
+        Ok(observation)
+    }
+}
+
+fn resume(context: &mut ThreadContext, arg: usize) {
+    let ready = thread::current_process().and_then(|here| {
+        let (world, process) = here.hold()?;
+        world.await_restore(context, here);
+        process.life.lock_leaf().continuation.take()
+    });
+    if !ready.is_some_and(|saved| task::set_thread_base(saved.base)) {
+        thread::retire(context);
+    }
+    crate::user::begin(context, arg);
+}

@@ -11,7 +11,7 @@ use crate::process::{self, Begin, SpawnRefusal as Refusal, Waiter, Watched};
 use crate::space::{self, Absent};
 use crate::world::registry;
 
-const PROCESS_RIGHTS: Rights = Rights::DUPLICATE
+pub(super) const PROCESS_RIGHTS: Rights = Rights::DUPLICATE
     .union(Rights::TRANSFER)
     .union(Rights::WAIT)
     .union(Rights::INSPECT);

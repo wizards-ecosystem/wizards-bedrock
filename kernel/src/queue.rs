@@ -45,6 +45,7 @@ mod world;
 pub(crate) use selftest::TestQueue;
 
 pub(crate) use call::{CallCell, CallSlot, Caller, abandon, close_call};
+pub(crate) use ring::RingImage;
 use ring::write_u32;
 pub(crate) use work::{FileQueue, charge_read, request_reports, start_worker, worker_is_ready};
 
@@ -482,6 +483,9 @@ impl Queue {
             Opcode::WorldKill => return world::kill(self, process, submission),
             Opcode::WorldFreeze => world::control(process, submission, crate::world::freeze),
             Opcode::WorldResume => world::control(process, submission, crate::world::resume),
+            Opcode::WorldSnapshot | Opcode::WorldClone | Opcode::WorldProcess => {
+                world::snapshot(process, submission)
+            }
             Opcode::WorldInspect => world::inspect(process, submission),
             Opcode::ProcessSpawn => process::spawn(self, process, submission),
             Opcode::Wait => return process::wait(self, process, submission),
@@ -1008,7 +1012,7 @@ impl Fields {
                 length: true,
                 ..none
             },
-            Opcode::Duplicate | Opcode::BufferRegister => Self {
+            Opcode::Duplicate | Opcode::BufferRegister | Opcode::WorldProcess => Self {
                 handle: true,
                 argument: true,
                 ..none
@@ -1022,6 +1026,8 @@ impl Fields {
             | Opcode::WorldKill
             | Opcode::WorldFreeze
             | Opcode::WorldResume
+            | Opcode::WorldSnapshot
+            | Opcode::WorldClone
             | Opcode::Wait
             | Opcode::ReadInput => Self {
                 handle: true,
