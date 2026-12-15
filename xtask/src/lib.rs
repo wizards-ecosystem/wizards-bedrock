@@ -68,6 +68,8 @@ pub fn run(task: Task) -> Result<()> {
             qemu::block_bench(&paths, &run.image())
         }
         Task::StoreCheck => tasks::store_check(&paths),
+        Task::WorldCheck => exercise(&paths, Kernel::Shipped, qemu::store::world::qualify),
+        Task::WorldProbe => exercise(&paths, Kernel::Shipped, qemu::store::world::probe),
         Task::E1000eCheck { timings: false } => {
             exercise(&paths, Kernel::E1000eWitness, qemu::e1000e::exercise)
         }

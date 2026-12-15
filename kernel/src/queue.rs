@@ -483,9 +483,11 @@ impl Queue {
             Opcode::WorldKill => return world::kill(self, process, submission),
             Opcode::WorldFreeze => world::control(process, submission, crate::world::freeze),
             Opcode::WorldResume => world::control(process, submission, crate::world::resume),
-            Opcode::WorldSnapshot | Opcode::WorldClone | Opcode::WorldProcess => {
-                world::snapshot(process, submission)
-            }
+            Opcode::WorldSnapshot
+            | Opcode::WorldClone
+            | Opcode::WorldSave
+            | Opcode::WorldLoad
+            | Opcode::WorldProcess => world::snapshot(process, submission),
             Opcode::WorldInspect => world::inspect(process, submission),
             Opcode::ProcessSpawn => process::spawn(self, process, submission),
             Opcode::Wait => return process::wait(self, process, submission),
@@ -1028,6 +1030,8 @@ impl Fields {
             | Opcode::WorldResume
             | Opcode::WorldSnapshot
             | Opcode::WorldClone
+            | Opcode::WorldSave
+            | Opcode::WorldLoad
             | Opcode::Wait
             | Opcode::ReadInput => Self {
                 handle: true,

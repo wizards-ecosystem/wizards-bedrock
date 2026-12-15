@@ -276,6 +276,15 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
                 }
             }
         }
+        (Some(provision), Ok(_)) if provision.step() == ::nvme::StoreStep::Worlds => {
+            match nvme::mount_world_store(provision) {
+                Ok(()) => Ok(None),
+                Err(reason) => {
+                    warn!("nvme-store: Worlds refused: {reason:?}");
+                    Err(())
+                }
+            }
+        }
         (Some(provision), Ok(bytes)) => {
             let step = provision.step();
             match nvme::exercise_store(provision, bytes) {

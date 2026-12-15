@@ -71,6 +71,28 @@ pub(crate) fn serve_store(provision: StoreProvision) -> Result<StoreGrant, Store
     Ok(grant)
 }
 
+pub(crate) fn mount_world_store(provision: StoreProvision) -> Result<(), StoreExerciseError> {
+    require(
+        provision.step() == StoreStep::Worlds,
+        "expected an exclusive world store lease",
+    )?;
+    let mut held = STORAGE.lock();
+    let controller = held.raw().ok_or(StoreExerciseError::NoController)?;
+    let mut medium =
+        StoreMedium::open(controller, provision).map_err(StoreExerciseError::Admission)?;
+    let native_bytes = medium.block_bytes();
+    let mount = match medium.claim_worlds() {
+        Ok(mount) => mount,
+        Err(reason) => {
+            medium.shutdown().map_err(StoreExerciseError::Device)?;
+            return Err(reason.into());
+        }
+    };
+    held.mounted = Some(mount);
+    info!("nvme-store: Worlds complete on {native_bytes}-byte blocks, exclusive");
+    Ok(())
+}
+
 fn operate(
     medium: &mut StoreMedium<'_>,
     step: StoreStep,
@@ -143,7 +165,9 @@ fn operate(
             read_image(&mut store, &scratch)?;
             Ok(None)
         }
-        StoreStep::Serve => Err(StoreExerciseError::Contract("expected a read-only lease")),
+        StoreStep::Serve | StoreStep::Worlds => {
+            Err(StoreExerciseError::Contract("expected a persistent lease"))
+        }
     }
 }
 

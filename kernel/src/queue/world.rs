@@ -1,3 +1,4 @@
+use boot_record::{Fact, Record};
 use native_abi::Rights;
 use native_abi::ring::{Completion, Opcode, Submission, status};
 use native_abi::world::{BYTES, VERSION, flags, offset};
@@ -32,14 +33,24 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
                 .and_then(|node| snapshot::capture(process.context, process.world, node))
                 .map(|(local, count)| (ObjectRef::Snapshot(local), Rights::SPAWN, u64::from(count)))
         }
-        Opcode::WorldClone => {
+        Opcode::WorldClone | Opcode::WorldSave | Opcode::WorldLoad => {
             let local = match process.table.resolve(process.context, submission.handle) {
                 Ok((ObjectRef::Snapshot(local), rights)) if rights.contains(Rights::SPAWN) => local,
                 Ok(_) => return refuse(token, status::DENIED),
                 Err(error) => return refuse(token, unresolved(error)),
             };
-            snapshot::instantiate(process.context, process.world, local)
-                .map(|(node, identity)| (ObjectRef::World(node), RIGHTS, identity))
+            if submission.opcode == Opcode::WorldSave {
+                snapshot::save(process.context, process.world, local)
+                    .map(|(saved, bytes)| (ObjectRef::Snapshot(saved), Rights::SPAWN, bytes))
+            } else {
+                let restore = if submission.opcode == Opcode::WorldClone {
+                    snapshot::instantiate
+                } else {
+                    snapshot::load
+                };
+                restore(process.context, process.world, local)
+                    .map(|(node, identity)| (ObjectRef::World(node), RIGHTS, identity))
+            }
         }
         Opcode::WorldProcess => {
             let Ok(index) = u32::try_from(submission.argument) else {
@@ -57,9 +68,14 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
     };
     match slot.install(process.context, object, rights, rights) {
         Ok(handle) => {
-            if submission.opcode == Opcode::WorldClone {
-                let elapsed = crate::time::now_ns().saturating_sub(start);
-                crate::info!("world: cloned in {elapsed} ns");
+            let elapsed = crate::time::now_ns().saturating_sub(start);
+            match submission.opcode {
+                Opcode::WorldClone => crate::info!("{}", Record::WorldClone(elapsed)),
+                Opcode::WorldLoad => {
+                    crate::info!("{}", Record::WorldResume(elapsed));
+                    crate::info!("{}", Record::Fact(Fact::WorldRestored));
+                }
+                _ => {}
             }
             Completion {
                 extra,

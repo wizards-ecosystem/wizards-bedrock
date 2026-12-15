@@ -12,6 +12,8 @@ use crate::memory::{self, Foreign, Kind, MemoryObject};
 use crate::thread::ThreadContext;
 use crate::world::{self, MemoryPool, World, registry};
 
+mod archive;
+
 #[derive(Debug)]
 pub(crate) struct Image {
     owner: NodeRef,

@@ -11,7 +11,9 @@ pub use nvme_queue::{
 pub use timebase::PollLimit;
 
 mod partition;
-pub use partition::{STORE_SCRATCH_BYTES, STORE_SCRATCH_SERIAL, StorePartition, StoreStep};
+pub use partition::{
+    STORE_SCRATCH_BYTES, STORE_SCRATCH_SERIAL, StorePartition, StoreStep, WORLD_STORE_OWNER,
+};
 
 use core::fmt;
 

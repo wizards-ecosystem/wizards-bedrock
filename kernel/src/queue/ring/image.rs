@@ -1,13 +1,14 @@
 use core::ops::Range;
 
 use native_abi::ring::{BYTES, COMPLETIONS, DATA_BYTES, SUBMISSIONS, VERSION, header, status};
-use ring_proto::Queues;
+use ring_proto::{Capacity, Queues};
 use wost::mm::pool::{self, ArenaFrame, Earmark, FrameKind};
 
 use super::{load_index, publish_index};
 use crate::queue::{PUBLICATION_WORDS, Queue, SharedQueue};
 use crate::thread::ThreadContext;
 use crate::world::World;
+use crate::world::archive::{Read, Write};
 
 const INDICES: [usize; PUBLICATION_WORDS] = [
     header::SUBMISSION_HEAD,
@@ -107,6 +108,53 @@ impl Queue {
 }
 
 impl RingImage {
+    pub(crate) fn save(&self, out: &mut impl Write) -> Result<(), u32> {
+        out.u32(self.protocol.submissions().head())?;
+        let mut bytes = [0; 256];
+        for frame in [&self.pages, &self.data] {
+            for at in (0..BYTES).step_by(bytes.len()) {
+                if !frame.read_at(at, &mut bytes) {
+                    return Err(status::BAD_BUFFER);
+                }
+                out.bytes(&bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load(
+        context: &mut ThreadContext,
+        owner: &World,
+        input: &mut impl Read,
+    ) -> Result<Self, u32> {
+        let protocol = Queues::drained(
+            Capacity::new(SUBMISSIONS).map_err(|_| status::LIMIT)?,
+            Capacity::new(COMPLETIONS).map_err(|_| status::LIMIT)?,
+            input.u32()?,
+        )
+        .map_err(|_| status::BAD_BUFFER)?;
+        let mut earmark =
+            pool::earmark(context, owner.arena(), 2).map_err(|_| status::NO_MEMORY)?;
+        let mut read = || {
+            let mut frame = earmark
+                .take(FrameKind::ArenaData)
+                .ok_or(status::NO_MEMORY)?;
+            let mut bytes = [0; 256];
+            for at in (0..BYTES).step_by(bytes.len()) {
+                input.bytes(&mut bytes)?;
+                if !frame.write_at(at, &bytes) {
+                    return Err(status::BAD_BUFFER);
+                }
+            }
+            Ok::<_, u32>(frame)
+        };
+        Ok(Self {
+            pages: read()?,
+            data: read()?,
+            protocol,
+        })
+    }
+
     pub(crate) fn restore(&self, earmark: &mut Earmark) -> Result<SharedQueue, u32> {
         let mut ring = SharedQueue::new(earmark).ok_or(status::NO_MEMORY)?;
         for range in PAYLOAD {

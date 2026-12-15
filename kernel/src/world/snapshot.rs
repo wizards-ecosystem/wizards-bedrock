@@ -1,11 +1,13 @@
 use core::sync::atomic::Ordering;
 
 use native_abi::ring::status;
-use world_tree::{NodeRef, WorldState};
+use world_tree::{Limits, NodeRef, WorldState};
+use wost::arch::current::cpu::CounterAccess;
 use wost::mm::pool;
 use wost::mm::slab::Blank;
 use wost::sync::{Leaf, SpinLock};
 
+use super::archive::{Archive, Read, Receipt, Size, Write};
 use super::{Request, Time, World, registry};
 use crate::arena::{Local, Pages, Pool};
 use crate::process::{Frozen, Observation, ObservationRef, ProcessRef};
@@ -53,7 +55,13 @@ impl<T> Drop for Set<T> {
 pub(super) type Observations = Set<ObservationRef>;
 
 #[derive(Debug)]
-pub(crate) struct Snapshot(SpinLock<Leaf, Option<Image>>);
+pub(crate) struct Snapshot(SpinLock<Leaf, Option<Backing>>);
+
+#[derive(Debug)]
+enum Backing {
+    Resident(Image),
+    Stored(Receipt),
+}
 
 #[derive(Debug)]
 struct Image {
@@ -129,9 +137,9 @@ pub(crate) fn capture(
     };
     let mut earmark =
         Pool::<Snapshot, 8>::earmark(context, owner.arena(), 1).map_err(|_| status::NO_MEMORY)?;
-    let snapshot = owner
-        .snapshots
-        .insert(&mut earmark, || Snapshot(SpinLock::new(Some(image))));
+    let snapshot = owner.snapshots.insert(&mut earmark, || {
+        Snapshot(SpinLock::new(Some(Backing::Resident(image))))
+    });
     Ok((snapshot, count))
 }
 
@@ -146,6 +154,61 @@ pub(crate) fn instantiate(
     owner: &World,
     local: Local<Snapshot>,
 ) -> Result<(NodeRef, u64), u32> {
+    with_snapshot(owner, local, |backing| match backing {
+        Backing::Resident(image) => image.instantiate(context, owner),
+        Backing::Stored(_) => Err(status::DENIED),
+    })
+}
+
+pub(crate) fn save(
+    context: &mut ThreadContext,
+    owner: &World,
+    local: Local<Snapshot>,
+) -> Result<(Local<Snapshot>, u64), u32> {
+    if !crate::nvme::world_store_ready() {
+        return Err(status::UNAVAILABLE);
+    }
+    let mut earmark =
+        Pool::<Snapshot, 8>::earmark(context, owner.arena(), 1).map_err(|_| status::NO_MEMORY)?;
+    let receipt = with_snapshot(owner, local, |backing| {
+        let Backing::Resident(image) = backing else {
+            return Err(status::DENIED);
+        };
+        let mut size = Size(0);
+        image.save(&mut size)?;
+        let mut archive = Archive::new(context, owner, size)?;
+        image.save(&mut archive)?;
+        archive.publish()
+    })?;
+    let bytes = receipt.bytes;
+    let snapshot = owner.snapshots.insert(&mut earmark, || {
+        Snapshot(SpinLock::new(Some(Backing::Stored(receipt))))
+    });
+    Ok((snapshot, bytes))
+}
+
+pub(crate) fn load(
+    context: &mut ThreadContext,
+    owner: &World,
+    local: Local<Snapshot>,
+) -> Result<(NodeRef, u64), u32> {
+    with_snapshot(owner, local, |backing| {
+        let Backing::Stored(receipt) = backing else {
+            return Err(status::DENIED);
+        };
+        let mut archive = Archive::recover(context, owner, receipt)?;
+        let mut image = Image::load(context, owner, &mut archive)?;
+        archive.finished()?;
+        drop(archive);
+        image.instantiate(context, owner)
+    })
+}
+
+fn with_snapshot<T>(
+    owner: &World,
+    local: Local<Snapshot>,
+    operation: impl FnOnce(&mut Backing) -> Result<T, u32>,
+) -> Result<T, u32> {
     owner
         .snapshots
         .acquire(local)
@@ -153,7 +216,7 @@ pub(crate) fn instantiate(
     let result = (|| {
         let snapshot = owner.snapshots.hold(local).ok_or(status::DEAD)?;
         let mut image = snapshot.0.lock_leaf().take().ok_or(status::BUSY)?;
-        let result = image.instantiate(context, owner);
+        let result = operation(&mut image);
         *snapshot.0.lock_leaf() = Some(image);
         result
     })();
@@ -162,6 +225,86 @@ pub(crate) fn instantiate(
 }
 
 impl Image {
+    fn save(&mut self, out: &mut impl Write) -> Result<(), u32> {
+        out.bytes(b"WZWORLD1")?;
+        out.u32(native_abi::ring::VERSION)?;
+        out.u64(native_abi::entry::VERSION)?;
+        out.u32(self.request.per_colour)?;
+        out.u64(self.request.mask)?;
+        out.u32(self.request.limits.descendants)?;
+        out.u32(self.request.limits.threads)?;
+        out.u32(self.request.limits.handles)?;
+        out.u64(self.request.time.precision_ns)?;
+        out.u8(u8::from(self.request.time.counter == CounterAccess::Raw))?;
+        out.u64(self.elapsed)?;
+        out.u32(self.processes.count)?;
+        for index in 0..self.processes.count {
+            self.processes
+                .slot(index)?
+                .as_mut()
+                .ok_or(status::DEAD)?
+                .save(out)?;
+        }
+        Ok(())
+    }
+
+    fn load(
+        context: &mut ThreadContext,
+        owner: &World,
+        input: &mut impl Read,
+    ) -> Result<Self, u32> {
+        let mut magic = [0; 8];
+        input.bytes(&mut magic)?;
+        if magic != *b"WZWORLD1"
+            || input.u32()? != native_abi::ring::VERSION
+            || input.u64()? != native_abi::entry::VERSION
+        {
+            return Err(status::BAD_BUFFER);
+        }
+        let per_colour = input.u32()?;
+        let mask = input.u64()?;
+        let limits = Limits {
+            descendants: input.u32()?,
+            threads: input.u32()?,
+            handles: input.u32()?,
+        };
+        let precision_ns = input.u64()?;
+        let counter = match input.u8()? {
+            0 => CounterAccess::Trapped,
+            1 => CounterAccess::Raw,
+            _ => return Err(status::BAD_BUFFER),
+        };
+        let elapsed = input.u64()?;
+        let count = input.u32()?;
+        if count == 0
+            || count > limits.threads
+            || per_colour == 0
+            || mask == 0
+            || !crate::timepage::is_ladder_precision(precision_ns)
+            || !elapsed.is_multiple_of(precision_ns)
+        {
+            return Err(status::BAD_BUFFER);
+        }
+        let request = Request {
+            per_colour,
+            mask,
+            limits,
+            time: Time {
+                precision_ns,
+                counter,
+            },
+        };
+        let mut processes = Set::new(context, owner, count)?;
+        for index in 0..count {
+            *processes.slot(index)? = Some(Frozen::load(context, owner, input)?);
+        }
+        Ok(Self {
+            request,
+            elapsed,
+            processes,
+        })
+    }
+
     fn instantiate(
         &mut self,
         context: &mut ThreadContext,

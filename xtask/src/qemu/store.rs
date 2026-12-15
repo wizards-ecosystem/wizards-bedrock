@@ -1,3 +1,5 @@
+pub(crate) mod world;
+
 use core::time::Duration;
 use std::fs;
 use std::time::Instant;
@@ -15,6 +17,25 @@ use crate::paths::{NVME_IMAGE_NAME, RunDirectory};
 const EDGE: usize = 1024 * 1024;
 const SIZE: usize = STORE_SCRATCH_BYTES as usize;
 
+fn scratch(bytes: u32) -> Result<Vec<u8>> {
+    let mut disk = vec![0_u8; SIZE];
+    disk[..EDGE].fill(0x5a);
+    disk[SIZE - EDGE..].fill(0xa5);
+    let label = StorePartition::mbr(bytes).context("unsupported NVMe geometry")?;
+    disk[..512].copy_from_slice(&label);
+    Ok(disk)
+}
+
+fn require_guards(before: &[u8], after: &[u8]) -> Result<()> {
+    ensure!(
+        after.len() == SIZE
+            && after[..EDGE] == before[..EDGE]
+            && after[SIZE - EDGE..] == before[SIZE - EDGE..],
+        "write escaped the provisioned partition"
+    );
+    Ok(())
+}
+
 pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
     let mut installation = Installation::locate()?;
     let loader = crate::image::read_loader(&run.image())?;
@@ -22,11 +43,7 @@ pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
     for bytes in [512, 4096] {
         installation.native_4k = bytes == 4096;
         let path = run.path().join(NVME_IMAGE_NAME);
-        let mut disk = vec![0_u8; SIZE];
-        disk[..EDGE].fill(0x5a);
-        disk[SIZE - EDGE..].fill(0xa5);
-        let label = StorePartition::mbr(bytes).context("unsupported NVMe geometry")?;
-        disk[..512].copy_from_slice(&label);
+        let mut disk = scratch(bytes)?;
         if bytes == 512 {
             disk[458] ^= 1;
             fs::write(&path, &disk)?;
@@ -37,7 +54,7 @@ pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
                 Some("Admission(Unprovisioned)"),
             )?;
             ensure!(fs::read(&path)? == disk, "refused namespace was modified");
-            disk[..512].copy_from_slice(&label);
+            disk[458] ^= 1;
         }
         fs::write(&path, &disk)?;
         for step in [
@@ -48,12 +65,7 @@ pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
         ] {
             check_boot(run, &installation, step, None)?;
             let result = fs::read(&path)?;
-            ensure!(
-                result.len() == SIZE
-                    && result[..EDGE] == disk[..EDGE]
-                    && result[SIZE - EDGE..] == disk[SIZE - EDGE..],
-                "write escaped the provisioned partition"
-            );
+            require_guards(&disk, &result)?;
             ensure!(
                 (result == disk) == matches!(step, StoreStep::Serve | StoreStep::Reopen),
                 "unexpected disk change at {step:?}"
@@ -125,25 +137,23 @@ fn damage_active_index(partition: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+fn launch(run: &RunDirectory, installation: &Installation, step: StoreStep) -> Result<Machine> {
+    let command = installation.command(
+        run,
+        Remapping::Present,
+        Processors::Four,
+        BlockFixture::Store(step as u8),
+    )?;
+    Machine::launch(command, Control::None)
+}
+
 fn check_boot(
     run: &RunDirectory,
     installation: &Installation,
     step: StoreStep,
     refusal: Option<&str>,
 ) -> Result<()> {
-    let phase = match step {
-        StoreStep::Publish => 1,
-        StoreStep::Reassign => 2,
-        StoreStep::Reopen => 3,
-        StoreStep::Serve => 4,
-    };
-    let command = installation.command(
-        run,
-        Remapping::Present,
-        Processors::Four,
-        BlockFixture::Store(phase),
-    )?;
-    let mut machine = Machine::launch(command, Control::None)?;
+    let mut machine = launch(run, installation, step)?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut from_store = false;
     let refused = format!("[warn ] nvme-store: {step:?} refused:");

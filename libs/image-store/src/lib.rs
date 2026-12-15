@@ -156,6 +156,28 @@ impl<'a, M: Medium> Store<'a, M> {
         let root = self.current(&mut scratch)?;
         read(self.medium, root, digest, offset, into, &mut scratch)
     }
+
+    pub fn read_into(
+        &mut self,
+        digest: Digest,
+        len: u64,
+        sink: impl FnMut(u64, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut scratch = [0; BLOCK_BYTES];
+        let root = self.current(&mut scratch)?;
+        let reader = image(self.medium, root, digest, &mut scratch)?;
+        if reader.len() != len {
+            return Err(Error::DigestMismatch);
+        }
+        reader.stream(
+            self.medium,
+            digest,
+            sink,
+            &mut scratch,
+            &mut [0; BLOCK_BYTES],
+        )?;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -338,19 +360,9 @@ impl Transaction {
             if old.len != layout.len() {
                 return Err(Error::DigestMismatch);
             }
-            let mut reader = Reader::new(old, self.allocation.tail())?;
-            let mut hasher = Hasher::new();
-            for chunk in 0..layout.chunks() {
-                if reader.chunk(medium, chunk, scratch, &mut data)? {
-                    publication.chunks_reused += 1;
-                }
-                hasher
-                    .update(&data[..layout.chunk_bytes(chunk)])
-                    .map_err(|_| Error::Bounds)?;
-            }
-            if hasher.finish() != expected {
-                return Err(Error::Corrupt);
-            }
+            let reader = Reader::new(old, self.allocation.tail())?;
+            publication.chunks_reused =
+                reader.stream(medium, expected, |_, _| Ok(()), scratch, &mut data)?;
             return Ok((self.parent, publication));
         }
         let start = self

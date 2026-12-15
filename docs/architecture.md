@@ -818,7 +818,7 @@ worlds.
 
 ### The ring
 
-Each program has one ring, version 4, and buffer 0. Each maps one page at the address
+Each program has one ring, version 5, and buffer 0. Each maps one page at the address
 in the entry block (`kernel/src/queue.rs`, layout in
 `native_abi::ring`). The queue is an object in its world's queue pool, and both pages are arena
 data frames of that world, mapped without ownership and kept alive by the mapping. The kernel
@@ -896,6 +896,14 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 51 | `WorldSnapshot` | root captures a frozen direct child with `FREEZE SPAWN INSPECT`. Returns the snapshot handle and process count |
 | 52 | `WorldClone` | root instantiates a snapshot with `SPAWN`. Returns a new world handle and the identity seen at the continuation |
 | 53 | `WorldProcess` | root acquires a process observation by zero-based index in a clone with `INSPECT` |
+| 54 | `WorldSave` | root publishes the resident snapshot on the exclusive world volume and receives a receipt handle and byte count. Without the volume it returns `UNAVAILABLE` |
+| 55 | `WorldLoad` | root restores a receipt with `SPAWN` into a fresh child. Returns the world handle and continuation identity |
+
+The receipt pins the digest and length. The archive binds the native entry and ring versions,
+resource limits, clock policy and elapsed time to the saved process set. Each process carries its
+continuation, event counter, drained ring, memory records, bytes and working set. Restore checks
+the entire stream before admitting a child. The manager can close the resident snapshot and
+retire its source before loading a receipt. Only the `Worlds` NVMe lease admits this writer.
 
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
 (4), `CANCELLED` (5), `NOT_FOUND` (6, no matching operation, mapping or image), `NO_ROOM` (7),
@@ -1633,12 +1641,12 @@ checks recovery after VM loss, degraded boots without x2APIC and without an IOMM
 store on both block sizes. `README.md` lists the steps and the tasks outside the gate.
 
 The gate judges a boot only by boot records (`libs/boot-record`), the panic record and the exit
-code. A boot record is one serial line, `[info ] record v7 <kind> <key>=<value>...`, that the
+code. A boot record is one serial line, `[info ] record v8 <kind> <key>=<value>...`, that the
 kernel writes beside the sentence a person reads. The kinds are `verdict` (`passed`, `failed`,
 `expected`), `fact` (`name`, from a closed list), `protections` (`wp`, `smep`, `smap`, `umip`,
 `nx`, each `0` or `1`), `memory` (`colours`, the cache colour count), `processors` (`online`, the
 processors brought online), `ran` (processors that ran non-idle work), `qualification`
-(generated image identity), `exit` (`status`) and
+(generated image identity), `world-clone` and `world-resume` (elapsed `ns`), `exit` (`status`) and
 `fault` (`vector`, `error`, `address`, `rip`). The self-test boot
 requires more than one colour: its `-cpu` line sets `x-vendor-cpuid-only=off`, so QEMU's
 AMD-branded TCG processor answers `CPUID` leaf 4. Every field is required and in order, and

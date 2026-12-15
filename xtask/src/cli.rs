@@ -32,6 +32,8 @@ CHECK TASKS:
                       test-boot --release, test-boot --debug, boot-check, degraded-check, store-check
 
 NOT IN CI:
+    world-check       qualify sixteen world clones and an NVMe resume on both block sizes
+    world-probe       run the same functional checks and report times without qualification
     ipc-bench         generate a channel throughput machine, or run it in QEMU with --
     qualify-drivers   run all six driver checks serially and report every failure
     recovery-check    require all six durable driver recoveries in under 50 ms
@@ -93,6 +95,8 @@ pub enum Task {
     NvmeBench,
     NetCheck,
     StoreCheck,
+    WorldCheck,
+    WorldProbe,
     Vmware {
         kernel: Kernel,
     },
@@ -254,6 +258,8 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "nvme-bench" => Task::NvmeBench,
         "net-check" => Task::NetCheck,
         "store-check" => Task::StoreCheck,
+        "world-check" => Task::WorldCheck,
+        "world-probe" => Task::WorldProbe,
         "vmware" => Task::Vmware { kernel },
         "qualify-vmware" => Task::QualifyVmware { kernel },
         "check" => Task::Check {

@@ -1284,6 +1284,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   The entry stub saves the preserved registers on the user stack. A clone reconstructs
   the memory, queue indices and thread base before it continues at the saved return
   address with a fresh world identity.
+- **D-892** A stored snapshot handle binds a length and SHA-256 digest on a separate
+  world volume. Only the kernel issues a receipt and only after publication. The
+  manager can release the original pages before restore. Keeping the receipt outside
+  the device prevents a replacement index from choosing another continuation. The
+  boot image reader and the world writer have distinct owners and exclusive mounts.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's

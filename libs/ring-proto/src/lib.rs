@@ -261,6 +261,23 @@ pub struct Queues {
 }
 
 impl Queues {
+    pub const fn drained(
+        submission: Capacity,
+        completion: Capacity,
+        cursor: u32,
+    ) -> Result<Self, PairError> {
+        match Self::new(submission, completion) {
+            Ok(mut pair) => {
+                pair.submission.head = cursor;
+                pair.submission.tail = cursor;
+                pair.completion.head = cursor;
+                pair.completion.tail = cursor;
+                Ok(pair)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub const fn new(submission: Capacity, completion: Capacity) -> Result<Self, PairError> {
         if (completion.entries() as u64) < (submission.entries() as u64) * 2 {
             return Err(PairError::CompletionTooSmall {

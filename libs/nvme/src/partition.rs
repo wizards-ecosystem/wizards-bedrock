@@ -2,6 +2,7 @@ use crate::{BlockTransfer, TransferError};
 
 pub const STORE_SCRATCH_BYTES: u64 = 16 * 1024 * 1024;
 pub const STORE_SCRATCH_SERIAL: &str = "BEDROCK-STORE";
+pub const WORLD_STORE_OWNER: [u8; 32] = [0x57; 32];
 const FIRST_BYTE: u64 = 1024 * 1024;
 const PARTITION_BYTES: u64 = 14 * 1024 * 1024;
 const MBR_BYTES: usize = 512;
@@ -9,11 +10,27 @@ const PARTITION_TYPE: u8 = 0x7f;
 const PROVISIONED: &[u8] = b"BEDROCK-STORE-V1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 pub enum StoreStep {
-    Publish,
-    Reassign,
-    Reopen,
-    Serve,
+    Publish = 1,
+    Reassign = 2,
+    Reopen = 3,
+    Serve = 4,
+    Worlds = 5,
+}
+
+impl StoreStep {
+    pub fn decode(step: u8) -> Option<Self> {
+        [
+            Self::Publish,
+            Self::Reassign,
+            Self::Reopen,
+            Self::Serve,
+            Self::Worlds,
+        ]
+        .into_iter()
+        .find(|&candidate| candidate as u8 == step)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -1,3 +1,4 @@
+pub(crate) mod archive;
 mod create;
 mod freeze;
 pub(crate) mod registry;

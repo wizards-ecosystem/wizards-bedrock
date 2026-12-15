@@ -1,6 +1,8 @@
-use bedrock_sha256::digest;
+use bedrock_sha256::{Hasher, digest};
 
-use crate::{BLOCK_BYTES, Block, Error, FIRST_BLOCK, MAX_IMAGE_BYTES, Medium, Reference, Value};
+use crate::{
+    BLOCK_BYTES, Block, Digest, Error, FIRST_BLOCK, MAX_IMAGE_BYTES, Medium, Reference, Value,
+};
 
 const MAGIC: &[u8; 8] = b"WZMNF001";
 const HEADER: usize = 16;
@@ -181,6 +183,30 @@ impl Reader {
 
     pub(super) const fn len(&self) -> u64 {
         self.layout.len()
+    }
+
+    pub(super) fn stream(
+        mut self,
+        medium: &mut impl Medium,
+        digest: Digest,
+        mut sink: impl FnMut(u64, &[u8]) -> Result<(), Error>,
+        scratch: &mut Block,
+        data: &mut Block,
+    ) -> Result<u64, Error> {
+        let mut present = 0;
+        let mut hasher = Hasher::new();
+        for index in 0..self.layout.chunks() {
+            if self.chunk(medium, index, scratch, data)? {
+                present += 1;
+            }
+            let bytes = &data[..self.layout.chunk_bytes(index)];
+            hasher.update(bytes).map_err(|_| Error::Bounds)?;
+            sink(index * BLOCK_BYTES as u64, bytes)?;
+        }
+        if hasher.finish() != digest {
+            return Err(Error::Corrupt);
+        }
+        Ok(present)
     }
 
     pub(super) fn verify_root(

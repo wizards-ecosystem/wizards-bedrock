@@ -12,6 +12,7 @@ use crate::queue::{QueueRef, RingImage};
 use crate::space::Image;
 use crate::thread::{self, Start, ThreadContext};
 use crate::user::Launch;
+use crate::world::archive::{Read, Write};
 use crate::world::{ObservationPool, ProcessPool, TablePool, World, registry};
 
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +59,38 @@ pub(crate) struct Frozen {
 }
 
 impl Frozen {
+    pub(crate) fn save(&mut self, out: &mut impl Write) -> Result<(), u32> {
+        out.u64(self.continuation.entry)?;
+        out.u64(self.continuation.stack)?;
+        out.u64(self.continuation.base)?;
+        out.u64(self.event)?;
+        self.ring.save(out)?;
+        self.space.save(out)
+    }
+
+    pub(crate) fn load(
+        context: &mut ThreadContext,
+        owner: &World,
+        input: &mut impl Read,
+    ) -> Result<Self, u32> {
+        let continuation = Continuation {
+            entry: input.u64()?,
+            stack: input.u64()?,
+            base: input.u64()?,
+        };
+        let event = input.u64()?;
+        let ring = RingImage::load(context, owner, input)?;
+        let mut space = Image::load(context, owner, input)?;
+        let addresses = space.shared_addresses()?;
+        Ok(Self {
+            continuation,
+            event,
+            ring,
+            addresses,
+            space,
+        })
+    }
+
     pub(crate) fn capture(
         context: &mut ThreadContext,
         owner: &World,

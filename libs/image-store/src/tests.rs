@@ -139,6 +139,14 @@ fn verify(store: &mut Store<'_, Disk>, address: Digest, bytes: &[u8]) -> Result<
     assert_eq!(store.read(address, 0, &mut output)?, bytes.len());
     assert_eq!(&output[..bytes.len()], bytes);
     assert_eq!(&output[bytes.len()..], &[0xa5; 9]);
+    let mut received = 0;
+    store.read_into(address, bytes.len() as u64, |offset, chunk| {
+        assert_eq!(offset, received as u64);
+        assert_eq!(chunk, &bytes[received..received + chunk.len()]);
+        received += chunk.len();
+        Ok(())
+    })?;
+    assert_eq!(received, bytes.len());
     Ok(())
 }
 
@@ -249,6 +257,10 @@ fn exercise_failures() -> Result<(), Error> {
     let mut output = [0xd3; 19];
     assert_eq!(store.read(old, 0, &mut output), Err(Error::Corrupt));
     assert_eq!(output, [0xd3; 19]);
+    assert_eq!(
+        store.read_into(old, original.len() as u64, |_, _| Err(Error::Io)),
+        Err(Error::Corrupt)
+    );
     assert_eq!(store.publish(&original), Err(Error::Corrupt));
 
     let mut success = stable.clone();
@@ -389,6 +401,27 @@ fn exercise_scale() -> Result<(), Error> {
 
     let mut store = Store::open(&mut disk, OWNER)?;
     for (address, image) in [(first.digest, &initial), (second.digest, &updated)] {
+        let len = image.len() as u64;
+        assert_eq!(
+            store.read_into(address, len - 1, |_, _| Err(Error::Io)),
+            Err(Error::DigestMismatch)
+        );
+        assert_eq!(
+            store.read_into(address, len, |_, _| Err(Error::Io)),
+            Err(Error::Io)
+        );
+        let reads = store.medium.reads;
+        let mut restored = Vec::new();
+        store.read_into(address, len, |offset, chunk| {
+            assert_eq!(offset, restored.len() as u64);
+            restored.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        assert_eq!(&restored, image);
+        assert!(
+            store.medium.reads - reads < 2_000,
+            "manifest reread per chunk"
+        );
         for at in [0, 47, 100, 102, 103, 1850, 1862, 1900] {
             let start = at * BLOCK_BYTES - usize::from(at != 0);
             let mut output = [0x88; 24];

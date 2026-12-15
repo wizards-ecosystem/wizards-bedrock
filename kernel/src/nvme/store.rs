@@ -1,8 +1,11 @@
 use fat32::SECTOR_BYTES;
 use image_authority::{Lookup, Read, Resolution};
-use image_store::{BLOCK_BYTES, Block, Error, Medium, Owner, ReadOnly};
+use image_store::{BLOCK_BYTES, Block, Digest, Error, Medium, Owner, ReadOnly, Store};
 use native_abi::limits::READ_BYTES;
-use nvme::{Command, PollLimit, StorePartition, StoreStep, configuration, register, status};
+use nvme::{
+    Command, PollLimit, StorePartition, StoreStep, WORLD_STORE_OWNER, configuration, register,
+    status,
+};
 use wost::arch::current::pci::MappedBar;
 use wost::mm::{self, DmaSegment};
 use x86_paging::PAGE_SIZE;
@@ -20,9 +23,12 @@ pub(super) struct StoreMedium<'controller> {
 }
 
 #[derive(Debug)]
-pub(super) struct ReadOnlyStore {
-    partition: StorePartition,
-    root: ReadOnly,
+pub(super) enum Mount {
+    Images {
+        partition: StorePartition,
+        root: ReadOnly,
+    },
+    Worlds(StorePartition),
 }
 
 #[derive(Debug)]
@@ -67,8 +73,10 @@ impl<'controller> StoreMedium<'controller> {
             .map_err(StoreAdmissionError::Device)?;
         let partition = StorePartition::parse(&mbr, controller.blocks, controller.block_bytes)
             .ok_or(StoreAdmissionError::Unprovisioned)?;
-        if matches!(provision.step(), StoreStep::Publish | StoreStep::Reassign)
-            && let Err(reason) = controller.map_store_writer()
+        if matches!(
+            provision.step(),
+            StoreStep::Publish | StoreStep::Reassign | StoreStep::Worlds
+        ) && let Err(reason) = controller.map_store_writer()
         {
             return controller
                 .fail_controller(reason)
@@ -84,16 +92,24 @@ impl<'controller> StoreMedium<'controller> {
         self.controller.block_bytes
     }
 
-    pub(super) fn serve(mut self, owner: Owner) -> Result<(ReadOnlyStore, StoreGrant), Error> {
+    pub(super) fn serve(mut self, owner: Owner) -> Result<(Mount, StoreGrant), Error> {
         if self.controller.write_data.is_some() {
             return Err(Error::Io);
         }
         let root = ReadOnly::open(&mut self, owner)?;
-        let mount = ReadOnlyStore {
+        let mount = Mount::Images {
             partition: self.partition,
             root,
         };
         Ok((mount, StoreGrant { _private: () }))
+    }
+
+    pub(super) fn claim_worlds(&mut self) -> Result<Mount, Error> {
+        if self.controller.write_data.is_none() {
+            return Err(Error::Io);
+        }
+        Store::claim(self, WORLD_STORE_OWNER)?;
+        Ok(Mount::Worlds(self.partition))
     }
 
     pub(super) fn shutdown(self) -> Result<(), BringUpError> {
@@ -126,12 +142,52 @@ fn with_store<T>(
         controller,
         mounted,
     } = &mut *storage;
-    let ReadOnlyStore { partition, root } = mounted.as_ref().ok_or(Error::Unclaimed)?;
+    let Some(Mount::Images { partition, root }) = mounted.as_ref() else {
+        return Err(Error::Unclaimed);
+    };
     let mut medium = StoreMedium {
         controller: controller.as_mut().ok_or(Error::Unclaimed)?,
         partition: *partition,
     };
     operation(root, &mut medium)
+}
+
+pub(crate) fn world_store_ready() -> bool {
+    matches!(STORAGE.lock().mounted, Some(Mount::Worlds(_)))
+}
+
+fn with_world_store(
+    operation: impl FnOnce(&mut Store<'_, StoreMedium<'_>>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut storage = STORAGE.lock();
+    let super::Storage {
+        controller,
+        mounted,
+    } = &mut *storage;
+    let Some(Mount::Worlds(partition)) = mounted.as_ref() else {
+        return Err(Error::Unclaimed);
+    };
+    let mut medium = StoreMedium {
+        controller: controller.as_mut().ok_or(Error::Io)?,
+        partition: *partition,
+    };
+    operation(&mut Store::open(&mut medium, WORLD_STORE_OWNER)?)
+}
+
+pub(crate) fn save_world(
+    bytes: u64,
+    digest: Digest,
+    source: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    with_world_store(|store| store.publish_from(bytes, digest, source).map(|_| ()))
+}
+
+pub(crate) fn load_world(
+    digest: Digest,
+    bytes: u64,
+    sink: impl FnMut(u64, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    with_world_store(|store| store.read_into(digest, bytes, sink))
 }
 
 pub(crate) fn lookup_image<Slot>(request: Lookup<Slot>) -> Resolution<Slot, Error> {

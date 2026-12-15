@@ -8,7 +8,7 @@
 use core::fmt;
 
 // Bumped with any change to the grammar, the kinds, their fields or the fact names.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 pub const QUALIFICATION_MODULE: &str = "qualify.bin";
 
@@ -28,6 +28,8 @@ pub enum Record {
     Exit(Exit),
     Fault(Fault),
     Qualification(u128),
+    WorldClone(u64),
+    WorldResume(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,10 +111,11 @@ pub enum Fact {
     RingThreeClosedToInterrupts,
     Settled,
     KeyConsumed,
+    WorldRestored,
 }
 
 impl Fact {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::DmaFenceStrict,
         Self::PciEcam,
         Self::IsolationShared,
@@ -137,6 +140,7 @@ impl Fact {
         Self::RingThreeClosedToInterrupts,
         Self::Settled,
         Self::KeyConsumed,
+        Self::WorldRestored,
     ];
 
     const fn name(self) -> &'static str {
@@ -165,6 +169,7 @@ impl Fact {
             Self::RingThreeClosedToInterrupts => "ring3-closed-to-interrupts",
             Self::Settled => "settled",
             Self::KeyConsumed => "key-consumed",
+            Self::WorldRestored => "world-restored",
         }
     }
 
@@ -245,6 +250,8 @@ impl Record {
                 rip: words.count("rip")?,
             }),
             "qualification" => Self::Qualification(words.count("image")?),
+            "world-clone" => Self::WorldClone(words.count("ns")?),
+            "world-resume" => Self::WorldResume(words.count("ns")?),
             _ => return Err(Error::UnknownKind),
         };
         words.end()?;
@@ -290,6 +297,8 @@ impl fmt::Display for Record {
                 "fault vector={vector} error={error} address={address} rip={rip}"
             ),
             Self::Qualification(image) => write!(formatter, "qualification image={image}"),
+            Self::WorldClone(ns) => write!(formatter, "world-clone ns={ns}"),
+            Self::WorldResume(ns) => write!(formatter, "world-resume ns={ns}"),
         }
     }
 }

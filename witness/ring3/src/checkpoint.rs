@@ -29,7 +29,7 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         .ok()
         .filter(|&count| count != 0)
         .ok_or(Failure::Child)?;
-    with_world_threads(
+    let saved = with_world_threads(
         program,
         (PROCESSES as u32 * CHILD_FRAMES_PER_COLOUR).div_ceil(colours),
         PROCESSES as u32 + 1,
@@ -61,14 +61,49 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
                 return Err(Failure::Child);
             }
             let snapshot = program.handle(Opcode::WorldSnapshot, world)?;
-            let result = if snapshot.extra == PROCESSES as u64 {
-                clone_all(program, world, processes, snapshot.value)
-            } else {
-                Err(Failure::Child)
-            };
-            result.and(program.handle(Opcode::Close, snapshot.value).map(|_| ()))
+            let result = (|| {
+                if snapshot.extra != PROCESSES as u64 {
+                    return Err(Failure::Child);
+                }
+                let saved = match program.handle(Opcode::WorldSave, snapshot.value) {
+                    Err(Failure::Refused(Opcode::WorldSave, status::UNAVAILABLE)) => None,
+                    Err(error) => return Err(error),
+                    Ok(done) if done.extra != 0 => Some(done.value),
+                    Ok(_) => return Err(Failure::Child),
+                };
+                clone_all(program, world, processes, snapshot.value)?;
+                Ok(saved)
+            })();
+            let closed = program.handle(Opcode::Close, snapshot.value);
+            let saved = result?;
+            closed?;
+            Ok(saved)
         },
-    )
+    )?;
+    if let Some(receipt) = saved {
+        let loaded = program.handle(Opcode::WorldLoad, receipt);
+        let closed = program.handle(Opcode::Close, receipt);
+        let done = loaded?;
+        let copy = CopyWorld {
+            world: done.value,
+            identity: done.extra,
+        };
+        let check = closed
+            .and_then(|_| freeze(program, copy.world))
+            .and_then(|_| resume_copy(program, copy));
+        let retired = retire_world(program, copy.world);
+        let draws = check?;
+        if copy.identity == 0
+            || draws
+                .iter()
+                .enumerate()
+                .any(|(i, sample)| draws[..i].contains(sample))
+        {
+            return Err(Failure::Child);
+        }
+        retired?;
+    }
+    Ok(())
 }
 
 fn freeze(program: &mut BootProgram, world: u64) -> Result<(), Failure> {
@@ -114,19 +149,7 @@ fn clone_all(
         let mut samples = [[0; PROCESSES]; COPIES + 1];
         samples[0] = resume(program, source, 0, processes)?;
         for (copy, draws) in copies.iter().flatten().zip(&mut samples[1..]) {
-            let mut children = [0; PROCESSES];
-            for (index, handle) in children.iter_mut().enumerate() {
-                *handle = program
-                    .session
-                    .submit(Submission::about(
-                        Opcode::WorldProcess,
-                        0,
-                        copy.world,
-                        index as u64,
-                    ))?
-                    .value;
-            }
-            *draws = resume(program, copy.world, copy.identity, children)?;
+            *draws = resume_copy(program, *copy)?;
         }
         let draws = samples.as_flattened();
         if draws
@@ -142,6 +165,22 @@ fn clone_all(
         result = result.and(retire_world(program, copy.world));
     }
     result
+}
+
+fn resume_copy(program: &mut BootProgram, copy: CopyWorld) -> Result<[u64; PROCESSES], Failure> {
+    let mut children = [0; PROCESSES];
+    for (index, handle) in children.iter_mut().enumerate() {
+        *handle = program
+            .session
+            .submit(Submission::about(
+                Opcode::WorldProcess,
+                0,
+                copy.world,
+                index as u64,
+            ))?
+            .value;
+    }
+    resume(program, copy.world, copy.identity, children)
 }
 
 fn resume(

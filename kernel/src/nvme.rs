@@ -33,8 +33,10 @@ pub(crate) use selftest::{
     queue_entries_for_test, read_block_probe_for_test, read_commands_for_test,
     read_limits_for_test, timeout_quiesces_for_test, unmapped_write_is_fenced_for_test,
 };
-pub(crate) use store::{StoreGrant, lookup_image, read_image};
-pub(crate) use store_check::{exercise_store, serve_store};
+pub(crate) use store::{
+    StoreGrant, load_world, lookup_image, read_image, save_world, world_store_ready,
+};
+pub(crate) use store_check::{exercise_store, mount_world_store, serve_store};
 
 // The primary and admin pairs each have one outstanding command.
 const WANTED_ENTRIES: u32 = 8;
@@ -571,7 +573,7 @@ impl DisabledController {
 // The mount belongs to the selected namespace, never to controllers moving through discovery.
 struct Storage {
     controller: Option<Controller>,
-    mounted: Option<store::ReadOnlyStore>,
+    mounted: Option<store::Mount>,
 }
 
 impl Storage {

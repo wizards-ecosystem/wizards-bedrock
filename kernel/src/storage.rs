@@ -32,13 +32,7 @@ impl StoreProvision {
         if bytes[8] != 1 {
             return None;
         }
-        let step = match step {
-            1 => ::nvme::StoreStep::Publish,
-            2 => ::nvme::StoreStep::Reassign,
-            3 => ::nvme::StoreStep::Reopen,
-            4 => ::nvme::StoreStep::Serve,
-            _ => return None,
-        };
+        let step = ::nvme::StoreStep::decode(step)?;
         let address = pci_config::Address::new(bus, device, function, 0)?;
         Some(Self { address, step })
     }
