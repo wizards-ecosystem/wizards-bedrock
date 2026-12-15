@@ -1,6 +1,18 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod arena;
+mod handles;
+pub mod proof;
+
+#[cfg(verus_only)]
+use vstd::prelude::*;
+use vstd::prelude::{proof, verus, verus_spec, verus_verify};
+
+use arena::Arena;
+pub use handles::{Handles, Open};
+
+#[verus_verify]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidName,
@@ -10,12 +22,14 @@ pub enum Error {
     NoSpace,
 }
 
+#[verus_verify]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorldId {
     slot: usize,
     generation: u64,
 }
 
+#[verus_verify]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileId {
     world: WorldId,
@@ -23,122 +37,135 @@ pub struct FileId {
     generation: u64,
 }
 
+#[verus_verify]
 #[derive(Clone, Copy, Debug)]
-struct File<const NAME: usize> {
-    name: [u8; NAME],
+struct File<const N: usize> {
+    name: [u8; N],
     name_len: usize,
-    len: usize,
     generation: u64,
     live: bool,
 }
 
-impl<const NAME: usize> File<NAME> {
-    const EMPTY: Self = Self {
-        name: [0; NAME],
-        name_len: 0,
-        len: 0,
-        generation: 0,
-        live: false,
-    };
-}
-
-#[derive(Clone, Copy, Debug)]
-struct World<const FILES: usize, const NAME: usize, const BYTES: usize> {
-    files: [File<NAME>; FILES],
-    data: [u8; BYTES],
-    generation: u64,
-    live: bool,
-    limit: usize,
-    used: usize,
-}
-
-impl<const FILES: usize, const NAME: usize, const BYTES: usize> World<FILES, NAME, BYTES> {
-    const EMPTY: Self = Self {
-        files: [File::EMPTY; FILES],
-        data: [0; BYTES],
-        generation: 0,
-        live: false,
-        limit: 0,
-        used: 0,
-    };
-}
-
-#[derive(Debug)]
-pub struct Tmpfs<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: usize> {
-    worlds: [World<FILES, NAME, BYTES>; WORLDS],
-}
-
-impl<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: usize>
-    Tmpfs<WORLDS, FILES, NAME, BYTES>
-{
-    pub const fn new() -> Self {
+#[verus_verify]
+impl<const N: usize> File<N> {
+    #[verus_spec(r => ensures !r.live, r.generation == generation)]
+    const fn empty(generation: u64) -> Self {
         Self {
-            worlds: [World::EMPTY; WORLDS],
+            name: [0; N],
+            name_len: 0,
+            generation,
+            live: false,
+        }
+    }
+}
+
+#[verus_verify]
+#[derive(Clone, Copy, Debug)]
+struct World<const F: usize, const N: usize, const B: usize> {
+    files: [File<N>; F],
+    arena: Arena<F, B>,
+    generation: u64,
+    live: bool,
+}
+
+#[verus_verify]
+impl<const F: usize, const N: usize, const B: usize> World<F, N, B> {
+    #[verus_spec(r => ensures !r.live, r.generation == 0)]
+    const fn empty() -> Self {
+        Self {
+            files: [File::empty(0); F],
+            arena: Arena::new(0),
+            generation: 0,
+            live: false,
         }
     }
 
+    #[verus_spec(r => ensures
+        r.is_ok() == (file.world == id && proof::live(*self, file)),
+        r matches Ok(i) ==> i == file.slot && i < F,
+    )]
+    fn index(&self, id: WorldId, file: FileId) -> Result<usize, Error> {
+        if file.world.slot != id.slot || file.world.generation != id.generation || file.slot >= F {
+            return Err(Error::Stale);
+        }
+        let entry = &self.files[file.slot];
+        if entry.live && entry.generation == file.generation {
+            Ok(file.slot)
+        } else {
+            Err(Error::Stale)
+        }
+    }
+}
+
+#[verus_verify]
+#[derive(Debug)]
+pub struct Tmpfs<const W: usize, const F: usize, const N: usize, const B: usize> {
+    worlds: [World<F, N, B>; W],
+}
+
+#[verus_verify]
+impl<const W: usize, const F: usize, const N: usize, const B: usize> Tmpfs<W, F, N, B> {
+    #[verus_spec(r => ensures proof::empty(r))]
+    pub const fn new() -> Self {
+        Self {
+            worlds: [World::empty(); W],
+        }
+    }
+
+    #[verus_spec(r => ensures
+        r.is_err() ==> *final(self) == *old(self),
+        r matches Ok(id) ==> proof::current(*final(self), id),
+        byte_limit > B ==> r.is_err(),
+    )]
     pub fn create_world(&mut self, byte_limit: usize) -> Result<WorldId, Error> {
-        if byte_limit > BYTES {
+        if byte_limit > B {
             return Err(Error::NoSpace);
         }
-        let (slot, world) = self
-            .worlds
-            .iter_mut()
-            .enumerate()
-            .find(|(_, world)| !world.live && world.generation < u64::MAX)
-            .ok_or(Error::NoSpace)?;
+        let slot = self.vacant_world().ok_or(Error::NoSpace)?;
+        let world = &mut self.worlds[slot];
         world.generation += 1;
         world.live = true;
-        world.limit = byte_limit;
-        world.used = 0;
+        world.arena = Arena::new(byte_limit);
         Ok(WorldId {
             slot,
             generation: world.generation,
         })
     }
 
+    #[verus_spec(r => ensures
+        r.is_err() ==> *final(self) == *old(self),
+        r.is_ok() ==> !proof::current(*final(self), id),
+    )]
     pub fn destroy_world(&mut self, id: WorldId) -> Result<(), Error> {
-        let world = self.world_mut(id)?;
-        world.data.fill(0);
-        for file in &mut world.files {
-            file.name.fill(0);
-            file.name_len = 0;
-            file.len = 0;
-            file.live = false;
-        }
-        world.live = false;
-        world.used = 0;
+        let slot = self.world_index(id)?;
+        let world = &mut self.worlds[slot];
+        world.reset();
         Ok(())
     }
 
     pub fn usage(&self, id: WorldId) -> Result<(usize, usize), Error> {
-        let world = self.world(id)?;
-        Ok((world.used, world.limit))
+        let slot = self.world_index(id)?;
+        let arena = &self.worlds[slot].arena;
+        Ok((arena.used, arena.limit))
     }
 
+    #[verus_spec(r => ensures
+        r.is_err() ==> *final(self) == *old(self),
+        r matches Ok(file) ==> proof::created(*old(self), *final(self), id, file),
+        !proof::valid_name(name@, N as int) ==> r == Err(Error::InvalidName),
+        proof::full(*old(self), id) ==> r.is_err(),
+    )]
     pub fn create(&mut self, id: WorldId, name: &[u8]) -> Result<FileId, Error> {
-        if name.is_empty()
-            || name.len() > NAME
-            || name == b"."
-            || name == b".."
-            || name.iter().any(|&byte| byte == 0 || byte == b'/')
-        {
+        if !valid_name(name, N) {
             return Err(Error::InvalidName);
         }
-        let world = self.world_mut(id)?;
-        if world
-            .files
-            .iter()
-            .any(|file| file.live && &file.name[..file.name_len] == name)
-        {
+        let at = self.world_index(id)?;
+        let world = &self.worlds[at];
+        if world.find(name).is_some() {
             return Err(Error::Exists);
         }
-        let (slot, file) = world
-            .files
-            .iter_mut()
-            .enumerate()
-            .find(|(_, file)| !file.live && file.generation < u64::MAX)
-            .ok_or(Error::NoSpace)?;
+        let slot = world.vacant().ok_or(Error::NoSpace)?;
+        let file = &mut self.worlds[at].files[slot];
         file.generation += 1;
         file.name[..name.len()].copy_from_slice(name);
         file.name_len = name.len();
@@ -150,21 +177,24 @@ impl<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: us
         })
     }
 
+    #[verus_spec(r => ensures
+        r matches Ok(file) ==> proof::present(*self, id, file),
+    )]
     pub fn lookup(&self, id: WorldId, name: &[u8]) -> Result<FileId, Error> {
-        let world = self.world(id)?;
-        let (slot, file) = world
-            .files
-            .iter()
-            .enumerate()
-            .find(|(_, file)| file.live && &file.name[..file.name_len] == name)
-            .ok_or(Error::NotFound)?;
+        let world = &self.worlds[self.world_index(id)?];
+        let slot = world.find(name).ok_or(Error::NotFound)?;
         Ok(FileId {
             world: id,
             slot,
-            generation: file.generation,
+            generation: world.files[slot].generation,
         })
     }
 
+    #[verus_spec(r => ensures
+        r.is_ok() == proof::present(*self, id, file),
+        r matches Ok(count) ==> count <= old(out).len(),
+        r.is_err() ==> final(out)@ == old(out)@,
+    )]
     pub fn read(
         &self,
         id: WorldId,
@@ -172,17 +202,17 @@ impl<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: us
         offset: usize,
         out: &mut [u8],
     ) -> Result<usize, Error> {
-        let world = self.world(id)?;
-        let index = Self::file_index(world, id, file)?;
-        let entry = &world.files[index];
-        let count = out.len().min(entry.len.saturating_sub(offset));
-        if count != 0 {
-            let from = Self::start(world, index) + offset;
-            out[..count].copy_from_slice(&world.data[from..from + count]);
-        }
-        Ok(count)
+        let world = &self.worlds[self.world_index(id)?];
+        let index = world.index(id, file)?;
+        Ok(world.arena.read(index, offset, out))
     }
 
+    #[verus_spec(r => ensures
+        r.is_err() ==> *final(self) == *old(self),
+        r.is_ok() == (proof::present(*old(self), id, file)
+            && (bytes.len() == 0 || proof::room(*old(self), id, file, offset + bytes.len()))),
+        r matches Ok(count) ==> count == bytes.len() && proof::present(*old(self), id, file),
+    )]
     pub fn write(
         &mut self,
         id: WorldId,
@@ -190,99 +220,189 @@ impl<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: us
         offset: usize,
         bytes: &[u8],
     ) -> Result<usize, Error> {
-        let world = self.world_mut(id)?;
-        let index = Self::file_index(world, id, file)?;
-        if bytes.is_empty() {
-            return Ok(0);
+        let slot = self.world_index(id)?;
+        let index = self.worlds[slot].index(id, file)?;
+        let result = self.worlds[slot].arena.write(index, offset, bytes);
+        proof! {
+            if result.is_err() {
+                assert(self.worlds =~= old(self).worlds);
+            }
         }
-        let end = offset.checked_add(bytes.len()).ok_or(Error::NoSpace)?;
-        let len = world.files[index].len.max(end);
-        Self::resize(world, index, len)?;
-        let at = Self::start(world, index) + offset;
-        world.data[at..at + bytes.len()].copy_from_slice(bytes);
-        Ok(bytes.len())
+        result
     }
 
+    #[verus_spec(r => ensures
+        r.is_err() ==> *final(self) == *old(self),
+        r.is_ok() == proof::room(*old(self), id, file, len as int),
+    )]
     pub fn truncate(&mut self, id: WorldId, file: FileId, len: usize) -> Result<(), Error> {
-        let world = self.world_mut(id)?;
-        let index = Self::file_index(world, id, file)?;
-        Self::resize(world, index, len)
+        self.resize(id, file, len)?;
+        Ok(())
     }
 
+    #[verus_spec(r => ensures
+        r.is_err() ==> *final(self) == *old(self),
+        r.is_ok() == proof::room(*old(self), id, file, len as int),
+        r matches Ok((slot, index)) ==> proof::present(*old(self), id, file)
+            && slot == id.slot && index == file.slot && slot < W && index < F,
+    )]
+    fn resize(&mut self, id: WorldId, file: FileId, len: usize) -> Result<(usize, usize), Error> {
+        let slot = self.world_index(id)?;
+        let index = self.worlds[slot].index(id, file)?;
+        let result = self.worlds[slot].arena.resize(index, len);
+        proof! {
+            if result.is_err() {
+                assert(self.worlds =~= old(self).worlds);
+            }
+        }
+        result?;
+        Ok((slot, index))
+    }
+
+    #[verus_spec(r => ensures
+        r.is_err() ==> *final(self) == *old(self),
+        r.is_ok() ==> proof::present(*old(self), id, file)
+            && !proof::present(*final(self), id, file),
+    )]
     pub fn unlink(&mut self, id: WorldId, file: FileId) -> Result<(), Error> {
-        let world = self.world_mut(id)?;
-        let index = Self::file_index(world, id, file)?;
-        Self::resize(world, index, 0)?;
-        let entry = &mut world.files[index];
-        entry.name.fill(0);
-        entry.name_len = 0;
-        entry.live = false;
+        let (slot, index) = self.resize(id, file, 0)?;
+        self.worlds[slot].files[index] = File::empty(file.generation);
         Ok(())
     }
 
-    fn start(world: &World<FILES, NAME, BYTES>, index: usize) -> usize {
-        world.files[..index].iter().map(|file| file.len).sum()
-    }
-
-    fn resize(
-        world: &mut World<FILES, NAME, BYTES>,
-        index: usize,
-        len: usize,
-    ) -> Result<(), Error> {
-        let old = world.files[index].len;
-        let used = (world.used - old).checked_add(len).ok_or(Error::NoSpace)?;
-        if used > world.limit || used > BYTES {
-            return Err(Error::NoSpace);
-        }
-        let start = Self::start(world, index);
-        let old_end = start + old;
-        let new_end = start + len;
-        world.data.copy_within(old_end..world.used, new_end);
-        if len > old {
-            world.data[old_end..new_end].fill(0);
-        } else {
-            world.data[used..world.used].fill(0);
-        }
-        world.files[index].len = len;
-        world.used = used;
-        Ok(())
-    }
-
-    fn world(&self, id: WorldId) -> Result<&World<FILES, NAME, BYTES>, Error> {
-        self.worlds
-            .get(id.slot)
-            .filter(|world| world.live && world.generation == id.generation)
-            .ok_or(Error::Stale)
-    }
-    fn world_mut(&mut self, id: WorldId) -> Result<&mut World<FILES, NAME, BYTES>, Error> {
-        self.worlds
-            .get_mut(id.slot)
-            .filter(|world| world.live && world.generation == id.generation)
-            .ok_or(Error::Stale)
-    }
-    fn file_index(
-        world: &World<FILES, NAME, BYTES>,
-        id: WorldId,
-        file: FileId,
-    ) -> Result<usize, Error> {
-        if file.world != id {
+    #[verus_spec(r => ensures
+        r.is_ok() == proof::current(*self, id),
+        r matches Ok(i) ==> i == id.slot && i < W,
+    )]
+    fn world_index(&self, id: WorldId) -> Result<usize, Error> {
+        if id.slot >= W {
             return Err(Error::Stale);
         }
-        world
-            .files
-            .get(file.slot)
-            .filter(|entry| entry.live && entry.generation == file.generation)
-            .map(|_| file.slot)
-            .ok_or(Error::Stale)
+        let world = &self.worlds[id.slot];
+        if world.live && world.generation == id.generation {
+            Ok(id.slot)
+        } else {
+            Err(Error::Stale)
+        }
     }
 }
 
-impl<const WORLDS: usize, const FILES: usize, const NAME: usize, const BYTES: usize> Default
-    for Tmpfs<WORLDS, FILES, NAME, BYTES>
-{
+#[verus_verify]
+impl<const W: usize, const F: usize, const N: usize, const B: usize> Default for Tmpfs<W, F, N, B> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+verus! {
+
+impl<const W: usize, const F: usize, const N: usize, const B: usize> Tmpfs<W, F, N, B> {
+    fn vacant_world(&self) -> (r: Option<usize>)
+        ensures
+            r matches Some(i) ==> i < W && !self.worlds@[i as int].live
+                && self.worlds@[i as int].generation < u64::MAX,
+    {
+        let mut i = 0;
+        while i < W
+            invariant i <= W,
+            decreases W - i,
+        {
+            let world = &self.worlds[i];
+            if !world.live && world.generation < u64::MAX {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+impl<const F: usize, const N: usize, const B: usize> World<F, N, B> {
+    fn reset(&mut self)
+        ensures
+            !final(self).live,
+            final(self).generation == old(self).generation,
+    {
+        self.arena = Arena::new(0);
+        let mut i = 0;
+        while i < F
+            invariant
+                i <= F,
+                self.generation == old(self).generation,
+            decreases F - i,
+        {
+            let generation = self.files[i].generation;
+            self.files[i] = File::empty(generation);
+            i += 1;
+        }
+        self.live = false;
+    }
+
+    fn vacant(&self) -> (r: Option<usize>)
+        ensures
+            r matches Some(i) ==> i < F && !self.files@[i as int].live
+                && self.files@[i as int].generation < u64::MAX,
+    {
+        let mut i = 0;
+        while i < F
+            invariant i <= F,
+            decreases F - i,
+        {
+            let file = &self.files[i];
+            if !file.live && file.generation < u64::MAX {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn find(&self, name: &[u8]) -> (r: Option<usize>)
+        ensures
+            r matches Some(i) ==> i < F && self.files@[i as int].live,
+    {
+        let mut i = 0;
+        while i < F
+            invariant i <= F,
+            decreases F - i,
+        {
+            let file = &self.files[i];
+            if file.live && name.len() == file.name_len && name.len() <= N
+                && &file.name[..name.len()] == name
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+fn valid_name(name: &[u8], limit: usize) -> (r: bool)
+    ensures
+        r == proof::valid_name(name@, limit as int),
+{
+    if name.is_empty() || name.len() > limit
+        || (name.len() == 1 && name[0] == b'.')
+        || (name.len() == 2 && name[0] == b'.' && name[1] == b'.')
+    {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len()
+        invariant
+            i <= name.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] name@[j] != 0 && name@[j] != b'/',
+        decreases name.len() - i,
+    {
+        if name[i] == 0 || name[i] == b'/' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 }
 
 #[cfg(test)]

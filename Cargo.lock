@@ -487,6 +487,9 @@ dependencies = [
 [[package]]
 name = "tmpfs"
 version = "0.5.0"
+dependencies = [
+ "vstd",
+]
 
 [[package]]
 name = "trap-cause"

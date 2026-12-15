@@ -1,3 +1,4 @@
+use ::tmpfs::{Error, Handles, Open, Tmpfs};
 use native_abi::ring::{Opcode, Submission, status};
 use native_abi::{
     tmpfs::{
@@ -14,7 +15,7 @@ use crate::handoff;
 use crate::supervisor::{CHILD_FRAMES_PER_COLOUR, with_world};
 
 const LIMIT: usize = CAPACITY;
-type Store = ::tmpfs::Tmpfs<1, FILES, PAYLOAD, CAPACITY>;
+type Store = Tmpfs<1, FILES, PAYLOAD, CAPACITY>;
 
 fn word(packet: &[u8; PACKET], at: usize) -> u64 {
     let mut bytes = [0; 8];
@@ -26,25 +27,12 @@ fn put(packet: &mut [u8; PACKET], at: usize, value: u64) {
     packet[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn file(
-    handles: &[Option<(u64, ::tmpfs::FileId)>; HANDLES],
-    token: u64,
-) -> Result<::tmpfs::FileId, ::tmpfs::Error> {
-    handles
-        .iter()
-        .flatten()
-        .find(|(handle, _)| *handle == token)
-        .map(|(_, file)| *file)
-        .ok_or(::tmpfs::Error::Stale)
-}
-
 pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
     let mut session = Session::open(entry)?;
     let mut data = Data::take(entry).ok_or(Failure::Entry)?;
     let channel = entry.bootstrap_handle();
     let mut store = Store::new();
     let world = store.create_world(LIMIT).map_err(|_| Failure::Child)?;
-    let mut handles: [Option<(u64, ::tmpfs::FileId)>; HANDLES] = [None; HANDLES];
     let mut seed = [0; 8];
     let drawn = session.submit(Submission {
         length: seed.len() as u32,
@@ -54,8 +42,7 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
         return Err(Failure::Child);
     }
     data.read(0, &mut seed);
-    let namespace = u64::from_le_bytes(seed);
-    let mut next = 1u64;
+    let mut handles = Handles::<HANDLES>::new(u64::from_le_bytes(seed));
     loop {
         let (request, []) =
             match handoff::read_packet::<PACKET, 0>(&mut session, &mut data, channel) {
@@ -65,26 +52,16 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
             };
         let mut reply = [0; PACKET];
         let mut shutdown = false;
-        let result: Result<(), ::tmpfs::Error> = (|| {
-            let request = Request::decode(&request).map_err(|_| ::tmpfs::Error::NotFound)?;
+        let result: Result<(), Error> = (|| {
+            let request = Request::decode(&request).map_err(|_| Error::NotFound)?;
             match request {
                 Request::Create(name) | Request::Lookup(name) => {
-                    let slot = handles
-                        .iter()
-                        .position(Option::is_none)
-                        .ok_or(::tmpfs::Error::NoSpace)?;
-                    let ordinal = next
-                        .checked_add(u64::from(next == namespace))
-                        .ok_or(::tmpfs::Error::NoSpace)?;
-                    let successor = ordinal.checked_add(1).ok_or(::tmpfs::Error::NoSpace)?;
-                    let token = ordinal ^ namespace;
-                    let file = if matches!(request, Request::Create(_)) {
-                        store.create(world, name)?
+                    let mode = if matches!(request, Request::Create(_)) {
+                        Open::Create
                     } else {
-                        store.lookup(world, name)?
+                        Open::Lookup
                     };
-                    next = successor;
-                    handles[slot] = Some((token, file));
+                    let token = handles.open(&mut store, world, mode, name)?;
                     put(&mut reply, TOKEN_AT, token);
                 }
                 Request::Read {
@@ -92,8 +69,8 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
                     offset,
                     length,
                 } => {
-                    let file = file(&handles, token)?;
-                    let offset = usize::try_from(offset).map_err(|_| ::tmpfs::Error::NoSpace)?;
+                    let file = handles.file(token)?;
+                    let offset = usize::try_from(offset).map_err(|_| Error::NoSpace)?;
                     let count =
                         store.read(world, file, offset, &mut reply[DATA_AT..DATA_AT + length])?;
                     put(&mut reply, RESPONSE_LENGTH_AT, count as u64);
@@ -103,35 +80,21 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
                     offset,
                     bytes,
                 } => {
-                    let file = file(&handles, token)?;
-                    let offset = usize::try_from(offset).map_err(|_| ::tmpfs::Error::NoSpace)?;
+                    let file = handles.file(token)?;
+                    let offset = usize::try_from(offset).map_err(|_| Error::NoSpace)?;
                     let count = store.write(world, file, offset, bytes)?;
                     put(&mut reply, RESPONSE_LENGTH_AT, count as u64);
                 }
                 Request::Truncate { token, length } => {
-                    let file = file(&handles, token)?;
+                    let file = handles.file(token)?;
                     store.truncate(
                         world,
                         file,
-                        usize::try_from(length).map_err(|_| ::tmpfs::Error::NoSpace)?,
+                        usize::try_from(length).map_err(|_| Error::NoSpace)?,
                     )?;
                 }
-                Request::Unlink { token } => {
-                    let file = file(&handles, token)?;
-                    store.unlink(world, file)?;
-                    for entry in &mut handles {
-                        if entry.is_some_and(|(_, candidate)| candidate == file) {
-                            *entry = None;
-                        }
-                    }
-                }
-                Request::Close { token } => {
-                    let slot = handles
-                        .iter()
-                        .position(|entry| entry.is_some_and(|(handle, _)| handle == token))
-                        .ok_or(::tmpfs::Error::Stale)?;
-                    handles[slot] = None;
-                }
+                Request::Unlink { token } => handles.unlink(&mut store, world, token)?,
+                Request::Close { token } => handles.close(token)?,
                 Request::Shutdown => shutdown = true,
             }
             Ok(())
