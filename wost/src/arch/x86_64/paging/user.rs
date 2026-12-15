@@ -1,9 +1,8 @@
-use x86_paging::{ENTRIES, Entry, Flags, Level, PAGE_SIZE, user_mapping_fits};
+use x86_paging::{ENTRIES, Entry, Flags, Level, MappingRange, PAGE_SIZE, user_mapping_fits};
 
-use super::map::Grain;
 use super::walk::{entry_slot, replace_mapping_slot, slot_in};
 use super::{
-    AddressSpace, Flush, MapError, NOT_THE_CALLERS, Reach, clear_mapping_slot, leaf_in,
+    AddressSpace, Flush, MapError, NOT_THE_CALLERS, Reach, TableRoot, clear_mapping_slot, leaf_in,
     protected_stack_overlap,
 };
 use crate::mm::PhysicalAddress;
@@ -46,17 +45,19 @@ pub enum UserAccess {
     Execute,
 }
 
-impl AddressSpace {
-    // A writable frame is never executable and a sealed one never writable; each leaf is counted
-    // in the frame's token, so the frame cannot leave it while ring 3 can reach it.
-    pub fn map_frame(
-        &mut self,
-        at: u64,
-        frame: FrameRef<'_>,
-        access: UserAccess,
-        tables: &mut Earmark,
-    ) -> Result<(), MapError> {
-        let flags = match (frame, access) {
+#[derive(Debug)]
+pub struct FrameRun<'a> {
+    space: &'a mut AddressSpace,
+    tables: &'a mut Earmark,
+    access: UserAccess,
+    next: u64,
+    end: u64,
+}
+
+impl FrameRun<'_> {
+    pub fn map(&mut self, frame: FrameRef<'_>) -> Result<(), MapError> {
+        let at = self.next;
+        let flags = match (frame, self.access) {
             (FrameRef::Writable(_), UserAccess::Execute)
             | (FrameRef::Sealed(_), UserAccess::Write) => {
                 return Err(MapError::WriteExecute(at));
@@ -65,35 +66,81 @@ impl AddressSpace {
             (_, UserAccess::Write) => Flags::USER.union(Flags::NO_EXECUTE).union(Flags::WRITABLE),
             (_, UserAccess::Execute) => Flags::USER,
         };
-        // Only data frames back no kernel value, so only they may reach ring 3.
-        if frame.kind() != FrameKind::ArenaData
-            || self.reach != Reach::UserHalfOnly
-            || !user_mapping_fits(at, PAGE_SIZE)
-        {
+        if at >= self.end || frame.kind() != FrameKind::ArenaData {
             return Err(MapError::NotYours(at));
         }
-        self.may_reach(at, PAGE_SIZE)?;
+        let physical = frame.address().get();
+        MappingRange::new(at, physical, PAGE_SIZE)?;
+        let flags = flags.difference(NOT_THE_CALLERS).union(Flags::PRESENT);
+        if flags.is_write_execute() {
+            return Err(MapError::WriteExecute(at));
+        }
         let referenced = self
+            .space
             .referenced_pages
             .checked_add(1)
             .ok_or(MapError::OutOfMemory)?;
-        let writable = access == UserAccess::Write;
+        let writable = self.access == UserAccess::Write;
         if !frame.mappings().add(writable) {
             return Err(MapError::OutOfMemory);
         }
-        // Counted first, so no moment exists where a leaf names a frame its token does not count.
-        if let Err(reason) = self.map_range(
+        // Count the translation before publishing the leaf.
+        if let Err(reason) = self.space.set(
+            TableRoot::Full,
             at,
-            frame.address().get(),
-            PAGE_SIZE,
-            flags.difference(NOT_THE_CALLERS),
-            Grain::Pages,
-            Some(tables),
+            physical,
+            flags,
+            Level::Pt,
+            Some(self.tables),
         ) {
             frame.mappings().remove(writable);
             return Err(reason);
         }
-        self.referenced_pages = referenced;
+        self.space.referenced_pages = referenced;
+        self.next += PAGE_SIZE;
+        Ok(())
+    }
+}
+
+impl AddressSpace {
+    pub fn map_frame(
+        &mut self,
+        at: u64,
+        frame: FrameRef<'_>,
+        access: UserAccess,
+        tables: &mut Earmark,
+    ) -> Result<(), MapError> {
+        self.map_frames(at, 1, access, tables, |run| run.map(frame))
+    }
+
+    // The caller clears and flushes any installed prefix on failure.
+    pub fn map_frames(
+        &mut self,
+        at: u64,
+        pages: u64,
+        access: UserAccess,
+        tables: &mut Earmark,
+        supply: impl FnOnce(&mut FrameRun<'_>) -> Result<(), MapError>,
+    ) -> Result<(), MapError> {
+        if self.reach != Reach::UserHalfOnly || pages == 0 {
+            return Err(MapError::NotYours(at));
+        }
+        let len = pages.checked_mul(PAGE_SIZE).ok_or(MapError::NotYours(at))?;
+        self.may_reach(at, len)?;
+        if let Some(stack) = protected_stack_overlap(self.roots(), at, len) {
+            return Err(MapError::Pinned(stack));
+        }
+        let mut run = FrameRun {
+            space: self,
+            tables,
+            access,
+            next: at,
+            end: at + len,
+        };
+        supply(&mut run)?;
+        if run.next != run.end {
+            return Err(MapError::NotMapped(run.next));
+        }
         Ok(())
     }
 

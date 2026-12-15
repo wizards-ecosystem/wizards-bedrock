@@ -102,7 +102,7 @@ struct CopyWorld {
 }
 
 struct Cohort {
-    identities: [u64; COPIES],
+    copies: [Option<CopyWorld>; COPIES],
     samples: [[u64; PROCESSES]; COPIES + 1],
 }
 
@@ -113,7 +113,7 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         .filter(|&count| count != 0)
         .ok_or(Failure::Child)?;
     let mut cohort = Cohort {
-        identities: [0; COPIES],
+        copies: [None; COPIES],
         samples: [[0; PROCESSES]; COPIES + 1],
     };
     let saved = with_world_threads(
@@ -167,34 +167,66 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
             Ok(saved)
         },
     )?;
-    if let Some(receipt) = saved {
-        let loaded = program.handle(Opcode::WorldLoad, receipt);
-        let closed = program.handle(Opcode::Close, receipt);
-        let done = loaded?;
-        let copy = CopyWorld {
-            world: done.value,
-            identity: done.extra,
-        };
-        let check = closed
-            .and_then(|_| freeze(program, copy.world))
-            .and_then(|_| resume_copy(program, copy));
-        let retired = retire_world(program, copy.world);
-        let draws = check?;
-        if copy.identity == 0
-            || cohort.identities.contains(&copy.identity)
-            || draws
-                .iter()
-                .any(|sample| cohort.samples.as_flattened().contains(sample))
-            || draws
-                .iter()
-                .enumerate()
-                .any(|(i, sample)| draws[..i].contains(sample))
-        {
-            return Err(Failure::Child);
-        }
-        retired?;
+    let mut result = if let Some(receipt) = saved {
+        with_world(program, CHILD_FRAMES_PER_COLOUR, |program, sibling| {
+            let reserved = usage(program, sibling)?;
+            reload(program, receipt, &cohort)?;
+            if usage(program, sibling)? != reserved {
+                return Err(Failure::Child);
+            }
+            Ok(())
+        })
+    } else {
+        Ok(())
+    };
+    for copy in cohort.copies.into_iter().flatten() {
+        result = result.and(program.handle(Opcode::Close, copy.world).map(|_| ()));
     }
-    Ok(())
+    result
+}
+
+fn reload(program: &mut BootProgram, receipt: u64, cohort: &Cohort) -> Result<(), Failure> {
+    let loaded = program.handle(Opcode::WorldLoad, receipt);
+    let closed = program.handle(Opcode::Close, receipt);
+    let done = loaded?;
+    let copy = CopyWorld {
+        world: done.value,
+        identity: done.extra,
+    };
+    let check = closed
+        .and_then(|_| {
+            let old = cohort
+                .copies
+                .iter()
+                .flatten()
+                .find(|old| old.identity >> 32 == copy.identity >> 32)
+                .ok_or(Failure::Child)?;
+            if old.identity >= copy.identity
+                || !matches!(
+                    program.handle(Opcode::WorldInspect, old.world),
+                    Err(Failure::Refused(Opcode::WorldInspect, status::DEAD))
+                )
+            {
+                return Err(Failure::Child);
+            }
+            Ok(())
+        })
+        .and_then(|_| freeze(program, copy.world))
+        .and_then(|_| resume_copy(program, copy));
+    let retired = retire_world(program, copy.world);
+    let draws = check?;
+    if copy.identity == 0
+        || draws
+            .iter()
+            .any(|sample| cohort.samples.as_flattened().contains(sample))
+        || draws
+            .iter()
+            .enumerate()
+            .any(|(i, sample)| draws[..i].contains(sample))
+    {
+        return Err(Failure::Child);
+    }
+    retired
 }
 
 fn freeze(program: &mut BootProgram, world: u64) -> Result<(), Failure> {
@@ -217,7 +249,7 @@ fn clone_all(
     snapshot: u64,
     cohort: &mut Cohort,
 ) -> Result<(), Failure> {
-    let mut copies = [None; COPIES];
+    let copies = &mut cohort.copies;
     let mut result = (|| {
         let answers = issue(&mut program.session, snapshot)?;
         for (slot, done) in copies.iter_mut().zip(answers) {
@@ -241,7 +273,6 @@ fn clone_all(
             {
                 return Err(Failure::Child);
             }
-            cohort.identities[index] = done.extra;
         }
         for copy in copies.iter().flatten() {
             freeze(program, copy.world)?;
@@ -261,8 +292,8 @@ fn clone_all(
         }
         Ok(())
     })();
-    for copy in copies.into_iter().flatten() {
-        result = result.and(retire_world(program, copy.world));
+    for copy in copies.iter().flatten() {
+        result = result.and(program.handle(Opcode::WorldKill, copy.world).map(|_| ()));
     }
     result
 }

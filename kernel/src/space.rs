@@ -354,13 +354,20 @@ impl Space {
         first: u32,
     ) -> Result<(), MapError> {
         let at = extent.first() * PAGE_SIZE;
-        let filled = object.frames(context, first, extent.pages(), |page, frame| {
-            self.address
-                .map_frame(at + page * PAGE_SIZE, frame, access, tables)?;
-            Ok(())
-        });
+        let mut installed = 0;
+        let filled = self
+            .address
+            .map_frames(at, extent.pages(), access, tables, |run| {
+                object.frames(context, first, extent.pages(), |page, frame| {
+                    run.map(frame)?;
+                    installed = page + 1;
+                    Ok(())
+                })
+            });
         if filled.is_err() {
-            let flush = self.clear_object(context, object, extent, first);
+            let flush = Extent::new(extent.first(), installed).map_or_else(Flush::none, |prefix| {
+                self.clear_object(context, object, prefix, first)
+            });
             self.address
                 .prune(at, extent.pages() * PAGE_SIZE, flush)
                 .wait(context);
@@ -873,19 +880,7 @@ fn copy_object(
     let Some(original) = from.memories.hold(memory) else {
         panic!("a staged record outlived the object it holds");
     };
-    let object = MemoryObject::new(earmark, original.kind(), original.pages(), 0);
-    assert!(
-        object.acquire_writer().is_ok(),
-        "a fresh copy refused its writer"
-    );
-    let mut chunk = [0u8; COPY_CHUNK];
-    let mut at = 0;
-    while at < original.bytes() {
-        let copied = original.read(at, &mut chunk) && object.write(at, &chunk);
-        assert!(copied, "a copy inside both objects' bounds was refused");
-        at += COPY_CHUNK as u64;
-    }
-    object.release_writer();
+    let object = original.copy_into(earmark);
     let sealed = match state {
         ObjectState::Writable => Ok(()),
         ObjectState::SealedRead => object.seal_charged(context, Seal::Read, None),
@@ -894,13 +889,6 @@ fn copy_object(
     assert!(sealed.is_ok(), "a fresh copy refused its seal");
     to.memories.insert(earmark, || object)
 }
-
-const COPY_CHUNK: usize = 512;
-
-const _: () = assert!(
-    (PAGE_SIZE as usize).is_multiple_of(COPY_CHUNK),
-    "a copy's chunks tile every page"
-);
 
 fn release(world: &World, mapping: Mapping) {
     match mapping.target {

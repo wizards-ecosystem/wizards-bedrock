@@ -73,8 +73,9 @@ impl<'authority> DirectSpan<'authority> {
         let (words, tail) = bytes.as_chunks::<8>();
         let mut target = self.base.wrapping_add(range.offset());
         for word in words {
+            let value = UnalignedWord(u64::from_ne_bytes(*word));
             // SAFETY: each byte-aligned word lies inside the checked live range.
-            unsafe { target.cast::<[u8; 8]>().write_volatile(*word) };
+            unsafe { target.cast::<UnalignedWord>().write_volatile(value) };
             target = target.wrapping_add(8);
         }
         for &byte in tail {

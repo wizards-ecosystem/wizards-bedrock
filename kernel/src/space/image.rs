@@ -7,9 +7,9 @@ use wost::mm::pool::{self, Earmark, Usage};
 use wost::mm::slab::Blank;
 use x86_paging::{Flags, PAGE_SIZE, tables_for};
 
-use super::{COPY_CHUNK, Mapping, Page, PrivatePage, Source, Space, Target, copy_object, release};
+use super::{Mapping, Page, PrivatePage, Source, Space, Target, copy_object, release};
 use crate::arena::{Local, Pages};
-use crate::memory::{self, Foreign, Kind, MemoryObject};
+use crate::memory::{self, COPY_CHUNK, Foreign, Kind, MemoryObject};
 use crate::thread::ThreadContext;
 use crate::world::{self, MemoryPool, World, registry};
 

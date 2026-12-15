@@ -33,6 +33,12 @@ use crate::world::{World, registry};
 const PER_BLOCK: u32 = 64;
 
 const PAGE_BYTES: usize = PAGE_SIZE as usize;
+pub(crate) const COPY_CHUNK: usize = 512;
+
+const _: () = assert!(
+    PAGE_BYTES.is_multiple_of(COPY_CHUNK),
+    "a copy's chunks tile every page"
+);
 
 // A world's chain of objects left for the reaper, empty.
 pub(crate) const NO_OBJECT: u64 = u64::MAX;
@@ -153,6 +159,17 @@ enum Frame {
     Sealed(SealedFrame),
 }
 
+impl Frame {
+    fn read_at(&self, offset: usize, bytes: &mut [u8]) -> bool {
+        match self {
+            Self::Writable(frame) => frame.read_at(offset, bytes),
+            Self::Dma(frame) => frame.read_at(offset, bytes),
+            Self::Sealing(frame) => frame.sealed().read_at(offset, bytes),
+            Self::Sealed(frame) => frame.read_at(offset, bytes),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Block {
     frames: [Option<Frame>; PER_BLOCK as usize],
@@ -248,6 +265,27 @@ impl MemoryObject {
                 doomed: None,
             }),
         }
+    }
+
+    pub(crate) fn copy_into(&self, earmark: &mut Earmark) -> Self {
+        let mut copy = Self::new(earmark, self.kind, self.pages, 0);
+        let mut chunk = [0; COPY_CHUNK];
+        for page in 0..self.pages {
+            let Some(Frame::Writable(target)) = slot_mut(copy.frames.get_mut(), page) else {
+                panic!("a new object has no writable destination frame");
+            };
+            let mut blocks = self.frames.lock_leaf();
+            let Some(source) = slot_mut(&mut blocks, page) else {
+                panic!("a live object lost its source frame");
+            };
+            for at in (0..PAGE_BYTES).step_by(chunk.len()) {
+                assert!(
+                    source.read_at(at, &mut chunk) && target.write_at(at, &chunk),
+                    "an in-page object copy was refused"
+                );
+            }
+        }
+        copy
     }
 
     pub(crate) fn dma_frames_for(pages: u32, mappers: u32, control: bool) -> Option<u32> {
@@ -364,13 +402,9 @@ impl MemoryObject {
         while done < into.len() {
             let (page, offset, len) = span(at, done, into.len());
             let chunk = &mut into[done..done + len];
-            let read = match slot_mut(&mut blocks, page) {
-                Some(Frame::Writable(frame)) => frame.read_at(offset, chunk),
-                Some(Frame::Dma(frame)) => frame.read_at(offset, chunk),
-                Some(Frame::Sealing(frame)) => frame.sealed().read_at(offset, chunk),
-                Some(Frame::Sealed(frame)) => frame.read_at(offset, chunk),
-                None => false,
-            };
+            let read = slot_mut(&mut blocks, page)
+                .as_ref()
+                .is_some_and(|frame| frame.read_at(offset, chunk));
             assert!(read, "a covered page of a memory object refused a read");
             done += len;
         }

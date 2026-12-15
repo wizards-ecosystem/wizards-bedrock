@@ -23,7 +23,7 @@ pub use flush::{Flush, recall_borrowed};
 pub use map::{BootRegion, Unmapped};
 pub(crate) use stack::TaskStack;
 pub use stack::{MappedStack, PinnedStack, RetiredTask, TaskSlot};
-pub use user::{FrameRef, Pruned, UserAccess};
+pub use user::{FrameRef, FrameRun, Pruned, UserAccess};
 pub use walk::stale_kernel_write;
 pub use walk::translate;
 
