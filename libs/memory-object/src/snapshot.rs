@@ -1,8 +1,8 @@
 #[cfg(verus_only)]
 use vstd::prelude::*;
-use vstd::prelude::{proof, verus_spec, verus_verify};
+use vstd::prelude::{proof, verus, verus_spec, verus_verify};
 
-use crate::ObjectState;
+use crate::{Extent, ObjectState};
 
 #[verus_verify]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,6 +108,163 @@ impl Origin {
         }
     }
 }
+
+#[verus_verify]
+pub const CHUNK: usize = 512;
+
+#[verus_verify]
+#[derive(Clone, Copy, Debug)]
+pub struct Sealed(pub(crate) ObjectState);
+
+#[verus_verify]
+#[derive(Debug)]
+pub struct Comparison {
+    pub(crate) consumed: u64,
+    pub(crate) chunks: u64,
+}
+
+#[verus_verify]
+impl Sealed {
+    #[verus_spec(r =>
+        ensures
+            r.is_some() == (wanted == recorded && state != ObjectState::Writable),
+            r matches Some(seal) ==> seal.spec_state() == state,
+    )]
+    pub fn at(wanted: Extent, recorded: Extent, state: ObjectState) -> Option<Self> {
+        if wanted.first() != recorded.first()
+            || wanted.pages() != recorded.pages()
+            || matches!(state, ObjectState::Writable)
+        {
+            return None;
+        }
+        Some(Self(state))
+    }
+
+    #[verus_spec(r => ensures r == self.spec_state(), r != ObjectState::Writable)]
+    pub fn state(self) -> ObjectState {
+        proof! {
+            use_type_invariant(&self);
+        }
+        self.0
+    }
+
+    #[verus_spec(r =>
+        ensures
+            r.is_some() == (self.spec_state() == source && source == saved
+                && source != ObjectState::Writable && source_bytes == saved_bytes
+                && source_bytes > 0 && source_bytes % (CHUNK as u64) == 0),
+            r matches Some(check) ==> check.limit() == source_bytes && check.position() == 0
+                && forall|a: Seq<u8>, b: Seq<u8>| a.len() == source_bytes && b.len() == saved_bytes
+                    ==> #[trigger] check.matched(a, b),
+    )]
+    pub fn compare(
+        self,
+        source: ObjectState,
+        saved: ObjectState,
+        source_bytes: u64,
+        saved_bytes: u64,
+    ) -> Option<Comparison> {
+        use ObjectState::{SealedExec, SealedRead};
+
+        if !matches!(
+            (self.0, source, saved),
+            (SealedRead, SealedRead, SealedRead) | (SealedExec, SealedExec, SealedExec)
+        ) || source_bytes != saved_bytes
+            || source_bytes == 0
+            || !source_bytes.is_multiple_of(CHUNK as u64)
+        {
+            return None;
+        }
+        let check = Comparison {
+            consumed: 0,
+            chunks: source_bytes / CHUNK as u64,
+        };
+        proof! {
+            assert forall|a: Seq<u8>, b: Seq<u8>| a.len() == source_bytes && b.len() == saved_bytes
+                implies #[trigger] check.matched(a, b) by {
+                assert(a.take(0) =~= b.take(0));
+            }
+        }
+        Some(check)
+    }
+}
+
+#[verus_verify]
+impl Comparison {
+    #[verus_spec(r =>
+        ensures
+            r.is_none() == (self.position() == self.limit()),
+            r.is_none() ==> forall|a: Seq<u8>, b: Seq<u8>| #[trigger] self.matched(a, b) ==> a == b,
+            r matches Some(at) ==> at == self.position() && at + CHUNK <= self.limit(),
+    )]
+    pub fn offset(&self) -> Option<u64> {
+        proof! {
+            use_type_invariant(self);
+        }
+        if self.consumed == self.chunks {
+            proof! {
+                assert forall|a: Seq<u8>, b: Seq<u8>| #[trigger] self.matched(a, b)
+                    implies a == b by {
+                    assert(a.take(self.position()) =~= a);
+                    assert(b.take(self.position()) =~= b);
+                }
+            }
+            None
+        } else {
+            Some(self.consumed * CHUNK as u64)
+        }
+    }
+}
+
+verus! {
+
+impl Comparison {
+    pub fn step(
+        self,
+        at: u64,
+        source: &[u8; CHUNK],
+        saved: &[u8; CHUNK],
+    ) -> (r: Option<Self>)
+        ensures
+            r.is_some() == (at == self.position() && at + CHUNK <= self.limit()
+                && source@ == saved@),
+            r matches Some(next) ==> next.limit() == self.limit()
+                && next.position() == at + CHUNK
+                && forall|a: Seq<u8>, b: Seq<u8>| #[trigger] self.matched(a, b)
+                    && source@ == a.subrange(at as int, at + CHUNK)
+                    && saved@ == b.subrange(at as int, at + CHUNK) ==> next.matched(a, b),
+    {
+        proof {
+            use_type_invariant(&self);
+        }
+        if self.consumed == self.chunks || at != self.consumed * CHUNK as u64 {
+            return None;
+        }
+        let mut i = 0;
+        while i < CHUNK
+            invariant
+                i <= CHUNK,
+                forall|j: int| 0 <= j < i ==> #[trigger] source@[j] == saved@[j],
+            decreases CHUNK - i,
+        {
+            if source[i] != saved[i] {
+                return None;
+            }
+            i += 1;
+        }
+        assert(source@ =~= saved@);
+        let next = Self {
+            consumed: self.consumed + 1,
+            chunks: self.chunks,
+        };
+        proof {
+            crate::proof::lemma_extend_match(self, next);
+        }
+        Some(next)
+    }
+}
+
+} // verus!
 
 #[verus_verify]
 pub const WORKING_WORDS: usize = 256;

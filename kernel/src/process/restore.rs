@@ -60,14 +60,15 @@ pub(crate) struct Frozen {
 }
 
 impl Frozen {
-    pub(crate) fn save(&self, out: &mut impl Write) -> Result<(), u32> {
+    pub(crate) fn save(&self, out: &mut impl Write, preceding: Option<&Self>) -> Result<(), u32> {
         out.u64(self.continuation.entry)?;
         out.u64(self.continuation.stack)?;
         out.u64(self.continuation.base)?;
         out.u64(self.event)?;
         self.table.save(out)?;
         self.ring.save(out)?;
-        self.space.save(out)
+        self.space
+            .save(out, preceding.map(|process| &process.space))
     }
 
     pub(crate) fn load(
@@ -75,6 +76,7 @@ impl Frozen {
         owner: &World,
         input: &mut impl Read,
         handles: u32,
+        preceding: Option<&Self>,
     ) -> Result<Self, u32> {
         let continuation = Continuation {
             entry: input.u64()?,
@@ -84,7 +86,12 @@ impl Frozen {
         let event = input.u64()?;
         let table = TableImage::load(context, owner, input, handles)?;
         let ring = RingImage::load(context, owner, input)?;
-        let space = Image::load(context, owner, input)?;
+        let space = Image::load(
+            context,
+            owner,
+            input,
+            preceding.map(|process| &process.space),
+        )?;
         let addresses = space.shared_addresses()?;
         Ok(Self {
             continuation,
@@ -101,6 +108,7 @@ impl Frozen {
         owner: &World,
         from: &World,
         process: &Process,
+        preceding: Option<&Self>,
     ) -> Result<Self, u32> {
         let continuation = process.life.lock_leaf().continuation.ok_or(status::BUSY)?;
         let (_, table) = process.objects.table.hold().ok_or(status::DEAD)?;
@@ -116,7 +124,8 @@ impl Frozen {
                     return Err(status::DENIED);
                 }
                 let table = TableImage::capture(context, owner, from, &table, space)?;
-                Ok((table, Image::capture(context, from, owner, space)?))
+                let prior = preceding.map(|process| &process.space);
+                Ok((table, Image::capture(context, from, owner, space, prior)?))
             })
             .ok_or(status::BUSY)??;
         let launch = process.launch;

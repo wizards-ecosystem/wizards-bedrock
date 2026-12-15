@@ -46,6 +46,10 @@ impl<T> Set<T> {
             .and_then(|slot| slot.0.as_ref())
             .ok_or(status::NOT_FOUND)
     }
+
+    fn preceding(&self, index: u32) -> Result<Option<&T>, u32> {
+        index.checked_sub(1).map(|i| self.get(i)).transpose()
+    }
 }
 
 impl<T> Drop for Set<T> {
@@ -128,7 +132,14 @@ pub(crate) fn capture(
     for index in 0..count {
         let at = world.processes.after(last).ok_or(status::BUSY)?;
         let process = world.processes.hold(at).ok_or(status::BUSY)?;
-        *processes.slot(index)? = Some(Frozen::capture(context, owner, &world, &process)?);
+        let saved = Frozen::capture(
+            context,
+            owner,
+            &world,
+            &process,
+            processes.preceding(index)?,
+        )?;
+        *processes.slot(index)? = Some(saved);
         last = Some(at);
     }
     if world.processes.after(last).is_some() || registry::state(node) != Some(WorldState::Live) {
@@ -227,7 +238,7 @@ fn with_snapshot<T>(
 
 impl Image {
     fn save(&self, out: &mut impl Write) -> Result<(), u32> {
-        out.bytes(b"WZWORLD3")?;
+        out.bytes(b"WZWORLD4")?;
         out.u32(native_abi::ring::VERSION)?;
         out.u64(native_abi::entry::VERSION)?;
         out.u32(self.request.per_colour)?;
@@ -240,7 +251,9 @@ impl Image {
         out.u64(self.elapsed)?;
         out.u32(self.processes.count)?;
         for index in 0..self.processes.count {
-            self.processes.get(index)?.save(out)?;
+            self.processes
+                .get(index)?
+                .save(out, self.processes.preceding(index)?)?;
         }
         Ok(())
     }
@@ -252,7 +265,7 @@ impl Image {
     ) -> Result<Self, u32> {
         let mut magic = [0; 8];
         input.bytes(&mut magic)?;
-        if magic != *b"WZWORLD3"
+        if magic != *b"WZWORLD4"
             || input.u32()? != native_abi::ring::VERSION
             || input.u64()? != native_abi::entry::VERSION
         {
@@ -293,7 +306,14 @@ impl Image {
         };
         let mut processes = Set::new(context, owner, count)?;
         for index in 0..count {
-            *processes.slot(index)? = Some(Frozen::load(context, owner, input, limits.handles)?);
+            let saved = Frozen::load(
+                context,
+                owner,
+                input,
+                limits.handles,
+                processes.preceding(index)?,
+            )?;
+            *processes.slot(index)? = Some(saved);
         }
         Ok(Self {
             request,

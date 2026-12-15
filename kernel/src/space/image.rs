@@ -105,11 +105,42 @@ impl Saved {
 }
 
 impl Image {
+    fn sealed_at(&self, extent: Extent) -> Option<(Local<MemoryObject>, snapshot::Sealed)> {
+        self.records.get(0)?.0.iter().flatten().find_map(|record| {
+            let Backing::Object { memory, state, .. } = record.backing else {
+                return None;
+            };
+            Some((memory, snapshot::Sealed::at(extent, record.extent, state)?))
+        })
+    }
+
+    fn matching(
+        &self,
+        owner: &World,
+        extent: Extent,
+        source: &MemoryObject,
+    ) -> Option<Local<MemoryObject>> {
+        let (local, seal) = self.sealed_at(extent)?;
+        let saved = owner.memories.hold(local)?;
+        let mut check =
+            seal.compare(source.state(), saved.state(), source.bytes(), saved.bytes())?;
+        let mut a = [0; COPY_CHUNK];
+        let mut b = [0; COPY_CHUNK];
+        while let Some(at) = check.offset() {
+            if !source.read(at, &mut a) || !saved.read(at, &mut b) {
+                return None;
+            }
+            check = check.step(at, &a, &b)?;
+        }
+        Some(local)
+    }
+
     pub(crate) fn capture(
         context: &mut ThreadContext,
         from: &World,
         owner: &World,
         space: &mut Space,
+        preceding: Option<&Self>,
     ) -> Result<Self, u32> {
         if world::root() != Some(owner.node()) || !from.scheduler_path().contains(owner.node()) {
             return Err(status::DENIED);
@@ -171,8 +202,14 @@ impl Image {
                             exclusive(context, from, space, memory)?;
                         }
                         let seal = Origin::Object(state).seal();
-                        let saved =
-                            duplicate(context, from, owner, memory, source.pages(), seal, owner)?;
+                        let same = preceding
+                            .and_then(|image| image.matching(owner, record.extent, &source));
+                        let saved = if let Some(local) = same {
+                            owner.memories.acquire(local).map_err(|_| status::LIMIT)?;
+                            local
+                        } else {
+                            duplicate(context, from, owner, memory, source.pages(), seal, owner)?
+                        };
                         Backing::Object {
                             memory: saved,
                             first,

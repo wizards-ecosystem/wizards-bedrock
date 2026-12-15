@@ -1,7 +1,7 @@
 #[cfg(verus_only)]
 use crate::archive::{PAGE, Source};
 #[cfg(verus_only)]
-use crate::snapshot::{Access, Origin, Restore};
+use crate::snapshot::{Access, CHUNK, Origin, Restore};
 use vstd::prelude::verus;
 #[cfg(verus_only)]
 use vstd::prelude::*;
@@ -78,6 +78,62 @@ pub proof fn lemma_page_step_after_compaction(
     ensures
         page_step(before, tag, at, written) == Some((source, after)),
 {
+}
+
+impl crate::snapshot::Sealed {
+    #[verifier::type_invariant]
+    pub(crate) open spec fn immutable(self) -> bool {
+        self.0 != crate::ObjectState::Writable
+    }
+
+    pub open(crate) spec fn spec_state(self) -> crate::ObjectState {
+        self.0
+    }
+}
+
+impl crate::snapshot::Comparison {
+    #[verifier::type_invariant]
+    pub(crate) open spec fn aligned_prefix(&self) -> bool {
+        &&& 0 < self.limit() <= u64::MAX
+        &&& self.position() <= self.limit()
+    }
+
+    pub open(crate) spec fn position(&self) -> int {
+        self.consumed * CHUNK
+    }
+
+    pub open(crate) spec fn limit(&self) -> int {
+        self.chunks * CHUNK
+    }
+
+    pub open spec fn matched(&self, a: Seq<u8>, b: Seq<u8>) -> bool {
+        &&& a.len() == self.limit()
+        &&& b.len() == self.limit()
+        &&& a.take(self.position()) == b.take(self.position())
+    }
+}
+
+pub(crate) proof fn lemma_extend_match(
+    before: crate::snapshot::Comparison,
+    after: crate::snapshot::Comparison,
+)
+    requires
+        before.limit() == after.limit(),
+        before.position() + CHUNK == after.position(),
+        after.position() <= after.limit(),
+    ensures
+        forall|a: Seq<u8>, b: Seq<u8>| #[trigger] before.matched(a, b)
+            && a.subrange(before.position(), after.position())
+                == b.subrange(before.position(), after.position())
+            ==> after.matched(a, b),
+{
+    let start = before.position();
+    let end = after.position();
+    assert forall|a: Seq<u8>, b: Seq<u8>| #[trigger] before.matched(a, b)
+        && a.subrange(start, end) == b.subrange(start, end) implies after.matched(a, b) by {
+        assert(a.take(end) =~= a.take(start) + a.subrange(start, end));
+        assert(b.take(end) =~= b.take(start) + b.subrange(start, end));
+    }
 }
 
 pub open spec fn snapshot_mapping(

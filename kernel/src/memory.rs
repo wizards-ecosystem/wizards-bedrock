@@ -33,7 +33,7 @@ use crate::world::{World, registry};
 const PER_BLOCK: u32 = 64;
 
 const PAGE_BYTES: usize = PAGE_SIZE as usize;
-pub(crate) const COPY_CHUNK: usize = 512;
+pub(crate) const COPY_CHUNK: usize = memory_object::snapshot::CHUNK;
 
 const _: () = assert!(
     PAGE_BYTES.is_multiple_of(COPY_CHUNK),

@@ -901,11 +901,12 @@ kernel narrows it with `try_from` and refuses or saturates.
 
 The receipt pins the digest and length. The archive binds the native entry and ring versions,
 resource limits, clock policy and elapsed time to the saved process set. Each process carries its
-continuation, event counter, drained ring, memory records, bytes and working set. Restore checks
-the entire stream before admitting a child. The archive encodes each page as zero,
-a literal or a reference to a byte-identical earlier literal in a bounded dictionary.
-The manager can close the resident snapshot and
-retire its source before loading a receipt. Only the `Worlds` NVMe lease admits this writer.
+continuation, event counter, handle slots, drained ring, memory records, bytes and working set.
+Restore checks the entire stream before admitting a child. A sealed object at the same extent
+as in the preceding process can refer to that backing after a full byte comparison at capture.
+Other pages encode as zero, a literal or a reference to a byte-identical earlier literal in a
+bounded dictionary. The manager can close the resident snapshot and retire its source before
+loading a receipt. Only the `Worlds` NVMe lease admits this writer.
 
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
 (4), `CANCELLED` (5), `NOT_FOUND` (6, no matching operation, mapping or image), `NO_ROOM` (7),

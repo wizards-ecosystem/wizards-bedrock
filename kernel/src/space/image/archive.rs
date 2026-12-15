@@ -26,15 +26,16 @@ const DATA: u8 = 7;
 const TIME: u8 = 8;
 const GUARD: u8 = 9;
 const RESERVED: u8 = 10;
+const SAME_SEAL: u8 = 11;
 
 impl Image {
-    pub(crate) fn save(&self, out: &mut impl Write) -> Result<(), u32> {
+    pub(crate) fn save(&self, out: &mut impl Write, preceding: Option<&Self>) -> Result<(), u32> {
         let owner = registry::hold(self.owner).ok_or(status::DEAD)?;
         let records = self.records.get(0).ok_or(status::DEAD)?;
         let count = records.0.iter().flatten().count();
         out.u8(u8::try_from(count).map_err(|_| status::LIMIT)?)?;
         for (position, record) in records.0.iter().flatten().enumerate() {
-            record.save(&owner, &records.0[..position], out)?;
+            record.save(&owner, &records.0[..position], out, preceding)?;
         }
         for page in words(working_pages(records)) {
             let word = working_word(&self.accessed, page).ok_or(status::DEAD)?;
@@ -47,6 +48,7 @@ impl Image {
         context: &mut ThreadContext,
         owner: &World,
         input: &mut impl Read,
+        preceding: Option<&Self>,
     ) -> Result<Self, u32> {
         if world::root() != Some(owner.node()) {
             return Err(status::DENIED);
@@ -66,7 +68,7 @@ impl Image {
         for i in 0..count {
             let (prior, rest) = records.0.split_at_mut(i);
             let slot = rest.first_mut().ok_or(status::BAD_BUFFER)?;
-            *slot = Some(Saved::load(context, owner, input, prior)?);
+            *slot = Some(Saved::load(context, owner, input, prior, preceding)?);
         }
         let pages = working_pages(records);
         let blocks = u32::try_from(pages.div_ceil(BITS)).map_err(|_| status::LIMIT)?;
@@ -130,7 +132,13 @@ fn words(pages: u64) -> impl Iterator<Item = u64> {
 }
 
 impl Saved {
-    fn save(&self, owner: &World, prior: &[Option<Self>], out: &mut impl Write) -> Result<(), u32> {
+    fn save(
+        &self,
+        owner: &World,
+        prior: &[Option<Self>],
+        out: &mut impl Write,
+        preceding: Option<&Image>,
+    ) -> Result<(), u32> {
         out.u64(self.extent.first())?;
         out.u64(self.extent.pages())?;
         out.u8(match self.access {
@@ -154,6 +162,13 @@ impl Saved {
                 first,
                 state,
             } => {
+                if preceding
+                    .and_then(|image| image.sealed_at(self.extent))
+                    .is_some_and(|(local, seal)| local == memory && seal.state() == state)
+                {
+                    out.u8(SAME_SEAL)?;
+                    return out.u32(first);
+                }
                 out.u8(match state {
                     ObjectState::Writable => WRITABLE,
                     ObjectState::SealedRead => SEALED_READ,
@@ -187,6 +202,7 @@ impl Saved {
         owner: &World,
         input: &mut impl Read,
         prior: &[Option<Self>],
+        preceding: Option<&Image>,
     ) -> Result<Self, u32> {
         let extent = Extent::new(input.u64()?, input.u64()?).ok_or(status::BAD_BUFFER)?;
         if extent.end() > USER_MAPPING_END / PAGE_SIZE
@@ -215,6 +231,21 @@ impl Saved {
                 let pages = input.u32()?;
                 check_mapping(extent, access, first, pages, state)?;
                 let memory = read_object(context, owner, input, pages, state)?;
+                Backing::Object {
+                    memory,
+                    first,
+                    state,
+                }
+            }
+            SAME_SEAL => {
+                let first = input.u32()?;
+                let (memory, seal) = preceding
+                    .and_then(|image| image.sealed_at(extent))
+                    .ok_or(status::BAD_BUFFER)?;
+                let state = seal.state();
+                let object = owner.memories.hold(memory).ok_or(status::DEAD)?;
+                check_mapping(extent, access, first, object.pages(), state)?;
+                owner.memories.acquire(memory).map_err(|_| status::LIMIT)?;
                 Backing::Object {
                     memory,
                     first,

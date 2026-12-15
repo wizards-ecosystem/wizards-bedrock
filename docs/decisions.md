@@ -1308,6 +1308,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   The ring carries the XOR between the saved table mixer and the new one. This
   lets a continuation translate opaque handles without scanning its memory or
   inheriting the source world's key.
+- **D-897** Adjacent process images can retain the same sealed backing. Capture
+  compares the entire object, including pages outside the mapping, and requires
+  equal seals and extents. Each image owns a counted reference. The archive uses
+  the preceding process's mapping to recover the object without allocating and
+  sealing its pages again. Writable objects are always independent.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's
