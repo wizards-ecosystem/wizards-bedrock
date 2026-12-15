@@ -818,7 +818,7 @@ worlds.
 
 ### The ring
 
-Each program has one ring, version 5, and buffer 0. Each maps one page at the address
+Each program has one ring, version 6, and buffer 0. Each maps one page at the address
 in the entry block (`kernel/src/queue.rs`, layout in
 `native_abi::ring`). The queue is an object in its world's queue pool, and both pages are arena
 data frames of that world, mapped without ownership and kept alive by the mapping. The kernel
@@ -826,7 +826,7 @@ reads ring memory once into a snapshot and acts only on copies.
 
 | Offset | Contents |
 |---|---|
-| 0 | header: version (`4`), submission count (4), completion count (8), submission head (16, kernel writes), submission tail (20, user writes), completion head (24, user writes), completion tail (28, kernel writes); bytes 32 to 63 zero |
+| 0 | header: version (0), submission count (4), completion count (8), submission head (16, kernel writes), submission tail (20, user writes), completion head (24, user writes), completion tail (28, kernel writes), handle translation (`u64` at 32, initially zero) |
 | 64 | 8 submissions of 64 bytes |
 | 576 | 16 completions of 32 bytes |
 
@@ -1005,9 +1005,13 @@ it still contends for the ring's wait-list lock with them.
 ### Native snapshots
 
 A snapshot holds the process continuations, event counters, sealed backing objects,
-accessed-page bitmaps, ring contents and buffer 0 in the root arena. It admits
-one thread per process, empty handle tables, no registered buffers and no foreign
-or cross-process writable mappings. Capture refuses other states. Clones retain the
+accessed-page bitmaps, handle slots, ring contents and buffer 0 in the root arena.
+It admits one thread per process, no registered buffers and no foreign or
+cross-process writable mappings. Live handles must name locally mapped, writable
+sealable objects. The snapshot records the first mapping of each object and the
+handle's rights. It preserves generations and retired slots. Only when
+`Checkpoint` returns a positive clone identity, XOR each saved handle once
+with the translation at ring offset 32 to address the new table. Clones retain the
 original virtual addresses. Each gets new tables, a new key and stream, and an epoch
 based on the captured clock. Sealed pages with compatible colours remain shared.
 The private initializer stays copy-on-write. Ordinary writable objects copy eagerly.

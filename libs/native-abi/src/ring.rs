@@ -1,7 +1,7 @@
 use crate::PAGE_BYTES;
 
 // Bumped whenever a reader-visible layout changes.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 // One page; buffer 0, the data page, is a second page mapped on its own.
 pub const BYTES: usize = PAGE_BYTES;
@@ -28,6 +28,7 @@ pub mod header {
     pub const SUBMISSION_TAIL: usize = 20;
     pub const COMPLETION_HEAD: usize = 24;
     pub const COMPLETION_TAIL: usize = 28;
+    pub const REKEY: usize = 32;
 }
 
 mod submission {

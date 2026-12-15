@@ -6,7 +6,7 @@ use wost::arch::current::task;
 use wost::mm::pool;
 
 use super::{Objects, ObservationRef, Process, ProcessRef, spawn};
-use crate::handle::{Table, TableRef};
+use crate::handle::{Table, TableImage};
 use crate::interrupts::UserIsolation;
 use crate::queue::{QueueRef, RingImage};
 use crate::space::Image;
@@ -52,6 +52,7 @@ impl Process {
 #[derive(Debug)]
 pub(crate) struct Frozen {
     continuation: Continuation,
+    table: TableImage,
     ring: RingImage,
     addresses: [u64; 3],
     space: Image,
@@ -64,6 +65,7 @@ impl Frozen {
         out.u64(self.continuation.stack)?;
         out.u64(self.continuation.base)?;
         out.u64(self.event)?;
+        self.table.save(out)?;
         self.ring.save(out)?;
         self.space.save(out)
     }
@@ -72,6 +74,7 @@ impl Frozen {
         context: &mut ThreadContext,
         owner: &World,
         input: &mut impl Read,
+        handles: u32,
     ) -> Result<Self, u32> {
         let continuation = Continuation {
             entry: input.u64()?,
@@ -79,12 +82,14 @@ impl Frozen {
             base: input.u64()?,
         };
         let event = input.u64()?;
+        let table = TableImage::load(context, owner, input, handles)?;
         let ring = RingImage::load(context, owner, input)?;
         let space = Image::load(context, owner, input)?;
         let addresses = space.shared_addresses()?;
         Ok(Self {
             continuation,
             event,
+            table,
             ring,
             addresses,
             space,
@@ -98,31 +103,26 @@ impl Frozen {
         process: &Process,
     ) -> Result<Self, u32> {
         let continuation = process.life.lock_leaf().continuation.ok_or(status::BUSY)?;
-        if !process
-            .objects
-            .table
-            .hold()
-            .is_some_and(|(_, table)| table.is_empty())
-        {
-            return Err(status::DENIED);
-        }
+        let (_, table) = process.objects.table.hold().ok_or(status::DEAD)?;
         let ring = process
             .objects
             .ring
             .hold()
             .ok_or(status::DEAD)?
             .capture(context, owner)?;
-        let space = process
+        let (table, space) = process
             .with_space(context, |context, space| {
                 if !space.admits_thread(from, continuation.entry, continuation.stack) {
                     return Err(status::DENIED);
                 }
-                Image::capture(context, from, owner, space)
+                let table = TableImage::capture(context, owner, from, &table, space)?;
+                Ok((table, Image::capture(context, from, owner, space)?))
             })
             .ok_or(status::BUSY)??;
         let launch = process.launch;
         Ok(Self {
             continuation,
+            table,
             ring,
             addresses: [launch.ring, launch.data, launch.time],
             space,
@@ -157,7 +157,8 @@ impl Frozen {
         let time_page = registry::clock(node)
             .and_then(crate::timepage::WorldClock::frame)
             .ok_or(status::DEAD)?;
-        let shared = self.ring.restore(&mut earmark)?;
+        let mixer = world.mixer();
+        let shared = self.ring.restore(&mut earmark, self.table.rekey(mixer))?;
         let (ring_page, data_page) = shared.frames();
         let mut space = self.space.restore(context, owner, world, isolated)?;
         let Continuation { entry, stack, .. } = self.continuation;
@@ -175,7 +176,15 @@ impl Frozen {
                 return Err(status::NO_MEMORY);
             }
         }
+        let table = match self.table.restore(&mut earmark, world, &mut space, mixer) {
+            Ok(table) => table,
+            Err(reason) => {
+                spawn::dismantle(context, world, space, None);
+                return Err(reason);
+            }
+        };
         let Ok(binding) = space.address().bind() else {
+            assert!(table.destroy(), "an unpublished table was borrowed");
             spawn::dismantle(context, world, space, None);
             return Err(status::NO_MEMORY);
         };
@@ -194,7 +203,7 @@ impl Frozen {
         };
         let objects = Objects {
             ring: QueueRef::create(&mut earmark, node, world, shared),
-            table: TableRef::create(&mut earmark, node, world),
+            table,
         };
         let observation = ObservationRef::create(&mut observer, owner.node(), owner);
         let process = ProcessRef::create(

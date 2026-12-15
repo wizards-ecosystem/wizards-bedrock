@@ -13,6 +13,9 @@ use crate::rank;
 use crate::thread::ThreadContext;
 use crate::world::{World, registry};
 
+mod image;
+pub(crate) use image::TableImage;
+
 #[cfg(feature = "selftest")]
 mod selftest;
 
@@ -116,10 +119,6 @@ impl Table {
 
     fn limit(&self) -> usize {
         self.capacity as usize
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.counts.load(Ordering::Acquire) == Quota::EMPTY
     }
 
     #[cfg(feature = "selftest")]

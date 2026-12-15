@@ -49,6 +49,77 @@ pub open spec fn decoded(value: u64, mixer: u64) -> Option<(u32, u64)> {
     }
 }
 
+pub open spec fn translates_slot(
+    index: u32,
+    generation: u64,
+    source: u64,
+    target: u64,
+    delta: u64,
+) -> bool {
+    let translated = handle_value(index, generation, source) ^ delta;
+    &&& translated != 0
+    &&& translated == handle_value(index, generation, target)
+    &&& decoded(translated, target) == Some((index, generation))
+}
+
+pub open spec fn resolves(value: u64, mixer: u64, index: u32, entry: Entry) -> bool {
+    match decoded(value, mixer) {
+        Some((named, generation)) => named == index && entry == Entry::Live(generation),
+        None => false,
+    }
+}
+
+pub open spec fn keeps_resolution(
+    value: u64,
+    index: u32,
+    entry: Entry,
+    source: u64,
+    target: u64,
+    delta: u64,
+) -> bool {
+    let translated = value ^ delta;
+    &&& decoded(translated, target) == decoded(value, source)
+    &&& resolves(translated, target, index, entry) == resolves(value, source, index, entry)
+    &&& match entry {
+        Entry::Live(generation) => resolves(translated, target, index, entry)
+            == (decoded(value, source) == Some((index, generation))),
+        Entry::Free(_) | Entry::Moving(_) | Entry::Retired =>
+            !resolves(translated, target, index, entry),
+    }
+}
+
+pub(crate) proof fn lemma_rekey(source: u64, target: u64)
+    requires
+        source & 3 == 0,
+        target & 3 == 0,
+    ensures
+        (source ^ target) & 3 == 0,
+        forall|index: u32, generation: u64| index < crate::SLOTS && generation < 0x1000_0000_0000
+            ==> #[trigger] translates_slot(index, generation, source, target, source ^ target),
+        forall|value: u64, index: u32, entry: Entry| #[trigger] keeps_resolution(
+            value, index, entry, source, target, source ^ target,
+        ),
+{
+    assert((source ^ target) & 3 == 0) by (bit_vector)
+        requires
+            source & 3 == 0,
+            target & 3 == 0,
+    ;
+    lemma_widths();
+    assert forall|index: u32, generation: u64|
+        index < crate::SLOTS && generation < 0x1000_0000_0000 implies
+        #[trigger] translates_slot(index, generation, source, target, source ^ target) by {
+        let base = (((generation << 18u64) | index as u64) << 2u64) | 3;
+        assert((base ^ source) ^ (source ^ target) == base ^ target) by (bit_vector);
+        lemma_value_decodes_to_its_slot(index, generation, target);
+    }
+    assert forall|value: u64, index: u32, entry: Entry| #[trigger] keeps_resolution(
+        value, index, entry, source, target, source ^ target,
+    ) by {
+        assert((value ^ (source ^ target)) ^ target == value ^ source) by (bit_vector);
+    }
+}
+
 // Handles, Table: a handle value decodes only under the mixer that issued it. Under that mixer it
 // names its own slot, and two mixers give one slot two different values.
 pub proof fn lemma_decodes_only_under_its_mixer(

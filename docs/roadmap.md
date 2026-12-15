@@ -182,9 +182,10 @@ chosen later.
 
 ## 7. Where the code stands
 
-Bedrock qualified through Phase 10 on December 14, 2026. Phase 11 starts with world
-snapshot, clone and resume. The store can already recover a sealed image by digest.
-A running world's threads, rings and handles still have to be captured together.
+Bedrock qualified through Phase 10 on December 14, 2026. Phase 11 captures a
+cooperative leaf's continuations, drained rings and private memory handles.
+`cargo xtask world-check` measures sixteen concurrent clones and resume from
+the store on both supported NVMe block sizes.
 
 At `c4b0202d`, `cargo xtask ci`, the four-CPU release boot and all six driver checks
 passed on QEMU. The release and debug self-tests and the four-CPU boot each passed 46/46.

@@ -131,7 +131,7 @@ impl RingImage {
         Self::validated(read()?, read()?, protocol)
     }
 
-    pub(crate) fn restore(&self, earmark: &mut Earmark) -> Result<SharedQueue, u32> {
+    pub(crate) fn restore(&self, earmark: &mut Earmark, rekey: u64) -> Result<SharedQueue, u32> {
         let mut ring = SharedQueue::new(earmark).ok_or(status::NO_MEMORY)?;
         for range in PAYLOAD {
             copy(
@@ -145,6 +145,12 @@ impl RingImage {
             |at, bytes| self.data.read_at(at, bytes),
             |at, bytes| ring.data.write_at(at, bytes),
         )?;
+        if !ring
+            .pages
+            .write_payload_at(header::REKEY, &rekey.to_le_bytes())
+        {
+            return Err(status::BAD_BUFFER);
+        }
         let (protocol, words) = self.protocol.restore();
         ring.protocol = protocol;
         for (at, value) in INDICES.into_iter().zip(words) {

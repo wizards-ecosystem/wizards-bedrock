@@ -91,10 +91,13 @@ against them. A statement changes only together with the code it governs.
   reference refuses capture. All continuations in a clone see the same fresh identity
   and start after every process is installed. Writable pages and rings are private.
   Each shared backing survives the last translation that can reach it.
+  Translating a saved handle preserves the slot, generation and rights, and
+  resolves only to the corresponding private copy. A stale handle stays stale.
 
 - **Store resume.** A receipt names exactly the bytes of one published snapshot.
   Loading it requires the same volume owner, length, digest and ABI versions.
-  Failure exposes no partial world. Neither keys nor process references cross the store.
+  Failure exposes no partial world. The table mixer crosses the store. World keys,
+  generator state and process references stay out of the archive.
 
 - **Freeze.** A live leaf freezes only with at least one parked thread, every charged
   thread parked and no spawn in progress. Each parks once per resume generation after

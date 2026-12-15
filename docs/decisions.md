@@ -1302,6 +1302,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   The hash selects candidates only. Zero pages have a separate encoding. Bounded
   read-ahead stays within the world partition, and the store verifies both its chunk
   references and the complete stream before the kernel interprets it.
+- **D-896** Amend D-891 to admit a handle to a private writable memory object.
+  Restore binds the slot to the same copy as its mappings and retains its rights.
+  Free generations and retired slots survive so closed handles stay invalid.
+  The ring carries the XOR between the saved table mixer and the new one. This
+  lets a continuation translate opaque handles without scanning its memory or
+  inheriting the source world's key.
 - **D-771** A process handle names the observation in the spawner's world and holds it strongly.
   `Wait` registers in one of 4 slots under the lock the status is written under, so an ending
   after the check answers it; waiters are answered after the teardown's pin of the observation's

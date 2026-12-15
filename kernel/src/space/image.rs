@@ -280,6 +280,20 @@ impl Drop for Image {
     }
 }
 
+impl Space {
+    pub(crate) fn memory_record(&mut self, memory: Local<MemoryObject>) -> Option<u8> {
+        u8::try_from(alias(self, memory, RECORDS)?).ok()
+    }
+
+    pub(crate) fn record_memory(&mut self, index: u8) -> Option<Local<MemoryObject>> {
+        let record = self.records().get(usize::from(index))?;
+        let Target::Object { memory, .. } = record.value.target else {
+            return None;
+        };
+        (self.memory_record(memory)? == index).then_some(memory)
+    }
+}
+
 fn alias(space: &mut Space, memory: Local<MemoryObject>, before: usize) -> Option<usize> {
     let records = space.records();
     (0..before.min(records.count())).find(|&i| {

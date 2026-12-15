@@ -530,10 +530,15 @@ pub(super) struct Session {
 impl Session {
     pub(super) fn open(entry: &Entry) -> Result<Self, Failure> {
         let ring = Ring::take(entry).ok_or(Failure::Ring)?;
-        if ring.version() != ring::VERSION {
+        let session = Self { ring, next: 0 };
+        if session.ring.version() != ring::VERSION || session.rekey_delta() != 0 {
             return Err(Failure::Ring);
         }
-        Ok(Self { ring, next: 0 })
+        Ok(session)
+    }
+
+    pub(super) fn rekey_delta(&self) -> u64 {
+        self.ring.rekey_delta()
     }
 
     pub(super) fn submit(&mut self, submission: Submission) -> Result<Completion, Failure> {

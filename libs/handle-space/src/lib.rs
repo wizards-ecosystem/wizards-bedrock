@@ -58,6 +58,27 @@ impl Mixer {
         }
         self.0
     }
+
+    #[verus_spec(r =>
+        ensures
+            r == self.spec_bits() ^ target.spec_bits(),
+            r & RESERVED == 0,
+            forall|index: u32, generation: u64| index < SLOTS && generation < 0x1000_0000_0000
+                ==> #[trigger] proof::translates_slot(
+                    index, generation, self.spec_bits(), target.spec_bits(), r,
+                ),
+            forall|value: u64, index: u32, entry: Entry| #[trigger] proof::keeps_resolution(
+                value, index, entry, self.spec_bits(), target.spec_bits(), r,
+            ),
+    )]
+    pub const fn rekey(self, target: Self) -> u64 {
+        let source = self.bits();
+        let destination = target.bits();
+        proof! {
+            proof::lemma_rekey(source, destination);
+        }
+        source ^ destination
+    }
 }
 
 // `u64::from_le_bytes` has no specification, so the crate assembles the bytes itself.

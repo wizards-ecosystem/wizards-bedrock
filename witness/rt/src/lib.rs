@@ -422,6 +422,10 @@ impl Ring {
         self.load(header::VERSION)
     }
 
+    pub fn rekey_delta(&self) -> u64 {
+        u64::from(self.load(header::REKEY)) | (u64::from(self.load(header::REKEY + 4)) << 32)
+    }
+
     pub fn submit(&mut self, index: u32, submission: Submission) {
         let slot = (index % SUBMISSIONS) as usize;
         let entry = self.at::<[u8; SUBMISSION_BYTES]>(ENTRIES_AT + slot * SUBMISSION_BYTES);
