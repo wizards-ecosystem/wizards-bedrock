@@ -508,7 +508,7 @@ impl<const WORDS: usize> FrameSpace<WORDS> {
     fn allocate_coloured(&mut self, colours: Colours, mask: ColourMask) -> (r: Option<usize>)
         ensures
             final(self).allocated_run(*old(self), r, 1),
-            final(self).hint == old(self).hint,
+            r matches Some(frame) ==> final(self).hint == frame + 1,
             final(self).managed_count == old(self).managed_count,
             r matches Some(frame) ==> old(self).free_by_bit@[frame as int % 64] >= 1
                 && final(self).free_by_bit@ == old(self).free_by_bit@.update(
@@ -550,7 +550,23 @@ impl<const WORDS: usize> FrameSpace<WORDS> {
         proof {
             colours.lemma_pattern(mask, pattern, found as int);
         }
+        let ghost before = *self;
         self.take(found);
+        proof {
+            use_type_invariant(&*self);
+        }
+        let ghost taken = *self;
+        self.hint = found + 1;
+        proof {
+            assert forall|frame: int| #[trigger] self.is_managed_frame(frame)
+                == before.is_managed_frame(frame) by {
+                assert(taken.is_managed_frame(frame) == before.is_managed_frame(frame));
+            }
+            assert forall|frame: int| #[trigger] self.is_free_frame(frame)
+                == (before.is_free_frame(frame) && frame != found) by {
+                assert(taken.is_free_frame(frame) == (before.is_free_frame(frame) && frame != found));
+            }
+        }
         Some(found)
     }
 
