@@ -105,27 +105,26 @@ impl Saved {
 }
 
 impl Image {
-    fn page(&self, address: u64) -> Option<(Local<MemoryObject>, u64)> {
+    fn page(&self, address: u64) -> Option<(Local<MemoryObject>, Extent, snapshot::PageSource)> {
         if !address.is_multiple_of(PAGE_SIZE) {
             return None;
         }
         let page = Extent::new(address / PAGE_SIZE, 1)?;
         let records = &self.records.get(0)?.0;
         let record = records.iter().flatten().find(|r| r.extent.contains(page))?;
-        let (memory, first) = match record.backing {
-            Backing::Object { memory, first, .. } => (memory, first),
+        let (memory, source) = match record.backing {
+            Backing::Object { memory, first, .. } => (memory, snapshot::PageSource::Object(first)),
             Backing::Alias { position, first } => {
                 let Backing::Object { memory, .. } = records.get(position)?.as_ref()?.backing
                 else {
                     return None;
                 };
-                (memory, first)
+                (memory, snapshot::PageSource::Alias(first))
             }
-            Backing::Private(memory) => (memory, 0),
+            Backing::Private(memory) => (memory, snapshot::PageSource::Private),
             Backing::Shared(_) | Backing::Guard | Backing::Reserved => return None,
         };
-        let offset = u64::from(first).checked_add(page.first() - record.extent.first())?;
-        Some((memory, offset.checked_mul(PAGE_SIZE)?))
+        Some((memory, record.extent, source))
     }
 
     pub(crate) fn diff(
@@ -137,13 +136,19 @@ impl Image {
         if self.owner != owner.node() || other.owner != owner.node() {
             return Err(status::DENIED);
         }
-        let (left, start) = self.page(address).ok_or(status::BAD_BUFFER)?;
-        let (right, base) = other.page(address).ok_or(status::BAD_BUFFER)?;
+        let (left, left_extent, left_source) = self.page(address).ok_or(status::BAD_BUFFER)?;
+        let (right, right_extent, right_source) = other.page(address).ok_or(status::BAD_BUFFER)?;
         let left = owner.memories.hold(left).ok_or(status::DEAD)?;
         let right = owner.memories.hold(right).ok_or(status::DEAD)?;
         if left.state() == ObjectState::Writable || right.state() == ObjectState::Writable {
             return Err(status::DENIED);
         }
+        let start = left_source
+            .offset(address, left_extent, left.pages())
+            .ok_or(status::BAD_BUFFER)?;
+        let base = right_source
+            .offset(address, right_extent, right.pages())
+            .ok_or(status::BAD_BUFFER)?;
         let mut diff = snapshot::PageDiff::new();
         let mut a = [0; COPY_CHUNK];
         let mut b = [0; COPY_CHUNK];

@@ -28,6 +28,41 @@ pub enum Restore {
     CopyOnWrite,
 }
 
+#[verus_verify]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PageSource {
+    Object(u32),
+    Alias(u32),
+    Private,
+}
+
+#[verus_verify]
+impl PageSource {
+    #[verus_spec(r =>
+        ensures
+            r.is_some() == crate::proof::mapped_page_admitted(self, address, extent, available),
+            r matches Some(offset) ==> crate::proof::mapped_page_offset(
+                self, address, extent, available, offset,
+            ),
+    )]
+    pub fn offset(self, address: u64, extent: Extent, available: u32) -> Option<u64> {
+        let page = address / PAGE as u64;
+        if !address.is_multiple_of(PAGE as u64) || page < extent.first() || page >= extent.end() {
+            return None;
+        }
+        let first = match self {
+            Self::Object(first) | Self::Alias(first) => first,
+            Self::Private => 0,
+        };
+        let remaining = available.checked_sub(first)?;
+        let relative = page - extent.first();
+        if relative >= u64::from(remaining) {
+            return None;
+        }
+        Some((u64::from(first) + relative) * PAGE as u64)
+    }
+}
+
 #[verus_spec(r =>
     ensures
         r == crate::proof::snapshot_mapping(state, access, first, pages, available),

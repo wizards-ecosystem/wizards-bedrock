@@ -1,12 +1,48 @@
 #[cfg(verus_only)]
 use crate::archive::{PAGE, Source};
 #[cfg(verus_only)]
+use crate::snapshot::PageSource;
+#[cfg(verus_only)]
 use crate::snapshot::{Access, CHUNK, Origin, Restore};
 use vstd::prelude::verus;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
 verus! {
+
+pub open spec fn mapped_page_first(source: PageSource) -> int {
+    match source {
+        PageSource::Object(first) | PageSource::Alias(first) => first as int,
+        PageSource::Private => 0,
+    }
+}
+
+pub open spec fn mapped_page_admitted(
+    source: PageSource,
+    address: u64,
+    extent: crate::Extent,
+    available: u32,
+) -> bool {
+    &&& (address as int) % (PAGE as int) == 0
+    &&& (extent.spec_first() as int) <= (address as int) / (PAGE as int)
+    &&& (address as int) / (PAGE as int) < extent.spec_end()
+    &&& mapped_page_first(source) + (address as int) / (PAGE as int)
+        - (extent.spec_first() as int) < available as int
+}
+
+pub open spec fn mapped_page_offset(
+    source: PageSource,
+    address: u64,
+    extent: crate::Extent,
+    available: u32,
+    offset: u64,
+) -> bool {
+    &&& mapped_page_admitted(source, address, extent, available)
+    &&& offset as int == (mapped_page_first(source) + (address as int) / (PAGE as int)
+        - (extent.spec_first() as int)) * (PAGE as int)
+    &&& (offset as int) % (PAGE as int) == 0
+    &&& (offset as int) + (PAGE as int) <= (available as int) * (PAGE as int)
+}
 
 pub open spec fn mask_limit(i: int) -> int {
     (1u64 << (i as u64)) as int
