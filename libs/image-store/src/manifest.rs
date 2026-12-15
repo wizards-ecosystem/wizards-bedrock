@@ -211,8 +211,7 @@ impl Reader {
             self.loaded_leaf = Some(leaf);
         }
         let reference = Reference::decode(entry(scratch, chunk % FANOUT));
-        if reference == Reference::EMPTY {
-            data.fill(0);
+        if store_publication::read_sparse(reference.block, reference.hash, data) {
             return Ok(false);
         }
         if !reference.present(self.tail)

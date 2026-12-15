@@ -1,5 +1,7 @@
 use fat32::SECTOR_BYTES;
-use image_store::{BLOCK_BYTES, Block, Digest, Error, Medium, Owner, ReadOnly};
+use image_authority::{Lookup, Read, Resolution};
+use image_store::{BLOCK_BYTES, Block, Error, Medium, Owner, ReadOnly};
+use native_abi::limits::READ_BYTES;
 use nvme::{Command, PollLimit, StorePartition, StoreStep, configuration, register, status};
 use wost::arch::current::pci::MappedBar;
 use wost::mm::{self, DmaSegment};
@@ -132,12 +134,18 @@ fn with_store<T>(
     operation(root, &mut medium)
 }
 
-pub(crate) fn image_len(digest: Digest) -> Result<u64, Error> {
-    with_store(|root, medium| root.len(medium, digest))
+pub(crate) fn lookup_image<Slot>(request: Lookup<Slot>) -> Resolution<Slot, Error> {
+    let result = with_store(|root, medium| root.len(medium, request.digest()));
+    request.resolve(result)
 }
 
-pub(crate) fn read_image(digest: Digest, offset: u64, into: &mut [u8]) -> Result<usize, Error> {
-    with_store(|root, medium| root.read(medium, digest, offset, into))
+pub(crate) fn read_image(
+    request: Read<READ_BYTES>,
+    scratch: &mut [u8; READ_BYTES],
+) -> Result<(usize, &[u8]), Error> {
+    let (digest, offset, into) = request.source(scratch);
+    let count = with_store(|root, medium| root.read(medium, digest, offset, into))?;
+    request.complete(scratch, count).ok_or(Error::Bounds)
 }
 
 impl Medium for StoreMedium<'_> {

@@ -9,6 +9,7 @@ members = [
     "libs/boot-record",
     "libs/channel-state",
     "libs/checkpoint",
+    "libs/dma-loan",
     "libs/e1000e",
     "libs/eevdf",
     "libs/elf64",
@@ -16,6 +17,7 @@ members = [
     "libs/fat32",
     "libs/frame-space",
     "libs/handle-space",
+    "libs/image-authority",
     "libs/image-store",
     "libs/lock-order",
     "libs/memory-map",
@@ -37,6 +39,7 @@ members = [
     "libs/service-tree",
     "libs/slab-layout",
     "libs/stack-layout",
+    "libs/store-publication",
     "libs/timebase",
     "libs/tmpfs",
     "libs/tlb-generation",
@@ -64,6 +67,7 @@ default-members = [
     "libs/boot-record",
     "libs/channel-state",
     "libs/checkpoint",
+    "libs/dma-loan",
     "libs/e1000e",
     "libs/eevdf",
     "libs/elf64",
@@ -71,6 +75,7 @@ default-members = [
     "libs/fat32",
     "libs/frame-space",
     "libs/handle-space",
+    "libs/image-authority",
     "libs/image-store",
     "libs/lock-order",
     "libs/memory-map",
@@ -92,6 +97,7 @@ default-members = [
     "libs/service-tree",
     "libs/slab-layout",
     "libs/stack-layout",
+    "libs/store-publication",
     "libs/timebase",
     "libs/tmpfs",
     "libs/tlb-generation",
@@ -122,6 +128,7 @@ bedrock-sha256 = { path = "libs/bedrock-sha256" }
 boot-record = { path = "libs/boot-record" }
 channel-state = { path = "libs/channel-state" }
 checkpoint = { path = "libs/checkpoint" }
+dma-loan = { path = "libs/dma-loan" }
 e1000e = { path = "libs/e1000e" }
 eevdf = { path = "libs/eevdf" }
 elf64 = { path = "libs/elf64" }
@@ -129,6 +136,7 @@ entropy = { path = "libs/entropy" }
 fat32 = { path = "libs/fat32" }
 frame-space = { path = "libs/frame-space" }
 handle-space = { path = "libs/handle-space" }
+image-authority = { path = "libs/image-authority" }
 image-store = { path = "libs/image-store" }
 lock-order = { path = "libs/lock-order" }
 memory-map = { path = "libs/memory-map" }
@@ -151,6 +159,7 @@ ring-proto = { path = "libs/ring-proto" }
 service-tree = { path = "libs/service-tree" }
 slab-layout = { path = "libs/slab-layout" }
 stack-layout = { path = "libs/stack-layout" }
+store-publication = { path = "libs/store-publication" }
 timebase = { path = "libs/timebase" }
 tlb-generation = { path = "libs/tlb-generation" }
 trap-cause = { path = "libs/trap-cause" }

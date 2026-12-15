@@ -33,7 +33,7 @@ pub(crate) use selftest::{
     queue_entries_for_test, read_block_probe_for_test, read_commands_for_test,
     read_limits_for_test, timeout_quiesces_for_test, unmapped_write_is_fenced_for_test,
 };
-pub(crate) use store::{StoreGrant, image_len, read_image};
+pub(crate) use store::{StoreGrant, lookup_image, read_image};
 pub(crate) use store_check::{exercise_store, serve_store};
 
 // The primary and admin pairs each have one outstanding command.

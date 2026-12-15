@@ -5,18 +5,20 @@ mod index;
 mod manifest;
 mod root;
 
-use bedrock_sha256::{Hasher, digest};
 use core::fmt;
+
+use bedrock_sha256::{Hasher, digest};
+pub use store_publication::BLOCK_BYTES;
+use store_publication::{Allocation, FIRST_BLOCK};
+
 use index::{Key, Value};
 use manifest::{Builder, Layout, Reader};
 use root::Root;
 
-pub const BLOCK_BYTES: usize = 4096;
 pub type Block = [u8; BLOCK_BYTES];
 pub type Digest = [u8; 32];
 pub type Owner = [u8; 32];
 
-const FIRST_BLOCK: u64 = 2;
 const MAX_IMAGE_BYTES: u64 = u64::MAX / 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,9 +108,7 @@ impl<'a, M: Medium> Store<'a, M> {
         let root = if self.owner == new_owner {
             current
         } else {
-            current
-                .successor(new_owner, FIRST_BLOCK, Reference::EMPTY)?
-                .commit(self.medium, &mut scratch)?
+            current.reset(self.medium, &mut scratch, new_owner)?
         };
         let root = root.writable(self.medium, &mut scratch)?;
         Self::attach(self.medium, new_owner, root)
@@ -138,7 +138,7 @@ impl<'a, M: Medium> Store<'a, M> {
         // A lost reply may leave either generation durable. Recover it before the next write.
         self.root = None;
         let root = root.writable(self.medium, &mut scratch)?;
-        let mut transaction = Transaction::new(root, self.medium.blocks());
+        let mut transaction = Transaction::new(root, self.medium.blocks())?;
         let (root, publication) =
             transaction.publish(self.medium, layout, expected, source, &mut scratch)?;
         self.root = Some(root);
@@ -269,10 +269,6 @@ impl Reference {
         (FIRST_BLOCK..tail).contains(&self.block)
     }
 
-    fn optional(self, tail: u64) -> bool {
-        self == Self::EMPTY || self.present(tail)
-    }
-
     fn load(self, medium: &mut impl Medium, into: &mut Block) -> Result<(), Error> {
         medium.read(self.block, into)?;
         if digest(into) != self.hash {
@@ -307,33 +303,6 @@ fn put_number(into: &mut [u8], number: u64) {
 }
 
 #[derive(Debug)]
-struct Allocation {
-    floor: u64,
-    tail: u64,
-    limit: u64,
-}
-
-impl Allocation {
-    fn take(&mut self, blocks: u64) -> Result<u64, Error> {
-        let start = self.tail;
-        self.tail = start
-            .checked_add(blocks)
-            .filter(|tail| *tail <= self.limit)
-            .ok_or(Error::Capacity)?;
-        Ok(start)
-    }
-
-    fn replace(&mut self, block: u64) -> Result<u64, Error> {
-        // Only the current transaction may rewrite an index block in place.
-        if (self.floor..self.tail).contains(&block) {
-            Ok(block)
-        } else {
-            self.take(1)
-        }
-    }
-}
-
-#[derive(Debug)]
 struct Transaction {
     parent: Root,
     allocation: Allocation,
@@ -341,16 +310,12 @@ struct Transaction {
 }
 
 impl Transaction {
-    fn new(parent: Root, blocks: u64) -> Self {
-        Self {
+    fn new(parent: Root, blocks: u64) -> Result<Self, Error> {
+        Ok(Self {
             parent,
-            allocation: Allocation {
-                floor: parent.tail(),
-                tail: parent.tail(),
-                limit: blocks,
-            },
+            allocation: parent.allocate(blocks)?,
             index: parent.index(),
-        }
+        })
     }
 
     fn publish(
@@ -373,7 +338,7 @@ impl Transaction {
             if old.len != layout.len() {
                 return Err(Error::DigestMismatch);
             }
-            let mut reader = Reader::new(old, self.allocation.tail)?;
+            let mut reader = Reader::new(old, self.allocation.tail())?;
             let mut hasher = Hasher::new();
             for chunk in 0..layout.chunks() {
                 if reader.chunk(medium, chunk, scratch, &mut data)? {
@@ -388,7 +353,10 @@ impl Transaction {
             }
             return Ok((self.parent, publication));
         }
-        let start = self.allocation.take(layout.blocks())?;
+        let start = self
+            .allocation
+            .take(layout.blocks())
+            .ok_or(Error::Capacity)?;
         let mut manifest = [0; BLOCK_BYTES];
         let mut builder = Builder::new(layout, start);
         let mut hasher = Hasher::new();
@@ -421,8 +389,7 @@ impl Transaction {
         )?;
         let root = self
             .parent
-            .successor(self.parent.owner(), self.allocation.tail, self.index)?
-            .commit(medium, scratch)?;
+            .publish(medium, scratch, self.allocation.tail(), self.index)?;
         Ok((root, publication))
     }
 
@@ -440,7 +407,7 @@ impl Transaction {
         if let Some(old) = self.find(medium, key, scratch)? {
             if old.len != 0
                 || old.reference.hash != hash
-                || !old.reference.present(self.allocation.tail)
+                || !old.reference.present(self.allocation.tail())
             {
                 return Err(Error::Corrupt);
             }
@@ -451,7 +418,7 @@ impl Transaction {
             return Ok((old.reference, true));
         }
         let reference = Reference {
-            block: self.allocation.take(1)?,
+            block: self.allocation.take(1).ok_or(Error::Capacity)?,
             hash,
         };
         medium.write(reference.block, data)?;
@@ -465,7 +432,7 @@ impl Transaction {
         key: Key,
         scratch: &mut Block,
     ) -> Result<Option<Value>, Error> {
-        index::find(medium, self.index, self.allocation.tail, key, scratch)
+        index::find(medium, self.index, self.allocation.tail(), key, scratch)
     }
 
     fn insert(

@@ -1,5 +1,6 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use image_authority::{Lookup, Read, Resolution};
 use native_abi::limits::{PATH_BYTES, READ_BYTES};
 use native_abi::ring::{Completion, Submission, flags, status};
 use native_abi::{CONSOLE_BYTES, Rights, directory};
@@ -42,20 +43,6 @@ struct DirectoryRequest {
 }
 
 #[derive(Debug)]
-struct ImageOpenRequest {
-    digest: image_store::Digest,
-    reservation: SlotReservation,
-}
-
-#[derive(Debug)]
-struct ImageReadRequest {
-    digest: image_store::Digest,
-    offset: u64,
-    at: usize,
-    wanted: usize,
-}
-
-#[derive(Debug)]
 struct ConsoleRequest {
     bytes: [u8; CONSOLE_BYTES],
     length: usize,
@@ -66,8 +53,8 @@ enum WorkPayload {
     OpenAt(OpenRequest),
     Read(ReadRequest),
     ReadDirectory(DirectoryRequest),
-    ImageOpen(ImageOpenRequest),
-    ImageRead(ImageReadRequest),
+    ImageOpen(Lookup<SlotReservation>),
+    ImageRead(Read<READ_BYTES>),
     WriteConsole(ConsoleRequest),
 }
 
@@ -484,10 +471,7 @@ impl Queue {
             process,
             self,
             token,
-            WorkPayload::ImageOpen(ImageOpenRequest {
-                digest,
-                reservation,
-            }),
+            WorkPayload::ImageOpen(Lookup::new(digest, reservation)),
         )
     }
 
@@ -503,15 +487,10 @@ impl Queue {
             Ok(_) => return Some(refuse(token, status::BAD_HANDLE)),
             Err(error) => return Some(refuse(token, unresolved(error))),
         };
-        let Some((at, wanted)) = buffer_bounds(&submission) else {
+        let Some(buffer) = buffer_bounds(&submission) else {
             return Some(refuse(token, status::BAD_BUFFER));
         };
-        let request = ImageReadRequest {
-            digest,
-            offset: submission.offset,
-            at,
-            wanted: wanted.min(READ_BYTES),
-        };
+        let request = Read::new(digest, submission.offset, buffer);
         process
             .world
             .files
@@ -740,11 +719,11 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
             }
         }
         WorkPayload::ReadDirectory(request) => serve_directory(queue, request),
-        WorkPayload::ImageOpen(ImageOpenRequest {
-            digest,
-            reservation,
-        }) => match crate::nvme::image_len(digest) {
-            Ok(_) => {
+        WorkPayload::ImageOpen(lookup) => match crate::nvme::lookup_image(lookup) {
+            Resolution::Install {
+                reservation,
+                digest,
+            } => {
                 let rights = Rights::READ
                     .union(Rights::DUPLICATE)
                     .union(Rights::TRANSFER);
@@ -753,22 +732,23 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
                     Err(_) => (status::DENIED, 0),
                 }
             }
-            Err(image_store::Error::NotFound) => (status::NOT_FOUND, 0),
-            Err(_) => (status::IO, 0),
+            Resolution::Release { reservation, error } => {
+                drop(reservation);
+                match error {
+                    image_store::Error::NotFound => (status::NOT_FOUND, 0),
+                    _ => (status::IO, 0),
+                }
+            }
         },
         WorkPayload::ImageRead(request) => {
             let mut scratch = [0; READ_BYTES];
-            match crate::nvme::read_image(
-                request.digest,
-                request.offset,
-                &mut scratch[..request.wanted],
-            ) {
-                Ok(read) => {
+            match crate::nvme::read_image(request, &mut scratch) {
+                Ok((at, bytes)) => {
                     assert!(
-                        queue.write_data(request.at, &scratch[..read]),
+                        queue.write_data(at, bytes),
                         "bounded image read escaped the data area"
                     );
-                    (status::OK, read as u64)
+                    (status::OK, bytes.len() as u64)
                 }
                 Err(_) => (status::IO, 0),
             }

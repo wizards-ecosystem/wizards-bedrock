@@ -184,12 +184,12 @@ impl Node {
         scratch: &mut Block,
         extra: &mut Block,
     ) -> Result<(Entry, Option<Entry>), Error> {
-        block = allocation.replace(block)?;
+        block = allocation.replace(block).ok_or(Error::Capacity)?;
         if self.count <= MAX_ENTRIES {
             return Ok((self.write(medium, block, scratch)?, None));
         }
         let split = self.count / 2;
-        let right_block = allocation.take(1)?;
+        let right_block = allocation.take(1).ok_or(Error::Capacity)?;
         extra[HEADER..Self::offset(self.count - split)]
             .copy_from_slice(&scratch[Self::offset(split)..Self::offset(self.count)]);
         let right = Self {
@@ -270,7 +270,7 @@ pub(super) fn insert(
         Node::replace(scratch, 0, entry);
         let leaf = Node { level: 0, count: 1 };
         return Ok(leaf
-            .write(medium, allocation.take(1)?, scratch)?
+            .write(medium, allocation.take(1).ok_or(Error::Capacity)?, scratch)?
             .value
             .reference);
     }
@@ -278,7 +278,7 @@ pub(super) fn insert(
     let mut depth = 0;
     let mut parent = None;
     let mut leaf = loop {
-        let node = Node::load(medium, allocation.tail, reference, parent, scratch)?;
+        let node = Node::load(medium, allocation.tail(), reference, parent, scratch)?;
         let slot = node.lower_bound(scratch, key);
         if node.level == 0 {
             if slot < node.count && Node::key(scratch, slot) == key {
@@ -301,7 +301,7 @@ pub(super) fn insert(
     let (mut left, mut right) =
         leaf.write_changed(medium, reference.block, allocation, scratch, extra)?;
     for step in path[..depth].iter().rev() {
-        leaf = Node::load(medium, allocation.tail, step.reference, None, scratch)?;
+        leaf = Node::load(medium, allocation.tail(), step.reference, None, scratch)?;
         let slot = usize::from(step.slot);
         Node::replace(scratch, slot, left);
         if let Some(right) = right {
@@ -321,7 +321,7 @@ pub(super) fn insert(
     Node::replace(scratch, 1, right);
     let root = Node { level, count: 2 };
     Ok(root
-        .write(medium, allocation.take(1)?, scratch)?
+        .write(medium, allocation.take(1).ok_or(Error::Capacity)?, scratch)?
         .value
         .reference)
 }

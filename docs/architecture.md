@@ -1442,6 +1442,15 @@ interrupt comes from the reply. The plain qualification build omits the probes.
 
 ## 9. Storage and the VFS
 
+Verus checks DMA admission, mapper selection and retention in `dma-loan`. The kernel
+supplies the actual borrower and every slot under the mapper lock. The driver and
+`wost` establish drain and flush completion. The `store-publication` transitions order
+the data flush, root write, root flush and acknowledgement. They also check retirement,
+allocation bounds and sparse zero reads. The adapter validates hashes and reports I/O
+completion. The `image-authority` proof binds a lookup to its reservation and digest
+and confines a read to its admitted range. Kernel code holds the immutable mount,
+charges the payer and drops a failed lookup's reservation.
+
 `survey_the_bus` tries each NVMe function in turn and keeps the first that passes. Selection holds
 a function, its windows and its mapping as a lease: the candidate is isolated, disabled, admitted
 to bus mastering, started and made to read block 0. A failed candidate is retired by exact

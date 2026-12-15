@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 bedrock-sha256.workspace = true
+store-publication.workspace = true
 
 [lints]
 workspace = true

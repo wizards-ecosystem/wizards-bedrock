@@ -5,6 +5,7 @@ mod quota;
 
 use core::ops::Deref;
 
+use dma_loan::{Access, Mapper, PrepareRefusal};
 use memory_object::{
     MapperEvent, MapperRefusal, MapperSlot, MapperState, ObjectState, Seal, StateRefusal, StateWord,
 };
@@ -95,23 +96,18 @@ pub(crate) enum ClaimRefusal {
     Full,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Mapper {
-    slot: MapperSlot,
-    // The process whose space maps the object.
-    process: Option<ProcessRef>,
-}
-
 #[derive(Debug)]
 struct MapperBlock {
-    mappers: [Mapper; MAPPERS as usize],
+    slots: [Mapper<ProcessRef>; MAPPERS as usize],
 }
 
 impl Blank for MapperBlock {
     const BLANK: Self = Self {
-        mappers: [Mapper {
-            slot: MapperSlot::FREE,
-            process: None,
+        slots: [const {
+            Mapper {
+                slot: MapperSlot::FREE,
+                process: None,
+            }
         }; MAPPERS as usize],
     };
 }
@@ -121,7 +117,7 @@ impl Blank for MapperBlock {
 struct Mappers {
     block: Pages<MapperBlock>,
     count: u32,
-    dma: Option<DmaPages>,
+    access: Access<Segments>,
     // Set once the object or its world is ending: no slot is claimed after.
     closed: bool,
     // The next object on its world's chain for the reaper.
@@ -129,34 +125,24 @@ struct Mappers {
 }
 
 impl Mappers {
-    fn mapper(&mut self, index: u32) -> &mut Mapper {
-        let block = if index < self.count {
-            self.block.get_mut(0)
+    fn parts(&mut self) -> (&mut Access<Segments>, &mut [Mapper<ProcessRef>]) {
+        let slots = if self.count == 0 {
+            &mut [][..]
         } else {
-            None
+            self.block
+                .get_mut(0)
+                .and_then(|block| block.slots.get_mut(..self.count as usize))
+                .unwrap_or_else(|| panic!("a memory object lost its mapper slots"))
         };
-        let Some(mapper) = block.and_then(|block| block.mappers.get_mut(index as usize)) else {
-            panic!("a memory object lost mapper slot {index}");
-        };
-        mapper
+        (&mut self.access, slots)
     }
 
-    fn idle(&mut self) -> bool {
-        (0..self.count).all(|index| {
-            matches!(
-                self.mapper(index).slot.state(),
-                MapperState::Free | MapperState::Retired
-            )
-        })
+    fn mapper(&mut self, index: usize) -> &mut Mapper<ProcessRef> {
+        self.parts()
+            .1
+            .get_mut(index)
+            .unwrap_or_else(|| panic!("a memory object lost mapper slot {index}"))
     }
-}
-
-#[derive(Debug)]
-enum DmaPages {
-    Available(Segments),
-    Preparing(NodeRef),
-    Loaned(NodeRef),
-    Retained,
 }
 
 #[derive(Debug)]
@@ -257,7 +243,7 @@ impl MemoryObject {
             mappers: SpinLock::new(Mappers {
                 block: Pages::build(earmark, u32::from(mappers > 0)),
                 count: mappers,
-                dma: None,
+                access: Access::shared(),
                 closed: false,
                 doomed: None,
             }),
@@ -292,7 +278,7 @@ impl MemoryObject {
                 segment
             }));
         }
-        object.mappers.get_mut().dma = Some(DmaPages::Available(segments));
+        object.mappers.get_mut().access = Access::dma(segments);
         object
     }
 
@@ -567,11 +553,10 @@ impl DmaLoan {
         let Some(object) = self.world.memories.hold(self.local) else {
             panic!("a DMA loan lost its memory object");
         };
-        let mut mappers = object.mappers.lock_leaf();
-        let Some(DmaPages::Preparing(target)) = mappers.dma else {
-            panic!("an unprepared DMA loan was admitted");
-        };
-        mappers.dma = Some(DmaPages::Loaned(target));
+        assert!(
+            object.mappers.lock_leaf().access.admit(),
+            "an unprepared DMA loan was admitted"
+        );
     }
 }
 
@@ -582,15 +567,9 @@ impl Drop for DmaLoan {
             .take()
             .unwrap_or_else(|| panic!("a DMA loan was returned twice"));
         if let Some(object) = self.world.memories.hold(self.local) {
-            let returned = if segments.reusable() {
-                DmaPages::Available(segments)
-            } else {
-                drop(segments);
-                DmaPages::Retained
-            };
-            let previous = object.mappers.lock_leaf().dma.replace(returned);
+            let drained = segments.reusable().then_some(segments);
             assert!(
-                matches!(previous, Some(DmaPages::Preparing(_) | DmaPages::Loaned(_))),
+                object.mappers.lock_leaf().access.retire(drained),
                 "DMA pages returned twice"
             );
         }
@@ -604,21 +583,14 @@ impl MemoryObject {
         if mappers.closed {
             return Err(status::DEAD);
         }
-        match mappers.dma {
-            Some(DmaPages::Available(_)) => {}
-            Some(DmaPages::Preparing(_) | DmaPages::Loaned(_)) => return Err(status::BUSY),
-            Some(DmaPages::Retained) => return Err(status::IO),
-            None => return Err(status::BAD_HANDLE),
-        }
-        // The previous target's mapper slots clear only after its translations are gone.
-        if !mappers.idle() {
-            return Err(status::BUSY);
-        }
-        let Some(DmaPages::Available(segments)) = mappers.dma.replace(DmaPages::Preparing(target))
-        else {
-            panic!("the DMA pages changed under their mapper lock");
-        };
-        Ok(segments)
+        let (access, slots) = mappers.parts();
+        access
+            .prepare(target, slots)
+            .map_err(|refusal| match refusal {
+                PrepareRefusal::Busy => status::BUSY,
+                PrepareRefusal::Retained => status::IO,
+                PrepareRefusal::NotDma => status::BAD_HANDLE,
+            })
     }
 
     // Free to Reserved for a mapping `process` makes.
@@ -627,31 +599,24 @@ impl MemoryObject {
         if mappers.closed {
             return Err(ClaimRefusal::Closed);
         }
-        if mappers.dma.is_some()
-            && !matches!(mappers.dma, Some(DmaPages::Loaned(target)) if target == process.world())
-        {
-            return Err(ClaimRefusal::Denied);
-        }
-        for index in 0..mappers.count {
-            let mapper = mappers.mapper(index);
-            if let Ok(slot) = mapper.slot.next(MapperEvent::Claim) {
-                *mapper = Mapper {
-                    slot,
-                    process: Some(process),
-                };
-                return Ok(Claim {
-                    slot: index as u16,
-                    generation: slot.generation(),
-                });
-            }
-        }
-        Err(ClaimRefusal::Full)
+        let (access, slots) = mappers.parts();
+        let (index, generation) =
+            access
+                .claim(process.world(), process, slots)
+                .map_err(|refusal| match refusal {
+                    dma_loan::ClaimRefusal::Denied => ClaimRefusal::Denied,
+                    dma_loan::ClaimRefusal::Full => ClaimRefusal::Full,
+                })?;
+        Ok(Claim {
+            slot: index as u16,
+            generation,
+        })
     }
 
     // `false` when the owner revoked the slot meanwhile; the mapper then takes its mapping down.
     pub(crate) fn commit(&self, claim: Claim) -> bool {
         let mut mappers = self.mappers.lock_leaf();
-        let mapper = mappers.mapper(u32::from(claim.slot));
+        let mapper = mappers.mapper(usize::from(claim.slot));
         match mapper.slot.next(MapperEvent::Commit(claim.generation)) {
             Ok(slot) => {
                 mapper.slot = slot;
@@ -665,7 +630,7 @@ impl MemoryObject {
     // The mapping is gone and flushed, so a slot its owner is revoking goes back to it as well.
     pub(crate) fn vacate(&self, claim: Claim) {
         let mut mappers = self.mappers.lock_leaf();
-        let mapper = mappers.mapper(u32::from(claim.slot));
+        let mapper = mappers.mapper(usize::from(claim.slot));
         let event = match mapper.slot.state() {
             MapperState::Reserved => MapperEvent::Abort(claim.generation),
             MapperState::Revoking => MapperEvent::Finish(claim.generation),
@@ -680,18 +645,19 @@ impl MemoryObject {
     fn close(&self) -> bool {
         let mut mappers = self.mappers.lock_leaf();
         mappers.closed = true;
-        mappers.idle()
+        dma_loan::idle(mappers.parts().1)
     }
 
     pub(crate) fn revoking(&self, claim: Claim) -> bool {
-        let slot = self.mappers.lock_leaf().mapper(u32::from(claim.slot)).slot;
+        let mut mappers = self.mappers.lock_leaf();
+        let slot = mappers.mapper(usize::from(claim.slot)).slot;
         slot.state() == MapperState::Revoking && slot.generation() == claim.generation
     }
 
     // A revoking slot whose mapping is gone and flushed is free again; a repeat changes nothing.
     pub(crate) fn finish(&self, claim: Claim) {
         let mut mappers = self.mappers.lock_leaf();
-        let mapper = mappers.mapper(u32::from(claim.slot));
+        let mapper = mappers.mapper(usize::from(claim.slot));
         if let Ok(slot) = mapper.slot.next(MapperEvent::Finish(claim.generation)) {
             mapper.slot = slot;
         }
@@ -703,29 +669,32 @@ impl MemoryObject {
         let count = {
             let mut mappers = self.mappers.lock_leaf();
             mappers.closed = true;
-            for index in 0..mappers.count {
-                let mapper = mappers.mapper(index);
+            let (_, slots) = mappers.parts();
+            for mapper in &mut *slots {
                 let revoke = MapperEvent::Revoke(mapper.slot.generation());
                 if let Ok(slot) = mapper.slot.next(revoke) {
                     mapper.slot = slot;
                 }
             }
-            mappers.count
+            slots.len()
         };
         for index in 0..count {
-            let mapper = *self.mappers.lock_leaf().mapper(index);
-            if mapper.slot.state() != MapperState::Revoking {
-                continue;
-            }
-            let Some(process) = mapper.process else {
-                panic!("a mapper slot was claimed for no space");
+            let process = {
+                let mut mappers = self.mappers.lock_leaf();
+                let mapper = mappers.mapper(index);
+                if mapper.slot.state() != MapperState::Revoking {
+                    continue;
+                }
+                let Some(process) = mapper.process else {
+                    panic!("a mapper slot was claimed for no space");
+                };
+                process
             };
             if let Some((_, mapper)) = process.hold() {
                 mapper.revoke(context);
             }
         }
-        let mut mappers = self.mappers.lock_leaf();
-        (0..count).all(|index| mappers.mapper(index).slot.state() != MapperState::Revoking)
+        dma_loan::idle(self.mappers.lock_leaf().parts().1)
     }
 }
 
@@ -895,8 +864,10 @@ pub(crate) fn mapped_abroad(node: NodeRef) -> bool {
         last = Some(memory);
         let occupied = world.memories.hold(memory).is_some_and(|object| {
             let mut mappers = object.mappers.lock_leaf();
-            let count = mappers.count;
-            (0..count).any(|index| mappers.mapper(index).slot.state() == MapperState::Occupied)
+            let (_, slots) = mappers.parts();
+            slots
+                .iter()
+                .any(|mapper| mapper.slot.state() == MapperState::Occupied)
         });
         if occupied {
             return true;

@@ -1,0 +1,19 @@
+[package]
+name = "dma-loan"
+description = "Driver generation admission and quarantine for shared DMA pages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+memory-object.workspace = true
+vstd.workspace = true
+world-tree.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.verus]
+verify = true
