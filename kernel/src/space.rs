@@ -603,9 +603,6 @@ impl Space {
                     .memories
                     .hold(memory)
                     .is_some_and(|object| object.state() == ObjectState::SealedExec),
-                Target::Snapshot { object, .. } => object
-                    .reach()
-                    .is_some_and(|object| object.state() == ObjectState::SealedExec),
                 _ => false,
             });
         let lowest = stack
