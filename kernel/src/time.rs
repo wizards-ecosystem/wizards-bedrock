@@ -14,9 +14,7 @@ use crate::arch::current::pit::Pit;
 mod selftest;
 
 #[cfg(feature = "selftest")]
-use selftest::EXPIRIES;
-#[cfg(feature = "selftest")]
-pub(crate) use selftest::{adjacent_readings_for_test, expiries};
+pub(crate) use selftest::adjacent_readings_for_test;
 
 pub(crate) const NANOSECONDS_PER_MS: u64 = 1_000_000;
 
@@ -537,8 +535,6 @@ fn stop_apic_timer() {
 
 // Trap context: nothing here may log.
 pub(crate) fn on_expiry() {
-    #[cfg(feature = "selftest")]
-    EXPIRIES.fetch_add(1, Ordering::Relaxed);
     if !owns_clock() {
         return;
     }

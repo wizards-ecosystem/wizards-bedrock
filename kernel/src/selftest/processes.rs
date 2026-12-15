@@ -18,7 +18,7 @@ use crate::object::ObjectRef;
 use crate::process::Rites;
 use crate::thread::ThreadContext;
 use crate::world::{self, registry};
-use crate::{memory, thread, time, user};
+use crate::{memory, thread, user};
 use native_abi::witness::calls::{CLIENT, SERVER};
 use native_abi::witness::channels::{READER, WRITER};
 use world_tree::{Admission, NodeRef};
@@ -96,13 +96,11 @@ fn retired_by_protection_fault(
     this_child && trapped
 }
 
-// A refusal is process-local: the timer keeps arriving and a clean successor still crosses.
 pub(super) fn a_noncanonical_user_return_stack_retires_only_its_program(
     context: &mut ThreadContext,
 ) -> bool {
     const NESTED_TASK: u64 = 1 << 14;
 
-    let expiries = time::expiries();
     let stack_refused =
         invalid_return_is_refused(context, user::spawn_with_invalid_return_stack, |frame| {
             frame.stack_pointer == usercopy::USER_END
@@ -112,16 +110,11 @@ pub(super) fn a_noncanonical_user_return_stack_retires_only_its_program(
             frame.flags & NESTED_TASK != 0
         });
 
-    let calls = trap::last_syscall();
     let Ok(successor) = user::spawn_for_bootstrap(context) else {
         return false;
     };
-    last_rites_for(&successor);
-    let successor_call = trap::last_syscall();
-    let successor_ran =
-        successor_call.count > calls.count && successor_call.thread == successor.thread;
-
-    stack_refused && flags_refused && successor_ran && time::expiries() > expiries
+    let rites = last_rites_for(&successor);
+    stack_refused && flags_refused && agreed(&rites) && rites.served == 1
 }
 
 fn invalid_return_is_refused(
