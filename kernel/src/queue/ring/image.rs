@@ -1,7 +1,7 @@
 use core::ops::Range;
 
 use native_abi::ring::{BYTES, COMPLETIONS, DATA_BYTES, SUBMISSIONS, VERSION, header, status};
-use ring_proto::{Capacity, Queues};
+use ring_proto::{Capacity, Drained};
 use wost::mm::pool::{self, ArenaFrame, Earmark, FrameKind};
 
 use super::{load_index, publish_index};
@@ -25,25 +25,13 @@ const PAYLOAD: [Range<usize>; 2] = [
 pub(crate) struct RingImage {
     pages: ArenaFrame,
     data: ArenaFrame,
-    protocol: Queues,
+    protocol: Drained,
 }
 
 impl SharedQueue {
-    fn drained_protocol(&self) -> Option<Queues> {
-        let mut protocol = self.protocol;
-        let cursor = protocol.submissions().head();
-        if !protocol.is_consistent()
-            || protocol.outstanding() != 0
-            || !protocol.submissions().is_empty()
-            || protocol.completions().tail() != cursor
-            || INDICES
-                .iter()
-                .any(|&at| load_index(&self.pages, at) != cursor)
-        {
-            return None;
-        }
-        protocol.reap_up_to(cursor);
-        protocol.completions().is_empty().then_some(protocol)
+    fn drained_protocol(&self) -> Option<Drained> {
+        self.protocol
+            .capture(INDICES.map(|at| load_index(&self.pages, at)))
     }
 }
 
@@ -89,6 +77,12 @@ impl Queue {
             )?;
             protocol
         };
+        RingImage::validated(pages, data, protocol)
+    }
+}
+
+impl RingImage {
+    fn validated(pages: ArenaFrame, data: ArenaFrame, protocol: Drained) -> Result<Self, u32> {
         for (at, expected) in [
             (header::VERSION, VERSION),
             (header::SUBMISSIONS, SUBMISSIONS),
@@ -99,17 +93,15 @@ impl Queue {
                 return Err(status::BAD_BUFFER);
             }
         }
-        Ok(RingImage {
+        Ok(Self {
             pages,
             data,
             protocol,
         })
     }
-}
 
-impl RingImage {
     pub(crate) fn save(&self, out: &mut impl Write) -> Result<(), u32> {
-        out.u32(self.protocol.submissions().head())?;
+        out.u32(self.protocol.cursor())?;
         for frame in [&self.pages, &self.data] {
             out.page(|at, bytes| frame.read_at(at, bytes))?;
         }
@@ -121,7 +113,7 @@ impl RingImage {
         owner: &World,
         input: &mut impl Read,
     ) -> Result<Self, u32> {
-        let protocol = Queues::drained(
+        let protocol = Drained::new(
             Capacity::new(SUBMISSIONS).map_err(|_| status::LIMIT)?,
             Capacity::new(COMPLETIONS).map_err(|_| status::LIMIT)?,
             input.u32()?,
@@ -136,11 +128,7 @@ impl RingImage {
             input.page(|at, bytes| frame.write_at(at, bytes))?;
             Ok::<_, u32>(frame)
         };
-        Ok(Self {
-            pages: read()?,
-            data: read()?,
-            protocol,
-        })
+        Self::validated(read()?, read()?, protocol)
     }
 
     pub(crate) fn restore(&self, earmark: &mut Earmark) -> Result<SharedQueue, u32> {
@@ -157,9 +145,10 @@ impl RingImage {
             |at, bytes| self.data.read_at(at, bytes),
             |at, bytes| ring.data.write_at(at, bytes),
         )?;
-        ring.protocol = self.protocol;
-        for at in INDICES {
-            publish_index(&ring.pages, at, self.protocol.submissions().head());
+        let (protocol, words) = self.protocol.restore();
+        ring.protocol = protocol;
+        for (at, value) in INDICES.into_iter().zip(words) {
+            publish_index(&ring.pages, at, value);
         }
         Ok(ring)
     }

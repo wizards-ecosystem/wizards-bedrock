@@ -6,9 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+vstd.workspace = true
+
 [lints]
 workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 getrandom.workspace = true
+
+[package.metadata.verus]
+verify = true

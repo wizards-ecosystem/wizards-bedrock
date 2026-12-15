@@ -409,6 +409,7 @@ version = "0.5.0"
 dependencies = [
  "getrandom",
  "proptest",
+ "vstd",
 ]
 
 [[package]]
