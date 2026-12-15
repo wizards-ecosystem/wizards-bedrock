@@ -1,6 +1,7 @@
 use core::sync::atomic::Ordering;
 
-use handle_space::{Entry as Generation, Mixer, Quota, SLOTS, Slot};
+use handle_space::snapshot::{Binding, Restoration, Saved};
+use handle_space::{Entry as Generation, Mixer, Quota, SLOTS};
 use memory_object::ObjectState;
 use native_abi::Rights;
 use native_abi::ring::status;
@@ -17,23 +18,18 @@ use crate::world::World;
 use crate::world::archive::{Read, Write};
 
 const SLOTS_PER_BLOCK: u32 = 128;
-
-#[derive(Clone, Copy, Debug)]
-enum Saved {
-    Free(u64),
-    Memory {
-        generation: u64,
-        record: u8,
-        rights: Rights,
-    },
-    Retired,
-}
+const ALLOWED: u32 = Kind::Sealable.rights().bits();
+const EMPTY: Saved = Saved {
+    tag: 0,
+    generation: 0,
+    memory: None,
+};
 
 #[derive(Debug)]
 struct Block([Saved; SLOTS_PER_BLOCK as usize]);
 
 impl Blank for Block {
-    const BLANK: Self = Self([Saved::Free(0); SLOTS_PER_BLOCK as usize]);
+    const BLANK: Self = Self([EMPTY; SLOTS_PER_BLOCK as usize]);
 }
 
 #[derive(Debug)]
@@ -89,36 +85,29 @@ impl TableImage {
         if Quota::reserved(counts) != 0 {
             return Err(status::BUSY);
         }
-        let mut charged = 0;
+        let mut check = Restoration::new(table.capacity, ALLOWED);
         for index in 0..table.capacity {
             let entry = entry_mut(&mut entries, index).ok_or(status::DEAD)?;
-            *image.slot(index)? = match (entry.generation, entry.held) {
-                (Generation::Free(generation), None) => Saved::Free(generation),
-                (Generation::Retired, None) => {
-                    charged += 1;
-                    Saved::Retired
-                }
-                (Generation::Live(generation), Some((ObjectRef::Memory(local), rights))) => {
+            let memory = match (entry.generation, entry.held) {
+                (Generation::Moving(_), _) => return Err(status::BUSY),
+                (_, None) => None,
+                (_, Some((ObjectRef::Memory(local), rights))) => {
                     let object = from.memories.hold(local).ok_or(status::DEAD)?;
-                    if object.kind() != Kind::Sealable
-                        || object.state() != ObjectState::Writable
-                        || !Kind::Sealable.rights().contains(rights)
-                    {
+                    if object.kind() != Kind::Sealable || object.state() != ObjectState::Writable {
                         return Err(status::DENIED);
                     }
                     let record = space.memory_record(local).ok_or(status::DENIED)?;
-                    charged += 1;
-                    Saved::Memory {
-                        generation,
-                        record,
-                        rights,
-                    }
+                    Some((record, rights.bits()))
                 }
-                (Generation::Moving(_), _) => return Err(status::BUSY),
                 _ => return Err(status::DENIED),
             };
+            let binding = Binding {
+                entry: entry.generation,
+                memory,
+            };
+            *image.slot(index)? = check.capture(index, binding).ok_or(status::DENIED)?;
         }
-        if charged != Quota::live(counts) {
+        if check.finish() != Some(counts) {
             return Err(status::BUSY);
         }
         Ok(image)
@@ -128,22 +117,14 @@ impl TableImage {
         out.u64(self.mixer.bits())?;
         out.u32(self.capacity)?;
         for index in 0..self.capacity {
-            match self.get(index)? {
-                Saved::Free(generation) => {
-                    out.u8(0)?;
-                    out.u64(generation)?;
-                }
-                Saved::Memory {
-                    generation,
-                    record,
-                    rights,
-                } => {
-                    out.u8(1)?;
-                    out.u64(generation)?;
-                    out.u8(record)?;
-                    out.u32(rights.bits())?;
-                }
-                Saved::Retired => out.u8(2)?,
+            let saved = self.get(index)?;
+            out.u8(saved.tag)?;
+            if saved.tag <= 1 {
+                out.u64(saved.generation)?;
+            }
+            if let Some((record, rights)) = saved.memory {
+                out.u8(record)?;
+                out.u32(rights)?;
             }
         }
         Ok(())
@@ -161,29 +142,20 @@ impl TableImage {
             return Err(status::BAD_BUFFER);
         }
         let mut image = Self::build(context, owner, mixer, capacity)?;
+        let mut check = Restoration::new(capacity, ALLOWED);
         for index in 0..capacity {
-            *image.slot(index)? = match input.u8()? {
-                tag @ (0 | 1) => {
-                    let generation = input.u64()?;
-                    Slot::new(index, generation).ok_or(status::BAD_BUFFER)?;
-                    if tag == 0 {
-                        Saved::Free(generation)
-                    } else {
-                        let record = input.u8()?;
-                        let rights = Rights::from_bits(input.u32()?).ok_or(status::BAD_BUFFER)?;
-                        if !Kind::Sealable.rights().contains(rights) {
-                            return Err(status::BAD_BUFFER);
-                        }
-                        Saved::Memory {
-                            generation,
-                            record,
-                            rights,
-                        }
-                    }
-                }
-                2 => Saved::Retired,
-                _ => return Err(status::BAD_BUFFER),
+            let tag = input.u8()?;
+            let saved = Saved {
+                tag,
+                generation: if tag <= 1 { input.u64()? } else { 0 },
+                memory: if tag == 1 {
+                    Some((input.u8()?, input.u32()?))
+                } else {
+                    None
+                },
             };
+            check.install(index, saved).ok_or(status::BAD_BUFFER)?;
+            *image.slot(index)? = saved;
         }
         Ok(image)
     }
@@ -214,42 +186,26 @@ impl TableImage {
     }
 
     fn populate(&self, table: &mut Table, world: &World, space: &mut Space) -> Result<(), u32> {
-        let mut seen = 0u64;
-        let mut counts = Quota::EMPTY;
+        let mut restoration = Restoration::new(self.capacity, ALLOWED);
         let entries = table.entries.get_mut();
         for index in 0..self.capacity {
             let entry = entry_mut(entries, index).ok_or(status::DEAD)?;
-            entry.generation = match self.get(index)? {
-                Saved::Free(generation) => {
-                    entry.generation = Generation::Free(generation);
-                    continue;
+            let restored = restoration
+                .install(index, self.get(index)?)
+                .ok_or(status::BAD_BUFFER)?;
+            if let Some((record, rights)) = restored.memory {
+                let rights = Rights::from_bits(rights).ok_or(status::BAD_BUFFER)?;
+                let local = space.record_memory(record).ok_or(status::BAD_BUFFER)?;
+                let memory = world.memories.hold(local).ok_or(status::DEAD)?;
+                if memory.kind() != Kind::Sealable || memory.state() != ObjectState::Writable {
+                    return Err(status::DENIED);
                 }
-                Saved::Retired => Generation::Retired,
-                Saved::Memory {
-                    generation,
-                    record,
-                    rights,
-                } => {
-                    let bit = 1u64
-                        .checked_shl(u32::from(record))
-                        .ok_or(status::BAD_BUFFER)?;
-                    if seen & bit != 0 {
-                        return Err(status::BAD_BUFFER);
-                    }
-                    seen |= bit;
-                    let local = space.record_memory(record).ok_or(status::BAD_BUFFER)?;
-                    let memory = world.memories.hold(local).ok_or(status::DEAD)?;
-                    if memory.kind() != Kind::Sealable || memory.state() != ObjectState::Writable {
-                        return Err(status::DENIED);
-                    }
-                    world.memories.acquire(local).map_err(|_| status::LIMIT)?;
-                    entry.held = Some((ObjectRef::Memory(local), rights));
-                    Generation::Live(generation)
-                }
-            };
-            counts = Quota::take(counts, self.capacity as usize).ok_or(status::LIMIT)?;
+                world.memories.acquire(local).map_err(|_| status::LIMIT)?;
+                entry.held = Some((ObjectRef::Memory(local), rights));
+            }
+            entry.generation = restored.entry;
         }
-        *table.counts.get_mut() = counts;
+        *table.counts.get_mut() = restoration.finish().ok_or(status::BAD_BUFFER)?;
         Ok(())
     }
 }

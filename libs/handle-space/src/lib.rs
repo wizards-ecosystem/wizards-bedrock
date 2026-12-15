@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod proof;
+pub mod snapshot;
 #[cfg(test)]
 mod tests;
 

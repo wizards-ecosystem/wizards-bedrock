@@ -4,6 +4,9 @@ use vstd::prelude::*;
 
 #[cfg(verus_only)]
 use crate::Entry;
+use crate::snapshot::Restoration;
+#[cfg(verus_only)]
+use crate::snapshot::{Binding, Saved};
 use crate::{Mixer, Slot};
 
 verus! {
@@ -169,6 +172,81 @@ pub open spec fn quota_reserved(bits: u64) -> u32 {
 
 pub open spec fn charged_below(bits: u64, limit: usize) -> bool {
     quota_live(bits) + quota_reserved(bits) < limit
+}
+
+pub open spec fn corresponds(saved: Saved, restored: Binding) -> bool {
+    &&& saved.memory == restored.memory
+    &&& match restored.entry {
+        Entry::Free(g) => saved.tag == 0 && saved.generation == g,
+        Entry::Live(g) => saved.tag == 1 && saved.generation == g,
+        Entry::Retired => saved.tag == 2 && saved.generation == 0,
+        Entry::Moving(_) => false,
+    }
+}
+
+pub open spec fn claimed(seen: u64, record: u8) -> bool {
+    seen & (1u64 << (record as u64)) != 0
+}
+
+impl Restoration {
+    #[verifier::type_invariant]
+    pub(crate) open spec fn charged_prefix(self) -> bool {
+        &&& self.next <= self.capacity
+        &&& quota_live(self.counts) <= self.next
+        &&& quota_reserved(self.counts) == 0
+    }
+
+    pub open(crate) spec fn starts(self, capacity: u32, allowed: u32) -> bool {
+        &&& self.capacity == capacity && self.allowed == allowed
+        &&& self.next == 0 && self.counts == 0 && self.seen == 0
+    }
+
+    pub open(crate) spec fn accepts(self, index: u32, saved: Saved) -> bool {
+        &&& index == self.next && index < self.capacity <= crate::SLOTS
+        &&& saved.generation < 0x1000_0000_0000
+        &&& match saved.memory {
+            Some((record, rights)) => saved.tag == 1 && record < 64
+                && !claimed(self.seen, record) && rights & self.allowed == rights,
+            None => saved.tag == 0 || (saved.tag == 2 && saved.generation == 0),
+        }
+    }
+
+    pub open(crate) spec fn installed(self, next: Self, saved: Saved, result: Binding) -> bool {
+        &&& corresponds(saved, result)
+        &&& forall|source: Binding| #[trigger] corresponds(saved, source) ==> source == result
+        &&& next.capacity == self.capacity && next.allowed == self.allowed
+        &&& next.next == self.next + 1
+        &&& quota_reserved(next.counts) == 0
+        &&& quota_live(next.counts) == quota_live(self.counts)
+            + if result.entry is Free { 0int } else { 1int }
+        &&& forall|record: u8| record < 64 ==> #[trigger] claimed(next.seen, record)
+            == (claimed(self.seen, record)
+                || (result.memory matches Some((primary, _)) && primary == record))
+    }
+
+    pub open(crate) spec fn finished(self) -> Option<u64> {
+        if self.next == self.capacity { Some(self.counts) } else { None }
+    }
+}
+
+pub(crate) proof fn lemma_claim_record(seen: u64, primary: u8)
+    requires
+        primary < 64,
+    ensures
+        forall|record: u8| record < 64 ==>
+            #[trigger] claimed(seen | (1u64 << (primary as u64)), record)
+                == (claimed(seen, record) || primary == record),
+{
+    assert forall|record: u8| record < 64 implies
+        #[trigger] claimed(seen | (1u64 << (primary as u64)), record)
+            == (claimed(seen, record) || primary == record) by {
+        assert(((seen | (1u64 << (primary as u64))) & (1u64 << (record as u64)) != 0)
+            == (seen & (1u64 << (record as u64)) != 0 || primary == record)) by (bit_vector)
+            requires
+                primary < 64,
+                record < 64,
+        ;
+    }
 }
 
 pub(crate) proof fn lemma_widths()
