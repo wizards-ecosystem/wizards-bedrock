@@ -390,12 +390,17 @@ impl MemoryObject {
         })
     }
 
+    pub(crate) fn writable_page(&mut self, page: u32) -> &mut ArenaFrame {
+        let Some(Frame::Writable(frame)) = slot_mut(self.frames.get_mut(), page) else {
+            panic!("a new object has no writable destination frame");
+        };
+        frame
+    }
+
     pub(crate) fn copy_into(&self, earmark: &mut Earmark) -> Self {
         let mut copy = Self::new(earmark, self.kind, self.pages, 0);
         for page in 0..self.pages {
-            let Some(Frame::Writable(target)) = slot_mut(copy.frames.get_mut(), page) else {
-                panic!("a new object has no writable destination frame");
-            };
+            let target = copy.writable_page(page);
             self.frames.read(None, |blocks| {
                 assert!(
                     frame_at(blocks, page).copy_to(target),

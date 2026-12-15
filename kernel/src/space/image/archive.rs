@@ -313,14 +313,10 @@ fn read_object(
     state: ObjectState,
 ) -> Result<Local<MemoryObject>, u32> {
     let mut earmark = reserve(context, owner, pages)?;
-    let object = MemoryObject::new(&mut earmark, Kind::Sealable, pages, 0);
-    object.acquire_writer().map_err(|_| status::BUSY)?;
-    let loaded = (0..pages).try_for_each(|page| {
-        let start = u64::from(page) * PAGE_SIZE;
-        input.page(|offset, bytes| object.write(start + offset as u64, bytes))
-    });
-    object.release_writer();
-    loaded?;
+    let mut object = MemoryObject::new(&mut earmark, Kind::Sealable, pages, 0);
+    for page in 0..pages {
+        input.page_into_zeroed(object.writable_page(page))?;
+    }
     let (seal, payer) = if Origin::Object(state).seal() == ObjectState::SealedExec {
         (
             Seal::Execute,

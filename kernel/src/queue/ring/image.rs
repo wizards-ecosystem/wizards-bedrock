@@ -115,7 +115,7 @@ impl RingImage {
             let mut frame = earmark
                 .take(FrameKind::ArenaData)
                 .ok_or(status::NO_MEMORY)?;
-            input.page(|at, bytes| frame.write_at(at, bytes))?;
+            input.page_into_zeroed(&mut frame)?;
             Ok::<_, u32>(frame)
         };
         Self::validated(read()?, read()?, protocol)

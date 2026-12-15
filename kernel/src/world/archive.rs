@@ -30,7 +30,7 @@ pub(crate) trait Write {
 
 pub(crate) trait Read {
     fn bytes(&mut self, data: &mut [u8]) -> Result<(), u32>;
-    fn page(&mut self, write: impl FnMut(usize, &[u8]) -> bool) -> Result<(), u32>;
+    fn page_into_zeroed(&mut self, frame: &mut pool::ArenaFrame) -> Result<(), u32>;
 
     fn u8(&mut self) -> Result<u8, u32> {
         let mut byte = [0];
@@ -374,7 +374,7 @@ impl Read for Archive {
         Ok(())
     }
 
-    fn page(&mut self, mut write: impl FnMut(usize, &[u8]) -> bool) -> Result<(), u32> {
+    fn page_into_zeroed(&mut self, frame: &mut pool::ArenaFrame) -> Result<(), u32> {
         let tag = Read::u32(self)?;
         let source = self
             .offsets
@@ -382,15 +382,7 @@ impl Read for Archive {
             .and_then(|offsets| offsets.0.decode(tag, self.cursor, self.bytes))
             .ok_or(status::BAD_BUFFER)?;
         let at = match source {
-            Source::Zero => {
-                const ZERO: [u8; 512] = [0; 512];
-                for offset in (0..PAGE_BYTES).step_by(ZERO.len()) {
-                    if !write(offset, &ZERO) {
-                        return Err(status::BAD_BUFFER);
-                    }
-                }
-                return Ok(());
-            }
+            Source::Zero => return Ok(()),
             Source::Literal => {
                 let at = self.cursor;
                 self.cursor += PAGE_BYTES as u64;
@@ -401,7 +393,7 @@ impl Read for Archive {
         let mut done = 0;
         while done < PAGE_BYTES {
             let bytes = self.prefix(at + done as u64, PAGE_BYTES - done)?;
-            if !write(done, bytes) {
+            if !frame.write_at(done, bytes) {
                 return Err(status::BAD_BUFFER);
             }
             done += bytes.len();
