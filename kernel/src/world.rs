@@ -19,7 +19,7 @@ use crate::arena::Pool;
 use crate::channel::Endpoint;
 use crate::handle::Table;
 use crate::memory::{CodeQuota, MemoryObject};
-use crate::process::{Observation, Process};
+use crate::process::{Observation, Process, ProcessRef};
 use crate::queue::{FileQueue, Queue};
 use crate::space::Staged;
 use crate::thread::{Thread, ThreadContext};
@@ -306,9 +306,7 @@ pub(crate) fn root() -> Option<NodeRef> {
 // A thread of a dying world never returns to ring 3, so its process ends killed; nor does a
 // thread of a process another of its threads ended.
 pub(crate) fn current_is_dying() -> bool {
-    thread::current_process().is_some_and(|process| {
-        registry::state(process.world()) != Some(WorldState::Live) || process.is_ending()
-    })
+    thread::current_process().is_some_and(ProcessRef::is_dying)
 }
 
 // The key never reaches a log.

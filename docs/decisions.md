@@ -680,6 +680,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   max(precision, 1 ms), and the page is refreshed before every return to ring 3 (amends D-57).
   A program that never enters the kernel still sees time move, and a processor that runs no such
   thread arms nothing new, so an idle kernel still takes no timer interrupts.
+- **D-888** A world clock publishes its last served value only after raising the page word,
+  under the page lock. A reader that finds its rounded sample already covered can skip the
+  lock and the write. Publishing before the page update would let such a reader return a
+  value the page does not yet show. The refresh schedule and precision stay as in D-500
+  and D-502.
 - **D-503** Ring opcode 8 `Random` fills a range of the data page from the kernel generator and
   refuses `UNAVAILABLE` before it is seeded. It draws from the one kernel `Local` until a world
   key gives each world its own stream; a program never adds entropy, and no draw blocks.
@@ -1568,6 +1573,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   range. A wait alone never writes a tail. The combined call examines only the final
   descriptor status of each ring, with the same generation and CPU check after each
   sleep. The driver consumes and verifies the frames.
+- **D-889** The combined 82574L exchange watches the interrupt sequence briefly before
+  parking. On QEMU about half the batches woke a sleeping worker, with wake and dispatch
+  together often costing 40 us. Allow half that time once per batch, capped at 256 pauses
+  if time stalls. No lock is held while polling. A late completion uses the existing wait
+  queue and deadline. An interrupt only prompts another checked read of the final descriptors
+  (D-851). Polling until completion would occupy a processor for a stalled peer.
 - **D-842** The 82574L comparison uses the same controller and exchange code for both paths.
   It serializes one active queue pair across four pinned workers per mode. Each worker
   exchanges eight warmup batches and 256 timed batches of 32 frames with one isolated peer.

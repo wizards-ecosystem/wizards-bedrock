@@ -388,6 +388,10 @@ impl ProcessRef {
         })
     }
 
+    pub(crate) fn is_dying(self) -> bool {
+        registry::state(self.world) != Some(WorldState::Live) || self.is_ending()
+    }
+
     pub(crate) fn is_ending(self) -> bool {
         self.hold().is_none_or(|(_, process)| process.is_ending())
     }

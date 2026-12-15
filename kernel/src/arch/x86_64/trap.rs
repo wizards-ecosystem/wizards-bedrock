@@ -61,10 +61,7 @@ fn on_user_entry(context: &mut ThreadContext, registers: &mut UserRegisters<'_>,
         }
         UserEntry::Interrupted => thread::preempt(context),
     }
-    if crate::world::current_is_dying() {
-        thread::retire(context)
-    }
-    thread::refresh_clock();
+    thread::prepare_user_return(context);
 }
 
 fn refuse_invalid_user_return(

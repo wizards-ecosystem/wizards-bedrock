@@ -287,10 +287,7 @@ pub(crate) fn begin(context: &mut thread::ThreadContext, _: usize) {
     if cpu::page_table_base() != root || !crate::interrupts::maskable_interrupts_are_ready() {
         thread::retire(context);
     }
-    if crate::world::current_is_dying() {
-        thread::retire(context);
-    }
-    thread::refresh_clock();
+    thread::prepare_user_return(context);
     let refused = task::enter_user(context, start.entry, start.stack, start.argument);
     warn!("user: a created thread was refused entry to ring 3: {refused}");
     thread::retire(context);
@@ -346,7 +343,7 @@ pub(crate) fn cross(context: &mut thread::ThreadContext, _: usize) {
         warn!("user {which}: maskable interrupts are not admitted");
         thread::retire(context);
     }
-    thread::refresh_clock();
+    thread::prepare_user_return(context);
     let refused = task::enter_user(context, launch.entry, top, launch.argument);
     warn!("user {which}: refused entry to ring 3: {refused}");
     thread::retire(context);

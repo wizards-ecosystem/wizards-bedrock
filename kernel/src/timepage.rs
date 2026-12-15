@@ -92,18 +92,18 @@ impl WorldClock {
         let precision = self.precision_ns();
         let world = self.to_world_ns(time::now_ns());
         let rounded = world - world % precision;
+        let served = self.served_ns.load(Ordering::Acquire);
+        if rounded <= served {
+            return served;
+        }
         let page = self.page.lock_leaf();
         let Some(page) = page.as_ref() else {
             return self.served_ns.load(Ordering::Acquire);
         };
-        let served = self
-            .served_ns
-            .fetch_max(rounded, Ordering::AcqRel)
-            .max(rounded);
-        assert!(
-            page.raise_u64(NOW_NS, served).is_some(),
-            "the time page lost its now word"
-        );
+        let Some(served) = page.raise_u64(NOW_NS, rounded) else {
+            panic!("the time page lost its now word");
+        };
+        self.served_ns.store(served, Ordering::Release);
         served
     }
 

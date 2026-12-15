@@ -1059,14 +1059,18 @@ made: 1 ms for the root, and for a child its parent's or a coarser one its creat
 precision is the root's times a power of two (`timepage::is_ladder_precision`); `world::create`
 refuses any other value, or a finer one, with `LIMIT` before it changes anything. Since every origin
 is a multiple of its precision, all grids share host time 0 and of any two one refines the other, so
-worlds that compare readings resolve nothing finer than the finest precision among them. A served
-value is world time rounded down to the precision and raised by an atomic maximum, so it never goes
-back; the page word is raised by a compare-and-swap loop in `wost`. `Uptime` serves the same value.
+worlds that compare readings resolve nothing finer than the finest precision among them. The
+clock rounds world time down to this precision. If the page already covers the reading, the
+clock returns its published value without taking the page lock. Otherwise it raises the page
+word by a compare-and-swap maximum in `wost` and publishes the result before releasing the lock.
+`Uptime` serves the same values.
 World time from ring 3 reaches the host clock only through `WorldClock::to_host_ns`, which rounds up
 to the precision and keeps `u64::MAX`, so every `Timer` and `ChannelCall` deadline lands on the
 world's grid. A queue and a thread name their world by node and generation and resolve the clock
-through `registry::clock` at each use, which reads the registry entry and takes no lock. The page is
-refreshed before every return to ring 3, and while a program's thread runs the scheduler arms its
+through `registry::clock` at each use, which reads the registry entry and takes no lock.
+On first entry and every return to ring 3, `thread::prepare_user_return` resolves the owner
+once, retires the thread if its world or process is dying, and otherwise refreshes the page.
+While a program's thread runs the scheduler arms its
 alarm at least every max(precision, 1 ms), so a program spinning in ring 3 sees time advance. The
 cost is one timer interrupt per millisecond on a processor running such a thread, and none while no
 program's thread runs. Spawn takes the target world's clock (`registry::clock`) and maps that
@@ -1416,8 +1420,11 @@ and 32 write-only receive pages in one requester domain. The first successful
 vector. The bound process can start a thread on that processor using its generation.
 Only the bound process on the selected processor can publish receive and transmit
 tails through `E1000eNotify` or wait for completion through `E1000eWait`. The combined
-`E1000eExchange` checks the bound process and generation again on every wake. The
-driver still verifies every descriptor and frame in ring 3. Teardown
+`E1000eExchange` gives both rings one shared polling window after publishing the tails.
+It drops the driver lock before watching the interrupt sequence. After at most 20 us or
+256 pauses it sleeps on the same sequence until the original deadline. Every retry checks
+the process, generation and processor again before reading either final descriptor.
+The driver still verifies every descriptor and frame in ring 3. Teardown
 fences the requester, disables its engines and interrupts, then drains and retires
 its DMA mappings before the client can lend the pages again.
 

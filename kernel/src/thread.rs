@@ -2259,14 +2259,11 @@ pub(crate) fn retire(context: &mut ThreadContext) -> ! {
     depart(context, true)
 }
 
-// Before every return to ring 3, so a program's page never lags its own last kernel entry.
-pub(crate) fn refresh_clock() {
-    let Some(thread) = current() else {
-        return;
+pub(crate) fn prepare_user_return(context: &mut ThreadContext) {
+    let Some(process) = current_process().filter(|process| !process.is_dying()) else {
+        retire(context);
     };
-    if thread.hold().is_some_and(|held| held.owner.is_some()) {
-        clock_of(thread.world).now_ns();
-    }
+    clock_of(process.world()).now_ns();
 }
 
 // A thread's record lies in its world's arena, so the world's generation outlasts the thread.

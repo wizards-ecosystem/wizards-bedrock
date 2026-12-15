@@ -33,6 +33,8 @@ static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 static WAITERS: WaitQueue = WaitQueue::new();
 const SEQUENCE_MASK: u64 = i64::MAX as u64;
 const MAX_BATCH_TIMEOUT_NS: u64 = 5_000_000_000;
+const COMPLETION_POLL_NS: u64 = 20_000;
+const MAX_COMPLETION_POLLS: usize = 256;
 
 struct Driver {
     device: Option<Device>,
@@ -273,6 +275,10 @@ pub(crate) fn exchange(
     let mut driver = DRIVER.lock();
     authorize_cpu(&driver, process, generation)?;
     publish(&mut driver, Some(receive), Some(transmit))?;
+    let poll_until = time::now_ns()
+        .saturating_add(COMPLETION_POLL_NS)
+        .min(deadline);
+    let mut polls = MAX_COMPLETION_POLLS;
     loop {
         let sequence = interrupt_sequence();
         let active = driver.active.as_mut().ok_or(status::DEAD)?;
@@ -296,7 +302,14 @@ pub(crate) fn exchange(
         if time::now_ns() >= deadline {
             return Err(status::TIMED_OUT);
         }
-        WAITERS.wait_until(context, Some(deadline), || interrupt_sequence() != sequence);
+        let interrupted = || interrupt_sequence() != sequence;
+        while polls != 0 && !interrupted() && time::now_ns() < poll_until && time::is_calibrated() {
+            polls -= 1;
+            core::hint::spin_loop();
+        }
+        if !interrupted() {
+            WAITERS.wait_until(context, Some(deadline), interrupted);
+        }
         #[cfg(feature = "e1000e-timings")]
         timings::dispatched();
         driver = DRIVER.lock();
