@@ -2,7 +2,7 @@ use x86_paging::{
     ENTRIES, Entry, Flags, LARGE_PAGE_SIZE, Level, MappingRange, PAGE_SIZE, user_mapping_fits,
 };
 
-use super::walk::{EntrySlot, entry_slot, replace_mapping_slot, slot_in};
+use super::walk::{Entries, EntrySlot, entry_slot, replace_mapping_slot, slot_in};
 use super::{
     AddressSpace, Flush, MapError, NOT_THE_CALLERS, Reach, TableRoot, clear_mapping_slot, leaf_in,
     protected_stack_overlap,
@@ -51,7 +51,7 @@ pub enum UserAccess {
 pub struct FrameRun<'a> {
     space: &'a mut AddressSpace,
     tables: &'a mut Earmark,
-    leaf_table: Option<(u64, PhysicalAddress)>,
+    leaf_table: Option<(u64, Entries)>,
     access: UserAccess,
     next: u64,
     end: u64,
@@ -60,10 +60,10 @@ pub struct FrameRun<'a> {
 impl FrameRun<'_> {
     fn slot(&mut self, flags: Flags) -> Result<EntrySlot, MapError> {
         let region = self.next / LARGE_PAGE_SIZE;
-        if let Some((mapped, table)) = self.leaf_table
-            && mapped == region
+        if let Some((mapped, table)) = &self.leaf_table
+            && *mapped == region
         {
-            return entry_slot(table, Level::Pt.index(self.next));
+            return Ok(table.slot(Level::Pt.index(self.next)));
         }
         let (table, slot) = self.space.table_for(
             TableRoot::Full,
@@ -72,7 +72,7 @@ impl FrameRun<'_> {
             Level::Pt,
             Some(self.tables),
         )?;
-        self.leaf_table = Some((region, table));
+        self.leaf_table = Some((region, Entries::at(table)?));
         Ok(slot)
     }
 
@@ -297,14 +297,13 @@ impl AddressSpace {
         if !ArenaFrame::is_linked_table(table, arena) {
             return;
         }
-        let empty = (0..ENTRIES)
-            .all(|index| entry_slot(table, index).is_ok_and(|child| !child.read().is_present()));
-        if !empty {
-            return;
-        }
-        let Ok(head) = entry_slot(table, 0) else {
+        let Ok(entries) = Entries::at(table) else {
             return;
         };
+        if (0..ENTRIES).any(|index| entries.slot(index).read().is_present()) {
+            return;
+        }
+        let head = entries.slot(0);
         if level == Level::Pml4
             && let Ok(Some(paired)) = self.stripped_lower_slot(base)
         {

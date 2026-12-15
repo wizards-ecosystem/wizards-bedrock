@@ -44,7 +44,7 @@ use device::{DEVICE_WINDOW_END, DEVICE_WINDOW_START, DeviceExtent};
 use map::Grain;
 use stack::{StackIdentity, protected_stack_overlap};
 use walk::{
-    EntrySlot, clear_mapping_slot, current_mapping_root, direct_map_gap, entry_slot,
+    Entries, EntrySlot, clear_mapping_slot, current_mapping_root, direct_map_gap, entry_slot,
     handed_out_gap, kernel_image_gap, leaf_in, translate_in, visit_present_leaves, walk,
 };
 
@@ -274,11 +274,10 @@ impl AddressSpace {
         let arena_tables = 1 + usize::from(stripped.is_some());
         let full_root = full.into_link();
 
+        let from = Entries::at(kernel)?;
+        let into = Entries::at(full_root)?;
         for index in ENTRIES / 2..ENTRIES {
-            let from = entry_slot(kernel, index)?;
-            let into = entry_slot(full_root, index)?;
-            let entry = from.read();
-            into.write(entry);
+            into.slot(index).write(from.slot(index).read());
         }
 
         let roots = match stripped {
@@ -325,24 +324,21 @@ impl AddressSpace {
         }
         let roots = self.roots();
         if let Some(stripped) = roots.stripped_root() {
+            let full =
+                Entries::at(roots.full_root()).map_err(|_| ActivateError::UserHalfDiffers(0))?;
+            let stripped = Entries::at(stripped).map_err(|_| ActivateError::UserHalfDiffers(0))?;
             for index in 0..ENTRIES / 2 {
-                let full = entry_slot(roots.full_root(), index)
-                    .map_err(|_| ActivateError::UserHalfDiffers(index))?;
-                let stripped = entry_slot(stripped, index)
-                    .map_err(|_| ActivateError::UserHalfDiffers(index))?;
-                if !shared_user_link_matches(full.read(), stripped.read()) {
+                if !shared_user_link_matches(full.slot(index).read(), stripped.slot(index).read()) {
                     return Err(ActivateError::UserHalfDiffers(index));
                 }
             }
         }
-        let kernel = active_root();
+        let unreachable = |_| ActivateError::KernelHalfDiffers(ENTRIES / 2);
+        let kernel = Entries::at(active_root()).map_err(unreachable)?;
+        let user = Entries::at(self.root()).map_err(unreachable)?;
         for index in ENTRIES / 2..ENTRIES {
-            let theirs =
-                entry_slot(kernel, index).map_err(|_| ActivateError::KernelHalfDiffers(index))?;
-            let ours = entry_slot(self.root(), index)
-                .map_err(|_| ActivateError::KernelHalfDiffers(index))?;
-            let expected = theirs.read();
-            let found = ours.read();
+            let expected = kernel.slot(index).read();
+            let found = user.slot(index).read();
             if !expected.table_identity_matches(found) {
                 return Err(ActivateError::KernelHalfDiffers(index));
             }

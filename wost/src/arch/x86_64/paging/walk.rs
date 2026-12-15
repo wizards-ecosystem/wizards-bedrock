@@ -45,12 +45,26 @@ impl EntrySlot {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct Entries(*mut Entry);
+
+impl Entries {
+    pub(super) fn at(table: PhysicalAddress) -> Result<Self, MapError> {
+        let base = mm::direct_pointer(table, PAGE_SIZE).ok_or(MapError::Unreachable(table))?;
+        Ok(Self(base.cast()))
+    }
+
+    #[inline]
+    pub(super) fn slot(&self, index: usize) -> EntrySlot {
+        assert!(index < ENTRIES, "a level's index is always below 512");
+        let pointer = NonNull::new(self.0.wrapping_add(index))
+            .unwrap_or_else(|| panic!("a direct-mapped table cannot contain the null address"));
+        EntrySlot { pointer }
+    }
+}
+
 pub(super) fn entry_slot(table: PhysicalAddress, index: usize) -> Result<EntrySlot, MapError> {
-    assert!(index < ENTRIES, "a level's index is always below 512");
-    let base = mm::direct_pointer(table, PAGE_SIZE).ok_or(MapError::Unreachable(table))?;
-    let pointer = base.cast::<Entry>().wrapping_add(index);
-    let pointer = NonNull::new(pointer).ok_or(MapError::Unreachable(table))?;
-    Ok(EntrySlot { pointer })
+    Ok(Entries::at(table)?.slot(index))
 }
 
 pub(super) fn slot_in(

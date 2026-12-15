@@ -4,8 +4,8 @@ use x86_paging::{ENTRIES, Entry, Level, TablePrivilege};
 
 use super::super::{cpu, task::Released};
 use super::{
-    AddressSpace, AddressSpaceRoots, MapError, Reach, ReclaimError, ReclaimFailure, TableRoot,
-    active_root, entry_slot, flush, is_active, is_user_address,
+    AddressSpace, AddressSpaceRoots, Entries, MapError, Reach, ReclaimError, ReclaimFailure,
+    TableRoot, active_root, flush, is_active, is_user_address,
 };
 use crate::mm::pool::{ArenaFrame, Earmark, FrameKind};
 use crate::mm::{self, PhysicalAddress};
@@ -171,11 +171,11 @@ fn below(
     depth: u32,
     each: &mut dyn FnMut(PhysicalAddress),
 ) {
+    let Ok(entries) = Entries::at(table) else {
+        return;
+    };
     for index in slots {
-        let Ok(slot) = entry_slot(table, index) else {
-            continue;
-        };
-        let entry = slot.read();
+        let entry = entries.slot(index).read();
         if !entry.is_present() || entry.is_huge() {
             continue;
         }
