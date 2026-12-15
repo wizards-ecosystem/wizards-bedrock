@@ -139,6 +139,11 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         "ProcessExit.borrowed.cfg",
         Some("NoBorrowedReuse"),
     ),
+    (
+        "ProcessExit.tla",
+        "ProcessExit.ignore-kill.cfg",
+        Some("FirstEnding"),
+    ),
     ("ProcessEvent.tla", "ProcessEvent.cfg", None),
     (
         "ProcessEvent.tla",

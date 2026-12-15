@@ -925,7 +925,7 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 1 | `RingEnter` | reaps up to the completion head, expires due timers, serves submissions; returns how many completions it posted |
 | 2 | `ThreadBase` | sets `FS_BASE` to `rdi`; `-EINVAL` outside user space |
 | 3 | `RingWait` | returns at once when nothing is in flight, else sleeps until an operation is due and serves it |
-| 4 | `ThreadExit` | ends the calling thread; when it is the process's last, the process ends with the status in `rdi`. It does not return |
+| 4 | `ThreadExit` | ends the calling thread. The last thread supplies the status in `rdi` unless exit, fault or kill ended the process first. It does not return |
 | 5 | `Call` | calls endpoint `rdi` with the descriptor in buffer `rsi` at `rdx`, deadline `r10` in world nanoseconds (`u64::MAX` none); returns the status, the reply in the same descriptor |
 | 6 | `Receive` | reads endpoint `rdi`'s head message into the descriptor in buffer `rsi` at `rdx`, waiting until deadline `r10`; returns the status, with the reply right of a call in the descriptor |
 | 7 | `ReplyReceive` | replies through right `rdi` with the descriptor in buffer `rdx` at `r10`, then receives on endpoint `rsi` into it until deadline `r8`; a refused reply sets descriptor flag `REPLY_REFUSED` |
@@ -1246,9 +1246,10 @@ serves alongside the world teardowns, so no path running on that stack frees or 
 reaper waits until the thread is dead and `on_cpu` is clear, then gives the thread's binding back
 to its process's space. It removes the thread record, credits the slot and releases the stack
 before counting the thread out (`ProcessRef::depart`). A borrow delays removal without returning
-the binding twice. For the process's last
-thread, if nothing ended the process before, its own `ThreadExit` status becomes the process's
-ending, and the reaper runs the teardown steps of `kernel/src/process/teardown.rs` in order: P0
+the binding twice. Under the process life lock, `Exit`, a fault or the last thread's `ThreadExit`
+can set the ending only once and only while the world is live. If the world is already dying
+and no ending was recorded, the observer receives `Killed` even if a worker exited normally.
+The reaper runs the teardown steps of `kernel/src/process/teardown.rs` in order. P0
 fixes the status and writes it to the observation; P1 confirms every thread is counted out; P2 ends
 every queued operation with `CANCELLED` and waits for a running one; P3, in a dying world only once
 that world's objects are mapped in no other world, releases the registered buffers and returns the
@@ -1649,10 +1650,11 @@ taking pins. `models/Call.tla` checks the `libs/channel-state` call cell over tw
 cell, racing reply, close of the reply right, cancel, timeout and the death of either side: each
 call has exactly one outcome, a reply right succeeds at most once and only on the call it names, a
 received call is never peer closed, and each moved handle is in exactly one place.
-`models/ProcessExit.tla` checks two exiting threads with independently borrowed records and
-a waiter arriving before or after publication. Counting at unbind lets the observer wake with
-a slot still charged. Ignoring a borrow releases a record too early. Progress assumes that
-borrows end and the reaper runs.
+`models/ProcessExit.tla` checks two exiting threads with independently borrowed records, a
+world kill and a waiter arriving before or after publication. Counting at unbind lets the
+observer wake with a slot still charged. Ignoring a borrow releases a record too early.
+Ignoring a kill lets the last worker's status replace it. Progress assumes that borrows
+end and the reaper runs.
 `models/ProcessEvent.tla` separates publication from wakeup and covers overlapping
 notifications to two waiters. Removing the final count check strands a sleeper.
 

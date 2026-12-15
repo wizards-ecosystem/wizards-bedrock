@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use native_abi::ring::status;
 
 use boot_record::{Exit, Record};
-use world_tree::{NodeRef, ProcessState, ProcessStep, Status};
+use world_tree::{NodeRef, ProcessState, ProcessStep, Status, WorldState};
 use wost::arch::current::task::Released;
 use wost::mm::pool::Earmark;
 use wost::mm::slab::{Hold, Refusal, Removal};
@@ -245,20 +245,15 @@ impl Process {
         }
     }
 
-    fn set_ending(&self, life: &mut Life, ending: Record) {
-        life.ending = Some(ending);
-        self.ending.store(true, Ordering::Release);
+    fn record_ending(&self, life: &mut Life, world: NodeRef, ending: Record) {
+        if life.ending.is_none() && registry::state(world) == Some(WorldState::Live) {
+            life.ending = Some(ending);
+            self.ending.store(true, Ordering::Release);
+        }
     }
 
     pub(crate) fn is_ending(&self) -> bool {
         self.ending.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn record_ending(&self, ending: Record) {
-        let mut life = self.life.lock_leaf();
-        if life.ending.is_none() {
-            self.set_ending(&mut life, ending);
-        }
     }
 }
 
@@ -297,6 +292,12 @@ impl ProcessRef {
         Some((world, process))
     }
 
+    pub(crate) fn record_ending(self, ending: Record) {
+        if let Some((_world, process)) = self.hold() {
+            process.record_ending(&mut process.life.lock_leaf(), self.world, ending);
+        }
+    }
+
     pub(crate) fn event_signal(self) -> Result<u64, u32> {
         let (_world, process) = self.hold().ok_or(status::DEAD)?;
         let previous = process
@@ -319,9 +320,7 @@ impl ProcessRef {
         let clock = registry::clock(self.world).ok_or(status::DEAD)?;
         let deadline = clock.to_host_ns(world_deadline);
         loop {
-            if process.is_ending()
-                || registry::state(self.world) != Some(world_tree::WorldState::Live)
-            {
+            if process.is_ending() || registry::state(self.world) != Some(WorldState::Live) {
                 return Err(status::DEAD);
             }
             let seen = process.event.load(Ordering::Acquire);
@@ -413,10 +412,8 @@ impl ProcessRef {
         if life.threads != 0 {
             return false;
         }
-        if life.ending.is_none()
-            && let Some(status) = status
-        {
-            process.set_ending(&mut life, Record::Exit(Exit { status }));
+        if let Some(status) = status {
+            process.record_ending(&mut life, self.world, Record::Exit(Exit { status }));
         }
         true
     }

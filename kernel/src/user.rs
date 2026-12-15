@@ -69,9 +69,7 @@ pub(crate) fn record_ending(ending: Record) {
     let Some(here) = thread::current_process() else {
         return;
     };
-    if let Some((_, process)) = here.hold() {
-        process.record_ending(ending);
-    }
+    here.record_ending(ending);
     thread::stop_process(here);
 }
 
