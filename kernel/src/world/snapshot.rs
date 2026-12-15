@@ -1,7 +1,7 @@
 use core::sync::atomic::Ordering;
 
 use native_abi::ring::status;
-use world_tree::{Limits, NodeRef, WorldState};
+use world_tree::{Installation, Limits, NodeRef, WorldState};
 use wost::arch::current::cpu::CounterAccess;
 use wost::mm::pool;
 use wost::mm::slab::Blank;
@@ -22,22 +22,34 @@ impl<T> Blank for Slot<T> {
 #[derive(Debug)]
 pub(super) struct Set<T> {
     slots: Pages<Slot<T>>,
-    count: u32,
+    installation: Installation,
 }
 
 impl<T> Set<T> {
-    fn new(context: &mut ThreadContext, owner: &World, count: u32) -> Result<Self, u32> {
+    fn build(
+        context: &mut ThreadContext,
+        owner: &World,
+        count: u32,
+        limits: Limits,
+        mut make: impl FnMut(&mut ThreadContext, u32, &Self) -> Result<T, u32>,
+    ) -> Result<Self, u32> {
+        let installation = Installation::new(count, limits.threads.min(object_pool::PAGES))
+            .ok_or(status::BAD_BUFFER)?;
         let frames = Pages::<Slot<T>>::frames_for(count);
         let mut earmark =
             pool::earmark(context, owner.arena(), frames).map_err(|_| status::NO_MEMORY)?;
-        Ok(Self {
+        let mut set = Self {
             slots: Pages::build(&mut earmark, count),
-            count,
-        })
-    }
-
-    fn slot(&mut self, index: u32) -> Result<&mut Option<T>, u32> {
-        Ok(&mut self.slots.get_mut(index).ok_or(status::NOT_FOUND)?.0)
+            installation,
+        };
+        while let Some(index) = set.installation.next_index() {
+            let value = make(context, index, &set)?;
+            let slot = set.slots.get_mut(index).ok_or(status::NOT_FOUND)?;
+            if !set.installation.install(index, &mut slot.0, value) {
+                return Err(status::BUSY);
+            }
+        }
+        Ok(set)
     }
 
     fn get(&self, index: u32) -> Result<&T, u32> {
@@ -54,7 +66,7 @@ impl<T> Set<T> {
 
 impl<T> Drop for Set<T> {
     fn drop(&mut self) {
-        for i in 0..self.count {
+        for i in 0..self.installation.installed() {
             if let Some(slot) = self.slots.get_mut(i) {
                 drop(slot.0.take());
             }
@@ -127,21 +139,19 @@ pub(crate) fn capture(
             counter: world.counter(),
         },
     };
-    let mut processes = Set::new(context, owner, count)?;
     let mut last = None;
-    for index in 0..count {
-        let at = world.processes.after(last).ok_or(status::BUSY)?;
-        let process = world.processes.hold(at).ok_or(status::BUSY)?;
-        let saved = Frozen::capture(
-            context,
-            owner,
-            &world,
-            &process,
-            processes.preceding(index)?,
-        )?;
-        *processes.slot(index)? = Some(saved);
-        last = Some(at);
-    }
+    let processes = Set::build(
+        context,
+        owner,
+        count,
+        world.limits,
+        |context, index, set| {
+            let at = world.processes.after(last).ok_or(status::BUSY)?;
+            let process = world.processes.hold(at).ok_or(status::BUSY)?;
+            last = Some(at);
+            Frozen::capture(context, owner, &world, &process, set.preceding(index)?)
+        },
+    )?;
     if world.processes.after(last).is_some() || registry::state(node) != Some(WorldState::Live) {
         return Err(status::BUSY);
     }
@@ -249,8 +259,9 @@ impl Image {
         out.u64(self.request.time.precision_ns)?;
         out.u8(u8::from(self.request.time.counter == CounterAccess::Raw))?;
         out.u64(self.elapsed)?;
-        out.u32(self.processes.count)?;
-        for index in 0..self.processes.count {
+        let count = self.processes.installation.installed();
+        out.u32(count)?;
+        for index in 0..count {
             self.processes
                 .get(index)?
                 .save(out, self.processes.preceding(index)?)?;
@@ -286,9 +297,7 @@ impl Image {
         };
         let elapsed = input.u64()?;
         let count = input.u32()?;
-        if count == 0
-            || count > limits.threads
-            || per_colour == 0
+        if per_colour == 0
             || mask == 0
             || !crate::timepage::is_ladder_precision(precision_ns)
             || !elapsed.is_multiple_of(precision_ns)
@@ -304,17 +313,9 @@ impl Image {
                 counter,
             },
         };
-        let mut processes = Set::new(context, owner, count)?;
-        for index in 0..count {
-            let saved = Frozen::load(
-                context,
-                owner,
-                input,
-                limits.handles,
-                processes.preceding(index)?,
-            )?;
-            *processes.slot(index)? = Some(saved);
-        }
+        let processes = Set::build(context, owner, count, limits, |context, index, set| {
+            Frozen::load(context, owner, input, limits.handles, set.preceding(index)?)
+        })?;
         Ok(Self {
             request,
             elapsed,
@@ -334,11 +335,9 @@ impl Image {
                 super::Refusal::Denied => status::DENIED,
                 super::Refusal::Dead => status::DEAD,
             })?;
-        let identity = (u64::from(node.node) << 32) | u64::from(node.generation);
-        if let Err(reason) = self.restore(context, owner, node, identity) {
+        let identity = self.restore(context, owner, node).inspect_err(|_| {
             super::kill(node);
-            return Err(reason);
-        }
+        })?;
         Ok((node, identity))
     }
 
@@ -347,22 +346,24 @@ impl Image {
         context: &mut ThreadContext,
         owner: &World,
         node: NodeRef,
-        identity: u64,
-    ) -> Result<(), u32> {
+    ) -> Result<u64, u32> {
+        let identity = node.clone_identity().ok_or(status::LIMIT)?;
         let world = super::spawning(node).map_err(|_| status::DEAD)?;
         world.restoring.store(true, Ordering::Release);
-        let mut observations = Set::new(context, &world, self.processes.count)?;
         registry::clock(node)
             .ok_or(status::DEAD)?
             .inherit(self.elapsed, identity);
-        for index in 0..self.processes.count {
-            let process = self.processes.get(index)?;
-            *observations.slot(index)? = Some(process.restore(context, owner, &world, identity)?);
-        }
+        let count = self.processes.installation.installed();
+        let observations =
+            Set::build(context, &world, count, world.limits, |context, index, _| {
+                self.processes
+                    .get(index)?
+                    .restore(context, owner, &world, identity)
+            })?;
         *world.restored.lock_leaf() = Some(observations);
         world.restoring.store(false, Ordering::Release);
         world.parked.wake_all();
-        Ok(())
+        Ok(identity)
     }
 }
 

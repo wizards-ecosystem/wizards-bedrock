@@ -16,12 +16,14 @@ mod teardown;
 #[cfg(test)]
 mod tests;
 
-use vstd::prelude::{verus_spec, verus_verify};
+#[cfg(verus_only)]
+use vstd::prelude::*;
+use vstd::prelude::{proof, verus_spec, verus_verify};
 
 pub use budgets::{Budget, BudgetRefusal, Budgets, Limits};
 pub use creation::{Creation, CreationEvent, CreationRefusal, CreationStep};
 pub use descendants::{DescendantRefusal, Descendants};
-pub use freeze::Barrier;
+pub use freeze::{Barrier, Installation};
 pub use path::{MAX_DEPTH, Path, TooDeep};
 pub use process::{ProcessState, Status};
 pub use state::{Admission, Reclaimed, WorldEvent, WorldState};
@@ -42,6 +44,23 @@ const UNUSED: NodeRef = NodeRef {
 
 #[verus_verify]
 impl NodeRef {
+    #[verus_spec(r =>
+        ensures
+            r.is_some() == (0 < self.node < 0x8000_0000),
+            r matches Some(id) ==> id == proof::clone_identity(self) && 0 < id <= i64::MAX
+                && id >> 63u64 == 0,
+    )]
+    pub fn clone_identity(self) -> Option<u64> {
+        if self.node == 0 || self.node >= 0x8000_0000 {
+            return None;
+        }
+        let id = u64::from(self.node) * 0x1_0000_0000 + u64::from(self.generation);
+        proof! {
+            proof::lemma_clone_identity_excludes_failure(id);
+        }
+        Some(id)
+    }
+
     #[verus_spec(r =>
         ensures
             r == (self == other),

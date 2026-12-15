@@ -7,15 +7,82 @@ use crate::{
     BudgetRefusal, CreationEvent, CreationStep, DescendantRefusal, Limits, NodeRef, ProcessState,
     ProcessStep, Progress, WorldEvent, WorldState, WorldStep,
 };
-use crate::{Budgets, Creation, Descendants, Path};
+use crate::{Budgets, Creation, Descendants, Installation, Path};
 
 verus! {
+
+pub open spec fn clone_identity(node: NodeRef) -> int {
+    node.node * 0x1_0000_0000 + node.generation
+}
+
+pub proof fn lemma_clone_identity_is_injective(a: NodeRef, b: NodeRef)
+    ensures
+        (clone_identity(a) == clone_identity(b)) == (a == b),
+{
+}
+
+pub(crate) proof fn lemma_clone_identity_excludes_failure(id: u64)
+    requires
+        0 < id <= i64::MAX,
+    ensures
+        id >> 63u64 == 0,
+{
+    assert(id >> 63u64 == 0) by (bit_vector)
+        requires
+            id <= 0x7fff_ffff_ffff_ffff,
+    ;
+}
 
 pub open spec fn all_threads_parked(budget: Budgets, spawns: u32, parked: u32) -> bool {
     &&& parked > 0
     &&& spawns == 0
     &&& budget.spec_descendants() == budget.spec_limits().descendants
     &&& budget.spec_threads() + parked == budget.spec_limits().threads
+}
+
+impl Installation {
+    #[verifier::type_invariant]
+    pub(crate) open spec fn valid_installation(&self) -> bool {
+        self.total > 0 && self.installed <= self.total
+    }
+
+    pub open(crate) spec fn total(&self) -> u32 {
+        self.total
+    }
+
+    pub open(crate) spec fn prefix(&self) -> u32 {
+        self.installed
+    }
+
+    pub open spec fn ordered(&self, slots: Seq<bool>) -> bool {
+        &&& slots.len() == self.total()
+        &&& forall|i: int| 0 <= i < slots.len() ==> #[trigger] slots[i] == (i < self.prefix())
+    }
+}
+
+pub(crate) proof fn lemma_install_extends_prefix(
+    before: Installation,
+    after: Installation,
+)
+    requires
+        before.prefix() < before.total(),
+        after.prefix() == before.prefix() + 1,
+        after.total() == before.total(),
+    ensures
+        forall|slots: Seq<bool>| #[trigger] before.ordered(slots)
+            ==> after.ordered(slots.update(before.prefix() as int, true)),
+{
+    let at = before.prefix() as int;
+    assert forall|slots: Seq<bool>| #[trigger] before.ordered(slots)
+        implies after.ordered(slots.update(at, true)) by {
+        let next = slots.update(at, true);
+        assert forall|i: int| 0 <= i < next.len() implies #[trigger] next[i]
+            == (i < after.prefix()) by {
+            if i != at {
+                assert(next[i] == slots[i]);
+            }
+        }
+    }
 }
 
 impl Path {
