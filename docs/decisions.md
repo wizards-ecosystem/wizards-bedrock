@@ -1832,6 +1832,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   and duplicate leaves before publication. The first witness gives code and data separate pages;
   guest writes must be observed through the data owner after exit. Clear leaves before returning
   either frame to the arena.
+- **D-911** Keep guest general registers in a virtual-processor image across VM exits. Each entry
+  installs a current host stack and return RIP, saves host callee-saved registers, loads the guest
+  image and restores the host registers after recording the exit image. Guest RSP stays in the VMCS
+  and is synchronized at each entry and exit. The two-exit smoke checks changed registers and a
+  post-resume guest write; XSTATE, interrupt delivery and guest preemption remain separate work.
 
 ## Build, gate and release
 

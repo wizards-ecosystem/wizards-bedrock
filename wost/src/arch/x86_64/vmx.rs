@@ -51,10 +51,84 @@ const EXIT_DEFAULTS: u32 = 0x0003_6dff;
 const ENTRY_DEFAULTS: u32 = 0x0000_11ff;
 const GUEST_DATA_GPA: u64 = 0x1000;
 const GUEST_DATA_VALUE: u8 = 0x5a;
-const FIRST_VMCALL_RIP: u64 = 5;
-const SECOND_VMCALL_RIP: u64 = 9;
+const FIRST_VMCALL_RIP: u64 = 26;
+const SECOND_VMCALL_RIP: u64 = 33;
 const EPT_PAGE_BYTES: u64 = 4096;
 const EPT_LEAVES: u64 = 512;
+
+#[repr(C)]
+#[derive(Default)]
+struct GuestRegisters {
+    rax: u64,
+    rbx: u64,
+    rcx: u64,
+    rdx: u64,
+    rsi: u64,
+    rdi: u64,
+    rbp: u64,
+    rsp: u64,
+    r8: u64,
+    r9: u64,
+    r10: u64,
+    r11: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+}
+
+impl GuestRegisters {
+    fn initial() -> Self {
+        Self {
+            rsp: 0x800,
+            r8: 0x108,
+            r9: 0x109,
+            r10: 0x110,
+            r11: 0x111,
+            r12: 0x112,
+            r13: 0x113,
+            r14: 0x114,
+            r15: 0x115,
+            ..Self::default()
+        }
+    }
+
+    fn expect_smoke(&self) -> Result<(), Failure> {
+        let expected = Self {
+            rax: 0x1234,
+            rbx: 0x5678,
+            rcx: 0x9abc,
+            rdx: 0xdef0,
+            rsi: 0x4321,
+            rdi: 0x8765,
+            rbp: 0xcba9,
+            ..Self::initial()
+        };
+        for (name, actual, expected) in [
+            ("RAX", self.rax, expected.rax),
+            ("RBX", self.rbx, expected.rbx),
+            ("RCX", self.rcx, expected.rcx),
+            ("RDX", self.rdx, expected.rdx),
+            ("RSI", self.rsi, expected.rsi),
+            ("RDI", self.rdi, expected.rdi),
+            ("RBP", self.rbp, expected.rbp),
+            ("RSP", self.rsp, expected.rsp),
+            ("R8", self.r8, expected.r8),
+            ("R9", self.r9, expected.r9),
+            ("R10", self.r10, expected.r10),
+            ("R11", self.r11, expected.r11),
+            ("R12", self.r12, expected.r12),
+            ("R13", self.r13, expected.r13),
+            ("R14", self.r14, expected.r14),
+            ("R15", self.r15, expected.r15),
+        ] {
+            if actual != expected {
+                return Err(Failure::UnexpectedGuestRegister(name, actual));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Failure {
@@ -70,6 +144,8 @@ pub enum Failure {
     DuplicateGuestAddress(u64),
     GuestDataUnreadable,
     UnexpectedGuestData(u8),
+    UnexpectedGuestWord(u16),
+    UnexpectedGuestRegister(&'static str, u64),
 }
 
 impl fmt::Display for Failure {
@@ -101,6 +177,15 @@ impl fmt::Display for Failure {
             Self::GuestDataUnreadable => formatter.write_str("guest data frame is unreadable"),
             Self::UnexpectedGuestData(value) => {
                 write!(formatter, "guest data holds {value:#x} after VM exit")
+            }
+            Self::UnexpectedGuestWord(value) => {
+                write!(
+                    formatter,
+                    "guest resumed word holds {value:#x} after VM exit"
+                )
+            }
+            Self::UnexpectedGuestRegister(name, value) => {
+                write!(formatter, "guest {name} holds {value:#x} after VM exit")
             }
         }
     }
@@ -181,6 +266,15 @@ impl ActiveEpt {
         ept.data
             .read_at(0, &mut value)
             .then_some(value[0])
+            .ok_or(Failure::GuestDataUnreadable)
+    }
+
+    fn resumed_word(&self) -> Result<u16, Failure> {
+        let ept = self.0.as_ref().ok_or(Failure::InvalidEptState)?;
+        let mut value = [0; 2];
+        ept.data
+            .read_at(2, &mut value)
+            .then_some(u16::from_le_bytes(value))
             .ok_or(Failure::GuestDataUnreadable)
     }
 }
@@ -265,10 +359,34 @@ impl UnsealedEpt {
                     0x00,
                     0x10,
                     GUEST_DATA_VALUE,
+                    0xb8,
+                    0x34,
+                    0x12,
+                    0xbb,
+                    0x78,
+                    0x56,
+                    0xb9,
+                    0xbc,
+                    0x9a,
+                    0xba,
+                    0xf0,
+                    0xde,
+                    0xbe,
+                    0x21,
+                    0x43,
+                    0xbf,
+                    0x65,
+                    0x87,
+                    0xbd,
+                    0xa9,
+                    0xcb,
                     0x0f,
                     0x01,
                     0xc1,
-                    0x90,
+                    0x89,
+                    0x1e,
+                    0x02,
+                    0x10,
                     0x0f,
                     0x01,
                     0xc1,
@@ -724,39 +842,113 @@ fn write_controls(capabilities: &Capabilities, eptp: u64) -> Result<(), Failure>
     Ok(())
 }
 
-fn enter(resume: bool) -> bool {
+fn enter(resume: bool, guest: &mut GuestRegisters) -> Result<bool, Failure> {
+    vmwrite(0x681c, guest.rsp)?;
     let failed: u64;
-    // SAFETY: the current VMCS has complete checked guest, host and control state. The VM exit
-    // returns to label 2 with this entry's host stack and no guest instruction changed a register.
+    // SAFETY: the current VMCS has checked guest, host and control state. The host stack holds
+    // the guest-state pointer until VM exit, and every host callee-saved register is restored.
     unsafe {
         asm!(
+            "push rbx",
+            "push rbp",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "push rsi",
+            "push rdi",
             "mov rax, rsp",
+            "mov r8, 0x6c14",
             "vmwrite rax, r8",
             "jbe 3f",
             "lea rax, [rip + 2f]",
-            "vmwrite rax, r9",
+            "mov r8, 0x6c16",
+            "vmwrite rax, r8",
             "jbe 3f",
-            "test r11, r11",
+            "mov rax, [rsp]",
+            "mov rbx, [rax + {rbx}]",
+            "mov rcx, [rax + {rcx}]",
+            "mov rdx, [rax + {rdx}]",
+            "mov rsi, [rax + {rsi}]",
+            "mov rdi, [rax + {rdi}]",
+            "mov rbp, [rax + {rbp}]",
+            "mov r8, [rax + {r8}]",
+            "mov r9, [rax + {r9}]",
+            "mov r10, [rax + {r10}]",
+            "mov r11, [rax + {r11}]",
+            "mov r12, [rax + {r12}]",
+            "mov r13, [rax + {r13}]",
+            "mov r14, [rax + {r14}]",
+            "mov r15, [rax + {r15}]",
+            "mov rax, [rax + {rax}]",
+            "cmp qword ptr [rsp + 8], 0",
             "jnz 5f",
             "vmlaunch",
             "jmp 3f",
             "5:",
             "vmresume",
             "3:",
-            "mov r10, 1",
+            "mov rax, 1",
             "jmp 4f",
             "2:",
-            "xor r10, r10",
+            "push rax",
+            "mov rax, [rsp + 8]",
+            "mov [rax + {rbx}], rbx",
+            "mov [rax + {rcx}], rcx",
+            "mov [rax + {rdx}], rdx",
+            "mov [rax + {rsi}], rsi",
+            "mov [rax + {rdi}], rdi",
+            "mov [rax + {rbp}], rbp",
+            "mov [rax + {r8}], r8",
+            "mov [rax + {r9}], r9",
+            "mov [rax + {r10}], r10",
+            "mov [rax + {r11}], r11",
+            "mov [rax + {r12}], r12",
+            "mov [rax + {r13}], r13",
+            "mov [rax + {r14}], r14",
+            "mov [rax + {r15}], r15",
+            "mov rdx, [rsp]",
+            "mov [rax + {rax}], rdx",
+            "add rsp, 8",
+            "xor rax, rax",
             "4:",
-            in("r8") 0x6c14u64,
-            in("r9") 0x6c16u64,
-            in("r11") u64::from(resume),
-            lateout("r10") failed,
-            out("rax") _,
-            options(nostack),
+            "add rsp, 16",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            rax = const core::mem::offset_of!(GuestRegisters, rax),
+            rbx = const core::mem::offset_of!(GuestRegisters, rbx),
+            rcx = const core::mem::offset_of!(GuestRegisters, rcx),
+            rdx = const core::mem::offset_of!(GuestRegisters, rdx),
+            rsi = const core::mem::offset_of!(GuestRegisters, rsi),
+            rdi = const core::mem::offset_of!(GuestRegisters, rdi),
+            rbp = const core::mem::offset_of!(GuestRegisters, rbp),
+            r8 = const core::mem::offset_of!(GuestRegisters, r8),
+            r9 = const core::mem::offset_of!(GuestRegisters, r9),
+            r10 = const core::mem::offset_of!(GuestRegisters, r10),
+            r11 = const core::mem::offset_of!(GuestRegisters, r11),
+            r12 = const core::mem::offset_of!(GuestRegisters, r12),
+            r13 = const core::mem::offset_of!(GuestRegisters, r13),
+            r14 = const core::mem::offset_of!(GuestRegisters, r14),
+            r15 = const core::mem::offset_of!(GuestRegisters, r15),
+            inout("rdi") guest as *mut GuestRegisters => _,
+            inout("rsi") u64::from(resume) => _,
+            lateout("rax") failed,
+            out("rcx") _,
+            out("rdx") _,
+            out("r8") _,
+            out("r9") _,
+            out("r10") _,
+            out("r11") _,
         );
     }
-    failed == 0
+    if failed == 0 {
+        guest.rsp = vmread(0x681c)?;
+    }
+    Ok(failed == 0)
 }
 
 fn expect_vmcall(expected_rip: u64) -> Result<u64, Failure> {
@@ -817,13 +1009,16 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
             write_guest()?;
             data_selectors = Some(write_host(before_cr0, before_cr4 | VMXE)?);
             active_ept = Some(pages.activate_ept()?);
-            if !enter(false) {
+            let mut guest = GuestRegisters::initial();
+            if !enter(false, &mut guest)? {
                 return Err(Failure::Instruction("VMLAUNCH", vmread(0x4400)?));
             }
+            guest.expect_smoke()?;
             vmwrite(GUEST_RIP, expect_vmcall(FIRST_VMCALL_RIP)?)?;
-            if !enter(true) {
+            if !enter(true, &mut guest)? {
                 return Err(Failure::Instruction("VMRESUME", vmread(0x4400)?));
             }
+            guest.expect_smoke()?;
             expect_vmcall(SECOND_VMCALL_RIP)?;
             let value = active_ept
                 .as_ref()
@@ -831,6 +1026,13 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 .data_byte()?;
             if value != GUEST_DATA_VALUE {
                 return Err(Failure::UnexpectedGuestData(value));
+            }
+            let value = active_ept
+                .as_ref()
+                .ok_or(Failure::InvalidEptState)?
+                .resumed_word()?;
+            if value != 0x5678 {
+                return Err(Failure::UnexpectedGuestWord(value));
             }
             Ok(())
         })();
