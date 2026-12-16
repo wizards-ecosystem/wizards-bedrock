@@ -88,6 +88,28 @@ struct Pages {
     ept: Option<Ept>,
 }
 
+pub struct Vcpu {
+    pages: Pages,
+}
+
+impl fmt::Debug for Vcpu {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Vcpu")
+    }
+}
+
+impl Vcpu {
+    pub fn new(context: &mut ThreadContext, arena: ArenaId) -> Result<Self, Failure> {
+        Ok(Self {
+            pages: Pages::new(context, arena)?,
+        })
+    }
+
+    pub fn smoke(self, _context: &mut ThreadContext) -> Result<(), Failure> {
+        smoke(self.pages)
+    }
+}
+
 struct Ept {
     pml4: ArenaFrame,
     pdpt: ArenaFrame,
@@ -592,8 +614,7 @@ fn restore_data_selectors(ds: u16, es: u16) {
     }
 }
 
-pub fn smoke(context: &mut ThreadContext, arena: ArenaId) -> Result<(), Failure> {
-    let mut pages = Pages::new(context, arena)?;
+fn smoke(mut pages: Pages) -> Result<(), Failure> {
     let exclusion = interrupt::disable();
     let before_cr4 = cr4();
     let before_cr0 = cr0();

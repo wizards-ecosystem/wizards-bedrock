@@ -9,7 +9,7 @@ use super::archive::{Archive, Read, Receipt, Size, Write};
 use super::{Request, Time, World, registry};
 use crate::arena::{Local, Pages, Pool};
 use crate::process::{Frozen, Observation, ObservationRef};
-use crate::thread::{ThreadContext, Unstarted};
+use crate::thread::{self, ThreadContext, Unstarted};
 
 #[derive(Debug)]
 struct Slot<T>(Option<T>);
@@ -113,6 +113,9 @@ pub(crate) fn capture(
     let world = registry::hold(node).ok_or(status::DEAD)?;
     if world.path.nearest(0) != Some(owner.node()) || Some(owner.node()) != super::root() {
         return Err(status::DENIED);
+    }
+    if thread::has_virtual(&world) {
+        return Err(status::BUSY);
     }
     let count = {
         let mut life = world.life.lock_leaf();

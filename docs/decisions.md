@@ -1818,6 +1818,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   native CR3 links. VM entry transfers that object to an active owner, which releases its frames
   only after VMCS clear and single-context INVEPT succeed. An uncertain boundary retains frames
   that hardware may still name. Guest RAM remains a separate charged data token.
+- **D-908** Make a virtual processor an execution attribute of a world thread. Its state owns the
+  VMX regions and EPT before the thread starts, and the first opt-in caller runs pinned on one
+  processor. Native world freeze and snapshot refuse a world with a virtual thread until guest
+  registers, memory and devices have one coherent capture boundary. The threaded VMX witness is
+  a one-shot mechanism check, not evidence of guest preemption or Linux box cloning.
 
 ## Build, gate and release
 

@@ -40,6 +40,9 @@ pub(crate) fn checkpoint(
 
 pub(crate) fn freeze(node: NodeRef) -> Result<u32, u32> {
     let world = registry::hold(node).ok_or(status::DEAD)?;
+    if thread::has_virtual(&world) {
+        return Err(status::BUSY);
+    }
     let mut life = world.life.lock_leaf();
     if registry::state(node) != Some(WorldState::Live) {
         return Err(status::DEAD);

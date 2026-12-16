@@ -1034,15 +1034,17 @@ The kernel restores all processes before allowing any to return to user mode.
 ### Virtual processor entry
 
 The opt-in VMX smoke image allocates one VMXON region, VMCS, four EPT table frames and a guest
-page from the root arena. EPT tables remain charged `Table` tokens separate from native page-table
+page from the root arena. A dedicated world thread owns this virtual processor and starts pinned
+to one host processor. EPT tables remain charged `Table` tokens separate from native page-table
 links; the guest page is arena data. It requires VMX, unrestricted guest execution, write-back EPT
-and single-context INVEPT. With interrupts disabled on one processor, it enters a read-execute
+and single-context INVEPT. With interrupts disabled on that processor, it enters a read-execute
 real-mode guest that issues `VMCALL`, checks the exit reason and instruction length, advances
 guest RIP, and resumes the same VMCS through a second `VMCALL`. Each entry installs its own host
 stack and return RIP.
 The active EPT owner releases its frames only after VMCS clear and INVEPT succeed. VMX shutdown
 restores CR4 and the host selectors. An uncertain clear or invalidation retains frames that hardware
-may still name. The witness does not yet attach a virtual processor to a thread or boot Linux.
+may still name. Native freeze and snapshot refuse a world with a virtual processor thread. The
+witness does not yet preempt a guest or boot Linux.
 
 ### Entry block and time page
 

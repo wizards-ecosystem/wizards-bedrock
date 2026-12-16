@@ -11,6 +11,8 @@ use world_tree::{NodeRef, Path, WorldState};
 use wost::arch::current::interrupt::{self, TrapFrame};
 use wost::arch::current::paging::{Binding, MapError, TaskSlot};
 use wost::arch::current::task::{self, Bound, Claimed, Released, STACK_FRAMES, Task, TaskError};
+#[cfg(feature = "vmx-smoke")]
+use wost::arch::current::vmx;
 use wost::arch::current::{cpu, percpu};
 use wost::mm::pool::{self as frames, ArenaFrame, Earmark, FrameKind, Refused};
 use wost::mm::slab::{Hold, Refusal, Removal};
@@ -349,6 +351,8 @@ pub(crate) struct Thread {
     name: &'static str,
     entry: Option<(Entry, usize)>,
     owner: Option<ProcessRef>,
+    #[cfg(feature = "vmx-smoke")]
+    execution: Execution,
     read_sectors: AtomicU64,
     wake: AtomicU64,
     sched: SpinLock<Leaf, Sched>,
@@ -356,6 +360,13 @@ pub(crate) struct Thread {
     // The cell of the synchronous call this thread makes, and the wait its outcome ends.
     call: CallSlot,
     called: WaitQueue,
+}
+
+#[cfg(feature = "vmx-smoke")]
+#[derive(Debug)]
+enum Execution {
+    Native,
+    Virtual(SpinLock<Leaf, Option<vmx::Vcpu>>),
 }
 
 impl Thread {
@@ -1291,6 +1302,8 @@ struct Prepared {
     entry: (Entry, usize),
     owner: Option<ProcessRef>,
     start: Option<Start>,
+    #[cfg(feature = "vmx-smoke")]
+    execution: Execution,
 }
 
 const fn program(start: Option<Start>) -> Program {
@@ -1386,6 +1399,8 @@ fn create_reserved(
         name: prepared.name,
         entry: Some(prepared.entry),
         owner: prepared.owner,
+        #[cfg(feature = "vmx-smoke")]
+        execution: prepared.execution,
         read_sectors: AtomicU64::new(0),
         wake: AtomicU64::new(Word::default().bits()),
         sched: SpinLock::new(Sched::new(this_processor())),
@@ -1448,6 +1463,8 @@ pub(crate) fn adopt_boot(context: &mut ThreadContext) {
         name: "boot",
         entry: None,
         owner: None,
+        #[cfg(feature = "vmx-smoke")]
+        execution: Execution::Native,
         read_sectors: AtomicU64::new(0),
         wake: AtomicU64::new(Word::default().bits()),
         sched: SpinLock::new(first),
@@ -1485,6 +1502,8 @@ fn make_idle(context: &mut ThreadContext, root: NodeRef, cpu: usize) -> Result<(
         entry: (idle_loop, 0),
         owner: None,
         start: None,
+        #[cfg(feature = "vmx-smoke")]
+        execution: Execution::Native,
     };
     let idle = resolved(create(context, root, prepared)?);
     if let Err(reason) = idle.task.borrow_roots() {
@@ -1618,10 +1637,67 @@ fn spawn_placed(
             entry: (entry, argument),
             owner: None,
             start: None,
+            #[cfg(feature = "vmx-smoke")]
+            execution: Execution::Native,
         },
     )?;
     mark_runnable_on(thread, cpu);
     Ok(thread)
+}
+
+#[cfg(feature = "vmx-smoke")]
+pub(crate) fn spawn_virtual(
+    context: &mut ThreadContext,
+    name: &'static str,
+    entry: Entry,
+    vcpu: vmx::Vcpu,
+) -> Result<ThreadRef, SpawnError> {
+    let root = world::root().ok_or(SpawnError::Unavailable)?;
+    let reservation = reserve(context, root)?;
+    let thread = create_reserved(
+        context,
+        reservation,
+        Prepared {
+            name,
+            entry: (entry, 0),
+            owner: None,
+            start: None,
+            execution: Execution::Virtual(SpinLock::new(Some(vcpu))),
+        },
+    )?;
+    Ok(Unstarted(thread).dispatch(Some(this_processor())))
+}
+
+#[cfg(feature = "vmx-smoke")]
+pub(crate) fn take_virtual_processor() -> vmx::Vcpu {
+    let held = current()
+        .and_then(ThreadRef::hold)
+        .unwrap_or_else(|| panic!("VMX entry has no current thread"));
+    let Execution::Virtual(vcpu) = &held.execution else {
+        panic!("VMX entry belongs to a native thread");
+    };
+    vcpu.lock_leaf()
+        .take()
+        .unwrap_or_else(|| panic!("the virtual processor was already taken"))
+}
+
+#[cfg(feature = "vmx-smoke")]
+pub(crate) fn has_virtual(world: &World) -> bool {
+    let members = world.members.lock_ranked();
+    let mut cursor = members.first;
+    while let Some(at) = cursor {
+        let thread = member(world, at);
+        if matches!(&thread.execution, Execution::Virtual(_)) {
+            return true;
+        }
+        cursor = sched(&thread, |sched| sched.member_next);
+    }
+    false
+}
+
+#[cfg(not(feature = "vmx-smoke"))]
+pub(crate) const fn has_virtual(_world: &World) -> bool {
+    false
 }
 
 #[derive(Debug)]
@@ -1696,6 +1772,8 @@ pub(crate) fn prepare_in_space(
         entry: (entry, 0),
         owner: Some(owner),
         start,
+        #[cfg(feature = "vmx-smoke")]
+        execution: Execution::Native,
     };
     let thread = match create_reserved(context, reservation, prepared) {
         Ok(thread) => thread,
