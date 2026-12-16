@@ -12,7 +12,7 @@ use crate::queue::{QueueRef, SharedQueue};
 use crate::space::{Mapping, Page, Space, Target};
 use crate::thread::{self, ThreadContext};
 use crate::user::{ENTRY_STACK_BYTES, Launch};
-use crate::world::{self, ObservationPool, ProcessPool, TablePool, World, registry};
+use crate::world::{self, MappingPermit, ObservationPool, ProcessPool, TablePool, World, registry};
 
 // Where the first thread starts and what it is handed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,6 +54,7 @@ struct Spawner {
 pub(crate) fn spawn(
     context: &mut ThreadContext,
     (spawner, target): (NodeRef, NodeRef),
+    home_permit: &MappingPermit<'_>,
     seat: &mut Option<Space>,
     begin: Begin,
     bootstrap: (Peer, Rights),
@@ -64,6 +65,10 @@ pub(crate) fn spawn(
         UserIsolation::Paired => true,
     };
     let home = registry::hold(spawner).ok_or(Refusal::Dead)?;
+    assert!(
+        home_permit.belongs_to(spawner),
+        "a spawn lent its staged space without its permit"
+    );
     let staged = seat.as_mut().ok_or(Refusal::Dead)?;
     if !staged.is_stageable(3)
         || !staged.admits_start(&home, begin.entry, begin.stack, ENTRY_STACK_BYTES)
@@ -71,6 +76,12 @@ pub(crate) fn spawn(
         return Err(Refusal::Denied);
     }
     let world = world::spawning(target)?;
+    let target_permit = if target != spawner {
+        Some(world.mapping_read(context).ok_or(Refusal::Dead)?)
+    } else {
+        None
+    };
+    let permit = target_permit.as_ref().unwrap_or(home_permit);
     if world.handles() == 0 {
         return Err(Refusal::Limit);
     }
@@ -93,6 +104,7 @@ pub(crate) fn spawn(
         return build(
             context,
             (&world, target),
+            permit,
             seat,
             (earmark, spawner, thread),
             begin,
@@ -144,6 +156,7 @@ pub(crate) fn spawn(
     build(
         context,
         (&world, target),
+        permit,
         &mut copy,
         (earmark, spawner, thread),
         begin,
@@ -224,6 +237,7 @@ const fn thread_refusal(reason: thread::SpawnError) -> Refusal {
 fn build(
     context: &mut ThreadContext,
     (world, world_ref): (&World, NodeRef),
+    permit: &MappingPermit<'_>,
     seat: &mut Option<Space>,
     (mut earmark, mut spawner, reservation): (Earmark, Spawner, thread::Reservation),
     begin: Begin,
@@ -320,7 +334,7 @@ fn build(
         let Some(space) = seat.take() else {
             return false;
         };
-        held.commit(space, handle);
+        held.commit(permit, space, handle);
         true
     };
     let spawned = thread::spawn_in_space(

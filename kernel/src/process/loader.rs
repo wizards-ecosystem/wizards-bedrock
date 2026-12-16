@@ -158,9 +158,11 @@ pub(crate) fn spawn_loader(
             world: root,
             endpoint: lone,
         };
+        let permit = world.mapping_read(context).ok_or(Refusal::Dead)?;
         spawn(
             context,
             (root, root),
+            &permit,
             &mut seat,
             begin,
             (bootstrap, channel::RIGHTS),

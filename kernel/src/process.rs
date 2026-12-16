@@ -21,7 +21,7 @@ use crate::queue::QueueRef;
 use crate::space::Space;
 use crate::thread::{self, SpawnError, Start, ThreadContext, ThreadRef};
 use crate::user::Launch;
-use crate::world::{World, registry};
+use crate::world::{MappingPermit, World, registry};
 
 pub(crate) use loader::{Image, spawn_loader};
 #[cfg(feature = "selftest")]
@@ -79,6 +79,7 @@ struct Life {
 
 #[derive(Debug)]
 pub(crate) struct Process {
+    owner: NodeRef,
     launch: Launch,
     observer: Observer,
     objects: Objects,
@@ -102,8 +103,9 @@ struct Seat {
 }
 
 impl Process {
-    fn new(launch: Launch, observer: Observer, objects: Objects) -> Self {
+    fn new(owner: NodeRef, launch: Launch, observer: Observer, objects: Objects) -> Self {
         Self {
+            owner,
             launch,
             observer,
             objects,
@@ -143,7 +145,11 @@ impl Process {
     }
 
     // The first thread is bound and its space installed: from here the teardown owns both.
-    pub(crate) fn commit(&self, space: Space, bootstrap: u64) {
+    pub(crate) fn commit(&self, permit: &MappingPermit<'_>, space: Space, bootstrap: u64) {
+        assert!(
+            permit.belongs_to(self.owner),
+            "a process committed a foreign space"
+        );
         {
             let mut life = self.life.lock_leaf();
             life.threads = 1;
@@ -172,11 +178,12 @@ impl Process {
     pub(crate) fn with_space<R>(
         &self,
         context: &mut ThreadContext,
+        permit: &MappingPermit<'_>,
         operate: impl FnOnce(&mut ThreadContext, &mut Space) -> R,
     ) -> Option<R> {
-        let mut space = self.take_space()?;
+        let mut space = self.take_space(permit)?;
         let result = operate(context, &mut space);
-        self.settle(context, Some(space));
+        self.settle(context, permit, Some(space));
         Some(result)
     }
 
@@ -186,9 +193,17 @@ impl Process {
                 return false;
             }
             let epoch = self.space_epoch.load(Ordering::Acquire);
-            if let Some(handled) =
-                self.with_space(context, |context, space| space.write_private(context, at))
-            {
+            let Some(world) = registry::hold(self.owner) else {
+                return false;
+            };
+            let Some(permit) = world.mapping_read(context) else {
+                return false;
+            };
+            let handled = self.with_space(context, &permit, |context, space| {
+                space.write_private(context, at)
+            });
+            drop(permit);
+            if let Some(handled) = handled {
                 return handled;
             }
             self.space_waiters.wait_unless(context, || {
@@ -197,7 +212,11 @@ impl Process {
         }
     }
 
-    fn take_space(&self) -> Option<Space> {
+    fn take_space(&self, permit: &MappingPermit<'_>) -> Option<Space> {
+        assert!(
+            permit.belongs_to(self.owner),
+            "a process lent a foreign space"
+        );
         let mut seat = self.space.lock_leaf();
         let space = seat.space.take()?;
         seat.out = true;
@@ -206,7 +225,16 @@ impl Process {
 
     // Every record revoked while the space was out comes down before it goes back, or before the
     // process is left with none, so the space never returns while a revocation waits.
-    fn settle(&self, context: &mut ThreadContext, mut space: Option<Space>) {
+    fn settle(
+        &self,
+        context: &mut ThreadContext,
+        permit: &MappingPermit<'_>,
+        mut space: Option<Space>,
+    ) {
+        assert!(
+            permit.belongs_to(self.owner),
+            "a process settled a foreign space"
+        );
         loop {
             {
                 let mut seat = self.space.lock_leaf();
@@ -229,6 +257,12 @@ impl Process {
     // The owner's side of a revocation: left for whichever operation has the space out, or done
     // here with the space.
     pub(crate) fn revoke(&self, context: &mut ThreadContext) {
+        let Some(world) = registry::hold(self.owner) else {
+            return;
+        };
+        let Some(permit) = world.mapping_read(context) else {
+            return;
+        };
         let space = {
             let mut seat = self.space.lock_leaf();
             seat.revoked = true;
@@ -238,7 +272,7 @@ impl Process {
             seat.out = true;
             seat.space.take()
         };
-        self.settle(context, space);
+        self.settle(context, &permit, space);
     }
 
     // A thread's binding goes back to the space; refused while the space is out.
@@ -277,9 +311,9 @@ impl ProcessRef {
         observer: Observer,
         objects: Objects,
     ) -> Self {
-        let process = world
-            .processes
-            .insert(earmark, || Process::new(launch, observer, objects));
+        let process = world.processes.insert(earmark, || {
+            Process::new(world_ref, launch, observer, objects)
+        });
         Self {
             world: world_ref,
             process,
@@ -356,8 +390,9 @@ impl ProcessRef {
         cpu: Option<usize>,
     ) -> Result<(), ThreadRefusal> {
         let (world, process) = self.hold().ok_or(ThreadRefusal::Ended)?;
+        let permit = world.mapping_read(context).ok_or(ThreadRefusal::Ended)?;
         let binding = process
-            .with_space(context, |_, space| {
+            .with_space(context, &permit, |_, space| {
                 if !space.admits_thread(&world, start.entry, start.stack) {
                     return Err(ThreadRefusal::Denied);
                 }
@@ -365,6 +400,7 @@ impl ProcessRef {
             })
             .ok_or(ThreadRefusal::Busy)??
             .with_counter(world.counter());
+        drop(permit);
         drop(world);
         let spawned = thread::spawn_in_space(
             context,

@@ -291,6 +291,7 @@ fn build(
         observation.observer(),
         objects,
     );
+    let permit = world.mapping_read(context).ok_or(SpawnError::NoWorld)?;
     // The process takes the space only once its thread is bound to it.
     let arrange = |_: &mut thread::ThreadContext| {
         let Some(space) = construction.space.take() else {
@@ -300,7 +301,7 @@ fn build(
             construction.space = Some(space);
             return false;
         };
-        held.commit(space, handle);
+        held.commit(&permit, space, handle);
         true
     };
     let spawned = thread::spawn_in_space(

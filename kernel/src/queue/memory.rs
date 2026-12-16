@@ -448,12 +448,13 @@ fn map_foreign(
         .ok_or(status::DEAD)?;
     let (first, mut tables) = prepare(process, &object, placement)?;
     let context = &mut *process.context;
+    let permit = process.world.mapping_read(context).ok_or(status::DEAD)?;
     let mapped = thread::current_process()
         .and_then(|mapper| Some((mapper, mapper.hold()?.1)))
         .ok_or(status::BAD_HANDLE)
         .and_then(|(mapper, caller)| {
             caller
-                .with_space(context, |context, space| {
+                .with_space(context, &permit, |context, space| {
                     let claim = object.claim(mapper).map_err(|refusal| match refusal {
                         ClaimRefusal::Closed => status::DEAD,
                         ClaimRefusal::Denied => status::DENIED,
@@ -589,12 +590,15 @@ fn with_named<R>(
     operate: impl FnOnce(&mut ThreadContext, &mut Space) -> R,
 ) -> Result<R, u32> {
     let (context, world) = (&mut *process.context, process.world);
+    let permit = world.mapping_read(context).ok_or(status::DEAD)?;
     match named {
         NamedSpace::Own => {
             let (_, caller) = thread::current_process()
                 .and_then(ProcessRef::hold)
                 .ok_or(status::BAD_HANDLE)?;
-            caller.with_space(context, operate).ok_or(status::BUSY)
+            caller
+                .with_space(context, &permit, operate)
+                .ok_or(status::BUSY)
         }
         NamedSpace::Staged(local) => {
             world
@@ -607,7 +611,7 @@ fn with_named<R>(
                 .ok_or(status::BAD_HANDLE)
                 .and_then(|staged| {
                     staged
-                        .with_space(context, operate)
+                        .with_space(context, &permit, operate)
                         .map_err(|absent| match absent {
                             Absent::Busy => status::BUSY,
                             Absent::Gone => status::DEAD,

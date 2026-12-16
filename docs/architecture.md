@@ -1033,6 +1033,10 @@ stays copy-on-write when its sole strong reference is its mapping record, it has
 foreign mapper slots and the child's colours can host the sealed source. Other
 writable objects copy eagerly. Each private mapping prepays a child frame and takes
 it on the first write; a recapture saves its current bytes.
+Snapshot capture holds an exclusive permit on the source world's mapping gate. Mapping changes,
+space loans and returns, process commits, revocations and teardown hold read permits from that
+world. A pending capture prevents new readers; it scans aliases after existing readers leave.
+Spawn into a descendant takes the source permit before the target permit.
 The kernel restores all processes before allowing any to return to user mode.
 
 ### Virtual processor entry

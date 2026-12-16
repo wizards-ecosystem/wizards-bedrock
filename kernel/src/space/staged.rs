@@ -11,7 +11,7 @@ use crate::arena::Local;
 use crate::interrupts::UserIsolation;
 use crate::thread::ThreadContext;
 use crate::warn;
-use crate::world::{StagedPool, World, registry};
+use crate::world::{MappingPermit, StagedPool, World, registry};
 
 // A world's chain of staged spaces left for the reaper, empty.
 pub(crate) const NO_SPACE: u64 = u64::MAX;
@@ -20,6 +20,7 @@ pub(crate) const NO_SPACE: u64 = u64::MAX;
 // operation at a time, and for good to a process or a teardown.
 #[derive(Debug)]
 pub(crate) struct Staged {
+    owner: NodeRef,
     seat: SpinLock<Leaf, Seat>,
 }
 
@@ -45,16 +46,21 @@ impl Staged {
     pub(crate) fn with_space<R>(
         &self,
         context: &mut ThreadContext,
+        permit: &MappingPermit<'_>,
         operate: impl FnOnce(&mut ThreadContext, &mut Space) -> R,
     ) -> Result<R, Absent> {
-        let mut space = self.take()?;
+        let mut space = self.take(permit)?;
         let result = operate(context, &mut space);
-        self.put_back(space);
+        self.put_back(permit, space);
         Ok(result)
     }
 
     // Out until `put_back`, or gone for good once `spent`.
-    pub(crate) fn take(&self) -> Result<Space, Absent> {
+    pub(crate) fn take(&self, permit: &MappingPermit<'_>) -> Result<Space, Absent> {
+        assert!(
+            permit.belongs_to(self.owner),
+            "a staged space left under a foreign permit"
+        );
         let mut seat = self.seat.lock_leaf();
         if seat.out {
             return Err(Absent::Busy);
@@ -64,7 +70,11 @@ impl Staged {
         Ok(space)
     }
 
-    pub(crate) fn put_back(&self, space: Space) {
+    pub(crate) fn put_back(&self, permit: &MappingPermit<'_>, space: Space) {
+        assert!(
+            permit.belongs_to(self.owner),
+            "a staged space returned under a foreign permit"
+        );
         let mut seat = self.seat.lock_leaf();
         assert!(
             seat.out && seat.space.is_none(),
@@ -75,7 +85,11 @@ impl Staged {
     }
 
     // The space taken out now belongs to a process.
-    pub(crate) fn spent(&self) {
+    pub(crate) fn spent(&self, permit: &MappingPermit<'_>) {
+        assert!(
+            permit.belongs_to(self.owner),
+            "a staged space was spent under a foreign permit"
+        );
         let mut seat = self.seat.lock_leaf();
         assert!(seat.out, "a staged space was spent without being taken");
         seat.out = false;
@@ -100,6 +114,7 @@ pub(crate) fn isolated() -> bool {
 
 // An empty space in the world's arena, its placements seeded from the world's key.
 pub(crate) fn create(context: &mut ThreadContext, world: &World) -> Result<Local<Staged>, Refused> {
+    let _permit = world.mapping_read(context).ok_or(Refused::Stale)?;
     let wanted = frames_for().ok_or(Refused::NoMemory)?;
     let mut earmark = frames::earmark(context, world.arena(), wanted)?;
     let address = if isolated() {
@@ -110,6 +125,7 @@ pub(crate) fn create(context: &mut ThreadContext, world: &World) -> Result<Local
     .map_err(|_| Refused::NoMemory)?;
     let space = Space::new(address, world.placement_seed(), &mut earmark);
     Ok(world.staged.insert(&mut earmark, || Staged {
+        owner: world.node(),
         seat: SpinLock::new(Seat {
             space: Some(space),
             out: false,
@@ -190,7 +206,10 @@ fn end_doomed(context: &mut ThreadContext, world: &World, again: fn(&World, Loca
 
 // `false` while the space is out or its tables refused to go back.
 fn clear(context: &mut ThreadContext, world: &World, staged: &Staged) -> bool {
-    let mut space = match staged.take() {
+    let Some(permit) = world.mapping_read(context) else {
+        return false;
+    };
+    let mut space = match staged.take(&permit) {
         Ok(space) => space,
         Err(Absent::Gone) => return true,
         Err(Absent::Busy) => return false,
@@ -198,12 +217,12 @@ fn clear(context: &mut ThreadContext, world: &World, staged: &Staged) -> bool {
     space.clear(context, world);
     match space.address().reclaim(None) {
         Ok(_) => {
-            staged.spent();
+            staged.spent(&permit);
             true
         }
         Err(failure) => {
             warn!("space: staged table cleanup refused: {}", failure.reason);
-            staged.put_back(space);
+            staged.put_back(&permit, space);
             false
         }
     }

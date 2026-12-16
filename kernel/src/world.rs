@@ -1,6 +1,7 @@
 pub(crate) mod archive;
 mod create;
 mod freeze;
+mod mapping;
 pub(crate) mod registry;
 pub(crate) mod snapshot;
 mod teardown;
@@ -30,6 +31,7 @@ use crate::{info, random, rank, thread, timepage, warn};
 
 pub(crate) use create::{Refusal, Request, create};
 pub(crate) use freeze::{checkpoint, freeze, resume};
+pub(crate) use mapping::{MappingGate, MappingPermit};
 pub(crate) use teardown::{KillRefusal, inspect, kill, kill_for, step};
 
 // The kernel keeps 1/32 of each colour for its heap, page tables and threads.
@@ -91,6 +93,7 @@ pub(crate) struct World {
     donation: Option<Donation>,
     limits: Limits,
     life: SpinLock<rank::Object, Life>,
+    mappings: MappingGate,
     resumed: AtomicU64,
     parked: crate::wait::WaitQueue,
     restored: SpinLock<Leaf, Option<snapshot::Observations>>,
@@ -155,6 +158,7 @@ impl World {
                 barrier: Barrier::Gathering(0),
                 capturing: false,
             }),
+            mappings: MappingGate::new(),
             resumed: AtomicU64::new(0),
             parked: crate::wait::WaitQueue::new(),
             restored: SpinLock::new(None),
@@ -199,6 +203,14 @@ impl World {
             node: self.arena.index(),
             generation: self.arena.generation(),
         }
+    }
+
+    pub(crate) fn mapping_read(&self, context: &mut ThreadContext) -> Option<MappingPermit<'_>> {
+        self.mappings.read(context, self.node())
+    }
+
+    pub(crate) fn mapping_write(&self, context: &mut ThreadContext) -> Option<MappingPermit<'_>> {
+        self.mappings.write(context, self.node())
     }
 
     // This world or one of its descendants, which a handle into this world may name.

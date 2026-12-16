@@ -142,7 +142,10 @@ fn keep_rites(process: &Process) {
 // binding already given back; a refusal puts it back. An owner's revocation can have it out for a
 // moment.
 fn clear(context: &mut ThreadContext, world: &World, process: &Process) -> Progress {
-    let Some(mut space) = process.take_space() else {
+    let Some(permit) = world.mapping_read(context) else {
+        return Progress::Pending;
+    };
+    let Some(mut space) = process.take_space(&permit) else {
         return if process.space.lock_leaf().out {
             Progress::Pending
         } else {
@@ -152,7 +155,7 @@ fn clear(context: &mut ThreadContext, world: &World, process: &Process) -> Progr
     space.clear(context, world);
     match space.address().reclaim(None) {
         Ok(_) => {
-            process.settle(context, None);
+            process.settle(context, &permit, None);
             Progress::Done
         }
         Err(failure) => {
@@ -160,7 +163,7 @@ fn clear(context: &mut ThreadContext, world: &World, process: &Process) -> Progr
                 "process: table cleanup refused: {}; retrying",
                 failure.reason
             );
-            process.settle(context, Some(space));
+            process.settle(context, &permit, Some(space));
             Progress::Pending
         }
     }

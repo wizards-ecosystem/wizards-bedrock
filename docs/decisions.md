@@ -1855,6 +1855,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
   leaves and frame kind before publishing RX or RW/NX permissions. After VMCS clear and INVEPT,
   clear every leaf and release sealed frames through a merged direct-map flush. Uncertain cleanup
   retains the complete owner. The smoke writes a sparse data page before and after `VMRESUME`.
+- **D-915** Serialize snapshot capture against every mapping and space ownership transition in
+  its source world. A writer-pending world gate admits the capture only after existing readers
+  leave and prevents new ones until capture ends. Process and staged space loans, commits,
+  revocations and teardown carry a permit for their owning world; a capture carries the exclusive
+  permit through its alias scan. A spawn holds the source permit before a descendant target permit.
+  This closes the alias admission boundary needed before handle-bearing writable pages can share
+  a snapshot source.
 
 ## Build, gate and release
 

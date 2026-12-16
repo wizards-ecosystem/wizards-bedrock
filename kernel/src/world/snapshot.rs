@@ -117,6 +117,10 @@ pub(crate) fn capture(
     if thread::has_virtual(&world) {
         return Err(status::BUSY);
     }
+    if registry::state(node) != Some(WorldState::Live) {
+        return Err(status::DEAD);
+    }
+    let permit = world.mapping_write(context).ok_or(status::DEAD)?;
     let count = {
         let mut life = world.life.lock_leaf();
         if registry::state(node) != Some(WorldState::Live) {
@@ -157,7 +161,14 @@ pub(crate) fn capture(
             let at = world.processes.after(last).ok_or(status::BUSY)?;
             let process = world.processes.hold(at).ok_or(status::BUSY)?;
             last = Some(at);
-            Frozen::capture(context, owner, &world, &process, set.preceding(index)?)
+            Frozen::capture(
+                context,
+                owner,
+                &world,
+                &permit,
+                &process,
+                set.preceding(index)?,
+            )
         },
     )?;
     if world.processes.after(last).is_some() || registry::state(node) != Some(WorldState::Live) {

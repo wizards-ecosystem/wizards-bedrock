@@ -202,10 +202,15 @@ impl Image {
     pub(crate) fn capture(
         context: &mut ThreadContext,
         from: &World,
+        permit: &world::MappingPermit<'_>,
         owner: &World,
         space: &mut Space,
         preceding: Option<&Self>,
     ) -> Result<Self, u32> {
+        assert!(
+            permit.belongs_to(from.node()) && permit.is_exclusive(),
+            "a space image captured without exclusive mapping admission"
+        );
         if world::root() != Some(owner.node()) || !from.scheduler_path().contains(owner.node()) {
             return Err(status::DENIED);
         }
@@ -263,7 +268,7 @@ impl Image {
                         }
                         let state = source.state();
                         if state == ObjectState::Writable {
-                            exclusive(context, from, space, memory)?;
+                            exclusive(context, from, permit, space, memory)?;
                         }
                         let seal = Origin::Object(state).seal();
                         let private = state == ObjectState::Writable
@@ -426,6 +431,7 @@ fn alias(space: &mut Space, memory: Local<MemoryObject>, before: usize) -> Optio
 fn exclusive(
     context: &mut ThreadContext,
     from: &World,
+    permit: &world::MappingPermit<'_>,
     space: &Space,
     memory: Local<MemoryObject>,
 ) -> Result<(), u32> {
@@ -440,7 +446,9 @@ fn exclusive(
             continue;
         }
         let shared = process
-            .with_space(context, |_, other| alias(other, memory, RECORDS).is_some())
+            .with_space(context, permit, |_, other| {
+                alias(other, memory, RECORDS).is_some()
+            })
             .ok_or(status::BUSY)?;
         if shared {
             return Err(status::DENIED);

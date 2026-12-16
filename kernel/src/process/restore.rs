@@ -122,6 +122,7 @@ impl Frozen {
         context: &mut ThreadContext,
         owner: &World,
         from: &World,
+        permit: &crate::world::MappingPermit<'_>,
         process: &Process,
         preceding: Option<&Self>,
     ) -> Result<Self, u32> {
@@ -134,13 +135,16 @@ impl Frozen {
             .ok_or(status::DEAD)?
             .capture(context, owner)?;
         let (table, space) = process
-            .with_space(context, |context, space| {
+            .with_space(context, permit, |context, space| {
                 if !space.admits_thread(from, continuation.entry, continuation.stack) {
                     return Err(status::DENIED);
                 }
                 let table = TableImage::capture(context, owner, from, &table, space)?;
                 let prior = preceding.map(|process| &process.space);
-                Ok((table, Image::capture(context, from, owner, space, prior)?))
+                Ok((
+                    table,
+                    Image::capture(context, from, permit, owner, space, prior)?,
+                ))
             })
             .ok_or(status::BUSY)??;
         let launch = process.launch;
@@ -167,6 +171,7 @@ impl Frozen {
             UserIsolation::Paired => true,
         };
         let node = world.node();
+        let permit = world.mapping_read(context).ok_or(status::DEAD)?;
         let thread = thread::reserve(context, node).map_err(|_| status::NO_MEMORY)?;
         let mut observer =
             ObservationPool::earmark(context, owner.arena(), 1).map_err(|_| status::NO_MEMORY)?;
@@ -258,7 +263,7 @@ impl Frozen {
                 let Some(space) = seat.take() else {
                     return false;
                 };
-                held.commit(space, 0);
+                held.commit(&permit, space, 0);
                 held.life.lock_leaf().continuation = Some(self.continuation);
                 held.event.store(self.event, Ordering::Release);
                 true

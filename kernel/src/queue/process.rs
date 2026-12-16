@@ -76,11 +76,15 @@ pub(super) fn spawn(queue: &Queue, process: Process<'_, '_>, submission: Submiss
         panic!("a take that succeeded left the bootstrap endpoint behind");
     };
     let world = process.world;
+    let Some(permit) = world.mapping_read(process.context) else {
+        process.table.restore(process.context, &moved);
+        return refuse(token, status::DEAD);
+    };
     let Some(held) = world.staged.hold(staged) else {
         process.table.restore(process.context, &moved);
         return refuse(token, status::BAD_HANDLE);
     };
-    let mut seat = match held.take() {
+    let mut seat = match held.take(&permit) {
         Ok(space) => Some(space),
         Err(absent) => {
             process.table.restore(process.context, &moved);
@@ -106,6 +110,7 @@ pub(super) fn spawn(queue: &Queue, process: Process<'_, '_>, submission: Submiss
     let spawned = process::spawn(
         process.context,
         (here, target),
+        &permit,
         &mut seat,
         begin,
         (bootstrap, granted),
@@ -113,8 +118,8 @@ pub(super) fn spawn(queue: &Queue, process: Process<'_, '_>, submission: Submiss
     let observation = match spawned {
         Ok(observation) => {
             match seat {
-                Some(copied) => held.put_back(copied),
-                None => held.spent(),
+                Some(copied) => held.put_back(&permit, copied),
+                None => held.spent(&permit),
             }
             observation
         }
@@ -122,7 +127,7 @@ pub(super) fn spawn(queue: &Queue, process: Process<'_, '_>, submission: Submiss
             let Some(space) = seat else {
                 panic!("a refused spawn kept the staged space");
             };
-            held.put_back(space);
+            held.put_back(&permit, space);
             process.table.restore(process.context, &moved);
             return refuse(token, refused(refusal));
         }
