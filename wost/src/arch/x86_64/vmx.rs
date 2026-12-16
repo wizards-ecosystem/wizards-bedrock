@@ -49,6 +49,12 @@ const PIN_DEFAULTS: u32 = 0x0000_0016;
 const PRIMARY_DEFAULTS: u32 = 0x0401_e172;
 const EXIT_DEFAULTS: u32 = 0x0003_6dff;
 const ENTRY_DEFAULTS: u32 = 0x0000_11ff;
+const GUEST_DATA_GPA: u64 = 0x1000;
+const GUEST_DATA_VALUE: u8 = 0x5a;
+const FIRST_VMCALL_RIP: u64 = 5;
+const SECOND_VMCALL_RIP: u64 = 9;
+const EPT_PAGE_BYTES: u64 = 4096;
+const EPT_LEAVES: u64 = 512;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Failure {
@@ -60,6 +66,10 @@ pub enum Failure {
     UnexpectedExit(u64),
     UnexpectedInstructionLength(u64),
     UnexpectedGuestRip { expected: u64, actual: u64 },
+    InvalidGuestAddress(u64),
+    DuplicateGuestAddress(u64),
+    GuestDataUnreadable,
+    UnexpectedGuestData(u8),
 }
 
 impl fmt::Display for Failure {
@@ -78,6 +88,19 @@ impl fmt::Display for Failure {
             }
             Self::UnexpectedGuestRip { expected, actual } => {
                 write!(formatter, "guest RIP {actual:#x}, expected {expected:#x}")
+            }
+            Self::InvalidGuestAddress(address) => {
+                write!(
+                    formatter,
+                    "guest address {address:#x} is outside the EPT table"
+                )
+            }
+            Self::DuplicateGuestAddress(address) => {
+                write!(formatter, "guest address {address:#x} is already mapped")
+            }
+            Self::GuestDataUnreadable => formatter.write_str("guest data frame is unreadable"),
+            Self::UnexpectedGuestData(value) => {
+                write!(formatter, "guest data holds {value:#x} after VM exit")
             }
         }
     }
@@ -107,7 +130,7 @@ impl Vcpu {
     }
 
     pub fn smoke(self, context: &mut ThreadContext) -> Result<(), Failure> {
-        smoke(self.pages.seal(context), context)
+        smoke(self.pages.seal(context)?, context)
     }
 }
 
@@ -123,6 +146,7 @@ struct UnsealedEpt {
     directory: ArenaFrame,
     table: ArenaFrame,
     guest: ArenaFrame,
+    data: ArenaFrame,
 }
 
 struct Ept {
@@ -131,6 +155,12 @@ struct Ept {
     directory: ArenaFrame,
     table: ArenaFrame,
     guest: Option<SealedFrame>,
+    data: ArenaFrame,
+}
+
+enum Leaf<'frame> {
+    Executable(&'frame SealedFrame),
+    Writable(&'frame ArenaFrame),
 }
 
 struct ActiveEpt(Option<Ept>);
@@ -144,6 +174,15 @@ impl ActiveEpt {
         invept(eptp)?;
         self.0.take().ok_or(Failure::InvalidEptState)
     }
+
+    fn data_byte(&self) -> Result<u8, Failure> {
+        let ept = self.0.as_ref().ok_or(Failure::InvalidEptState)?;
+        let mut value = [0];
+        ept.data
+            .read_at(0, &mut value)
+            .then_some(value[0])
+            .ok_or(Failure::GuestDataUnreadable)
+    }
 }
 
 impl Drop for ActiveEpt {
@@ -156,7 +195,7 @@ impl Drop for ActiveEpt {
 
 impl UnsealedPages {
     fn new(context: &mut ThreadContext, arena: ArenaId) -> Result<Self, Failure> {
-        let mut earmark = pool::earmark(context, arena, 7).map_err(|_| Failure::NoMemory)?;
+        let mut earmark = pool::earmark(context, arena, 8).map_err(|_| Failure::NoMemory)?;
         let mut take = |kind| earmark.take(kind).ok_or(Failure::NoMemory);
         let vmxon = take(FrameKind::ArenaData)?;
         let vmcs = take(FrameKind::ArenaData)?;
@@ -166,16 +205,17 @@ impl UnsealedPages {
             take(FrameKind::Table)?,
             take(FrameKind::Table)?,
             take(FrameKind::ArenaData)?,
+            take(FrameKind::ArenaData)?,
         )?;
         Ok(Self { vmxon, vmcs, ept })
     }
 
-    fn seal(self, context: &mut ThreadContext) -> Pages {
-        Pages {
+    fn seal(self, context: &mut ThreadContext) -> Result<Pages, Failure> {
+        Ok(Pages {
             vmxon: self.vmxon,
             vmcs: self.vmcs,
-            ept: Some(self.ept.seal(context)),
-        }
+            ept: Some(self.ept.seal(context)?),
+        })
     }
 }
 
@@ -212,11 +252,28 @@ impl UnsealedEpt {
         mut directory: ArenaFrame,
         table: ArenaFrame,
         mut guest: ArenaFrame,
+        data: ArenaFrame,
     ) -> Result<Self, Failure> {
         if !pml4.write_at(0, &(pdpt.address().get() | 7).to_le_bytes())
             || !pdpt.write_at(0, &(directory.address().get() | 7).to_le_bytes())
             || !directory.write_at(0, &(table.address().get() | 7).to_le_bytes())
-            || !guest.write_at(0, &[0x0f, 0x01, 0xc1, 0x90, 0x0f, 0x01, 0xc1])
+            || !guest.write_at(
+                0,
+                &[
+                    0xc6,
+                    0x06,
+                    0x00,
+                    0x10,
+                    GUEST_DATA_VALUE,
+                    0x0f,
+                    0x01,
+                    0xc1,
+                    0x90,
+                    0x0f,
+                    0x01,
+                    0xc1,
+                ],
+            )
         {
             return Err(Failure::NoMemory);
         }
@@ -226,16 +283,18 @@ impl UnsealedEpt {
             directory,
             table,
             guest,
+            data,
         })
     }
 
-    fn seal(self, context: &mut ThreadContext) -> Ept {
+    fn seal(self, context: &mut ThreadContext) -> Result<Ept, Failure> {
         let Self {
             pml4,
             pdpt,
             directory,
             mut table,
             guest,
+            data,
         } = self;
         let mut flush = Flush::none();
         let sealed = ArenaFrame::seal_batch(
@@ -250,17 +309,27 @@ impl UnsealedEpt {
             .unwrap_or_else(|| panic!("the guest code frame did not seal"))
             .finish()
             .unwrap_or_else(|_| panic!("the guest code frame seal did not flush"));
-        assert!(
-            table.write_at(0, &(guest.address().get() | 5 | (6 << 3)).to_le_bytes()),
-            "the EPT leaf refused its sealed guest frame"
-        );
-        Ept {
+        let mapping = map_leaf(&mut table, 0, Leaf::Executable(&guest))
+            .and_then(|()| map_leaf(&mut table, GUEST_DATA_GPA, Leaf::Writable(&data)));
+        if let Err(reason) = mapping {
+            assert!(
+                table.write_at(0, &[0; 16]),
+                "the unused EPT refused leaf removal"
+            );
+            drop((pml4, pdpt, directory, table, data));
+            let mut flush = Flush::none();
+            guest.release(&mut flush);
+            flush.wait(context);
+            return Err(reason);
+        }
+        Ok(Ept {
             pml4,
             pdpt,
             directory,
             table,
             guest: Some(guest),
-        }
+            data,
+        })
     }
 }
 
@@ -270,15 +339,41 @@ impl Ept {
     }
 
     fn retire(mut self, context: &mut ThreadContext) {
+        assert!(
+            self.table.write_at(0, &[0; 16]),
+            "the retired EPT refused leaf removal"
+        );
         let guest = self
             .guest
             .take()
             .unwrap_or_else(|| panic!("the EPT guest code frame was already released"));
+        drop((self.pml4, self.pdpt, self.directory, self.table, self.data));
         let mut flush = Flush::none();
         guest.release(&mut flush);
         flush.wait(context);
-        drop((self.pml4, self.pdpt, self.directory, self.table));
     }
+}
+
+fn map_leaf(table: &mut ArenaFrame, gpa: u64, leaf: Leaf<'_>) -> Result<(), Failure> {
+    if !gpa.is_multiple_of(EPT_PAGE_BYTES) || gpa / EPT_PAGE_BYTES >= EPT_LEAVES {
+        return Err(Failure::InvalidGuestAddress(gpa));
+    }
+    let offset = (gpa / EPT_PAGE_BYTES) as usize * 8;
+    let mut previous = [0; 8];
+    if !table.read_at(offset, &mut previous) {
+        return Err(Failure::NoMemory);
+    }
+    if previous != [0; 8] {
+        return Err(Failure::DuplicateGuestAddress(gpa));
+    }
+    let (address, permissions) = match leaf {
+        Leaf::Executable(frame) => (frame.address().get(), 5),
+        Leaf::Writable(frame) => (frame.address().get(), 3),
+    };
+    table
+        .write_at(offset, &(address | permissions | (6 << 3)).to_le_bytes())
+        .then_some(())
+        .ok_or(Failure::NoMemory)
 }
 
 struct Capabilities {
@@ -725,11 +820,18 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
             if !enter(false) {
                 return Err(Failure::Instruction("VMLAUNCH", vmread(0x4400)?));
             }
-            vmwrite(GUEST_RIP, expect_vmcall(0)?)?;
+            vmwrite(GUEST_RIP, expect_vmcall(FIRST_VMCALL_RIP)?)?;
             if !enter(true) {
                 return Err(Failure::Instruction("VMRESUME", vmread(0x4400)?));
             }
-            expect_vmcall(4)?;
+            expect_vmcall(SECOND_VMCALL_RIP)?;
+            let value = active_ept
+                .as_ref()
+                .ok_or(Failure::InvalidEptState)?
+                .data_byte()?;
+            if value != GUEST_DATA_VALUE {
+                return Err(Failure::UnexpectedGuestData(value));
+            }
             Ok(())
         })();
         let clear_error = loaded

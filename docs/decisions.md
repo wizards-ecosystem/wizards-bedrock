@@ -1827,6 +1827,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   map never aliases executable guest code. After VMCS clear and INVEPT, VMXOFF and restored
   interrupts, release the sealed frame and wait for its direct-map flush. A failure to clear or
   invalidate still retains any frame hardware might name.
+- **D-910** Map guest pages through their owning frame type: sealed frames can be EPT read-execute,
+  writable arena frames can be EPT read-write without execute. Check guest page alignment, range
+  and duplicate leaves before publication. The first witness gives code and data separate pages;
+  guest writes must be observed through the data owner after exit. Clear leaves before returning
+  either frame to the arena.
 
 ## Build, gate and release
 
