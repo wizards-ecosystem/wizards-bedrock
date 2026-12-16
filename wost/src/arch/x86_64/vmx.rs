@@ -2,11 +2,12 @@ use core::arch::asm;
 use core::arch::x86_64::__cpuid_count;
 use core::fmt;
 
-use crate::mm::pool::{self, ArenaFrame, ArenaId, FrameKind};
+use crate::mm::pool::{self, ArenaFrame, ArenaId, FrameKind, SealedFrame};
 use crate::sync::ThreadContext;
 
 use super::interrupt;
 use super::msr;
+use super::paging::Flush;
 use super::segment;
 use super::table::TablePointer;
 
@@ -89,7 +90,7 @@ struct Pages {
 }
 
 pub struct Vcpu {
-    pages: Pages,
+    pages: UnsealedPages,
 }
 
 impl fmt::Debug for Vcpu {
@@ -101,13 +102,27 @@ impl fmt::Debug for Vcpu {
 impl Vcpu {
     pub fn new(context: &mut ThreadContext, arena: ArenaId) -> Result<Self, Failure> {
         Ok(Self {
-            pages: Pages::new(context, arena)?,
+            pages: UnsealedPages::new(context, arena)?,
         })
     }
 
-    pub fn smoke(self, _context: &mut ThreadContext) -> Result<(), Failure> {
-        smoke(self.pages)
+    pub fn smoke(self, context: &mut ThreadContext) -> Result<(), Failure> {
+        smoke(self.pages.seal(context), context)
     }
+}
+
+struct UnsealedPages {
+    vmxon: ArenaFrame,
+    vmcs: ArenaFrame,
+    ept: UnsealedEpt,
+}
+
+struct UnsealedEpt {
+    pml4: ArenaFrame,
+    pdpt: ArenaFrame,
+    directory: ArenaFrame,
+    table: ArenaFrame,
+    guest: ArenaFrame,
 }
 
 struct Ept {
@@ -115,7 +130,7 @@ struct Ept {
     pdpt: ArenaFrame,
     directory: ArenaFrame,
     table: ArenaFrame,
-    guest: ArenaFrame,
+    guest: Option<SealedFrame>,
 }
 
 struct ActiveEpt(Option<Ept>);
@@ -125,10 +140,9 @@ impl ActiveEpt {
         Self(Some(ept))
     }
 
-    fn retire(mut self, eptp: u64) -> Result<(), Failure> {
+    fn retire(mut self, eptp: u64) -> Result<Ept, Failure> {
         invept(eptp)?;
-        drop(self.0.take());
-        Ok(())
+        self.0.take().ok_or(Failure::InvalidEptState)
     }
 }
 
@@ -140,30 +154,42 @@ impl Drop for ActiveEpt {
     }
 }
 
-impl Pages {
+impl UnsealedPages {
     fn new(context: &mut ThreadContext, arena: ArenaId) -> Result<Self, Failure> {
         let mut earmark = pool::earmark(context, arena, 7).map_err(|_| Failure::NoMemory)?;
         let mut take = |kind| earmark.take(kind).ok_or(Failure::NoMemory);
-        Ok(Self {
-            vmxon: take(FrameKind::ArenaData)?,
-            vmcs: take(FrameKind::ArenaData)?,
-            ept: Some(Ept {
-                pml4: take(FrameKind::Table)?,
-                pdpt: take(FrameKind::Table)?,
-                directory: take(FrameKind::Table)?,
-                table: take(FrameKind::Table)?,
-                guest: take(FrameKind::ArenaData)?,
-            }),
-        })
+        let vmxon = take(FrameKind::ArenaData)?;
+        let vmcs = take(FrameKind::ArenaData)?;
+        let ept = UnsealedEpt::new(
+            take(FrameKind::Table)?,
+            take(FrameKind::Table)?,
+            take(FrameKind::Table)?,
+            take(FrameKind::Table)?,
+            take(FrameKind::ArenaData)?,
+        )?;
+        Ok(Self { vmxon, vmcs, ept })
     }
 
+    fn seal(self, context: &mut ThreadContext) -> Pages {
+        Pages {
+            vmxon: self.vmxon,
+            vmcs: self.vmcs,
+            ept: Some(self.ept.seal(context)),
+        }
+    }
+}
+
+impl Pages {
     fn prepare(&mut self, revision: u32) -> Result<u64, Failure> {
         if !self.vmxon.write_at(0, &revision.to_le_bytes())
             || !self.vmcs.write_at(0, &revision.to_le_bytes())
         {
             return Err(Failure::NoMemory);
         }
-        self.ept.as_mut().ok_or(Failure::InvalidEptState)?.prepare()
+        self.ept
+            .as_ref()
+            .map(Ept::address)
+            .ok_or(Failure::InvalidEptState)
     }
 
     fn activate_ept(&mut self) -> Result<ActiveEpt, Failure> {
@@ -171,30 +197,87 @@ impl Pages {
             self.ept.take().ok_or(Failure::InvalidEptState)?,
         ))
     }
+
+    fn retire(mut self, context: &mut ThreadContext) {
+        if let Some(ept) = self.ept.take() {
+            ept.retire(context);
+        }
+    }
 }
 
-impl Ept {
-    fn prepare(&mut self) -> Result<u64, Failure> {
-        if !self
-            .pml4
-            .write_at(0, &(self.pdpt.address().get() | 7).to_le_bytes())
-            || !self
-                .pdpt
-                .write_at(0, &(self.directory.address().get() | 7).to_le_bytes())
-            || !self
-                .directory
-                .write_at(0, &(self.table.address().get() | 7).to_le_bytes())
-            || !self.table.write_at(
-                0,
-                &(self.guest.address().get() | 5 | (6 << 3)).to_le_bytes(),
-            )
-            || !self
-                .guest
-                .write_at(0, &[0x0f, 0x01, 0xc1, 0x90, 0x0f, 0x01, 0xc1])
+impl UnsealedEpt {
+    fn new(
+        mut pml4: ArenaFrame,
+        mut pdpt: ArenaFrame,
+        mut directory: ArenaFrame,
+        table: ArenaFrame,
+        mut guest: ArenaFrame,
+    ) -> Result<Self, Failure> {
+        if !pml4.write_at(0, &(pdpt.address().get() | 7).to_le_bytes())
+            || !pdpt.write_at(0, &(directory.address().get() | 7).to_le_bytes())
+            || !directory.write_at(0, &(table.address().get() | 7).to_le_bytes())
+            || !guest.write_at(0, &[0x0f, 0x01, 0xc1, 0x90, 0x0f, 0x01, 0xc1])
         {
             return Err(Failure::NoMemory);
         }
-        Ok(self.pml4.address().get() | 6 | (3 << 3))
+        Ok(Self {
+            pml4,
+            pdpt,
+            directory,
+            table,
+            guest,
+        })
+    }
+
+    fn seal(self, context: &mut ThreadContext) -> Ept {
+        let Self {
+            pml4,
+            pdpt,
+            directory,
+            mut table,
+            guest,
+        } = self;
+        let mut flush = Flush::none();
+        let sealed = ArenaFrame::seal_batch(
+            [Some(guest), None, None, None, None, None, None, None],
+            &mut flush,
+        );
+        flush.wait(context);
+        let guest = sealed
+            .into_iter()
+            .next()
+            .flatten()
+            .unwrap_or_else(|| panic!("the guest code frame did not seal"))
+            .finish()
+            .unwrap_or_else(|_| panic!("the guest code frame seal did not flush"));
+        assert!(
+            table.write_at(0, &(guest.address().get() | 5 | (6 << 3)).to_le_bytes()),
+            "the EPT leaf refused its sealed guest frame"
+        );
+        Ept {
+            pml4,
+            pdpt,
+            directory,
+            table,
+            guest: Some(guest),
+        }
+    }
+}
+
+impl Ept {
+    fn address(&self) -> u64 {
+        self.pml4.address().get() | 6 | (3 << 3)
+    }
+
+    fn retire(mut self, context: &mut ThreadContext) {
+        let guest = self
+            .guest
+            .take()
+            .unwrap_or_else(|| panic!("the EPT guest code frame was already released"));
+        let mut flush = Flush::none();
+        guest.release(&mut flush);
+        flush.wait(context);
+        drop((self.pml4, self.pdpt, self.directory, self.table));
     }
 }
 
@@ -614,7 +697,7 @@ fn restore_data_selectors(ds: u16, es: u16) {
     }
 }
 
-fn smoke(mut pages: Pages) -> Result<(), Failure> {
+fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
     let exclusion = interrupt::disable();
     let before_cr4 = cr4();
     let before_cr0 = cr0();
@@ -658,7 +741,13 @@ fn smoke(mut pages: Pages) -> Result<(), Failure> {
                 drop(active);
                 error
             } else {
-                active.retire(eptp).err()
+                match active.retire(eptp) {
+                    Ok(ept) => {
+                        pages.ept = Some(ept);
+                        None
+                    }
+                    Err(reason) => Some(reason),
+                }
             }
         });
         vmxoff();
@@ -672,9 +761,11 @@ fn smoke(mut pages: Pages) -> Result<(), Failure> {
             None => result,
         }
     })();
+    exclusion.restore();
     if retain_pages {
         core::mem::forget(pages);
+    } else {
+        pages.retire(context);
     }
-    exclusion.restore();
     result
 }

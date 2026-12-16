@@ -1823,6 +1823,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   processor. Native world freeze and snapshot refuse a world with a virtual thread until guest
   registers, memory and devices have one coherent capture boundary. The threaded VMX witness is
   a one-shot mechanism check, not evidence of guest preemption or Linux box cloning.
+- **D-909** Seal an executable guest frame before publishing its EPT leaf, so the writable direct
+  map never aliases executable guest code. After VMCS clear and INVEPT, VMXOFF and restored
+  interrupts, release the sealed frame and wait for its direct-map flush. A failure to clear or
+  invalidate still retains any frame hardware might name.
 
 ## Build, gate and release
 
