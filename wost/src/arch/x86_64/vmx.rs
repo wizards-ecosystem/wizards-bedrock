@@ -2,8 +2,8 @@ use core::arch::asm;
 use core::arch::x86_64::__cpuid_count;
 use core::fmt;
 
-use crate::mm::pool::{self, ArenaFrame, ArenaId, FrameKind, SealedFrame};
-use crate::mm::slab::{Blank, ObjectPage};
+use crate::mm::pool::{self, ArenaFrame, ArenaId, Earmark, FrameKind, SealedFrame};
+use crate::mm::slab::ObjectPage;
 use crate::sync::ThreadContext;
 
 use super::interrupt;
@@ -65,7 +65,21 @@ const FIRST_VMCALL_RIP: u64 = 35;
 const SECOND_VMCALL_RIP: u64 = 51;
 const EPT_PAGE_BYTES: u64 = 4096;
 const EPT_LEAVES: u64 = 512;
-const GUEST_PAGE_SLOTS: usize = 16;
+const EPT_REGION_BYTES: u64 = EPT_PAGE_BYTES * EPT_LEAVES;
+const EPT_REGIONS: u64 = 512;
+const EPT_GUEST_BYTES: u64 = EPT_REGION_BYTES * EPT_REGIONS;
+const REGION_CHUNKS: usize = 8;
+const REGIONS_PER_CHUNK: usize = 64;
+const SLOT_PAGES: usize = 8;
+const GUEST_PAGE_SLOTS: usize = 64;
+const INITIAL_GUEST_OWNER_FRAMES: u32 = 4;
+const INITIAL_GUEST_DATA_FRAMES: u32 = 3;
+const EXTRA_GUEST_WITNESS_PAGES: u32 = 13;
+const _: () = assert!(
+    REGION_CHUNKS * REGIONS_PER_CHUNK == EPT_REGIONS as usize
+        && SLOT_PAGES * GUEST_PAGE_SLOTS == EPT_LEAVES as usize,
+    "guest owner indices must cover every EPT directory and leaf entry"
+);
 const _: () = assert!(
     xstate::CEILING * 2 <= EPT_PAGE_BYTES as usize,
     "a virtual processor's XSTATE images exceed one frame"
@@ -157,7 +171,6 @@ pub enum Failure {
     UnexpectedGuestRip { expected: u64, actual: u64 },
     InvalidGuestAddress(u64),
     DuplicateGuestAddress(u64),
-    GuestPageSlotsFull,
     GuestDataUnreadable,
     UnexpectedGuestData(u8),
     UnexpectedGuestSparse(u8, u8),
@@ -195,7 +208,6 @@ impl fmt::Display for Failure {
             Self::DuplicateGuestAddress(address) => {
                 write!(formatter, "guest address {address:#x} is already mapped")
             }
-            Self::GuestPageSlotsFull => formatter.write_str("guest page set is full"),
             Self::GuestDataUnreadable => formatter.write_str("guest data frame is unreadable"),
             Self::UnexpectedGuestData(value) => {
                 write!(formatter, "guest data holds {value:#x} after VM exit")
@@ -259,13 +271,21 @@ impl Vcpu {
 
     pub fn smoke(self, context: &mut ThreadContext) -> Result<(), Failure> {
         let arena = self.pages.vmxon.arena();
-        let mut earmark = pool::earmark(context, arena, 4).map_err(|_| Failure::NoMemory)?;
+        let mut earmark = pool::earmark(
+            context,
+            arena,
+            INITIAL_GUEST_OWNER_FRAMES + INITIAL_GUEST_DATA_FRAMES + EXTRA_GUEST_WITNESS_PAGES,
+        )
+        .map_err(|_| Failure::NoMemory)?;
         let extended = earmark
             .take(FrameKind::ArenaData)
             .ok_or(Failure::NoMemory)?;
-        let metadata = earmark
-            .take(FrameKind::ArenaObject)
-            .ok_or(Failure::NoMemory)?;
+        let mut metadata = || {
+            earmark
+                .take(FrameKind::ArenaObject)
+                .ok_or(Failure::NoMemory)
+        };
+        let metadata = [metadata()?, metadata()?, metadata()?, metadata()?];
         let sparse = earmark
             .take(FrameKind::ArenaData)
             .ok_or(Failure::NoMemory)?;
@@ -274,7 +294,7 @@ impl Vcpu {
             .ok_or(Failure::NoMemory)?;
         smoke(
             self.pages
-                .seal(context, extended, metadata, sparse, generated)?,
+                .seal(context, extended, metadata, sparse, generated, &mut earmark)?,
             context,
         )
     }
@@ -356,7 +376,6 @@ struct Ept {
     pml4: ArenaFrame,
     pdpt: ArenaFrame,
     directory: ArenaFrame,
-    table: ArenaFrame,
     pages: GuestPageSet,
 }
 
@@ -367,7 +386,7 @@ enum GuestPage {
 }
 
 struct GuestEntry {
-    index: u16,
+    index: u32,
     page: GuestPage,
 }
 
@@ -375,13 +394,32 @@ struct GuestSlots {
     entries: [Option<GuestEntry>; GUEST_PAGE_SLOTS],
 }
 
-impl Blank for GuestSlots {
-    const BLANK: Self = Self {
-        entries: [const { None }; GUEST_PAGE_SLOTS],
-    };
+struct GuestRegion {
+    table: ArenaFrame,
+    slots: [Option<ObjectPage<GuestSlots, 1>>; SLOT_PAGES],
 }
 
-struct GuestPageSet(ObjectPage<GuestSlots, 1>);
+struct RegionChunk {
+    regions: [Option<ObjectPage<GuestRegion, 1>>; REGIONS_PER_CHUNK],
+}
+
+struct RegionDirectory {
+    chunks: [Option<ObjectPage<RegionChunk, 1>>; REGION_CHUNKS],
+}
+
+struct GuestPageSet(ObjectPage<RegionDirectory, 1>);
+
+fn owner_page<T>(frame: ArenaFrame, value: T) -> ObjectPage<T, 1> {
+    let mut page = ObjectPage::<T, 1>::open(frame, 0);
+    let issued = page
+        .insert_with(|| value)
+        .unwrap_or_else(|| panic!("a new guest owner page refused its only slot"));
+    assert!(
+        issued.slot == 0 && issued.generation == 0,
+        "a new guest owner page has the wrong identity"
+    );
+    page
+}
 
 impl GuestPage {
     fn leaf(&self) -> Leaf<'_> {
@@ -401,71 +439,211 @@ impl GuestPage {
 }
 
 impl GuestPageSet {
-    fn new(metadata: ArenaFrame) -> Self {
-        let mut page = ObjectPage::<GuestSlots, 1>::open(metadata, 0);
-        let issued = page
-            .insert_blank()
-            .unwrap_or_else(|| panic!("a new guest page set refused its only slot"));
-        assert!(
-            issued.slot == 0 && issued.generation == 0,
-            "a new guest page set has the wrong identity"
+    fn new(metadata: [ArenaFrame; 4], table: ArenaFrame) -> Self {
+        let [root_frame, chunk_frame, region_frame, slot_frame] = metadata;
+        let slots = owner_page(
+            slot_frame,
+            GuestSlots {
+                entries: [const { None }; GUEST_PAGE_SLOTS],
+            },
         );
-        Self(page)
+        let mut region = owner_page(
+            region_frame,
+            GuestRegion {
+                table,
+                slots: core::array::from_fn(|_| None),
+            },
+        );
+        region
+            .get_mut(0, 0)
+            .unwrap_or_else(|| panic!("a new guest region lost its owner"))
+            .slots[0] = Some(slots);
+        let mut chunk = owner_page(
+            chunk_frame,
+            RegionChunk {
+                regions: core::array::from_fn(|_| None),
+            },
+        );
+        chunk
+            .get_mut(0, 0)
+            .unwrap_or_else(|| panic!("a new guest chunk lost its owner"))
+            .regions[0] = Some(region);
+        let mut root = owner_page(
+            root_frame,
+            RegionDirectory {
+                chunks: core::array::from_fn(|_| None),
+            },
+        );
+        root.get_mut(0, 0)
+            .unwrap_or_else(|| panic!("a new guest directory lost its owner"))
+            .chunks[0] = Some(chunk);
+        Self(root)
     }
 
-    fn slots(&self) -> &GuestSlots {
+    fn root(&self) -> &RegionDirectory {
         self.0
             .get(0, 0)
-            .unwrap_or_else(|| panic!("a guest page set lost its slots"))
+            .unwrap_or_else(|| panic!("a guest directory lost its owner"))
     }
 
-    fn slots_mut(&mut self) -> &mut GuestSlots {
+    fn root_mut(&mut self) -> &mut RegionDirectory {
         self.0
             .get_mut(0, 0)
-            .unwrap_or_else(|| panic!("a guest page set lost its slots"))
+            .unwrap_or_else(|| panic!("a guest directory lost its owner"))
+    }
+
+    fn region(&self, index: usize) -> Option<&GuestRegion> {
+        self.root()
+            .chunks
+            .get(index / REGIONS_PER_CHUNK)?
+            .as_ref()?
+            .get(0, 0)?
+            .regions
+            .get(index % REGIONS_PER_CHUNK)?
+            .as_ref()?
+            .get(0, 0)
+    }
+
+    fn region_mut(&mut self, index: usize) -> Option<&mut GuestRegion> {
+        self.root_mut()
+            .chunks
+            .get_mut(index / REGIONS_PER_CHUNK)?
+            .as_mut()?
+            .get_mut(0, 0)?
+            .regions
+            .get_mut(index % REGIONS_PER_CHUNK)?
+            .as_mut()?
+            .get_mut(0, 0)
+    }
+
+    fn entry(&self, index: u32) -> Option<&GuestEntry> {
+        let page = index as usize;
+        self.region(page / EPT_LEAVES as usize)?
+            .slots
+            .get(page / GUEST_PAGE_SLOTS % SLOT_PAGES)?
+            .as_ref()?
+            .get(0, 0)?
+            .entries
+            .get(page % GUEST_PAGE_SLOTS)?
+            .as_ref()
     }
 
     fn map_guest(
         &mut self,
-        table: &mut ArenaFrame,
+        context: &mut ThreadContext,
+        directory: &mut ArenaFrame,
         gpa: u64,
         page: GuestPage,
     ) -> Result<(), (Failure, GuestPage)> {
-        if !gpa.is_multiple_of(EPT_PAGE_BYTES) || gpa / EPT_PAGE_BYTES >= EPT_LEAVES {
+        if !gpa.is_multiple_of(EPT_PAGE_BYTES) || gpa >= EPT_GUEST_BYTES {
             return Err((Failure::InvalidGuestAddress(gpa), page));
         }
-        let kind = match &page {
-            GuestPage::Executable(frame) => frame.kind(),
-            GuestPage::Writable(frame) => frame.kind(),
+        let (kind, arena) = match &page {
+            GuestPage::Executable(frame) => (frame.kind(), frame.arena()),
+            GuestPage::Writable(frame) => (frame.kind(), frame.arena()),
             GuestPage::Revoked(_) => return Err((Failure::InvalidEptState, page)),
         };
-        if kind != FrameKind::ArenaData {
-            return Err((Failure::Unsupported("guest page frame kind"), page));
+        if kind != FrameKind::ArenaData || arena != directory.arena() {
+            return Err((Failure::Unsupported("guest page frame owner"), page));
         }
-        let index = (gpa / EPT_PAGE_BYTES) as u16;
-        if self
-            .slots()
-            .entries
-            .iter()
-            .flatten()
-            .any(|entry| entry.index == index)
-        {
+        let index = (gpa / EPT_PAGE_BYTES) as u32;
+        if self.entry(index).is_some() {
             return Err((Failure::DuplicateGuestAddress(gpa), page));
         }
-        let Some(at) = self.slots().entries.iter().position(Option::is_none) else {
-            return Err((Failure::GuestPageSlotsFull, page));
+        let region_index = (gpa / EPT_REGION_BYTES) as usize;
+        let chunk_index = region_index / REGIONS_PER_CHUNK;
+        let region_in_chunk = region_index % REGIONS_PER_CHUNK;
+        let slot_page = (index as usize / GUEST_PAGE_SLOTS) % SLOT_PAGES;
+        let slot_index = index as usize % GUEST_PAGE_SLOTS;
+        let chunk_missing = self.root().chunks[chunk_index].is_none();
+        let region_missing = self.region(region_index).is_none();
+        let slot_missing = self
+            .region(region_index)
+            .and_then(|region| region.slots[slot_page].as_ref())
+            .is_none();
+        let mut directory_leaf = [0; 8];
+        if !directory.read_at(region_index * 8, &mut directory_leaf) {
+            return Err((Failure::NoMemory, page));
+        }
+        let expected = self
+            .region(region_index)
+            .map_or(0, |region| region.table.address().get() | 7);
+        if u64::from_le_bytes(directory_leaf) != expected {
+            return Err((Failure::InvalidEptState, page));
+        }
+        let needed = usize::from(chunk_missing)
+            + usize::from(slot_missing)
+            + 2 * usize::from(region_missing);
+        let mut earmark = if needed == 0 {
+            None
+        } else {
+            match pool::earmark(context, directory.arena(), needed as u32) {
+                Ok(earmark) => Some(earmark),
+                Err(_) => return Err((Failure::NoMemory, page)),
+            }
         };
-        let slot = &mut self.slots_mut().entries[at];
+        let mut take = |kind| {
+            earmark
+                .as_mut()
+                .and_then(|earmark| earmark.take(kind))
+                .unwrap_or_else(|| panic!("guest page metadata outran its reservation"))
+        };
+        if chunk_missing {
+            self.root_mut().chunks[chunk_index] = Some(owner_page(
+                take(FrameKind::ArenaObject),
+                RegionChunk {
+                    regions: core::array::from_fn(|_| None),
+                },
+            ));
+        }
+        if region_missing {
+            let table = take(FrameKind::Table);
+            let address = table.address().get();
+            self.root_mut().chunks[chunk_index]
+                .as_mut()
+                .unwrap_or_else(|| panic!("a guest chunk vanished before region insertion"))
+                .get_mut(0, 0)
+                .unwrap_or_else(|| panic!("a guest chunk lost its owner"))
+                .regions[region_in_chunk] = Some(owner_page(
+                take(FrameKind::ArenaObject),
+                GuestRegion {
+                    table,
+                    slots: core::array::from_fn(|_| None),
+                },
+            ));
+            assert!(
+                directory.write_at(region_index * 8, &(address | 7).to_le_bytes()),
+                "a guest directory refused a reserved region"
+            );
+        }
+        if slot_missing {
+            self.region_mut(region_index)
+                .unwrap_or_else(|| panic!("a guest region vanished before slot insertion"))
+                .slots[slot_page] = Some(owner_page(
+                take(FrameKind::ArenaObject),
+                GuestSlots {
+                    entries: [const { None }; GUEST_PAGE_SLOTS],
+                },
+            ));
+        }
+        let region = self
+            .region_mut(region_index)
+            .unwrap_or_else(|| panic!("a guest region vanished before mapping"));
+        let slot = &mut region.slots[slot_page]
+            .as_mut()
+            .unwrap_or_else(|| panic!("a guest slot page vanished before mapping"))
+            .get_mut(0, 0)
+            .unwrap_or_else(|| panic!("a guest slot page lost its owner"))
+            .entries[slot_index];
         *slot = Some(GuestEntry { index, page });
-        let result = map_leaf(
-            table,
+        if let Err(reason) = map_leaf(
+            &mut region.table,
             gpa,
             slot.as_ref()
                 .unwrap_or_else(|| panic!("a guest page vanished before mapping"))
                 .page
                 .leaf(),
-        );
-        if let Err(reason) = result {
+        ) {
             let page = slot
                 .take()
                 .unwrap_or_else(|| panic!("a refused guest page vanished"))
@@ -476,48 +654,42 @@ impl GuestPageSet {
     }
 
     fn read_writable(&self, gpa: u64, offset: usize, into: &mut [u8]) -> bool {
-        let Some(index) = u16::try_from(gpa / EPT_PAGE_BYTES).ok() else {
+        if gpa >= EPT_GUEST_BYTES {
             return false;
-        };
-        self.slots()
-            .entries
-            .iter()
-            .flatten()
-            .find(|entry| entry.index == index)
+        }
+        self.entry((gpa / EPT_PAGE_BYTES) as u32)
             .is_some_and(|entry| match &entry.page {
                 GuestPage::Writable(frame) => frame.read_at(offset, into),
                 GuestPage::Executable(_) | GuestPage::Revoked(_) => false,
             })
     }
 
-    fn revoke_writable(
-        &mut self,
-        table: &mut ArenaFrame,
-        gpa: u64,
-        eptp: u64,
-    ) -> Result<(), Failure> {
-        let index = u16::try_from(gpa / EPT_PAGE_BYTES)
-            .ok()
-            .filter(|_| gpa.is_multiple_of(EPT_PAGE_BYTES))
+    fn revoke_writable(&mut self, gpa: u64, eptp: u64) -> Result<(), Failure> {
+        if !gpa.is_multiple_of(EPT_PAGE_BYTES) || gpa >= EPT_GUEST_BYTES {
+            return Err(Failure::InvalidGuestAddress(gpa));
+        }
+        let index = (gpa / EPT_PAGE_BYTES) as u32;
+        let region = self
+            .region_mut((gpa / EPT_REGION_BYTES) as usize)
             .ok_or(Failure::InvalidGuestAddress(gpa))?;
-        let slot = self
-            .slots_mut()
-            .entries
-            .iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|entry| entry.index == index))
-            .ok_or(Failure::InvalidGuestAddress(gpa))?;
-        let entry = slot.as_ref().ok_or(Failure::InvalidEptState)?;
+        let slot = &mut region.slots[index as usize / GUEST_PAGE_SLOTS % SLOT_PAGES]
+            .as_mut()
+            .ok_or(Failure::InvalidGuestAddress(gpa))?
+            .get_mut(0, 0)
+            .ok_or(Failure::InvalidEptState)?
+            .entries[index as usize % GUEST_PAGE_SLOTS];
+        let entry = slot.as_ref().ok_or(Failure::InvalidGuestAddress(gpa))?;
         let GuestPage::Writable(frame) = &entry.page else {
             return Err(Failure::InvalidEptState);
         };
-        let offset = usize::from(index) * 8;
+        let offset = index as usize % EPT_LEAVES as usize * 8;
         let mut leaf = [0; 8];
-        if !table.read_at(offset, &mut leaf)
+        if !region.table.read_at(offset, &mut leaf)
             || u64::from_le_bytes(leaf) != (frame.address().get() | 3 | (6 << 3))
         {
             return Err(Failure::InvalidEptState);
         }
-        if !table.write_at(offset, &[0; 8]) {
+        if !region.table.write_at(offset, &[0; 8]) {
             return Err(Failure::NoMemory);
         }
         invept(eptp)?;
@@ -534,20 +706,20 @@ impl GuestPageSet {
         Ok(())
     }
 
-    fn seal_revoked(
-        &mut self,
-        table: &mut ArenaFrame,
-        gpa: u64,
-        context: &mut ThreadContext,
-    ) -> Result<(), Failure> {
-        let index =
-            u16::try_from(gpa / EPT_PAGE_BYTES).map_err(|_| Failure::InvalidGuestAddress(gpa))?;
-        let slot = self
-            .slots_mut()
-            .entries
-            .iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|entry| entry.index == index))
+    fn seal_revoked(&mut self, gpa: u64, context: &mut ThreadContext) -> Result<(), Failure> {
+        if !gpa.is_multiple_of(EPT_PAGE_BYTES) || gpa >= EPT_GUEST_BYTES {
+            return Err(Failure::InvalidGuestAddress(gpa));
+        }
+        let index = (gpa / EPT_PAGE_BYTES) as u32;
+        let region = self
+            .region_mut((gpa / EPT_REGION_BYTES) as usize)
             .ok_or(Failure::InvalidGuestAddress(gpa))?;
+        let slot = &mut region.slots[index as usize / GUEST_PAGE_SLOTS % SLOT_PAGES]
+            .as_mut()
+            .ok_or(Failure::InvalidGuestAddress(gpa))?
+            .get_mut(0, 0)
+            .ok_or(Failure::InvalidEptState)?
+            .entries[index as usize % GUEST_PAGE_SLOTS];
         if !matches!(
             slot.as_ref().map(|entry| &entry.page),
             Some(GuestPage::Revoked(_))
@@ -578,7 +750,7 @@ impl GuestPageSet {
             page: GuestPage::Executable(frame),
         });
         map_leaf(
-            table,
+            &mut region.table,
             gpa,
             slot.as_ref()
                 .unwrap_or_else(|| panic!("a sealed guest page lost its owner"))
@@ -587,18 +759,60 @@ impl GuestPageSet {
         )
     }
 
-    fn retire(mut self, table: &mut ArenaFrame, flush: &mut Flush) {
-        for slot in &mut self.slots_mut().entries {
-            if let Some(entry) = slot.take() {
+    fn retire(mut self, directory: &mut ArenaFrame, flush: &mut Flush) {
+        for (chunk_index, chunk) in self.root_mut().chunks.iter_mut().enumerate() {
+            let Some(mut chunk) = chunk.take() else {
+                continue;
+            };
+            let regions = &mut chunk
+                .get_mut(0, 0)
+                .unwrap_or_else(|| panic!("a retired guest chunk lost its owner"))
+                .regions;
+            for (region_in_chunk, region) in regions.iter_mut().enumerate() {
+                let Some(mut region) = region.take() else {
+                    continue;
+                };
+                let owned = region
+                    .get_mut(0, 0)
+                    .unwrap_or_else(|| panic!("a retired guest region lost its owner"));
+                for slot_page in &mut owned.slots {
+                    let Some(mut slot_page) = slot_page.take() else {
+                        continue;
+                    };
+                    let slots = slot_page
+                        .get_mut(0, 0)
+                        .unwrap_or_else(|| panic!("a retired guest slot page lost its owner"));
+                    for slot in &mut slots.entries {
+                        if let Some(entry) = slot.take() {
+                            assert!(
+                                owned.table.write_at(
+                                    entry.index as usize % EPT_LEAVES as usize * 8,
+                                    &[0; 8]
+                                ),
+                                "a retired EPT refused guest leaf removal"
+                            );
+                            entry.page.retire(flush);
+                        }
+                    }
+                    slot_page.drop_in_place(0, 0).unwrap_or_else(|reason| {
+                        panic!("a retired guest slot page refused removal: {reason:?}")
+                    });
+                }
+                let region_index = chunk_index * REGIONS_PER_CHUNK + region_in_chunk;
                 assert!(
-                    table.write_at(usize::from(entry.index) * 8, &[0; 8]),
-                    "a retired EPT refused guest leaf removal"
+                    directory.write_at(region_index * 8, &[0; 8]),
+                    "a retired EPT refused region removal"
                 );
-                entry.page.retire(flush);
+                region.drop_in_place(0, 0).unwrap_or_else(|reason| {
+                    panic!("a retired guest region refused removal: {reason:?}")
+                });
             }
+            chunk.drop_in_place(0, 0).unwrap_or_else(|reason| {
+                panic!("a retired guest chunk refused removal: {reason:?}")
+            });
         }
         self.0.drop_in_place(0, 0).unwrap_or_else(|reason| {
-            panic!("a retired guest page set refused removal: {reason:?}")
+            panic!("a retired guest directory refused removal: {reason:?}")
         });
     }
 }
@@ -671,14 +885,12 @@ impl ActiveEpt {
 
     fn revoke_generated(&mut self, eptp: u64) -> Result<(), Failure> {
         let ept = self.0.as_mut().ok_or(Failure::InvalidEptState)?;
-        ept.pages
-            .revoke_writable(&mut ept.table, GUEST_GENERATED_GPA, eptp)
+        ept.pages.revoke_writable(GUEST_GENERATED_GPA, eptp)
     }
 
     fn seal_generated(&mut self, context: &mut ThreadContext) -> Result<(), Failure> {
         let ept = self.0.as_mut().ok_or(Failure::InvalidEptState)?;
-        ept.pages
-            .seal_revoked(&mut ept.table, GUEST_GENERATED_GPA, context)
+        ept.pages.seal_revoked(GUEST_GENERATED_GPA, context)
     }
 }
 
@@ -711,14 +923,18 @@ impl UnsealedPages {
         self,
         context: &mut ThreadContext,
         extended: ArenaFrame,
-        metadata: ArenaFrame,
+        metadata: [ArenaFrame; 4],
         sparse: ArenaFrame,
         generated: ArenaFrame,
+        extras: &mut Earmark,
     ) -> Result<Pages, Failure> {
         Ok(Pages {
             vmxon: self.vmxon,
             vmcs: self.vmcs,
-            ept: Some(self.ept.seal(context, metadata, sparse, generated)?),
+            ept: Some(
+                self.ept
+                    .seal(context, metadata, sparse, generated, extras)?,
+            ),
             extended: ExtendedState {
                 frame: extended,
                 phase: ExtendedPhase::Uninitialized,
@@ -861,15 +1077,16 @@ impl UnsealedEpt {
     fn seal(
         self,
         context: &mut ThreadContext,
-        metadata: ArenaFrame,
+        metadata: [ArenaFrame; 4],
         sparse: ArenaFrame,
         generated: ArenaFrame,
+        extras: &mut Earmark,
     ) -> Result<Ept, Failure> {
         let Self {
             pml4,
             pdpt,
-            directory,
-            mut table,
+            mut directory,
+            table,
             guest,
             data,
         } = self;
@@ -886,25 +1103,51 @@ impl UnsealedEpt {
             .unwrap_or_else(|| panic!("the guest code frame did not seal"))
             .finish()
             .unwrap_or_else(|_| panic!("the guest code frame seal did not flush"));
-        let mut pages = GuestPageSet::new(metadata);
-        let mapping = pages
-            .map_guest(&mut table, 0, GuestPage::Executable(guest))
-            .and_then(|()| pages.map_guest(&mut table, GUEST_DATA_GPA, GuestPage::Writable(data)))
-            .and_then(|()| {
-                pages.map_guest(&mut table, GUEST_SPARSE_GPA, GuestPage::Writable(sparse))
-            })
-            .and_then(|()| {
+        let mut pages = GuestPageSet::new(metadata, table);
+        let mapping = (|| {
+            pages.map_guest(context, &mut directory, 0, GuestPage::Executable(guest))?;
+            pages.map_guest(
+                context,
+                &mut directory,
+                GUEST_DATA_GPA,
+                GuestPage::Writable(data),
+            )?;
+            pages.map_guest(
+                context,
+                &mut directory,
+                GUEST_SPARSE_GPA,
+                GuestPage::Writable(sparse),
+            )?;
+            pages.map_guest(
+                context,
+                &mut directory,
+                GUEST_GENERATED_GPA,
+                GuestPage::Writable(generated),
+            )?;
+            for page in 0..11u64 {
+                let frame = extras
+                    .take(FrameKind::ArenaData)
+                    .unwrap_or_else(|| panic!("guest page witness outran its reservation"));
                 pages.map_guest(
-                    &mut table,
-                    GUEST_GENERATED_GPA,
-                    GuestPage::Writable(generated),
-                )
-            });
+                    context,
+                    &mut directory,
+                    0x10000 + page * EPT_PAGE_BYTES,
+                    GuestPage::Writable(frame),
+                )?;
+            }
+            for gpa in [0x40000, EPT_REGION_BYTES] {
+                let frame = extras
+                    .take(FrameKind::ArenaData)
+                    .unwrap_or_else(|| panic!("guest page witness outran its reservation"));
+                pages.map_guest(context, &mut directory, gpa, GuestPage::Writable(frame))?;
+            }
+            Ok(())
+        })();
         if let Err((reason, rejected)) = mapping {
             let mut flush = Flush::none();
             rejected.retire(&mut flush);
-            pages.retire(&mut table, &mut flush);
-            drop((pml4, pdpt, directory, table));
+            pages.retire(&mut directory, &mut flush);
+            drop((pml4, pdpt, directory));
             flush.wait(context);
             return Err(reason);
         }
@@ -912,7 +1155,6 @@ impl UnsealedEpt {
             pml4,
             pdpt,
             directory,
-            table,
             pages,
         })
     }
@@ -927,22 +1169,21 @@ impl Ept {
         let Self {
             pml4,
             pdpt,
-            directory,
-            mut table,
+            mut directory,
             pages,
         } = self;
         let mut flush = Flush::none();
-        pages.retire(&mut table, &mut flush);
-        drop((pml4, pdpt, directory, table));
+        pages.retire(&mut directory, &mut flush);
+        drop((pml4, pdpt, directory));
         flush.wait(context);
     }
 }
 
 fn map_leaf(table: &mut ArenaFrame, gpa: u64, leaf: Leaf<'_>) -> Result<(), Failure> {
-    if !gpa.is_multiple_of(EPT_PAGE_BYTES) || gpa / EPT_PAGE_BYTES >= EPT_LEAVES {
+    if !gpa.is_multiple_of(EPT_PAGE_BYTES) || gpa >= EPT_GUEST_BYTES {
         return Err(Failure::InvalidGuestAddress(gpa));
     }
-    let offset = (gpa / EPT_PAGE_BYTES) as usize * 8;
+    let offset = (gpa / EPT_PAGE_BYTES % EPT_LEAVES) as usize * 8;
     let mut previous = [0; 8];
     if !table.read_at(offset, &mut previous) {
         return Err(Failure::NoMemory);

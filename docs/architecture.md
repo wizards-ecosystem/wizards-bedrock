@@ -1041,13 +1041,17 @@ The kernel restores all processes before allowing any to return to user mode.
 
 ### Virtual processor entry
 
-The opt-in VMX smoke image allocates one VMXON region, VMCS, four EPT table frames, a code page
-and data pages from the root arena. A dedicated world thread owns this virtual processor and
-starts pinned to one host processor. EPT tables remain charged `Table` tokens separate from native
-page-table links. An arena-owned page set tracks up to sixteen guest frames within the first 2 MiB
-of guest physical space. A sealed code frame has a read-execute EPT leaf; writable data frames
-have read-write, non-executable leaves. The mapper checks page alignment, range, duplicates,
-capacity and frame kind before publishing a leaf. The witness requires VMX, unrestricted guest
+The opt-in VMX smoke image allocates one VMXON region, VMCS, a four-level EPT root and guest
+frames from the root arena. A dedicated world thread owns this virtual processor and starts pinned
+to one host processor. EPT tables remain charged `Table` tokens separate from native page-table
+links. An arena-backed owner graph spans the first 1 GiB of guest physical space: eight lazy
+directory chunks each cover 64 regions, each populated 2 MiB region owns its page table, and eight
+lazy slot pages per region hold up to 64 typed guest frames each. A sealed code frame has a
+read-execute EPT leaf; writable data frames have read-write, non-executable leaves. The mapper
+checks page alignment, range, duplicates, arena ownership and frame kind before publishing a leaf.
+The smoke populates seventeen guest pages across two regions, including a second slot page. Its
+real-mode guest accesses only the low pages; the higher GPA exercises owner admission and teardown
+without proving hardware translation there. The witness requires VMX, unrestricted guest
 execution, write-back EPT and single-context INVEPT. With interrupts disabled on that processor,
 its real-mode guest writes both data pages,
 issues `VMCALL`, then resumes the same VMCS through a second `VMCALL`. The host checks both exits,
@@ -1065,11 +1069,11 @@ single-context INVEPT before clearing the VMCS and leaving VMX. It restores inte
 frame and waits for the direct-map flush before publishing a read-execute EPT leaf. A new VMXON
 interval loads the preserved VMCS and relaunches the guest at the faulting RIP; the generated
 `VMCALL` must exit. The active EPT owner releases its frames only after VMCS clear and INVEPT
-succeed. VMX shutdown
-restores CR4 and the host selectors; every EPT leaf is cleared and sealed frames are released with
-a direct-map flush after interrupts are restored. An uncertain clear or invalidation retains frames
-that hardware may still name. Native freeze and snapshot refuse a world with a
-virtual processor thread. The witness does not yet preempt a guest or boot Linux.
+succeed. VMX shutdown restores CR4 and the host selectors; every populated EPT leaf and directory
+link is cleared, then sealed frames are released with a direct-map flush after interrupts are
+restored. An uncertain clear or invalidation retains the entire arena-backed owner graph. Native
+freeze and snapshot refuse a world with a virtual processor thread. The witness does not yet
+preempt a guest or boot Linux.
 
 ### Entry block and time page
 

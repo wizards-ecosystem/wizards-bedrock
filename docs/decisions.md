@@ -1868,6 +1868,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
   publish the read-execute leaf and relaunch the preserved guest state on the pinned processor.
   The page remains owned while revoked; any uncertain VMCS clear or EPT invalidation retains its
   owner. The generated-code witness checks a write, execute fault and resumed `VMCALL`.
+- **D-917** Extend D-914's single owner to a sparse arena-backed EPT directory covering the first
+  1 GiB of guest physical space. Each populated 2 MiB region owns one EPT page table and indexed
+  slot pages for its guest frame tokens; directory chunks, regions and slots are allocated only as
+  they are populated. Admission requires a data frame charged to the EPT's arena. After VMCS clear
+  and INVEPT, retirement clears guest leaves and directory links before dropping every token and
+  metadata page. An uncertain boundary retains the whole owner graph. The real-mode smoke checks
+  allocation and retirement across two regions; it cannot qualify high-GPA guest accesses.
 
 ## Build, gate and release
 
