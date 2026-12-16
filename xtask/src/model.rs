@@ -184,6 +184,22 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         Some("StableCapture"),
     ),
     ("Freeze.tla", "Freeze.failed-guard.cfg", Some("GuardOwned")),
+    ("MappingGate.tla", "MappingGate.cfg", None),
+    (
+        "MappingGate.tla",
+        "MappingGate.ignore-pending.cfg",
+        Some("WriterPriority"),
+    ),
+    (
+        "MappingGate.tla",
+        "MappingGate.leaked-writer.cfg",
+        Some("WaitingMatchesPending"),
+    ),
+    (
+        "MappingGate.tla",
+        "MappingGate.early-snapshot.cfg",
+        Some("SnapshotExclusive"),
+    ),
     ("Clone.tla", "Clone.cfg", None),
     ("Clone.tla", "Clone.stale-acquire.cfg", Some("ReadLifetime")),
     (
