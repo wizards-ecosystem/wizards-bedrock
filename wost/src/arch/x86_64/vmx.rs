@@ -3,6 +3,7 @@ use core::arch::x86_64::__cpuid_count;
 use core::fmt;
 
 use crate::mm::pool::{self, ArenaFrame, ArenaId, FrameKind, SealedFrame};
+use crate::mm::slab::{Blank, ObjectPage};
 use crate::sync::ThreadContext;
 
 use super::interrupt;
@@ -53,10 +54,14 @@ const EXIT_DEFAULTS: u32 = 0x0003_6dff;
 const ENTRY_DEFAULTS: u32 = 0x0000_11ff;
 const GUEST_DATA_GPA: u64 = 0x1000;
 const GUEST_DATA_VALUE: u8 = 0x5a;
-const FIRST_VMCALL_RIP: u64 = 30;
-const SECOND_VMCALL_RIP: u64 = 41;
+const GUEST_SPARSE_GPA: u64 = 0xf000;
+const GUEST_SPARSE_FIRST: u8 = 0xa5;
+const GUEST_SPARSE_RESUMED: u8 = 0xc3;
+const FIRST_VMCALL_RIP: u64 = 35;
+const SECOND_VMCALL_RIP: u64 = 51;
 const EPT_PAGE_BYTES: u64 = 4096;
 const EPT_LEAVES: u64 = 512;
+const GUEST_PAGE_SLOTS: usize = 16;
 const _: () = assert!(
     xstate::CEILING * 2 <= EPT_PAGE_BYTES as usize,
     "a virtual processor's XSTATE images exceed one frame"
@@ -148,8 +153,10 @@ pub enum Failure {
     UnexpectedGuestRip { expected: u64, actual: u64 },
     InvalidGuestAddress(u64),
     DuplicateGuestAddress(u64),
+    GuestPageSlotsFull,
     GuestDataUnreadable,
     UnexpectedGuestData(u8),
+    UnexpectedGuestSparse(u8, u8),
     UnexpectedGuestWord(u16),
     UnexpectedGuestX87Control(u16),
     UnexpectedHostX87Control(u16),
@@ -182,10 +189,15 @@ impl fmt::Display for Failure {
             Self::DuplicateGuestAddress(address) => {
                 write!(formatter, "guest address {address:#x} is already mapped")
             }
+            Self::GuestPageSlotsFull => formatter.write_str("guest page set is full"),
             Self::GuestDataUnreadable => formatter.write_str("guest data frame is unreadable"),
             Self::UnexpectedGuestData(value) => {
                 write!(formatter, "guest data holds {value:#x} after VM exit")
             }
+            Self::UnexpectedGuestSparse(first, resumed) => write!(
+                formatter,
+                "guest sparse data holds {first:#x} and {resumed:#x} after VM exit"
+            ),
             Self::UnexpectedGuestWord(value) => {
                 write!(
                     formatter,
@@ -231,11 +243,20 @@ impl Vcpu {
 
     pub fn smoke(self, context: &mut ThreadContext) -> Result<(), Failure> {
         let arena = self.pages.vmxon.arena();
-        let mut earmark = pool::earmark(context, arena, 1).map_err(|_| Failure::NoMemory)?;
+        let mut earmark = pool::earmark(context, arena, 3).map_err(|_| Failure::NoMemory)?;
         let extended = earmark
             .take(FrameKind::ArenaData)
             .ok_or(Failure::NoMemory)?;
-        smoke(self.pages.seal(context, extended)?, context)
+        let metadata = earmark
+            .take(FrameKind::ArenaObject)
+            .ok_or(Failure::NoMemory)?;
+        let sparse = earmark
+            .take(FrameKind::ArenaData)
+            .ok_or(Failure::NoMemory)?;
+        smoke(
+            self.pages.seal(context, extended, metadata, sparse)?,
+            context,
+        )
     }
 }
 
@@ -316,8 +337,150 @@ struct Ept {
     pdpt: ArenaFrame,
     directory: ArenaFrame,
     table: ArenaFrame,
-    guest: Option<SealedFrame>,
-    data: ArenaFrame,
+    pages: GuestPageSet,
+}
+
+enum GuestPage {
+    Executable(SealedFrame),
+    Writable(ArenaFrame),
+}
+
+struct GuestEntry {
+    index: u16,
+    page: GuestPage,
+}
+
+struct GuestSlots {
+    entries: [Option<GuestEntry>; GUEST_PAGE_SLOTS],
+}
+
+impl Blank for GuestSlots {
+    const BLANK: Self = Self {
+        entries: [const { None }; GUEST_PAGE_SLOTS],
+    };
+}
+
+struct GuestPageSet(ObjectPage<GuestSlots, 1>);
+
+impl GuestPage {
+    fn leaf(&self) -> Leaf<'_> {
+        match self {
+            Self::Executable(frame) => Leaf::Executable(frame),
+            Self::Writable(frame) => Leaf::Writable(frame),
+        }
+    }
+
+    fn retire(self, flush: &mut Flush) {
+        match self {
+            Self::Executable(frame) => frame.release(flush),
+            Self::Writable(frame) => drop(frame),
+        }
+    }
+}
+
+impl GuestPageSet {
+    fn new(metadata: ArenaFrame) -> Self {
+        let mut page = ObjectPage::<GuestSlots, 1>::open(metadata, 0);
+        let issued = page
+            .insert_blank()
+            .unwrap_or_else(|| panic!("a new guest page set refused its only slot"));
+        assert!(
+            issued.slot == 0 && issued.generation == 0,
+            "a new guest page set has the wrong identity"
+        );
+        Self(page)
+    }
+
+    fn slots(&self) -> &GuestSlots {
+        self.0
+            .get(0, 0)
+            .unwrap_or_else(|| panic!("a guest page set lost its slots"))
+    }
+
+    fn slots_mut(&mut self) -> &mut GuestSlots {
+        self.0
+            .get_mut(0, 0)
+            .unwrap_or_else(|| panic!("a guest page set lost its slots"))
+    }
+
+    fn map_guest(
+        &mut self,
+        table: &mut ArenaFrame,
+        gpa: u64,
+        page: GuestPage,
+    ) -> Result<(), (Failure, GuestPage)> {
+        if !gpa.is_multiple_of(EPT_PAGE_BYTES) || gpa / EPT_PAGE_BYTES >= EPT_LEAVES {
+            return Err((Failure::InvalidGuestAddress(gpa), page));
+        }
+        let kind = match &page {
+            GuestPage::Executable(frame) => frame.kind(),
+            GuestPage::Writable(frame) => frame.kind(),
+        };
+        if kind != FrameKind::ArenaData {
+            return Err((Failure::Unsupported("guest page frame kind"), page));
+        }
+        let index = (gpa / EPT_PAGE_BYTES) as u16;
+        if self
+            .slots()
+            .entries
+            .iter()
+            .flatten()
+            .any(|entry| entry.index == index)
+        {
+            return Err((Failure::DuplicateGuestAddress(gpa), page));
+        }
+        let Some(at) = self.slots().entries.iter().position(Option::is_none) else {
+            return Err((Failure::GuestPageSlotsFull, page));
+        };
+        let slot = &mut self.slots_mut().entries[at];
+        *slot = Some(GuestEntry { index, page });
+        let result = map_leaf(
+            table,
+            gpa,
+            slot.as_ref()
+                .unwrap_or_else(|| panic!("a guest page vanished before mapping"))
+                .page
+                .leaf(),
+        );
+        if let Err(reason) = result {
+            let page = slot
+                .take()
+                .unwrap_or_else(|| panic!("a refused guest page vanished"))
+                .page;
+            return Err((reason, page));
+        }
+        Ok(())
+    }
+
+    fn read_writable(&self, gpa: u64, offset: usize, into: &mut [u8]) -> bool {
+        let Some(index) = u16::try_from(gpa / EPT_PAGE_BYTES).ok() else {
+            return false;
+        };
+        self.slots()
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.index == index)
+            .is_some_and(|entry| match &entry.page {
+                GuestPage::Writable(frame) => frame.read_at(offset, into),
+                GuestPage::Executable(_) => false,
+            })
+    }
+
+    fn retire(mut self, table: &mut ArenaFrame, flush: &mut Flush) {
+        for slot in &mut self.slots_mut().entries {
+            if let Some(entry) = slot.take() {
+                assert!(
+                    table.write_at(usize::from(entry.index) * 8, &[0; 8]),
+                    "a retired EPT refused guest leaf removal"
+                );
+                entry.page.retire(flush);
+            }
+        }
+        self.0.drop_in_place(0, 0).unwrap_or_else(|reason| {
+            panic!("a retired guest page set refused removal: {reason:?}")
+        });
+    }
 }
 
 enum Leaf<'frame> {
@@ -340,8 +503,8 @@ impl ActiveEpt {
     fn data_byte(&self) -> Result<u8, Failure> {
         let ept = self.0.as_ref().ok_or(Failure::InvalidEptState)?;
         let mut value = [0];
-        ept.data
-            .read_at(0, &mut value)
+        ept.pages
+            .read_writable(GUEST_DATA_GPA, 0, &mut value)
             .then_some(value[0])
             .ok_or(Failure::GuestDataUnreadable)
     }
@@ -349,8 +512,8 @@ impl ActiveEpt {
     fn resumed_word(&self) -> Result<u16, Failure> {
         let ept = self.0.as_ref().ok_or(Failure::InvalidEptState)?;
         let mut value = [0; 2];
-        ept.data
-            .read_at(2, &mut value)
+        ept.pages
+            .read_writable(GUEST_DATA_GPA, 2, &mut value)
             .then_some(u16::from_le_bytes(value))
             .ok_or(Failure::GuestDataUnreadable)
     }
@@ -358,9 +521,18 @@ impl ActiveEpt {
     fn guest_control(&self) -> Result<u16, Failure> {
         let ept = self.0.as_ref().ok_or(Failure::InvalidEptState)?;
         let mut value = [0; 2];
-        ept.data
-            .read_at(4, &mut value)
+        ept.pages
+            .read_writable(GUEST_DATA_GPA, 4, &mut value)
             .then_some(u16::from_le_bytes(value))
+            .ok_or(Failure::GuestDataUnreadable)
+    }
+
+    fn sparse_bytes(&self) -> Result<[u8; 2], Failure> {
+        let ept = self.0.as_ref().ok_or(Failure::InvalidEptState)?;
+        let mut value = [0; 2];
+        ept.pages
+            .read_writable(GUEST_SPARSE_GPA, 0, &mut value)
+            .then_some(value)
             .ok_or(Failure::GuestDataUnreadable)
     }
 }
@@ -390,11 +562,17 @@ impl UnsealedPages {
         Ok(Self { vmxon, vmcs, ept })
     }
 
-    fn seal(self, context: &mut ThreadContext, extended: ArenaFrame) -> Result<Pages, Failure> {
+    fn seal(
+        self,
+        context: &mut ThreadContext,
+        extended: ArenaFrame,
+        metadata: ArenaFrame,
+        sparse: ArenaFrame,
+    ) -> Result<Pages, Failure> {
         Ok(Pages {
             vmxon: self.vmxon,
             vmcs: self.vmcs,
-            ept: Some(self.ept.seal(context)?),
+            ept: Some(self.ept.seal(context, metadata, sparse)?),
             extended: ExtendedState {
                 frame: extended,
                 phase: ExtendedPhase::Uninitialized,
@@ -449,6 +627,11 @@ impl UnsealedEpt {
                     0x00,
                     0x10,
                     GUEST_DATA_VALUE,
+                    0xc6,
+                    0x06,
+                    0x00,
+                    0xf0,
+                    GUEST_SPARSE_FIRST,
                     0xb8,
                     0x34,
                     0x12,
@@ -477,6 +660,11 @@ impl UnsealedEpt {
                     0x0f,
                     0x01,
                     0xc1,
+                    0xc6,
+                    0x06,
+                    0x01,
+                    0xf0,
+                    GUEST_SPARSE_RESUMED,
                     0xd9,
                     0x3e,
                     0x04,
@@ -504,7 +692,12 @@ impl UnsealedEpt {
         })
     }
 
-    fn seal(self, context: &mut ThreadContext) -> Result<Ept, Failure> {
+    fn seal(
+        self,
+        context: &mut ThreadContext,
+        metadata: ArenaFrame,
+        sparse: ArenaFrame,
+    ) -> Result<Ept, Failure> {
         let Self {
             pml4,
             pdpt,
@@ -526,16 +719,18 @@ impl UnsealedEpt {
             .unwrap_or_else(|| panic!("the guest code frame did not seal"))
             .finish()
             .unwrap_or_else(|_| panic!("the guest code frame seal did not flush"));
-        let mapping = map_leaf(&mut table, 0, Leaf::Executable(&guest))
-            .and_then(|()| map_leaf(&mut table, GUEST_DATA_GPA, Leaf::Writable(&data)));
-        if let Err(reason) = mapping {
-            assert!(
-                table.write_at(0, &[0; 16]),
-                "the unused EPT refused leaf removal"
-            );
-            drop((pml4, pdpt, directory, table, data));
+        let mut pages = GuestPageSet::new(metadata);
+        let mapping = pages
+            .map_guest(&mut table, 0, GuestPage::Executable(guest))
+            .and_then(|()| pages.map_guest(&mut table, GUEST_DATA_GPA, GuestPage::Writable(data)))
+            .and_then(|()| {
+                pages.map_guest(&mut table, GUEST_SPARSE_GPA, GuestPage::Writable(sparse))
+            });
+        if let Err((reason, rejected)) = mapping {
             let mut flush = Flush::none();
-            guest.release(&mut flush);
+            rejected.retire(&mut flush);
+            pages.retire(&mut table, &mut flush);
+            drop((pml4, pdpt, directory, table));
             flush.wait(context);
             return Err(reason);
         }
@@ -544,8 +739,7 @@ impl UnsealedEpt {
             pdpt,
             directory,
             table,
-            guest: Some(guest),
-            data,
+            pages,
         })
     }
 }
@@ -555,18 +749,17 @@ impl Ept {
         self.pml4.address().get() | 6 | (3 << 3)
     }
 
-    fn retire(mut self, context: &mut ThreadContext) {
-        assert!(
-            self.table.write_at(0, &[0; 16]),
-            "the retired EPT refused leaf removal"
-        );
-        let guest = self
-            .guest
-            .take()
-            .unwrap_or_else(|| panic!("the EPT guest code frame was already released"));
-        drop((self.pml4, self.pdpt, self.directory, self.table, self.data));
+    fn retire(self, context: &mut ThreadContext) {
+        let Self {
+            pml4,
+            pdpt,
+            directory,
+            mut table,
+            pages,
+        } = self;
         let mut flush = Flush::none();
-        guest.release(&mut flush);
+        pages.retire(&mut table, &mut flush);
+        drop((pml4, pdpt, directory, table));
         flush.wait(context);
     }
 }
@@ -1175,6 +1368,13 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 .guest_control()?;
             if control != 0x0b7f {
                 return Err(Failure::UnexpectedGuestX87Control(control));
+            }
+            let [first, resumed] = active_ept
+                .as_ref()
+                .ok_or(Failure::InvalidEptState)?
+                .sparse_bytes()?;
+            if first != GUEST_SPARSE_FIRST || resumed != GUEST_SPARSE_RESUMED {
+                return Err(Failure::UnexpectedGuestSparse(first, resumed));
             }
             Ok(())
         })();

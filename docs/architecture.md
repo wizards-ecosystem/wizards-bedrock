@@ -1038,24 +1038,27 @@ The kernel restores all processes before allowing any to return to user mode.
 ### Virtual processor entry
 
 The opt-in VMX smoke image allocates one VMXON region, VMCS, four EPT table frames, a code page
-and a data page from the root arena. A dedicated world thread owns this virtual processor and
+and data pages from the root arena. A dedicated world thread owns this virtual processor and
 starts pinned to one host processor. EPT tables remain charged `Table` tokens separate from native
-page-table links. The code frame is sealed before a read-execute EPT leaf names it; the data frame
-has a read-write, non-executable leaf. The mapper checks guest page alignment, range and duplicate
-leaves. The witness requires VMX, unrestricted guest execution, write-back EPT and single-context
-INVEPT. With interrupts disabled on that processor, its real-mode guest writes the data page,
+page-table links. An arena-owned page set tracks up to sixteen guest frames within the first 2 MiB
+of guest physical space. A sealed code frame has a read-execute EPT leaf; writable data frames
+have read-write, non-executable leaves. The mapper checks page alignment, range, duplicates,
+capacity and frame kind before publishing a leaf. The witness requires VMX, unrestricted guest
+execution, write-back EPT and single-context INVEPT. With interrupts disabled on that processor,
+its real-mode guest writes both data pages,
 issues `VMCALL`, then resumes the same VMCS through a second `VMCALL`. The host checks both exits,
-advances guest RIP and reads back the data byte. Each entry installs its own host stack and return
-RIP. A guest register image retains all general registers across the two entries; the exit path
+advances guest RIP and reads back data from both adjacent and sparse guest pages. Each entry
+installs its own host stack and return RIP. A guest register image retains all general registers
+across the two entries; the exit path
 restores the host's callee-saved registers before returning to Rust. One additional arena frame
 holds separate host and guest XSTATE images. Entry saves host state and restores guest state;
 exit saves guest state and restores host state before handling the exit. The guest cannot set
 CR4.OSXSAVE. The smoke guest changes its 16-bit registers and x87 control word, then writes
-retained values to the data page after `VMRESUME`.
+retained values to the data pages after `VMRESUME`.
 The active EPT owner releases its frames only after VMCS clear and INVEPT succeed. VMX shutdown
-restores CR4 and the host selectors; the EPT leaves are cleared and the sealed code frame is
-released with a direct-map flush after interrupts are restored. An uncertain clear or invalidation
-retains frames that hardware may still name. Native freeze and snapshot refuse a world with a
+restores CR4 and the host selectors; every EPT leaf is cleared and sealed frames are released with
+a direct-map flush after interrupts are restored. An uncertain clear or invalidation retains frames
+that hardware may still name. Native freeze and snapshot refuse a world with a
 virtual processor thread. The witness does not yet preempt a guest or boot Linux.
 
 ### Entry block and time page

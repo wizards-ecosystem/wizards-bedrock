@@ -1849,6 +1849,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   and refuse a processor that requires it in guest CR4. The two-exit smoke changes the guest x87
   control word and checks its persistence and the host's original word. General Linux guest
   execution still requires interrupt handling and guest device state.
+- **D-914** Keep guest EPT leaf ownership in one arena-backed page set rather than fields added to
+  the stored virtual thread. Its sixteen typed slots own sealed executable or writable data frames
+  at distinct page-aligned GPAs in the first 2 MiB; admission checks range, capacity, duplicate
+  leaves and frame kind before publishing RX or RW/NX permissions. After VMCS clear and INVEPT,
+  clear every leaf and release sealed frames through a merged direct-map flush. Uncertain cleanup
+  retains the complete owner. The smoke writes a sparse data page before and after `VMRESUME`.
 
 ## Build, gate and release
 
