@@ -3,14 +3,14 @@ use memory_object::{
 };
 use native_abi::limits::{PLACEMENT_START, USER_MAPPING_END};
 use world_tree::NodeRef;
-use wost::arch::current::paging::{AddressSpace, Flush, MapError, UserAccess};
+use wost::arch::current::paging::{AddressSpace, Flush, FrameRef, MapError, UserAccess};
 use wost::mm::SharedFrame;
 use wost::mm::pool::Earmark;
 use wost::mm::slab::Blank;
 use x86_paging::{PAGE_SIZE, user_mapping_fits};
 
 use crate::arena::{Local, Pages};
-use crate::memory::{self, Claim, Foreign, MemoryObject, Source};
+use crate::memory::{self, Claim, CowPromotion, Foreign, MemoryObject, Source};
 use crate::thread::ThreadContext;
 use crate::world::{MemoryPool, World};
 
@@ -21,6 +21,14 @@ pub(crate) mod staged;
 pub(crate) use image::Image;
 use private::PrivatePage;
 pub(crate) use staged::{Absent, Staged};
+
+#[derive(Clone, Copy)]
+pub(crate) enum CowStep {
+    CheckSource,
+    Replace,
+    CheckOwned,
+    Promote,
+}
 
 const _: () = assert!(
     native_abi::limits::SPACE_RECORDS as usize == memory_object::RECORDS,
@@ -208,6 +216,78 @@ impl Space {
         true
     }
 
+    pub(crate) fn writable_object_at(&mut self, at: u64) -> Option<Local<MemoryObject>> {
+        let record =
+            Extent::new(at / PAGE_SIZE, 1).and_then(|page| self.records().covering(page))?;
+        if record.value.access != UserAccess::Write {
+            return None;
+        }
+        match record.value.target {
+            Target::Object { memory, .. } => Some(memory),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn writable_leaf_at(&self, at: u64) -> bool {
+        self.address
+            .lookup(at)
+            .is_some_and(|(_, flags)| flags.contains(x86_paging::Flags::WRITABLE))
+    }
+
+    pub(crate) fn cow_aliases(
+        &mut self,
+        memory: Local<MemoryObject>,
+        promotion: &CowPromotion<'_>,
+        step: CowStep,
+        flush: &mut Flush,
+    ) -> Result<(), MapError> {
+        let count = self.records().count();
+        for index in 0..count {
+            let Some(record) = self.records().get(index) else {
+                panic!("a recorded object alias vanished during promotion");
+            };
+            let Target::Object {
+                memory: named,
+                first,
+            } = record.value.target
+            else {
+                continue;
+            };
+            if named != memory {
+                continue;
+            }
+            for offset in 0..record.extent.pages() {
+                let page = first
+                    .checked_add(u32::try_from(offset).map_err(|_| MapError::OutOfMemory)?)
+                    .ok_or(MapError::OutOfMemory)?;
+                let at = (record.extent.first() + offset) * PAGE_SIZE;
+                promotion.with_frames(page, |old, new| {
+                    let changed = match step {
+                        CowStep::CheckSource => {
+                            self.address.check_replace_read_only(at, old, new)?;
+                            Flush::none()
+                        }
+                        CowStep::Replace => self.address.replace_read_only(at, old, new)?,
+                        CowStep::CheckOwned => {
+                            self.address.check_read_only(at, FrameRef::Writable(new))?;
+                            Flush::none()
+                        }
+                        CowStep::Promote => {
+                            if record.value.access == UserAccess::Write {
+                                self.address.promote_read_only(at, new)?
+                            } else {
+                                Flush::none()
+                            }
+                        }
+                    };
+                    flush.merge(changed);
+                    Ok::<(), MapError>(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     // A seeded address for `pages` pages recorded as `mapping`, above `guard` pages left unmapped.
     // It takes over the references the mapping carries and lets them go on a refusal.
     pub(crate) fn place(
@@ -383,15 +463,19 @@ impl Space {
     ) -> Result<(), MapError> {
         let at = extent.first() * PAGE_SIZE;
         let mut installed = 0;
-        let filled = self
-            .address
-            .map_frames(at, extent.pages(), access, tables, |run| {
+        let filled = self.address.map_frames(
+            at,
+            extent.pages(),
+            object.mapping_access(access),
+            tables,
+            |run| {
                 object.frames(context, first, extent.pages(), |page, frame| {
                     run.map(frame)?;
                     installed = page + 1;
                     Ok(())
                 })
-            });
+            },
+        );
         if filled.is_err() {
             let flush = Extent::new(extent.first(), installed).map_or_else(Flush::none, |prefix| {
                 self.clear_object(context, object, prefix, first)

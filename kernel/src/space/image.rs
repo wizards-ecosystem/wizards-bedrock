@@ -491,6 +491,18 @@ fn duplicate(
     ))
 }
 
+fn defer_writable(
+    context: &mut ThreadContext,
+    owner: &World,
+    to: &World,
+    memory: Local<MemoryObject>,
+    pages: u32,
+) -> Result<Local<MemoryObject>, u32> {
+    let mut earmark = reserve(context, to, pages)?;
+    let copy = MemoryObject::copy_deferred(owner, memory, &mut earmark).ok_or(status::LIMIT)?;
+    Ok(to.memories.insert(&mut earmark, || copy))
+}
+
 fn save_private(
     context: &mut ThreadContext,
     owner: &World,
@@ -706,15 +718,21 @@ impl Restore<'_> {
                 Ok(Target::Private(slot))
             }
             snapshot::Restore::Copy(state) => {
-                let memory = duplicate(
-                    self.context,
-                    self.owner,
-                    self.to,
-                    memory,
-                    image.pages(),
-                    state,
-                    self.owner,
-                )?;
+                let memory = if origin == Origin::Object(ObjectState::Writable)
+                    && image.within(self.to.colours())
+                {
+                    defer_writable(self.context, self.owner, self.to, memory, image.pages())?
+                } else {
+                    duplicate(
+                        self.context,
+                        self.owner,
+                        self.to,
+                        memory,
+                        image.pages(),
+                        state,
+                        self.owner,
+                    )?
+                };
                 Ok(Target::Object { memory, first })
             }
         }

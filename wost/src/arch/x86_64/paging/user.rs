@@ -204,11 +204,39 @@ impl AddressSpace {
         old: &SealedFrame,
         new: &ArenaFrame,
     ) -> Result<Flush, MapError> {
-        self.replace_data_leaf(at, FrameRef::Sealed(old), new, false)
+        self.replace_data_leaf(at, FrameRef::Sealed(old), FrameRef::Writable(new), false)
+    }
+
+    pub fn check_read_only(&self, at: u64, frame: FrameRef<'_>) -> Result<(), MapError> {
+        self.read_only_leaf(at, frame).map(|_| ())
+    }
+
+    pub fn check_replace_read_only(
+        &self,
+        at: u64,
+        old: &SealedFrame,
+        new: &ArenaFrame,
+    ) -> Result<(), MapError> {
+        if new.kind() != FrameKind::ArenaData {
+            return Err(MapError::NotYours(at));
+        }
+        self.read_only_leaf(at, FrameRef::Sealed(old))?;
+        Entry::page(
+            Level::Pt,
+            new.address().get(),
+            Flags::USER.union(Flags::NO_EXECUTE).union(Flags::PRESENT),
+        )
+        .map_err(|_| MapError::NotYours(at))?;
+        Ok(())
     }
 
     pub fn promote_read_only(&mut self, at: u64, frame: &ArenaFrame) -> Result<Flush, MapError> {
-        self.replace_data_leaf(at, FrameRef::Writable(frame), frame, true)
+        self.replace_data_leaf(
+            at,
+            FrameRef::Writable(frame),
+            FrameRef::Writable(frame),
+            true,
+        )
     }
 
     #[expect(
@@ -219,32 +247,14 @@ impl AddressSpace {
         &mut self,
         at: u64,
         old: FrameRef<'_>,
-        new: &ArenaFrame,
+        new: FrameRef<'_>,
         writable: bool,
     ) -> Result<Flush, MapError> {
-        if !at.is_multiple_of(PAGE_SIZE) {
-            return Err(MapError::Misaligned(at));
-        }
-        if new.kind() != FrameKind::ArenaData
-            || self.reach != Reach::UserHalfOnly
-            || !user_mapping_fits(at, PAGE_SIZE)
-        {
+        if new.kind() != FrameKind::ArenaData {
             return Err(MapError::NotYours(at));
         }
-        self.may_reach(at, PAGE_SIZE)?;
-        if protected_stack_overlap(self.roots(), at, PAGE_SIZE).is_some() {
-            return Err(MapError::Pinned(at));
-        }
-        let slot = leaf_in(self.root(), at)?;
-        let entry = slot.read();
+        let slot = self.read_only_leaf(at, old)?;
         let mut flags = Flags::USER.union(Flags::NO_EXECUTE);
-        if !entry.flags().contains(flags)
-            || entry.flags().contains(Flags::OWNED)
-            || entry.flags().contains(Flags::WRITABLE)
-            || entry.address() != old.address().get()
-        {
-            return Err(MapError::NotMapped(at));
-        }
         if writable {
             flags = flags.union(Flags::WRITABLE);
         }
@@ -256,6 +266,30 @@ impl AddressSpace {
         let flush = replace_mapping_slot(slot, at, Level::Pt, self.roots(), replacement);
         old.mappings().remove(false);
         Ok(flush)
+    }
+
+    fn read_only_leaf(&self, at: u64, old: FrameRef<'_>) -> Result<EntrySlot, MapError> {
+        if !at.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Misaligned(at));
+        }
+        if self.reach != Reach::UserHalfOnly || !user_mapping_fits(at, PAGE_SIZE) {
+            return Err(MapError::NotYours(at));
+        }
+        self.may_reach(at, PAGE_SIZE)?;
+        if protected_stack_overlap(self.roots(), at, PAGE_SIZE).is_some() {
+            return Err(MapError::Pinned(at));
+        }
+        let slot = leaf_in(self.root(), at)?;
+        let entry = slot.read();
+        let flags = Flags::USER.union(Flags::NO_EXECUTE);
+        if !entry.flags().contains(flags)
+            || entry.flags().contains(Flags::OWNED)
+            || entry.flags().contains(Flags::WRITABLE)
+            || entry.address() != old.address().get()
+        {
+            return Err(MapError::NotMapped(at));
+        }
+        Ok(slot)
     }
 
     // Unlinks every table under the range that no entry uses any more, in one flush with `flush`,

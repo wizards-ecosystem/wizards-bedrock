@@ -24,6 +24,11 @@ const ALIAS_Y: u64 = BOUNDARY + 2 * PAGE_BYTES as u64;
 const ALIAS_X: u64 = BOUNDARY + 4 * PAGE_BYTES as u64;
 const ALIAS_Z: u64 = BOUNDARY + 6 * PAGE_BYTES as u64;
 const COW_BASE: u64 = BOUNDARY + 8 * PAGE_BYTES as u64;
+const HANDLE_ALIAS: u64 = BOUNDARY + 10 * PAGE_BYTES as u64;
+const FAULT_BASE: u64 = BOUNDARY + 12 * PAGE_BYTES as u64;
+const FAULT_ALIAS: u64 = BOUNDARY + 14 * PAGE_BYTES as u64;
+const COLD_BASE: u64 = BOUNDARY + 16 * PAGE_BYTES as u64;
+const SEAL_BASE: u64 = BOUNDARY + 18 * PAGE_BYTES as u64;
 const WORKER: u64 = 0x434c_4f4e_4500;
 static READY: AtomicUsize = AtomicUsize::new(0);
 static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
@@ -414,13 +419,25 @@ fn compare_cow(
         .position(|&byte| byte != 0)
         .ok_or(Failure::Child)?;
     for index in 0..PROCESSES as u64 {
-        let diff = session.submit(Submission {
-            second: changed,
-            offset: COW_BASE,
-            ..Submission::about(Opcode::WorldDiff, 0, original, index)
-        })?;
-        if (diff.value, diff.extra) != (count as u64, first as u64) {
-            return Err(Failure::Child);
+        for address in [COLD_BASE, SEAL_BASE] {
+            let equal = session.submit(Submission {
+                second: changed,
+                offset: address,
+                ..Submission::about(Opcode::WorldDiff, 0, original, index)
+            })?;
+            if (equal.value, equal.extra) != (0, PAGE_BYTES as u64) {
+                return Err(Failure::Child);
+            }
+        }
+        for address in [COW_BASE, HANDLE_ALIAS, FAULT_BASE, FAULT_ALIAS] {
+            let diff = session.submit(Submission {
+                second: changed,
+                offset: address,
+                ..Submission::about(Opcode::WorldDiff, 0, original, index)
+            })?;
+            if (diff.value, diff.extra) != (count as u64, first as u64) {
+                return Err(Failure::Child);
+            }
         }
     }
     Ok(())
@@ -486,6 +503,21 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let memory = session.memory(2)?;
     let base = BOUNDARY - PAGE_BYTES as u64;
     session.map(0, memory, base, 2, flags::MAP_WRITE)?;
+    session.submit(Submission {
+        second: memory,
+        argument: HANDLE_ALIAS,
+        offset: PAGE_BYTES as u64,
+        length: 1,
+        flags: flags::MAP_WRITE,
+        ..Submission::simple(Opcode::Map, 0, 0)
+    })?;
+    let fault_memory = session.memory(1)?;
+    session.map(0, fault_memory, FAULT_BASE, 1, flags::MAP_WRITE)?;
+    session.map(0, fault_memory, FAULT_ALIAS, 1, flags::MAP_WRITE)?;
+    let cold_memory = session.memory(1)?;
+    session.map(0, cold_memory, COLD_BASE, 1, flags::MAP_WRITE)?;
+    let seal_memory = session.memory(1)?;
+    session.map(0, seal_memory, SEAL_BASE, 1, flags::MAP_WRITE)?;
     let mapping_only = session.memory(1)?;
     session.map(0, mapping_only, COW_BASE, 1, flags::MAP_WRITE)?;
     session.simple(Opcode::Close, mapping_only)?;
@@ -527,8 +559,17 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     if marker != [0; 8] {
         return Err(Failure::Child);
     }
+    for address in [HANDLE_ALIAS, FAULT_BASE, FAULT_ALIAS, COLD_BASE, SEAL_BASE] {
+        Data::mapped(address).read(0, &mut marker);
+        if marker != [0; 8] {
+            return Err(Failure::Child);
+        }
+    }
     let delta = session.rekey_delta();
     let mut memory = memory ^ delta;
+    let mut fault_memory = fault_memory ^ delta;
+    let mut cold_memory = cold_memory ^ delta;
+    let seal_memory = seal_memory ^ delta;
     if (identity == 0) != (delta == 0)
         || !matches!(
             session.simple(Opcode::Close, entry.bootstrap_handle() ^ delta),
@@ -544,18 +585,73 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         length: 8,
         ..Submission::simple(Opcode::MemoryCopy, 0, 0)
     })?;
+    Data::mapped(HANDLE_ALIAS).read(0, &mut marker);
+    if u64::from_le_bytes(marker) != !role {
+        return Err(Failure::Child);
+    }
     page.read(0, &mut marker);
     if u64::from_le_bytes(marker) != !role {
         return Err(Failure::Child);
     }
+    session.submit(Submission {
+        handle: memory,
+        second: fault_memory,
+        offset: PAGE_BYTES as u64,
+        length: 8,
+        ..Submission::simple(Opcode::MemoryCopy, 0, 0)
+    })?;
+    Data::mapped(HANDLE_ALIAS).read(0, &mut marker);
+    if marker != [0; 8] {
+        return Err(Failure::Child);
+    }
     page.write(0, &identity.to_le_bytes());
     Data::mapped(COW_BASE).write(0, &identity.to_le_bytes());
+    Data::mapped(FAULT_BASE).write(0, &identity.to_le_bytes());
+    Data::mapped(FAULT_ALIAS).read(0, &mut marker);
+    if u64::from_le_bytes(marker) != identity {
+        return Err(Failure::Child);
+    }
+    session.submit(Submission {
+        handle: memory,
+        second: fault_memory,
+        offset: PAGE_BYTES as u64,
+        length: 8,
+        ..Submission::simple(Opcode::MemoryCopy, 0, 0)
+    })?;
+    Data::mapped(HANDLE_ALIAS).read(0, &mut marker);
+    if u64::from_le_bytes(marker) != identity {
+        return Err(Failure::Child);
+    }
     let mut fresh = draw(&mut session, &data)?;
     if fresh == before {
         return Err(Failure::Child);
     }
     data.write(MARKER, &(!identity).to_le_bytes());
     if identity != 0 {
+        session.submit(Submission {
+            argument: SEAL_BASE,
+            length: 1,
+            ..Submission::simple(Opcode::Unmap, 0, 0)
+        })?;
+        let sealed = session
+            .submit(Submission {
+                handle: seal_memory,
+                flags: flags::SEAL_READ,
+                ..Submission::simple(Opcode::MemorySeal, 0, 0)
+            })?
+            .value;
+        if !matches!(
+            session.map(0, sealed, SEAL_BASE, 1, flags::MAP_WRITE),
+            Err(Failure::Refused(Opcode::Map, status::DENIED))
+        ) {
+            return Err(Failure::Child);
+        }
+        session.map(0, sealed, SEAL_BASE, 1, 0)?;
+        Data::mapped(SEAL_BASE).read(0, &mut marker);
+        if marker != [0; 8] {
+            return Err(Failure::Child);
+        }
+        session.simple(Opcode::Close, sealed)?;
         if role == 1 {
             let first = blank_read(&mut session)?;
             session.map(0, first, ALIAS_Y, 1, 0)?;
@@ -586,6 +682,8 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
                 return Err(Failure::Child);
             }
             memory ^= second_delta;
+            fault_memory ^= second_delta;
+            cold_memory ^= second_delta;
             identity = next;
             let previous = fresh;
             fresh = draw(&mut session, &data)?;
@@ -595,6 +693,11 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             data.write(MARKER, &(!identity).to_le_bytes());
             page.write(0, &identity.to_le_bytes());
             Data::mapped(COW_BASE).write(0, &identity.to_le_bytes());
+            Data::mapped(FAULT_BASE).write(0, &identity.to_le_bytes());
+            Data::mapped(FAULT_ALIAS).read(0, &mut marker);
+            if u64::from_le_bytes(marker) != identity {
+                return Err(Failure::Child);
+            }
             if witness_rt::checkpoint() != 0 {
                 return Err(Failure::Child);
             }
@@ -608,7 +711,26 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     if u64::from_le_bytes(marker) != identity {
         return Err(Failure::Child);
     }
+    for address in [HANDLE_ALIAS, FAULT_BASE, FAULT_ALIAS] {
+        Data::mapped(address).read(0, &mut marker);
+        if u64::from_le_bytes(marker) != identity {
+            return Err(Failure::Child);
+        }
+    }
+    Data::mapped(COLD_BASE).read(0, &mut marker);
+    if marker != [0; 8] {
+        return Err(Failure::Child);
+    }
+    Data::mapped(SEAL_BASE).read(0, &mut marker);
+    if marker != [0; 8] {
+        return Err(Failure::Child);
+    }
     session.simple(Opcode::Close, memory)?;
+    session.simple(Opcode::Close, fault_memory)?;
+    session.simple(Opcode::Close, cold_memory)?;
+    if identity == 0 {
+        session.simple(Opcode::Close, seal_memory)?;
+    }
     data.read(MARKER, &mut marker);
     let echo = session.submit(Submission::simple(
         Opcode::Echo,

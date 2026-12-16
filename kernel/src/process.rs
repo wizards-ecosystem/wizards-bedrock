@@ -187,6 +187,10 @@ impl Process {
         Some(result)
     }
 
+    pub(crate) fn space_is_out(&self) -> bool {
+        self.space.lock_leaf().out
+    }
+
     pub(crate) fn write_private(&self, context: &mut ThreadContext, at: u64) -> bool {
         loop {
             if self.is_ending() || crate::world::current_is_dying() {
@@ -196,18 +200,27 @@ impl Process {
             let Some(world) = registry::hold(self.owner) else {
                 return false;
             };
-            let Some(permit) = world.mapping_read(context) else {
+            let Some(permit) = world.mapping_write(context) else {
                 return false;
             };
             let handled = self.with_space(context, &permit, |context, space| {
-                space.write_private(context, at)
+                let private = space.write_private(context, at);
+                let object = space.writable_object_at(at);
+                let writable = object.is_some() && space.writable_leaf_at(at);
+                (private, object, writable)
             });
-            drop(permit);
-            if let Some(handled) = handled {
-                return handled;
+            let Some((private, object, writable)) = handled else {
+                drop(permit);
+                self.space_waiters.wait_unless(context, || {
+                    self.space_epoch.load(Ordering::Acquire) != epoch || self.is_ending()
+                });
+                continue;
+            };
+            if private || writable {
+                return true;
             }
-            self.space_waiters.wait_unless(context, || {
-                self.space_epoch.load(Ordering::Acquire) != epoch || self.is_ending()
+            return object.is_some_and(|memory| {
+                crate::memory::promote_cow(context, &world, &permit, memory).is_ok_and(|done| done)
             });
         }
     }

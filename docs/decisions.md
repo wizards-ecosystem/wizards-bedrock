@@ -1875,6 +1875,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
   and INVEPT, retirement clears guest leaves and directory links before dropping every token and
   metadata page. An uncertain boundary retains the whole owner graph. The real-mode smoke checks
   allocation and retirement across two regions; it cannot qualify high-GPA guest accesses.
+- **D-918** Extend D-912's deferred copy to locally mapped writable sealable objects with retained
+  handles and aliases. The child prepays a complete private frame set and holds the sealed source
+  until every child alias has left it. Under D-915's exclusive world mapping permit, promotion
+  preflights all aliases, replaces each source leaf with a read-only child leaf and waits for the
+  source flush before making writable aliases writable. Memory copy and seal promote through the
+  same boundary. A refused preflight leaves source mappings intact; the owner releases source
+  frames only after the last translation and reference have gone.
 - **D-919** Keep host interrupts excluded while a VMCS is current. External-interrupt exiting and
   a clear acknowledge-on-exit control leave the APIC request pending. On such an exit, clear the
   VMCS and invalidate EPT before VMXOFF; restore host controls and selectors, then use the native

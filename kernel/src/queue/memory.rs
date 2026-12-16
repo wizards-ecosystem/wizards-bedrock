@@ -110,7 +110,7 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
 // Through a bounce buffer, so the two objects' locks are never held together.
 pub(super) fn copy(mut process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
-    let target = match resolve(&mut process, submission.handle, Rights::WRITE) {
+    let target_local = match resolve(&mut process, submission.handle, Rights::WRITE) {
         Ok(target) => target,
         Err(status) => return refuse(token, status),
     };
@@ -118,9 +118,9 @@ pub(super) fn copy(mut process: Process<'_, '_>, submission: Submission) -> Comp
         Ok(source) => source,
         Err(status) => return refuse(token, status),
     };
-    let same_object = target == source;
+    let same_object = target_local == source;
     let (Some(target), Some(source)) = (
-        Held::take(process.world, target),
+        Held::take(process.world, target_local),
         Held::take(process.world, source),
     ) else {
         return refuse(token, status::BAD_HANDLE);
@@ -134,11 +134,30 @@ pub(super) fn copy(mut process: Process<'_, '_>, submission: Submission) -> Comp
     if !in_range(&target, into) || !in_range(&source, from) {
         return refuse(token, status::BAD_BUFFER);
     }
+    let Some(reader) = process.world.mapping_read(process.context) else {
+        return refuse(token, status::DEAD);
+    };
     match target.acquire_writer() {
         Ok(()) => {}
         Err(StateRefusal::Saturated) => return refuse(token, status::BUSY),
         Err(_) => return refuse(token, status::DENIED),
     }
+    let writer = if target.has_deferred_copy() {
+        drop(reader);
+        let Some(permit) = process.world.mapping_write(process.context) else {
+            target.release_writer();
+            return refuse(token, status::DEAD);
+        };
+        if let Err(reason) =
+            crate::memory::promote_cow(process.context, process.world, &permit, target_local)
+        {
+            target.release_writer();
+            return refuse(token, reason);
+        }
+        Some(permit)
+    } else {
+        None
+    };
     let backward = same_object && into > from && into < from + len as u64;
     let mut chunk = [0u8; COPY_CHUNK];
     let mut done = 0;
@@ -153,6 +172,7 @@ pub(super) fn copy(mut process: Process<'_, '_>, submission: Submission) -> Comp
         done += count;
     }
     target.release_writer();
+    drop(writer);
     answer(token, 0)
 }
 
@@ -236,7 +256,54 @@ pub(super) fn seal(mut process: Process<'_, '_>, submission: Submission) -> Comp
         world: *node,
         quota: &world.code,
     });
-    match object.seal(process.context, kind, payer) {
+    let Some(reader) = process.world.mapping_read(process.context) else {
+        return refuse(token, status::DEAD);
+    };
+    let sealed = if object.has_deferred_copy() {
+        drop(reader);
+        let Some(permit) = process.world.mapping_write(process.context) else {
+            return refuse(token, status::DEAD);
+        };
+        if let Some(payer) = payer
+            && payer.quota.debit(object.pages()).is_err()
+        {
+            return refuse(token, status::NO_QUOTA);
+        }
+        if let Err(reason) = object.can_seal(kind) {
+            if let Some(payer) = payer {
+                payer.quota.credit(object.pages());
+            }
+            return refuse(
+                token,
+                if reason == StateRefusal::Busy {
+                    status::BUSY
+                } else {
+                    status::DENIED
+                },
+            );
+        }
+        if let Err(reason) =
+            crate::memory::promote_cow(process.context, process.world, &permit, local)
+        {
+            if let Some(payer) = payer {
+                payer.quota.credit(object.pages());
+            }
+            return refuse(token, reason);
+        }
+        let result = object.seal_charged(process.context, payer.map(|payer| payer.world));
+        if result.is_err()
+            && let Some(payer) = payer
+        {
+            payer.quota.credit(object.pages());
+        }
+        drop(permit);
+        result.map_err(SealRefusal::State)
+    } else {
+        let result = object.seal(process.context, kind, payer);
+        drop(reader);
+        result
+    };
+    match sealed {
         Ok(()) => {}
         Err(SealRefusal::State(StateRefusal::Busy)) => return refuse(token, status::BUSY),
         Err(SealRefusal::NoQuota) => return refuse(token, status::NO_QUOTA),

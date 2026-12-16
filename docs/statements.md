@@ -91,6 +91,8 @@ against them. A statement changes only together with the code it governs.
   reference refuses capture. All continuations in a clone see the same fresh identity
   and start after every process is installed. Writable pages and rings are private.
   Each shared backing survives the last translation that can reach it.
+  Aliases of a deferred writable object in one clone resolve to the same private pages
+  after its first write; no source translation remains before that clone can write them.
   Reuse across process images requires identical seals, extents and object bytes.
   Translating a saved handle preserves the slot, generation and rights, and
   resolves only to the corresponding private copy. A stale handle stays stale.

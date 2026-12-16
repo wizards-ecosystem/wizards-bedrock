@@ -279,16 +279,24 @@ fn wait_ring(context: &mut thread::ThreadContext) -> u64 {
 
 // A thread a program created starts with its argument in `rdi` and no entry block.
 pub(crate) fn begin(context: &mut thread::ThreadContext, _: usize) {
-    let (Some(start), Some(root)) = (
+    let (Some(start), Some((world, process))) = (
         thread::current_start(),
-        thread::current_process()
-            .and_then(ProcessRef::hold)
-            .map(|(_, process)| process.launch().root),
+        thread::current_process().and_then(ProcessRef::hold),
     ) else {
         thread::retire(context);
     };
+    let root = process.launch().root;
+    let ready =
+        cpu::page_table_base() == root && crate::interrupts::maskable_interrupts_are_ready();
+    let writable = ready && process.write_private(context, start.stack - 8);
+    drop(process);
+    drop(world);
     // Checked, not assumed: a missed switch would run the thread on another program's tables.
-    if cpu::page_table_base() != root || !crate::interrupts::maskable_interrupts_are_ready() {
+    if !ready {
+        thread::retire(context);
+    }
+    if !writable {
+        warn!("user: a created thread's stack refused writable admission");
         thread::retire(context);
     }
     thread::prepare_user_return(context);
@@ -299,25 +307,32 @@ pub(crate) fn begin(context: &mut thread::ThreadContext, _: usize) {
 
 // The switch that scheduled this thread already set `RSP0` and installed its tables.
 pub(crate) fn cross(context: &mut thread::ThreadContext, _: usize) {
-    let Some(launch) = thread::current_process()
-        .and_then(ProcessRef::hold)
-        .map(|(_, process)| process.launch())
-    else {
+    let Some((world, process)) = thread::current_process().and_then(ProcessRef::hold) else {
         warn!(
             "user: thread {:#x} has no program to run",
             thread::current_id()
         );
         thread::retire(context);
     };
+    let launch = process.launch();
     let which = launch.which;
+    let installed = cpu::page_table_base() == launch.root;
+    let top = launch.stack - ENTRY_STACK_BYTES;
+    let writable =
+        installed && process.write_private(context, top) && process.write_private(context, top - 8);
+    drop(process);
+    drop(world);
 
     // Checked, not assumed: a missed switch would put one program's argument on another's stack.
-    if cpu::page_table_base() != launch.root {
+    if !installed {
         warn!("user {which}: running on tables that are not its own");
         thread::retire(context);
     }
 
-    let top = launch.stack - ENTRY_STACK_BYTES;
+    if !writable {
+        warn!("user {which}: the entry stack refused writable admission");
+        thread::retire(context);
+    }
     if usercopy::copy_to_user(top + offset::VERSION as u64, &entry::VERSION.to_le_bytes()).is_err()
         || usercopy::copy_to_user(
             top + offset::ARGUMENT as u64,

@@ -1028,11 +1028,13 @@ handle's rights. It preserves generations and retired slots. Only when
 with the translation at ring offset 32 to address the new table. Clones retain the
 original virtual addresses. Each gets new tables, a new key and stream, and an epoch
 based on the captured clock. Sealed pages with compatible colours remain shared.
-The private initializer stays copy-on-write. A one-page writable sealable object also
-stays copy-on-write when its sole strong reference is its mapping record, it has no
-foreign mapper slots and the child's colours can host the sealed source. Other
-writable objects copy eagerly. Each private mapping prepays a child frame and takes
-it on the first write; a recapture saves its current bytes.
+The private initializer stays copy-on-write. A locally mapped writable sealable object stays
+copy-on-write when the child's colours can host its sealed source, including when retained handles
+or aliases name it. The child prepays its data frames. A mapped write, memory copy or seal promotes
+the whole object: under the child's exclusive mapping permit, the kernel copies its pages, checks
+all aliases, replaces their source leaves with read-only child leaves and waits for the source TLB
+flush, then makes the child aliases writable and waits for that flush before releasing the source.
+Other writable objects copy eagerly. A recapture saves the child's current bytes.
 Snapshot capture holds an exclusive permit on the source world's mapping gate. Mapping changes,
 space loans and returns, process commits, revocations and teardown hold read permits from that
 world. A pending capture prevents new readers; it scans aliases after existing readers leave.
