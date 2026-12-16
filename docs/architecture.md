@@ -1053,8 +1053,13 @@ The smoke populates seventeen guest pages across two regions, including a second
 real-mode guest accesses only the low pages; the higher GPA exercises owner admission and teardown
 without proving hardware translation there. The witness requires VMX, unrestricted guest
 execution, write-back EPT and single-context INVEPT. With interrupts disabled on that processor,
-its real-mode guest writes both data pages,
-issues `VMCALL`, then resumes the same VMCS through a second `VMCALL`. The host checks both exits,
+the smoke sends a self-reschedule IPI and waits for its APIC request bit before entering the guest.
+External-interrupt exiting leaves that request pending. The host clears the VMCS, invalidates EPT,
+leaves VMX and waits for native IDT delivery before relaunching the saved guest state on the pinned
+processor. The native reschedule handler owns the only APIC acknowledgment. A bounded exit count
+also handles external interrupts between later guest entries. An NMI exit is terminal, matching the
+native NMI policy. The real-mode guest writes both data pages, issues `VMCALL`, then resumes the
+same VMCS through a second `VMCALL`. The host checks both exits,
 advances guest RIP and reads back data from both adjacent and sparse guest pages. Each entry
 installs its own host stack and return RIP. A guest register image retains all general registers
 across the two entries; the exit path
@@ -1072,8 +1077,9 @@ interval loads the preserved VMCS and relaunches the guest at the faulting RIP; 
 succeed. VMX shutdown restores CR4 and the host selectors; every populated EPT leaf and directory
 link is cleared, then sealed frames are released with a direct-map flush after interrupts are
 restored. An uncertain clear or invalidation retains the entire arena-backed owner graph. Native
-freeze and snapshot refuse a world with a virtual processor thread. The witness does not yet
-preempt a guest or boot Linux.
+freeze and snapshot refuse a world with a virtual processor thread. The bounded smoke exercises
+guest interruption and native service, but does not establish sustained guest scheduling or boot
+Linux.
 
 ### Entry block and time page
 

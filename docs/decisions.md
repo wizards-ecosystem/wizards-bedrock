@@ -1875,6 +1875,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
   and INVEPT, retirement clears guest leaves and directory links before dropping every token and
   metadata page. An uncertain boundary retains the whole owner graph. The real-mode smoke checks
   allocation and retirement across two regions; it cannot qualify high-GPA guest accesses.
+- **D-919** Keep host interrupts excluded while a VMCS is current. External-interrupt exiting and
+  a clear acknowledge-on-exit control leave the APIC request pending. On such an exit, clear the
+  VMCS and invalidate EPT before VMXOFF; restore host controls and selectors, then use the native
+  interrupt wait so the IDT handler alone acknowledges the request and may schedule another thread.
+  Relaunch the preserved guest images on the pinned processor. Bound the smoke's exit count and
+  require a pending self-reschedule IPI to exit through this path. An NMI exit is terminal under
+  the existing native NMI policy.
 
 ## Build, gate and release
 
