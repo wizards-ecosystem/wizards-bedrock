@@ -1028,7 +1028,11 @@ handle's rights. It preserves generations and retired slots. Only when
 with the translation at ring offset 32 to address the new table. Clones retain the
 original virtual addresses. Each gets new tables, a new key and stream, and an epoch
 based on the captured clock. Sealed pages with compatible colours remain shared.
-The private initializer stays copy-on-write. Ordinary writable objects copy eagerly.
+The private initializer stays copy-on-write. A one-page writable sealable object also
+stays copy-on-write when its sole strong reference is its mapping record, it has no
+foreign mapper slots and the child's colours can host the sealed source. Other
+writable objects copy eagerly. Each private mapping prepays a child frame and takes
+it on the first write; a recapture saves its current bytes.
 The kernel restores all processes before allowing any to return to user mode.
 
 ### Virtual processor entry

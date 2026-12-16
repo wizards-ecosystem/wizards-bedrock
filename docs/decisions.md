@@ -1837,6 +1837,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   image and restores the host registers after recording the exit image. Guest RSP stays in the VMCS
   and is synchronized at each entry and exit. The two-exit smoke checks changed registers and a
   post-resume guest write; XSTATE, interrupt delivery and guest preemption remain separate work.
+- **D-912** Restore a one-page writable sealable object as a private read-only source when its
+  mapping owns its sole strong reference and the object has no foreign mapper slots. A clone
+  reserves its own frame before mapping; the first write copies and promotes that frame after the
+  source translation is flushed. Mapping records name private pages by slot, so an executable
+  initializer and mapping-only snapshot pages can coexist. Handles, aliases and incompatible
+  colours keep eager copying. Recapture and archives record the page's current bytes.
 
 ## Build, gate and release
 

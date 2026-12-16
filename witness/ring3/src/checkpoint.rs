@@ -23,6 +23,7 @@ const BOUNDARY: u64 = 1 << 30;
 const ALIAS_Y: u64 = BOUNDARY + 2 * PAGE_BYTES as u64;
 const ALIAS_X: u64 = BOUNDARY + 4 * PAGE_BYTES as u64;
 const ALIAS_Z: u64 = BOUNDARY + 6 * PAGE_BYTES as u64;
+const COW_BASE: u64 = BOUNDARY + 8 * PAGE_BYTES as u64;
 const WORKER: u64 = 0x434c_4f4e_4500;
 static READY: AtomicUsize = AtomicUsize::new(0);
 static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
@@ -317,42 +318,49 @@ fn clone_all(
     saved: &mut Option<u64>,
 ) -> Result<(), Failure> {
     let copies = &mut cohort.copies;
-    let mut result =
-        (|| {
-            issue(&mut program.session, snapshot, copies)?;
-            for copy in copies.iter().flatten() {
-                freeze(program, copy.world)?;
-            }
-            let copy = copies[0].ok_or(Failure::Child)?;
+    let mut result = (|| {
+        issue(&mut program.session, snapshot, copies)?;
+        for copy in copies.iter().flatten() {
+            freeze(program, copy.world)?;
+        }
+        let copy = copies[0].ok_or(Failure::Child)?;
+        let changed = program.handle(Opcode::WorldSnapshot, copy.world)?.value;
+        let compared = compare(&mut program.session, snapshot, changed, copy.identity)
+            .and_then(|()| compare_cow(&mut program.session, snapshot, changed, copy.identity))
+            .and_then(|()| match program.handle(Opcode::WorldSave, changed) {
+                Err(Failure::Refused(Opcode::WorldSave, status::UNAVAILABLE)) => Ok(()),
+                Err(error) => Err(error),
+                Ok(done) if done.extra != 0 => {
+                    *saved = Some(done.value);
+                    Ok(())
+                }
+                Ok(_) => Err(Failure::Child),
+            });
+        let closed = program.handle(Opcode::Close, changed);
+        compared?;
+        closed?;
+        for copy in copies.iter().flatten().skip(1) {
             let changed = program.handle(Opcode::WorldSnapshot, copy.world)?.value;
-            let compared = compare(&mut program.session, snapshot, changed, copy.identity)
-                .and_then(|()| match program.handle(Opcode::WorldSave, changed) {
-                    Err(Failure::Refused(Opcode::WorldSave, status::UNAVAILABLE)) => Ok(()),
-                    Err(error) => Err(error),
-                    Ok(done) if done.extra != 0 => {
-                        *saved = Some(done.value);
-                        Ok(())
-                    }
-                    Ok(_) => Err(Failure::Child),
-                });
+            let checked = compare_cow(&mut program.session, snapshot, changed, copy.identity);
             let closed = program.handle(Opcode::Close, changed);
-            compared?;
+            checked?;
             closed?;
-            let samples = &mut cohort.samples;
-            samples[0] = resume(program, source, 0, processes)?;
-            for (copy, draws) in copies.iter().flatten().zip(&mut samples[1..]) {
-                *draws = resume_copy(program, *copy)?;
-            }
-            let draws = samples.as_flattened();
-            if draws
-                .iter()
-                .enumerate()
-                .any(|(i, sample)| draws[..i].contains(sample))
-            {
-                return Err(Failure::Child);
-            }
-            Ok(())
-        })();
+        }
+        let samples = &mut cohort.samples;
+        samples[0] = resume(program, source, 0, processes)?;
+        for (copy, draws) in copies.iter().flatten().zip(&mut samples[1..]) {
+            *draws = resume_copy(program, *copy)?;
+        }
+        let draws = samples.as_flattened();
+        if draws
+            .iter()
+            .enumerate()
+            .any(|(i, sample)| draws[..i].contains(sample))
+        {
+            return Err(Failure::Child);
+        }
+        Ok(())
+    })();
     for copy in copies.iter().flatten() {
         result = result.and(program.handle(Opcode::WorldKill, copy.world).map(|_| ()));
     }
@@ -391,6 +399,31 @@ fn compare(
         Err(Failure::Refused(Opcode::WorldDiff, status::BAD_BUFFER)) => Ok(()),
         _ => Err(Failure::Child),
     }
+}
+
+fn compare_cow(
+    session: &mut Session,
+    original: u64,
+    changed: u64,
+    identity: u64,
+) -> Result<(), Failure> {
+    let bytes = identity.to_le_bytes();
+    let count = bytes.iter().filter(|&&byte| byte != 0).count();
+    let first = bytes
+        .iter()
+        .position(|&byte| byte != 0)
+        .ok_or(Failure::Child)?;
+    for index in 0..PROCESSES as u64 {
+        let diff = session.submit(Submission {
+            second: changed,
+            offset: COW_BASE,
+            ..Submission::about(Opcode::WorldDiff, 0, original, index)
+        })?;
+        if (diff.value, diff.extra) != (count as u64, first as u64) {
+            return Err(Failure::Child);
+        }
+    }
+    Ok(())
 }
 
 fn resume_copy(program: &mut BootProgram, copy: CopyWorld) -> Result<[u64; PROCESSES], Failure> {
@@ -453,6 +486,9 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let memory = session.memory(2)?;
     let base = BOUNDARY - PAGE_BYTES as u64;
     session.map(0, memory, base, 2, flags::MAP_WRITE)?;
+    let mapping_only = session.memory(1)?;
+    session.map(0, mapping_only, COW_BASE, 1, flags::MAP_WRITE)?;
+    session.simple(Opcode::Close, mapping_only)?;
     let mut page = Data::mapped(BOUNDARY);
     page.read(0, &mut marker);
     if marker != [0; 8] {
@@ -487,6 +523,10 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             return Err(Failure::Child);
         }
     }
+    Data::mapped(COW_BASE).read(0, &mut marker);
+    if marker != [0; 8] {
+        return Err(Failure::Child);
+    }
     let delta = session.rekey_delta();
     let mut memory = memory ^ delta;
     if (identity == 0) != (delta == 0)
@@ -509,6 +549,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         return Err(Failure::Child);
     }
     page.write(0, &identity.to_le_bytes());
+    Data::mapped(COW_BASE).write(0, &identity.to_le_bytes());
     let mut fresh = draw(&mut session, &data)?;
     if fresh == before {
         return Err(Failure::Child);
@@ -531,6 +572,10 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             }
         }
         let next = witness_rt::checkpoint();
+        Data::mapped(COW_BASE).read(0, &mut marker);
+        if u64::from_le_bytes(marker) != identity {
+            return Err(Failure::Child);
+        }
         if next != 0 {
             let second_delta = session.rekey_delta();
             if next == identity
@@ -549,12 +594,17 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             }
             data.write(MARKER, &(!identity).to_le_bytes());
             page.write(0, &identity.to_le_bytes());
+            Data::mapped(COW_BASE).write(0, &identity.to_le_bytes());
             if witness_rt::checkpoint() != 0 {
                 return Err(Failure::Child);
             }
         }
     }
     page.read(0, &mut marker);
+    if u64::from_le_bytes(marker) != identity {
+        return Err(Failure::Child);
+    }
+    Data::mapped(COW_BASE).read(0, &mut marker);
     if u64::from_le_bytes(marker) != identity {
         return Err(Failure::Child);
     }

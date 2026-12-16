@@ -132,6 +132,10 @@ impl<T, const N: usize> ObjectPage<T, N> {
         self.slot_state().live_from(slot)
     }
 
+    pub fn strong_count(&self, slot: u16, generation: u32) -> Option<u32> {
+        self.slot_state().strong_count(slot, generation)
+    }
+
     // The least generation a later page at this page's index may start from; `None` once retired.
     pub fn floor(&self) -> Option<u32> {
         self.slot_state().floor_after(0)

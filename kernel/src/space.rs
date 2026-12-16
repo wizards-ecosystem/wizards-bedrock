@@ -35,7 +35,7 @@ pub(crate) enum Target {
         first: u32,
     },
     Template(Local<MemoryObject>),
-    Private,
+    Private(u8),
     // A strong reference to the ancestor's sealed object, released only after shootdown.
     Snapshot {
         object: Foreign,
@@ -88,6 +88,13 @@ impl Blank for Mappings {
     const BLANK: Self = Self(Records::EMPTY);
 }
 
+#[derive(Debug)]
+struct PrivatePages([Option<PrivatePage>; memory_object::RECORDS]);
+
+impl Blank for PrivatePages {
+    const BLANK: Self = Self([const { None }; memory_object::RECORDS]);
+}
+
 // A user address space and the records every present user leaf in it is the image of.
 #[derive(Debug)]
 pub(crate) struct Space {
@@ -96,12 +103,12 @@ pub(crate) struct Space {
     counter: u64,
     records: Pages<Mappings>,
     shared: [Option<SharedFrame>; 3],
-    private: Option<PrivatePage>,
+    private: Pages<PrivatePages>,
 }
 
 impl Space {
     pub(crate) fn frames_for() -> u32 {
-        Pages::<Mappings>::frames_for(1)
+        Pages::<Mappings>::frames_for(1) + Pages::<PrivatePages>::frames_for(1)
     }
 
     // The records live in the world's arena, so the space itself stays small to move.
@@ -112,7 +119,7 @@ impl Space {
             counter: 0,
             records: Pages::build(earmark, 1),
             shared: [const { None }; 3],
-            private: None,
+            private: Pages::build(earmark, 1),
         }
     }
 
@@ -121,6 +128,26 @@ impl Space {
             panic!("a space lost its record page");
         };
         records
+    }
+
+    fn private(&self, slot: u8) -> Option<&PrivatePage> {
+        self.private.get(0)?.0.get(usize::from(slot))?.as_ref()
+    }
+
+    fn put_private(&mut self, page: PrivatePage) -> Option<u8> {
+        let slots = &mut self.private.get_mut(0)?.0;
+        let index = slots.iter().position(Option::is_none)?;
+        let slot = u8::try_from(index).ok()?;
+        slots[index] = Some(page);
+        Some(slot)
+    }
+
+    fn take_private(&mut self, slot: u8) -> Option<PrivatePage> {
+        self.private
+            .get_mut(0)?
+            .0
+            .get_mut(usize::from(slot))?
+            .take()
     }
 
     pub(crate) fn address(&mut self) -> &mut AddressSpace {
@@ -163,20 +190,21 @@ impl Space {
     }
 
     pub(crate) fn write_private(&mut self, context: &mut ThreadContext, at: u64) -> bool {
-        let Some(record) = Extent::new(at / PAGE_SIZE, 1)
+        let Some((slot, first)) = Extent::new(at / PAGE_SIZE, 1)
             .and_then(|page| self.records().covering(page))
-            .filter(|record| record.value.target == Target::Private)
+            .and_then(|record| match record.value.target {
+                Target::Private(slot) => Some((slot, record.extent.first())),
+                _ => None,
+            })
         else {
             return false;
         };
         self.private
-            .as_mut()
+            .get_mut(0)
+            .and_then(|pages| pages.0.get_mut(usize::from(slot)))
+            .and_then(Option::as_mut)
             .unwrap_or_else(|| panic!("a private mapping lost its page"))
-            .write(
-                context,
-                &mut self.address,
-                record.extent.first() * PAGE_SIZE,
-            );
+            .write(context, &mut self.address, first * PAGE_SIZE);
         true
     }
 
@@ -277,7 +305,7 @@ impl Space {
         let first = match mapping.target {
             Target::Object { first, .. } | Target::Foreign { first, .. } => first,
             Target::Template(_)
-            | Target::Private
+            | Target::Private(_)
             | Target::Snapshot { .. }
             | Target::Shared(_)
             | Target::Guard
@@ -423,7 +451,7 @@ impl Space {
             Target::Object { .. }
                 | Target::Foreign { .. }
                 | Target::Snapshot { .. }
-                | Target::Private
+                | Target::Private(_)
                 | Target::Template(_)
         ) {
             return Err(UnmapRefusal::NotAnObject);
@@ -434,8 +462,8 @@ impl Space {
         self.address
             .prune(at, pages * PAGE_SIZE, flush)
             .wait(context);
-        if mapping.target == Target::Private {
-            self.private = None;
+        if let Target::Private(slot) = mapping.target {
+            let _ = self.take_private(slot);
         }
         release(world, mapping);
         Ok(())
@@ -452,7 +480,11 @@ impl Space {
         }
         flush.wait(context);
         self.shared = [const { None }; 3];
-        self.private = None;
+        self.private
+            .get_mut(0)
+            .unwrap_or_else(|| panic!("a space lost its private page collection"))
+            .0
+            .fill_with(|| None);
         while let Some(record) = self.records().get(0) {
             let removed = self.records().remove(record.extent);
             assert!(removed.is_ok(), "a cleared record vanished");
@@ -482,9 +514,11 @@ impl Space {
                 };
                 self.clear_object(context, &object, extent, first)
             }
-            Target::Private => self
+            Target::Private(slot) => self
                 .private
-                .as_ref()
+                .get(0)
+                .and_then(|pages| pages.0.get(usize::from(slot)))
+                .and_then(Option::as_ref)
                 .unwrap_or_else(|| panic!("a private mapping lost its page"))
                 .clear(context, &mut self.address, at),
             Target::Shared(page) => {
@@ -628,7 +662,7 @@ impl Space {
                     record.value.target,
                     Target::Foreign { .. }
                         | Target::Shared(_)
-                        | Target::Private
+                        | Target::Private(_)
                         | Target::Snapshot { .. }
                 )
             })
@@ -762,8 +796,10 @@ impl Space {
                     let spare = earmark
                         .split(1)
                         .unwrap_or_else(|| panic!("a private page outran its earmark"));
-                    copy.private = Some(PrivatePage::Shared { source, spare });
-                    Target::Private
+                    let slot = copy
+                        .put_private(PrivatePage::Shared { source, spare })
+                        .unwrap_or_else(|| panic!("a copied private page outran its slots"));
+                    Target::Private(slot)
                 }
                 Target::Object { memory, .. } | Target::Template(memory) => {
                     let (first, template) = match record.value.target {
@@ -808,7 +844,7 @@ impl Space {
                 Target::Reserved | Target::Guard => record.value.target,
                 Target::Foreign { .. }
                 | Target::Shared(_)
-                | Target::Private
+                | Target::Private(_)
                 | Target::Snapshot { .. } => {
                     panic!("a staged space held a record no copy carries")
                 }
@@ -827,9 +863,11 @@ impl Space {
             let at = record.extent.first() * PAGE_SIZE;
             let filled = match record.value.target {
                 Target::Object { .. } => copy.fill(context, to, earmark, at),
-                Target::Private => copy
+                Target::Private(slot) => copy
                     .private
-                    .as_ref()
+                    .get(0)
+                    .and_then(|pages| pages.0.get(usize::from(slot)))
+                    .and_then(Option::as_ref)
                     .unwrap_or_else(|| panic!("a private mapping lost its page"))
                     .fill(context, &mut copy.address, earmark, at),
                 _ => continue,
@@ -932,6 +970,6 @@ fn release(world: &World, mapping: Mapping) {
             }
             object.vacate(claim);
         }
-        Target::Private | Target::Shared(_) | Target::Guard | Target::Reserved => {}
+        Target::Private(_) | Target::Shared(_) | Target::Guard | Target::Reserved => {}
     }
 }

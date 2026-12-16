@@ -284,22 +284,9 @@ impl Saved {
                 check_mapping(extent, access, first, object.pages(), state)?;
                 Backing::Alias { position, first }
             }
-            PRIVATE if access == UserAccess::Write && extent.pages() == 1 => {
-                if prior
-                    .iter()
-                    .flatten()
-                    .any(|r| matches!(r.backing, Backing::Private(_)))
-                {
-                    return Err(status::BAD_BUFFER);
-                }
-                Backing::Private(read_object(
-                    context,
-                    owner,
-                    input,
-                    1,
-                    ObjectState::SealedRead,
-                )?)
-            }
+            PRIVATE if access == UserAccess::Write && extent.pages() == 1 => Backing::Private(
+                read_object(context, owner, input, 1, ObjectState::SealedRead)?,
+            ),
             RING => Backing::Shared(Page::Ring),
             DATA => Backing::Shared(Page::Data),
             TIME => Backing::Shared(Page::Time),

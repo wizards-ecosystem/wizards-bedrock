@@ -458,6 +458,10 @@ impl MemoryObject {
         self.pages
     }
 
+    pub(crate) fn foreign_capacity(&self) -> u32 {
+        self.mappers.lock_leaf().count
+    }
+
     // The world whose code quota an execute seal charged.
     pub(crate) fn charged(&self) -> Option<NodeRef> {
         *self.charged.lock_leaf()

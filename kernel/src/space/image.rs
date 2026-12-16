@@ -213,7 +213,7 @@ impl Image {
         for position in 0..space.records().count() {
             let record = space.records().get(position).ok_or(status::DEAD)?;
             match record.value.target {
-                Target::Object { .. } | Target::Snapshot { .. } | Target::Private => {
+                Target::Object { .. } | Target::Snapshot { .. } | Target::Private(_) => {
                     pages = pages
                         .checked_add(record.extent.pages())
                         .ok_or(status::LIMIT)?;
@@ -240,7 +240,7 @@ impl Image {
             let target = record.value.target;
             if matches!(
                 target,
-                Target::Object { .. } | Target::Snapshot { .. } | Target::Private
+                Target::Object { .. } | Target::Snapshot { .. } | Target::Private(_)
             ) {
                 for at in record.extent.first()..record.extent.end() {
                     let (_, flags) = space.address.lookup(at * PAGE_SIZE).ok_or(status::BUSY)?;
@@ -266,18 +266,39 @@ impl Image {
                             exclusive(context, from, space, memory)?;
                         }
                         let seal = Origin::Object(state).seal();
-                        let same = preceding
-                            .and_then(|image| image.matching(owner, record.extent, &source));
-                        let saved = if let Some(local) = same {
-                            owner.memories.acquire(local).map_err(|_| status::LIMIT)?;
-                            local
+                        let private = state == ObjectState::Writable
+                            && record.value.access == UserAccess::Write
+                            && first == 0
+                            && source.pages() == 1
+                            && source.foreign_capacity() == 0
+                            && record.extent.pages() == 1
+                            && from.memories.strong_count(memory) == Some(1);
+                        if private {
+                            Backing::Private(duplicate(
+                                context, from, owner, memory, 1, seal, owner,
+                            )?)
                         } else {
-                            duplicate(context, from, owner, memory, source.pages(), seal, owner)?
-                        };
-                        Backing::Object {
-                            memory: saved,
-                            first,
-                            state,
+                            let same = preceding
+                                .and_then(|image| image.matching(owner, record.extent, &source));
+                            let saved = if let Some(local) = same {
+                                owner.memories.acquire(local).map_err(|_| status::LIMIT)?;
+                                local
+                            } else {
+                                duplicate(
+                                    context,
+                                    from,
+                                    owner,
+                                    memory,
+                                    source.pages(),
+                                    seal,
+                                    owner,
+                                )?
+                            };
+                            Backing::Object {
+                                memory: saved,
+                                first,
+                                state,
+                            }
                         }
                     }
                 }
@@ -293,8 +314,8 @@ impl Image {
                         state,
                     }
                 }
-                Target::Private => {
-                    let page = space.private.as_ref().ok_or(status::DEAD)?;
+                Target::Private(slot) => {
+                    let page = space.private(slot).ok_or(status::DEAD)?;
                     Backing::Private(save_private(context, owner, page)?)
                 }
                 Target::Shared(page) => Backing::Shared(page),
@@ -588,8 +609,13 @@ impl Restore<'_> {
                     first,
                 )
             }
-            Target::Private => {
-                let private = space.private.as_ref().ok_or(status::DEAD)?;
+            Target::Private(slot) => {
+                let private = space
+                    .private
+                    .get(0)
+                    .and_then(|pages| pages.0.get(usize::from(slot)))
+                    .and_then(Option::as_ref)
+                    .ok_or(status::DEAD)?;
                 let word = working_word(self.accessed, self.page).ok_or(status::LIMIT)?;
                 if snapshot::accessed(word, self.page)
                     && !private.read_at(self.context, 0, &mut [0])
@@ -666,8 +692,10 @@ impl Restore<'_> {
                 let source = Source::acquire(self.owner, memory).ok_or(status::LIMIT)?;
                 let spare = pool::earmark(self.context, self.to.arena(), 1)
                     .map_err(|_| status::NO_MEMORY)?;
-                space.private = Some(PrivatePage::Shared { source, spare });
-                Ok(Target::Private)
+                let slot = space
+                    .put_private(PrivatePage::Shared { source, spare })
+                    .ok_or(status::LIMIT)?;
+                Ok(Target::Private(slot))
             }
             snapshot::Restore::Copy(state) => {
                 let memory = duplicate(

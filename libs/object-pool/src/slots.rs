@@ -270,6 +270,19 @@ impl<const N: usize> Slots<N> {
 
     #[verus_spec(r =>
         ensures
+            r == if self.resolves_to(slot as int, generation) {
+                Some(self.strong_of(slot as int))
+            } else {
+                None
+            },
+    )]
+    pub fn strong_count(&self, slot: u16, generation: u32) -> Option<u32> {
+        let at = self.live_at(slot, generation)?;
+        Some(self.strong[at])
+    }
+
+    #[verus_spec(r =>
+        ensures
             match r {
                 Ok(()) => old(self).resolves_to(slot as int, generation)
                     && 0 < old(self).strong_of(slot as int) < u32::MAX

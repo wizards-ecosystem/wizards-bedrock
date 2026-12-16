@@ -116,6 +116,15 @@ impl<T, const N: usize> Pool<T, N> {
         self.hold_where(local, || true)
     }
 
+    pub(crate) fn strong_count(&self, local: Local<T>) -> Option<u32> {
+        let mut state = self.state.lock_leaf();
+        state
+            .directory
+            .get_mut(local.index().page())?
+            .page
+            .strong_count(local.index().slot(), local.generation())
+    }
+
     // `admits` is read under the pool lock, so a hold it refuses is never seen by another caller.
     pub(crate) fn hold_where(
         &self,
