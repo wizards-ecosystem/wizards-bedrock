@@ -1862,6 +1862,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   permit through its alias scan. A spawn holds the source permit before a descendant target permit.
   This closes the alias admission boundary needed before handle-bearing writable pages can share
   a snapshot source.
+- **D-916** Change a guest-written EPT page to executable only across a quiescent VMX interval.
+  Clear its writable leaf and invalidate that EPT context before clearing the VMCS and leaving
+  VMX. Restore interrupts to seal the arena frame and wait for the host direct-map flush, then
+  publish the read-execute leaf and relaunch the preserved guest state on the pinned processor.
+  The page remains owned while revoked; any uncertain VMCS clear or EPT invalidation retains its
+  owner. The generated-code witness checks a write, execute fault and resumed `VMCALL`.
 
 ## Build, gate and release
 

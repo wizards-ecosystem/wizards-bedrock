@@ -1059,7 +1059,13 @@ holds separate host and guest XSTATE images. Entry saves host state and restores
 exit saves guest state and restores host state before handling the exit. The guest cannot set
 CR4.OSXSAVE. The smoke guest changes its 16-bit registers and x87 control word, then writes
 retained values to the data pages after `VMRESUME`.
-The active EPT owner releases its frames only after VMCS clear and INVEPT succeed. VMX shutdown
+The guest also writes a `VMCALL` into a third, writable page, then jumps into it. The resulting
+EPT instruction-fetch violation identifies the page. The host clears its writable leaf and runs
+single-context INVEPT before clearing the VMCS and leaving VMX. It restores interrupts, seals the
+frame and waits for the direct-map flush before publishing a read-execute EPT leaf. A new VMXON
+interval loads the preserved VMCS and relaunches the guest at the faulting RIP; the generated
+`VMCALL` must exit. The active EPT owner releases its frames only after VMCS clear and INVEPT
+succeed. VMX shutdown
 restores CR4 and the host selectors; every EPT leaf is cleared and sealed frames are released with
 a direct-map flush after interrupts are restored. An uncertain clear or invalidation retains frames
 that hardware may still name. Native freeze and snapshot refuse a world with a

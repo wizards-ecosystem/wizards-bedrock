@@ -46,6 +46,9 @@ const HOST_ADDRESS_SIZE: u32 = 1 << 9;
 const EXIT_LOAD_EFER: u32 = 1 << 21;
 const ENTRY_LOAD_EFER: u32 = 1 << 15;
 const EXPECTED_EXIT: u64 = 18;
+const EPT_VIOLATION: u64 = 48;
+const EXIT_QUALIFICATION: u64 = 0x6400;
+const EXIT_GUEST_PHYSICAL_ADDRESS: u64 = 0x2400;
 const EXIT_INSTRUCTION_LENGTH: u64 = 0x440c;
 const GUEST_RIP: u64 = 0x681e;
 const PIN_DEFAULTS: u32 = 0x0000_0016;
@@ -57,6 +60,7 @@ const GUEST_DATA_VALUE: u8 = 0x5a;
 const GUEST_SPARSE_GPA: u64 = 0xf000;
 const GUEST_SPARSE_FIRST: u8 = 0xa5;
 const GUEST_SPARSE_RESUMED: u8 = 0xc3;
+const GUEST_GENERATED_GPA: u64 = 0x2000;
 const FIRST_VMCALL_RIP: u64 = 35;
 const SECOND_VMCALL_RIP: u64 = 51;
 const EPT_PAGE_BYTES: u64 = 4096;
@@ -161,6 +165,8 @@ pub enum Failure {
     UnexpectedGuestX87Control(u16),
     UnexpectedHostX87Control(u16),
     UnexpectedGuestRegister(&'static str, u64),
+    UnexpectedEptViolation { qualification: u64, address: u64 },
+    UnexpectedGeneratedCode,
 }
 
 impl fmt::Display for Failure {
@@ -213,6 +219,16 @@ impl fmt::Display for Failure {
             Self::UnexpectedGuestRegister(name, value) => {
                 write!(formatter, "guest {name} holds {value:#x} after VM exit")
             }
+            Self::UnexpectedEptViolation {
+                qualification,
+                address,
+            } => write!(
+                formatter,
+                "unexpected EPT violation at {address:#x} with qualification {qualification:#x}"
+            ),
+            Self::UnexpectedGeneratedCode => {
+                formatter.write_str("guest-generated code is incomplete")
+            }
         }
     }
 }
@@ -243,7 +259,7 @@ impl Vcpu {
 
     pub fn smoke(self, context: &mut ThreadContext) -> Result<(), Failure> {
         let arena = self.pages.vmxon.arena();
-        let mut earmark = pool::earmark(context, arena, 3).map_err(|_| Failure::NoMemory)?;
+        let mut earmark = pool::earmark(context, arena, 4).map_err(|_| Failure::NoMemory)?;
         let extended = earmark
             .take(FrameKind::ArenaData)
             .ok_or(Failure::NoMemory)?;
@@ -253,8 +269,12 @@ impl Vcpu {
         let sparse = earmark
             .take(FrameKind::ArenaData)
             .ok_or(Failure::NoMemory)?;
+        let generated = earmark
+            .take(FrameKind::ArenaData)
+            .ok_or(Failure::NoMemory)?;
         smoke(
-            self.pages.seal(context, extended, metadata, sparse)?,
+            self.pages
+                .seal(context, extended, metadata, sparse, generated)?,
             context,
         )
     }
@@ -343,6 +363,7 @@ struct Ept {
 enum GuestPage {
     Executable(SealedFrame),
     Writable(ArenaFrame),
+    Revoked(ArenaFrame),
 }
 
 struct GuestEntry {
@@ -367,13 +388,14 @@ impl GuestPage {
         match self {
             Self::Executable(frame) => Leaf::Executable(frame),
             Self::Writable(frame) => Leaf::Writable(frame),
+            Self::Revoked(_) => panic!("a revoked guest page has no EPT leaf"),
         }
     }
 
     fn retire(self, flush: &mut Flush) {
         match self {
             Self::Executable(frame) => frame.release(flush),
-            Self::Writable(frame) => drop(frame),
+            Self::Writable(frame) | Self::Revoked(frame) => drop(frame),
         }
     }
 }
@@ -415,6 +437,7 @@ impl GuestPageSet {
         let kind = match &page {
             GuestPage::Executable(frame) => frame.kind(),
             GuestPage::Writable(frame) => frame.kind(),
+            GuestPage::Revoked(_) => return Err((Failure::InvalidEptState, page)),
         };
         if kind != FrameKind::ArenaData {
             return Err((Failure::Unsupported("guest page frame kind"), page));
@@ -463,8 +486,105 @@ impl GuestPageSet {
             .find(|entry| entry.index == index)
             .is_some_and(|entry| match &entry.page {
                 GuestPage::Writable(frame) => frame.read_at(offset, into),
-                GuestPage::Executable(_) => false,
+                GuestPage::Executable(_) | GuestPage::Revoked(_) => false,
             })
+    }
+
+    fn revoke_writable(
+        &mut self,
+        table: &mut ArenaFrame,
+        gpa: u64,
+        eptp: u64,
+    ) -> Result<(), Failure> {
+        let index = u16::try_from(gpa / EPT_PAGE_BYTES)
+            .ok()
+            .filter(|_| gpa.is_multiple_of(EPT_PAGE_BYTES))
+            .ok_or(Failure::InvalidGuestAddress(gpa))?;
+        let slot = self
+            .slots_mut()
+            .entries
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|entry| entry.index == index))
+            .ok_or(Failure::InvalidGuestAddress(gpa))?;
+        let entry = slot.as_ref().ok_or(Failure::InvalidEptState)?;
+        let GuestPage::Writable(frame) = &entry.page else {
+            return Err(Failure::InvalidEptState);
+        };
+        let offset = usize::from(index) * 8;
+        let mut leaf = [0; 8];
+        if !table.read_at(offset, &mut leaf)
+            || u64::from_le_bytes(leaf) != (frame.address().get() | 3 | (6 << 3))
+        {
+            return Err(Failure::InvalidEptState);
+        }
+        if !table.write_at(offset, &[0; 8]) {
+            return Err(Failure::NoMemory);
+        }
+        invept(eptp)?;
+        let GuestEntry { index, page } = slot
+            .take()
+            .unwrap_or_else(|| panic!("a revoked guest page lost its owner"));
+        let GuestPage::Writable(frame) = page else {
+            panic!("a revoked guest page changed state");
+        };
+        *slot = Some(GuestEntry {
+            index,
+            page: GuestPage::Revoked(frame),
+        });
+        Ok(())
+    }
+
+    fn seal_revoked(
+        &mut self,
+        table: &mut ArenaFrame,
+        gpa: u64,
+        context: &mut ThreadContext,
+    ) -> Result<(), Failure> {
+        let index =
+            u16::try_from(gpa / EPT_PAGE_BYTES).map_err(|_| Failure::InvalidGuestAddress(gpa))?;
+        let slot = self
+            .slots_mut()
+            .entries
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|entry| entry.index == index))
+            .ok_or(Failure::InvalidGuestAddress(gpa))?;
+        if !matches!(
+            slot.as_ref().map(|entry| &entry.page),
+            Some(GuestPage::Revoked(_))
+        ) {
+            return Err(Failure::InvalidEptState);
+        }
+        let GuestEntry { index, page } = slot
+            .take()
+            .unwrap_or_else(|| panic!("a revoked guest page lost its owner"));
+        let GuestPage::Revoked(frame) = page else {
+            panic!("a revoked guest page changed state");
+        };
+        let mut flush = Flush::none();
+        let sealed = ArenaFrame::seal_batch(
+            [Some(frame), None, None, None, None, None, None, None],
+            &mut flush,
+        );
+        flush.wait(context);
+        let frame = sealed
+            .into_iter()
+            .next()
+            .flatten()
+            .unwrap_or_else(|| panic!("a revoked guest page did not seal"))
+            .finish()
+            .unwrap_or_else(|_| panic!("a revoked guest page seal did not flush"));
+        *slot = Some(GuestEntry {
+            index,
+            page: GuestPage::Executable(frame),
+        });
+        map_leaf(
+            table,
+            gpa,
+            slot.as_ref()
+                .unwrap_or_else(|| panic!("a sealed guest page lost its owner"))
+                .page
+                .leaf(),
+        )
     }
 
     fn retire(mut self, table: &mut ArenaFrame, flush: &mut Flush) {
@@ -497,6 +617,10 @@ impl ActiveEpt {
 
     fn retire(mut self, eptp: u64) -> Result<Ept, Failure> {
         invept(eptp)?;
+        self.0.take().ok_or(Failure::InvalidEptState)
+    }
+
+    fn retire_quiescent(mut self) -> Result<Ept, Failure> {
         self.0.take().ok_or(Failure::InvalidEptState)
     }
 
@@ -535,6 +659,27 @@ impl ActiveEpt {
             .then_some(value)
             .ok_or(Failure::GuestDataUnreadable)
     }
+
+    fn generated_bytes(&self) -> Result<[u8; 3], Failure> {
+        let ept = self.0.as_ref().ok_or(Failure::InvalidEptState)?;
+        let mut value = [0; 3];
+        ept.pages
+            .read_writable(GUEST_GENERATED_GPA, 0, &mut value)
+            .then_some(value)
+            .ok_or(Failure::GuestDataUnreadable)
+    }
+
+    fn revoke_generated(&mut self, eptp: u64) -> Result<(), Failure> {
+        let ept = self.0.as_mut().ok_or(Failure::InvalidEptState)?;
+        ept.pages
+            .revoke_writable(&mut ept.table, GUEST_GENERATED_GPA, eptp)
+    }
+
+    fn seal_generated(&mut self, context: &mut ThreadContext) -> Result<(), Failure> {
+        let ept = self.0.as_mut().ok_or(Failure::InvalidEptState)?;
+        ept.pages
+            .seal_revoked(&mut ept.table, GUEST_GENERATED_GPA, context)
+    }
 }
 
 impl Drop for ActiveEpt {
@@ -568,11 +713,12 @@ impl UnsealedPages {
         extended: ArenaFrame,
         metadata: ArenaFrame,
         sparse: ArenaFrame,
+        generated: ArenaFrame,
     ) -> Result<Pages, Failure> {
         Ok(Pages {
             vmxon: self.vmxon,
             vmcs: self.vmcs,
-            ept: Some(self.ept.seal(context, metadata, sparse)?),
+            ept: Some(self.ept.seal(context, metadata, sparse, generated)?),
             extended: ExtendedState {
                 frame: extended,
                 phase: ExtendedPhase::Uninitialized,
@@ -676,6 +822,26 @@ impl UnsealedEpt {
                     0x0f,
                     0x01,
                     0xc1,
+                    0xc6,
+                    0x06,
+                    0x00,
+                    0x20,
+                    0x0f,
+                    0xc6,
+                    0x06,
+                    0x01,
+                    0x20,
+                    0x01,
+                    0xc6,
+                    0x06,
+                    0x02,
+                    0x20,
+                    0xc1,
+                    0xea,
+                    0x00,
+                    0x20,
+                    0x00,
+                    0x00,
                 ],
             )
             || !data.write_at(6, &0x0b7fu16.to_le_bytes())
@@ -697,6 +863,7 @@ impl UnsealedEpt {
         context: &mut ThreadContext,
         metadata: ArenaFrame,
         sparse: ArenaFrame,
+        generated: ArenaFrame,
     ) -> Result<Ept, Failure> {
         let Self {
             pml4,
@@ -725,6 +892,13 @@ impl UnsealedEpt {
             .and_then(|()| pages.map_guest(&mut table, GUEST_DATA_GPA, GuestPage::Writable(data)))
             .and_then(|()| {
                 pages.map_guest(&mut table, GUEST_SPARSE_GPA, GuestPage::Writable(sparse))
+            })
+            .and_then(|()| {
+                pages.map_guest(
+                    &mut table,
+                    GUEST_GENERATED_GPA,
+                    GuestPage::Writable(generated),
+                )
             });
         if let Err((reason, rejected)) = mapping {
             let mut flush = Flush::none();
@@ -1300,7 +1474,7 @@ fn restore_data_selectors(ds: u16, es: u16) {
 }
 
 fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
-    let exclusion = interrupt::disable();
+    let mut exclusion = Some(interrupt::disable());
     let before_cr4 = cr4();
     let before_cr0 = cr0();
     let mut retain_pages = false;
@@ -1318,6 +1492,8 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
             write_cr4(before_cr4);
             return vmxon_result;
         }
+        let mut vmx_live = true;
+        let mut ept_quiescent = false;
         let mut loaded = false;
         let mut active_ept = None;
         let mut data_selectors = None;
@@ -1347,7 +1523,7 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 return Err(Failure::UnexpectedHostX87Control(actual_host_control));
             }
             guest.expect_smoke()?;
-            expect_vmcall(SECOND_VMCALL_RIP)?;
+            vmwrite(GUEST_RIP, expect_vmcall(SECOND_VMCALL_RIP)?)?;
             let value = active_ept
                 .as_ref()
                 .ok_or(Failure::InvalidEptState)?
@@ -1376,6 +1552,63 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
             if first != GUEST_SPARSE_FIRST || resumed != GUEST_SPARSE_RESUMED {
                 return Err(Failure::UnexpectedGuestSparse(first, resumed));
             }
+            if !enter(true, &mut guest, &mut pages.extended)? {
+                return Err(Failure::Instruction("VMRESUME", vmread(0x4400)?));
+            }
+            guest.expect_smoke()?;
+            let reason = vmread(0x4402)?;
+            if reason != EPT_VIOLATION {
+                return Err(Failure::UnexpectedExit(reason));
+            }
+            let qualification = vmread(EXIT_QUALIFICATION)?;
+            let address = vmread(EXIT_GUEST_PHYSICAL_ADDRESS)?;
+            if qualification & 7 != 4 || address != GUEST_GENERATED_GPA {
+                return Err(Failure::UnexpectedEptViolation {
+                    qualification,
+                    address,
+                });
+            }
+            let rip = vmread(GUEST_RIP)?;
+            if rip != GUEST_GENERATED_GPA {
+                return Err(Failure::UnexpectedGuestRip {
+                    expected: GUEST_GENERATED_GPA,
+                    actual: rip,
+                });
+            }
+            let active = active_ept.as_mut().ok_or(Failure::InvalidEptState)?;
+            if active.generated_bytes()? != [0x0f, 0x01, 0xc1] {
+                return Err(Failure::UnexpectedGeneratedCode);
+            }
+            active.revoke_generated(eptp)?;
+            vmclear(pages.vmcs.address().get())?;
+            loaded = false;
+            vmxoff();
+            vmx_live = false;
+            ept_quiescent = true;
+            write_cr4(before_cr4);
+            if let Some((ds, es)) = data_selectors.take() {
+                restore_data_selectors(ds, es);
+            }
+            exclusion
+                .take()
+                .unwrap_or_else(|| panic!("VMX exclusion vanished before the host flush"))
+                .restore();
+            active.seal_generated(context)?;
+            exclusion = Some(interrupt::disable());
+            write_cr4(before_cr4 | VMXE);
+            if let Err(reason) = vmxon(pages.vmxon.address().get()) {
+                write_cr4(before_cr4);
+                return Err(reason);
+            }
+            vmx_live = true;
+            vmptrld(pages.vmcs.address().get())?;
+            loaded = true;
+            data_selectors = Some(write_host(before_cr0, before_cr4 | VMXE)?);
+            if !enter(false, &mut guest, &mut pages.extended)? {
+                return Err(Failure::Instruction("VMLAUNCH", vmread(0x4400)?));
+            }
+            guest.expect_smoke()?;
+            expect_vmcall(GUEST_GENERATED_GPA)?;
             Ok(())
         })();
         let clear_error = loaded
@@ -1383,9 +1616,17 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
             .flatten();
         let invalidation_error = active_ept.take().and_then(|active| {
             if clear_error.is_some() {
-                let error = invept(eptp).err();
+                let error = vmx_live.then(|| invept(eptp).err()).flatten();
                 drop(active);
                 error
+            } else if !vmx_live && ept_quiescent {
+                match active.retire_quiescent() {
+                    Ok(ept) => {
+                        pages.ept = Some(ept);
+                        None
+                    }
+                    Err(reason) => Some(reason),
+                }
             } else {
                 match active.retire(eptp) {
                     Ok(ept) => {
@@ -1396,8 +1637,10 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 }
             }
         });
-        vmxoff();
-        write_cr4(before_cr4);
+        if vmx_live {
+            vmxoff();
+            write_cr4(before_cr4);
+        }
         if let Some((ds, es)) = data_selectors {
             restore_data_selectors(ds, es);
         }
@@ -1407,7 +1650,9 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
             None => result,
         }
     })();
-    exclusion.restore();
+    if let Some(exclusion) = exclusion {
+        exclusion.restore();
+    }
     if retain_pages {
         core::mem::forget(pages);
     } else {
