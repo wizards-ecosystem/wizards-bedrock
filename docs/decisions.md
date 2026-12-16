@@ -1843,6 +1843,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   source translation is flushed. Mapping records name private pages by slot, so an executable
   initializer and mapping-only snapshot pages can coexist. Handles, aliases and incompatible
   colours keep eager copying. Recapture and archives record the page's current bytes.
+- **D-913** Keep host and guest XSTATE in separate aligned images within one arena frame allocated
+  after the virtual thread is pinned. Initialize the guest image, save and restore both images at
+  every VM entry and exit, and restore the host image on VM-entry failure. Mask guest CR4.OSXSAVE
+  and refuse a processor that requires it in guest CR4. The two-exit smoke changes the guest x87
+  control word and checks its persistence and the host's original word. General Linux guest
+  execution still requires interrupt handling and guest device state.
 
 ## Build, gate and release
 

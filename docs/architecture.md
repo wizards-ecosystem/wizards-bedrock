@@ -1047,14 +1047,16 @@ INVEPT. With interrupts disabled on that processor, its real-mode guest writes t
 issues `VMCALL`, then resumes the same VMCS through a second `VMCALL`. The host checks both exits,
 advances guest RIP and reads back the data byte. Each entry installs its own host stack and return
 RIP. A guest register image retains all general registers across the two entries; the exit path
-restores the host's callee-saved registers before returning to Rust. The smoke guest changes its
-16-bit registers and writes one retained value to the data page after `VMRESUME`.
+restores the host's callee-saved registers before returning to Rust. One additional arena frame
+holds separate host and guest XSTATE images. Entry saves host state and restores guest state;
+exit saves guest state and restores host state before handling the exit. The guest cannot set
+CR4.OSXSAVE. The smoke guest changes its 16-bit registers and x87 control word, then writes
+retained values to the data page after `VMRESUME`.
 The active EPT owner releases its frames only after VMCS clear and INVEPT succeed. VMX shutdown
 restores CR4 and the host selectors; the EPT leaves are cleared and the sealed code frame is
 released with a direct-map flush after interrupts are restored. An uncertain clear or invalidation
 retains frames that hardware may still name. Native freeze and snapshot refuse a world with a
-virtual processor thread. Guest XSTATE is not yet isolated across VM entry, and the witness does
-not yet preempt a guest or boot Linux.
+virtual processor thread. The witness does not yet preempt a guest or boot Linux.
 
 ### Entry block and time page
 

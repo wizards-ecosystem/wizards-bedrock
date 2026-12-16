@@ -10,6 +10,7 @@ use super::msr;
 use super::paging::Flush;
 use super::segment;
 use super::table::TablePointer;
+use super::xstate;
 
 const FEATURE_CONTROL: u32 = 0x3a;
 const VMX_BASIC: u32 = 0x480;
@@ -34,6 +35,7 @@ const IA32_SYSENTER_CS: u32 = 0x174;
 const IA32_SYSENTER_ESP: u32 = 0x175;
 const IA32_SYSENTER_EIP: u32 = 0x176;
 const VMXE: u64 = 1 << 13;
+const CR4_OSXSAVE: u64 = 1 << 18;
 const EXTERNAL_INTERRUPT_EXITING: u32 = 1 << 0;
 const NMI_EXITING: u32 = 1 << 3;
 const ACTIVATE_SECONDARY: u32 = 1 << 31;
@@ -51,10 +53,14 @@ const EXIT_DEFAULTS: u32 = 0x0003_6dff;
 const ENTRY_DEFAULTS: u32 = 0x0000_11ff;
 const GUEST_DATA_GPA: u64 = 0x1000;
 const GUEST_DATA_VALUE: u8 = 0x5a;
-const FIRST_VMCALL_RIP: u64 = 26;
-const SECOND_VMCALL_RIP: u64 = 33;
+const FIRST_VMCALL_RIP: u64 = 30;
+const SECOND_VMCALL_RIP: u64 = 41;
 const EPT_PAGE_BYTES: u64 = 4096;
 const EPT_LEAVES: u64 = 512;
+const _: () = assert!(
+    xstate::CEILING * 2 <= EPT_PAGE_BYTES as usize,
+    "a virtual processor's XSTATE images exceed one frame"
+);
 
 #[repr(C)]
 #[derive(Default)]
@@ -145,6 +151,8 @@ pub enum Failure {
     GuestDataUnreadable,
     UnexpectedGuestData(u8),
     UnexpectedGuestWord(u16),
+    UnexpectedGuestX87Control(u16),
+    UnexpectedHostX87Control(u16),
     UnexpectedGuestRegister(&'static str, u64),
 }
 
@@ -184,6 +192,12 @@ impl fmt::Display for Failure {
                     "guest resumed word holds {value:#x} after VM exit"
                 )
             }
+            Self::UnexpectedGuestX87Control(value) => {
+                write!(formatter, "guest x87 control is {value:#x} after VMRESUME")
+            }
+            Self::UnexpectedHostX87Control(value) => {
+                write!(formatter, "host x87 control is {value:#x} after VM exit")
+            }
             Self::UnexpectedGuestRegister(name, value) => {
                 write!(formatter, "guest {name} holds {value:#x} after VM exit")
             }
@@ -195,6 +209,7 @@ struct Pages {
     vmxon: ArenaFrame,
     vmcs: ArenaFrame,
     ept: Option<Ept>,
+    extended: ExtendedState,
 }
 
 pub struct Vcpu {
@@ -215,7 +230,12 @@ impl Vcpu {
     }
 
     pub fn smoke(self, context: &mut ThreadContext) -> Result<(), Failure> {
-        smoke(self.pages.seal(context)?, context)
+        let arena = self.pages.vmxon.arena();
+        let mut earmark = pool::earmark(context, arena, 1).map_err(|_| Failure::NoMemory)?;
+        let extended = earmark
+            .take(FrameKind::ArenaData)
+            .ok_or(Failure::NoMemory)?;
+        smoke(self.pages.seal(context, extended)?, context)
     }
 }
 
@@ -223,6 +243,63 @@ struct UnsealedPages {
     vmxon: ArenaFrame,
     vmcs: ArenaFrame,
     ept: UnsealedEpt,
+}
+
+struct ExtendedState {
+    frame: ArenaFrame,
+    phase: ExtendedPhase,
+}
+
+enum ExtendedPhase {
+    Uninitialized,
+    Host,
+    Guest,
+}
+
+impl ExtendedState {
+    fn pointer(&self) -> *mut u8 {
+        crate::mm::direct_pointer(self.frame.address(), EPT_PAGE_BYTES)
+            .unwrap_or_else(|| panic!("a virtual processor lost its XSTATE frame"))
+    }
+
+    fn prepare(&mut self) {
+        assert!(
+            matches!(self.phase, ExtendedPhase::Uninitialized),
+            "a virtual processor initialized XSTATE twice"
+        );
+        let guest = self.pointer().wrapping_add(xstate::CEILING);
+        // SAFETY: this owned frame provides an exclusive 1024-byte guest image within its direct map.
+        unsafe { xstate::write_initial(guest) };
+        self.phase = ExtendedPhase::Host;
+    }
+
+    fn enter(&mut self) {
+        assert!(
+            matches!(self.phase, ExtendedPhase::Host),
+            "a virtual processor entered with guest XSTATE live"
+        );
+        let host = self.pointer();
+        // SAFETY: the owned frame provides an exclusive aligned host image sized by the XSTATE policy.
+        unsafe { xstate::save(host) };
+        // SAFETY: `prepare` initialized the disjoint aligned guest image in the same owned frame.
+        unsafe { xstate::restore(host.wrapping_add(xstate::CEILING)) };
+        self.phase = ExtendedPhase::Guest;
+    }
+
+    fn leave(&mut self, exited: bool) {
+        assert!(
+            matches!(self.phase, ExtendedPhase::Guest),
+            "a virtual processor exited without guest XSTATE"
+        );
+        let host = self.pointer();
+        if exited {
+            // SAFETY: the guest image is exclusive and aligned, and the VM exit retained host XCR0.
+            unsafe { xstate::save(host.wrapping_add(xstate::CEILING)) };
+        }
+        // SAFETY: `enter` saved the host image before the corresponding VM entry attempt.
+        unsafe { xstate::restore(host) };
+        self.phase = ExtendedPhase::Host;
+    }
 }
 
 struct UnsealedEpt {
@@ -277,6 +354,15 @@ impl ActiveEpt {
             .then_some(u16::from_le_bytes(value))
             .ok_or(Failure::GuestDataUnreadable)
     }
+
+    fn guest_control(&self) -> Result<u16, Failure> {
+        let ept = self.0.as_ref().ok_or(Failure::InvalidEptState)?;
+        let mut value = [0; 2];
+        ept.data
+            .read_at(4, &mut value)
+            .then_some(u16::from_le_bytes(value))
+            .ok_or(Failure::GuestDataUnreadable)
+    }
 }
 
 impl Drop for ActiveEpt {
@@ -304,11 +390,15 @@ impl UnsealedPages {
         Ok(Self { vmxon, vmcs, ept })
     }
 
-    fn seal(self, context: &mut ThreadContext) -> Result<Pages, Failure> {
+    fn seal(self, context: &mut ThreadContext, extended: ArenaFrame) -> Result<Pages, Failure> {
         Ok(Pages {
             vmxon: self.vmxon,
             vmcs: self.vmcs,
             ept: Some(self.ept.seal(context)?),
+            extended: ExtendedState {
+                frame: extended,
+                phase: ExtendedPhase::Uninitialized,
+            },
         })
     }
 }
@@ -346,7 +436,7 @@ impl UnsealedEpt {
         mut directory: ArenaFrame,
         table: ArenaFrame,
         mut guest: ArenaFrame,
-        data: ArenaFrame,
+        mut data: ArenaFrame,
     ) -> Result<Self, Failure> {
         if !pml4.write_at(0, &(pdpt.address().get() | 7).to_le_bytes())
             || !pdpt.write_at(0, &(directory.address().get() | 7).to_le_bytes())
@@ -380,9 +470,17 @@ impl UnsealedEpt {
                     0xbd,
                     0xa9,
                     0xcb,
+                    0xd9,
+                    0x2e,
+                    0x06,
+                    0x10,
                     0x0f,
                     0x01,
                     0xc1,
+                    0xd9,
+                    0x3e,
+                    0x04,
+                    0x10,
                     0x89,
                     0x1e,
                     0x02,
@@ -392,6 +490,7 @@ impl UnsealedEpt {
                     0xc1,
                 ],
             )
+            || !data.write_at(6, &0x0b7fu16.to_le_bytes())
         {
             return Err(Failure::NoMemory);
         }
@@ -600,6 +699,19 @@ fn cr4() -> u64 {
     value
 }
 
+fn x87_control() -> u16 {
+    let mut value = 0;
+    // SAFETY: this instruction writes the current x87 control word to the live stack slot.
+    unsafe {
+        asm!(
+            "fnstcw word ptr [{value}]",
+            value = in(reg) &mut value,
+            options(nostack, preserves_flags),
+        );
+    }
+    value
+}
+
 fn write_cr4(value: u64) {
     // SAFETY: the caller checked the VMX fixed bits and preserves every old CR4 bit except VMXE.
     unsafe { asm!("mov cr4, {value}", value = in(reg) value, options(nostack, preserves_flags)) };
@@ -718,6 +830,10 @@ fn vmxoff() {
 }
 
 fn write_guest() -> Result<(), Failure> {
+    let guest_cr4 = msr::read(VMX_CR4_FIXED0);
+    if guest_cr4 & CR4_OSXSAVE != 0 {
+        return Err(Failure::Unsupported("guest CR4.OSXSAVE isolation"));
+    }
     for index in 0..8 {
         let access = match index {
             1 => 0x9b,
@@ -741,7 +857,7 @@ fn write_guest() -> Result<(), Failure> {
         (0x482a, 0),
         (0x6800, msr::read(VMX_CR0_FIXED0) & !((1 << 0) | (1 << 31))),
         (0x6802, 0),
-        (0x6804, msr::read(VMX_CR4_FIXED0)),
+        (0x6804, guest_cr4),
         (0x6816, 0),
         (0x6818, 0),
         (0x681a, 0x400),
@@ -833,7 +949,7 @@ fn write_controls(capabilities: &Capabilities, eptp: u64) -> Result<(), Failure>
         (0x401a, 0),
         (0x401e, u64::from(capabilities.secondary)),
         (0x6000, 0),
-        (0x6002, 0),
+        (0x6002, CR4_OSXSAVE),
         (0x6004, 0),
         (0x6006, 0),
     ] {
@@ -842,8 +958,13 @@ fn write_controls(capabilities: &Capabilities, eptp: u64) -> Result<(), Failure>
     Ok(())
 }
 
-fn enter(resume: bool, guest: &mut GuestRegisters) -> Result<bool, Failure> {
+fn enter(
+    resume: bool,
+    guest: &mut GuestRegisters,
+    extended: &mut ExtendedState,
+) -> Result<bool, Failure> {
     vmwrite(0x681c, guest.rsp)?;
+    extended.enter();
     let failed: u64;
     // SAFETY: the current VMCS has checked guest, host and control state. The host stack holds
     // the guest-state pointer until VM exit, and every host callee-saved register is restored.
@@ -945,6 +1066,7 @@ fn enter(resume: bool, guest: &mut GuestRegisters) -> Result<bool, Failure> {
             out("r11") _,
         );
     }
+    extended.leave(failed == 0);
     if failed == 0 {
         guest.rsp = vmread(0x681c)?;
     }
@@ -990,6 +1112,11 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
     let before_cr0 = cr0();
     let mut retain_pages = false;
     let result = (|| {
+        if !xstate::user_state_is_isolated() {
+            return Err(Failure::Unsupported("host XSTATE policy"));
+        }
+        let host_control = x87_control();
+        pages.extended.prepare();
         let capabilities = Capabilities::read(before_cr0, before_cr4)?;
         let eptp = pages.prepare(capabilities.revision)?;
         write_cr4(before_cr4 | VMXE);
@@ -1010,13 +1137,21 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
             data_selectors = Some(write_host(before_cr0, before_cr4 | VMXE)?);
             active_ept = Some(pages.activate_ept()?);
             let mut guest = GuestRegisters::initial();
-            if !enter(false, &mut guest)? {
+            if !enter(false, &mut guest, &mut pages.extended)? {
                 return Err(Failure::Instruction("VMLAUNCH", vmread(0x4400)?));
+            }
+            let actual_host_control = x87_control();
+            if actual_host_control != host_control {
+                return Err(Failure::UnexpectedHostX87Control(actual_host_control));
             }
             guest.expect_smoke()?;
             vmwrite(GUEST_RIP, expect_vmcall(FIRST_VMCALL_RIP)?)?;
-            if !enter(true, &mut guest)? {
+            if !enter(true, &mut guest, &mut pages.extended)? {
                 return Err(Failure::Instruction("VMRESUME", vmread(0x4400)?));
+            }
+            let actual_host_control = x87_control();
+            if actual_host_control != host_control {
+                return Err(Failure::UnexpectedHostX87Control(actual_host_control));
             }
             guest.expect_smoke()?;
             expect_vmcall(SECOND_VMCALL_RIP)?;
@@ -1033,6 +1168,13 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 .resumed_word()?;
             if value != 0x5678 {
                 return Err(Failure::UnexpectedGuestWord(value));
+            }
+            let control = active_ept
+                .as_ref()
+                .ok_or(Failure::InvalidEptState)?
+                .guest_control()?;
+            if control != 0x0b7f {
+                return Err(Failure::UnexpectedGuestX87Control(control));
             }
             Ok(())
         })();
