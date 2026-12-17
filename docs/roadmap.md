@@ -187,6 +187,12 @@ cooperative leaf's continuations, drained rings and private memory handles.
 `cargo xtask world-check` measures sixteen concurrent clones and resume from
 the store on both supported NVMe block sizes.
 
+Phase 12 has an opt-in VMX witness, not a Linux box. It exercises a pinned virtual processor,
+real-mode exits and a long-mode store and load at guest physical address 2 MiB. To qualify that
+path, run the witness under KVM and check a fresh Workstation transcript. Compiling the image
+does not exercise VMX. Linux boot, guest devices and cloning a booted box remain separate
+requirements.
+
 At `c4b0202d`, `cargo xtask ci`, the four-CPU release boot and all six driver checks
 passed on QEMU. The release and debug self-tests and the four-CPU boot each passed 46/46.
 Fresh Workstation boots of both images passed `qualify-vmware`. The self-test passed 46/46

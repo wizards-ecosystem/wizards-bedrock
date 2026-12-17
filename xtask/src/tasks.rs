@@ -42,6 +42,11 @@ const CARGO_PASSES: &[CargoPass] = &[
         features: Some(paths::SELFTEST_FEATURE_SPEC),
     },
     CargoPass {
+        name: "kernel VMX smoke",
+        packages: Packages::Kernel,
+        features: Some("wizard-kernel/vmx-smoke"),
+    },
+    CargoPass {
         name: "kernel network-witness",
         packages: Packages::Kernel,
         features: Some("wizard-kernel/network-witness"),

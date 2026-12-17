@@ -52,6 +52,7 @@ cargo xtask e1000e-check       compare fenced and kernel 82574L on four CPUs in 
 cargo xtask net-check          exchange Ethernet batches across a fenced driver reconnect
 cargo xtask net-bench          compare four-processor VirtIO networking on Linux TAP
 cargo xtask vmware             generate vm/self-test/ (add --shipped for vm/shipped/)
+cargo xtask vmx-smoke          run real-mode and long-mode guests under QEMU with nested VMX
 cargo xtask ipc-bench          generate vm/ipc-bench/ for cross-world channel throughput
 cargo xtask debug              open the debug kernel at kmain in GDB (`GDB`, or gdb on PATH)
 cargo xtask help               every task
@@ -80,7 +81,7 @@ on the exact commit.
 | Step | Task | What it requires |
 |---:|---|---|
 | 1 | `fmt --check` | formatted source |
-| 2 | `clippy` | no lint on the host graph or the shipped, self-test, device and IPC kernel graphs |
+| 2 | `clippy` | no lint on the host graph or the shipped, self-test, VMX, device and IPC kernel graphs |
 | 3 | `test` | host tests pass |
 | 4 | `supply-chain` | every locked crate has a reviewed license row in `supply-chain/inventory.txt` |
 | 5 | `verify-vendor` | every vendored binary matches its `CHECKSUMS` digest |
@@ -102,7 +103,15 @@ a subset of the gate when started from the Actions tab. Set `quickstart_only` to
 GNU fetch and release build with empty Cargo and rustup homes.
 
 `cargo xtask qualify-vmware` checks the transcript against the identity in the generated image.
-Qualification requires threads to run on all four processors and the NVMe boot volume to mount.
+The self-test and shipped machines require threads on all four processors and a mounted NVMe
+boot volume.
+
+The one-processor VMX witness is separate. `cargo xtask check` and `cargo xtask clippy` compile
+it without booting it. To exercise it, run `cargo xtask vmx-smoke` on Linux with nested Intel VMX
+and access to `/dev/kvm`. On Workstation, generate `vm/vmx-smoke/` with
+`cargo xtask vmware --vmx-smoke`, boot its machine with nested virtualization available, then run
+`cargo xtask qualify-vmware --vmx-smoke`. A pass requires both guest modes; it is not a Linux boot
+or release qualification.
 
 ## Layout
 

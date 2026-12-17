@@ -37,7 +37,7 @@ pub(crate) fn run(context: &mut ThreadContext) {
     };
     let passed = result.is_ok();
     match result {
-        Ok(()) => info!("vmx-smoke: expected VM exit"),
+        Ok(()) => info!("vmx-smoke: real-mode and long-mode exits verified"),
         Err(reason) => error!("vmx-smoke: {reason}"),
     }
     report(passed);

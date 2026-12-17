@@ -9,8 +9,8 @@ use panic_record::OPEN_PREFIX;
 use crate::cargo::Profile;
 use crate::image::{self, Kernel};
 use crate::paths::{self, Paths, RunDirectory};
-use crate::qemu::read_record;
 use crate::qemu::storage::{NAMESPACE_BYTES, write_namespace};
+use crate::qemu::{VMX_SMOKE_PASSED, read_record};
 use crate::sha256;
 
 const VMDK_TEMPLATE: &str = include_str!("../templates/bedrock.vmdk.in");
@@ -24,7 +24,6 @@ const DISPLAY_NAME: &str = "The Wizard's Bedrock";
 const SERIAL_PREFIX: &str = "serial-";
 const SERIAL_SUFFIX: &str = ".log";
 const PROCESSORS: usize = 4;
-const VMX_SMOKE_MARKER: &str = "[info ] vmx-smoke: expected VM exit";
 const HEADS: u64 = 255;
 const SECTORS_PER_TRACK: u64 = 63;
 
@@ -194,10 +193,10 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
             );
             ensure!(
                 text.lines()
-                    .filter(|line| *line == VMX_SMOKE_MARKER)
+                    .filter(|line| *line == VMX_SMOKE_PASSED)
                     .count()
                     == 1,
-                "the VMware VMX witness did not report exactly one expected VM exit"
+                "the VMware VMX witness must confirm both guest modes exactly once"
             );
             require_records(
                 &records,
@@ -331,7 +330,7 @@ fn print_checklist(kernel: Kernel) {
         }
         Kernel::VmxSmoke => {
             println!(
-                "[xtask] verify the nested VMX exit and one-check verdict in the fresh serial log"
+                "[xtask] verify both VMX guest modes and the one-check verdict in the fresh serial log"
             );
         }
         Kernel::BlockBench => {

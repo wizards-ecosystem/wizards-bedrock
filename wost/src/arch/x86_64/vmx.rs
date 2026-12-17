@@ -81,7 +81,13 @@ const GUEST_PD_GPA: u64 = 0x5000;
 const GUEST_LOW_PT_GPA: u64 = 0x6000;
 const GUEST_HIGH_PT_GPA: u64 = 0x7000;
 const GUEST_LONG_RIP: u64 = 0x100;
-const GUEST_LONG_VMCALL_RIP: u64 = GUEST_LONG_RIP + 26;
+const GUEST_LONG_RSP: u64 = GUEST_DATA_GPA + 0x800;
+const GUEST_LONG_BODY: [u8; 26] = [
+    0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x48, 0x89, 0x04, 0x25, 0x00, 0x00,
+    0x20, 0x00, 0x48, 0x8b, 0x1c, 0x25, 0x00, 0x00, 0x20, 0x00,
+];
+const VMCALL: [u8; 3] = [0x0f, 0x01, 0xc1];
+const GUEST_LONG_VMCALL_RIP: u64 = GUEST_LONG_RIP + GUEST_LONG_BODY.len() as u64;
 const GUEST_LONG_VALUE: u64 = 0x1122_3344_5566_7788;
 const GUEST_GDT_GVA: u64 = 0x200;
 const GUEST_TSS_GVA: u64 = 0x1100;
@@ -99,7 +105,13 @@ const GUEST_PAGE_SLOTS: usize = 64;
 const INITIAL_GUEST_OWNER_FRAMES: u32 = 4;
 const INITIAL_GUEST_DATA_FRAMES: u32 = 3;
 const EXTRA_GUEST_WITNESS_PAGES: u32 = 13;
-const GUEST_PAGING_FRAMES: u32 = 5;
+const GUEST_PAGING: &[(u64, &[u64])] = &[
+    (GUEST_PML4_GPA, &[GUEST_PDPT_GPA | 3]),
+    (GUEST_PDPT_GPA, &[GUEST_PD_GPA | 3]),
+    (GUEST_PD_GPA, &[GUEST_LOW_PT_GPA | 3, GUEST_HIGH_PT_GPA | 3]),
+    (GUEST_LOW_PT_GPA, &[1, GUEST_DATA_GPA | 3]),
+    (GUEST_HIGH_PT_GPA, &[EPT_REGION_BYTES | 3]),
+];
 const _: () = assert!(
     REGION_CHUNKS * REGIONS_PER_CHUNK == EPT_REGIONS as usize
         && SLOT_PAGES * GUEST_PAGE_SLOTS == EPT_LEAVES as usize,
@@ -148,7 +160,7 @@ impl GuestRegisters {
     }
 
     fn expect_smoke(&self) -> Result<(), Failure> {
-        let expected = Self {
+        self.expect_registers(&Self {
             rax: 0x1234,
             rbx: 0x5678,
             rcx: 0x9abc,
@@ -157,7 +169,10 @@ impl GuestRegisters {
             rdi: 0x8765,
             rbp: 0xcba9,
             ..Self::initial()
-        };
+        })
+    }
+
+    fn expect_registers(&self, expected: &Self) -> Result<(), Failure> {
         for (name, actual, expected) in [
             ("RAX", self.rax, expected.rax),
             ("RBX", self.rbx, expected.rbx),
@@ -322,7 +337,7 @@ impl Vcpu {
             INITIAL_GUEST_OWNER_FRAMES
                 + INITIAL_GUEST_DATA_FRAMES
                 + EXTRA_GUEST_WITNESS_PAGES
-                + GUEST_PAGING_FRAMES,
+                + GUEST_PAGING.len() as u32,
         )
         .map_err(|_| Failure::NoMemory)?;
         let extended = earmark
@@ -1121,14 +1136,8 @@ impl UnsealedEpt {
                     0x00,
                 ],
             )
-            || !guest.write_at(
-                GUEST_LONG_RIP as usize,
-                &[
-                    0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x48, 0x89, 0x04,
-                    0x25, 0x00, 0x00, 0x20, 0x00, 0x48, 0x8b, 0x1c, 0x25, 0x00, 0x00, 0x20, 0x00,
-                    0x0f, 0x01, 0xc1,
-                ],
-            )
+            || !guest.write_at(GUEST_LONG_RIP as usize, &GUEST_LONG_BODY)
+            || !guest.write_at(GUEST_LONG_VMCALL_RIP as usize, &VMCALL)
             || !guest.write_at(GUEST_GDT_GVA as usize, &gdt)
             || !data.write_at(6, &0x0b7fu16.to_le_bytes())
             || !data.write_at(0x100, &[0; 104])
@@ -1212,38 +1221,15 @@ impl UnsealedEpt {
                     .unwrap_or_else(|| panic!("guest page witness outran its reservation"));
                 pages.map_guest(context, &mut directory, gpa, GuestPage::Writable(frame))?;
             }
-            let mut guest_pml4 = extras
-                .take(FrameKind::ArenaData)
-                .unwrap_or_else(|| panic!("guest paging outran its reservation"));
-            let mut guest_pdpt = extras
-                .take(FrameKind::ArenaData)
-                .unwrap_or_else(|| panic!("guest paging outran its reservation"));
-            let mut guest_pd = extras
-                .take(FrameKind::ArenaData)
-                .unwrap_or_else(|| panic!("guest paging outran its reservation"));
-            let mut guest_low_pt = extras
-                .take(FrameKind::ArenaData)
-                .unwrap_or_else(|| panic!("guest paging outran its reservation"));
-            let mut guest_high_pt = extras
-                .take(FrameKind::ArenaData)
-                .unwrap_or_else(|| panic!("guest paging outran its reservation"));
-            if !guest_pml4.write_at(0, &(GUEST_PDPT_GPA | 3).to_le_bytes())
-                || !guest_pdpt.write_at(0, &(GUEST_PD_GPA | 3).to_le_bytes())
-                || !guest_pd.write_at(0, &(GUEST_LOW_PT_GPA | 3).to_le_bytes())
-                || !guest_pd.write_at(8, &(GUEST_HIGH_PT_GPA | 3).to_le_bytes())
-                || !guest_low_pt.write_at(0, &(1u64).to_le_bytes())
-                || !guest_low_pt.write_at(8, &(GUEST_DATA_GPA | 3).to_le_bytes())
-                || !guest_high_pt.write_at(0, &(EPT_REGION_BYTES | 3).to_le_bytes())
-            {
-                return Err((Failure::NoMemory, GuestPage::Writable(guest_pml4)));
-            }
-            for (gpa, frame) in [
-                (GUEST_PML4_GPA, guest_pml4),
-                (GUEST_PDPT_GPA, guest_pdpt),
-                (GUEST_PD_GPA, guest_pd),
-                (GUEST_LOW_PT_GPA, guest_low_pt),
-                (GUEST_HIGH_PT_GPA, guest_high_pt),
-            ] {
+            for &(gpa, entries) in GUEST_PAGING {
+                let mut frame = extras
+                    .take(FrameKind::ArenaData)
+                    .unwrap_or_else(|| panic!("guest paging outran its reservation"));
+                for (index, entry) in entries.iter().enumerate() {
+                    if !frame.write_at(index * size_of::<u64>(), &entry.to_le_bytes()) {
+                        return Err((Failure::NoMemory, GuestPage::Writable(frame)));
+                    }
+                }
                 pages.map_guest(context, &mut directory, gpa, GuestPage::Writable(frame))?;
             }
             Ok(())
@@ -1576,7 +1562,6 @@ fn write_guest() -> Result<(), Failure> {
         (0x6816, 0),
         (0x6818, 0),
         (0x681a, 0x400),
-        (0x681c, 0x800),
         (0x681e, 0),
         (0x6820, 2),
         (0x6822, 0),
@@ -1624,7 +1609,6 @@ fn write_long_guest() -> Result<(), Failure> {
         (0x6804, guest_cr4),
         (0x6816, GUEST_GDT_GVA),
         (0x6818, 0),
-        (0x681c, 0x1800),
         (GUEST_RIP, GUEST_LONG_RIP),
         (0x6820, 2),
     ] {
@@ -1846,7 +1830,7 @@ fn expect_vmcall(expected_rip: u64) -> Result<u64, Failure> {
         });
     }
     let length = vmread(EXIT_INSTRUCTION_LENGTH)?;
-    if length != 3 {
+    if length != VMCALL.len() as u64 {
         return Err(Failure::UnexpectedInstructionLength(length));
     }
     Ok(actual + length)
@@ -2079,7 +2063,7 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 });
             }
             let active = active_ept.as_mut().ok_or(Failure::InvalidEptState)?;
-            if active.generated_bytes()? != [0x0f, 0x01, 0xc1] {
+            if active.generated_bytes()? != VMCALL {
                 return Err(Failure::UnexpectedGeneratedCode);
             }
             active.revoke_generated(eptp)?;
@@ -2125,7 +2109,7 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
             vmwrite(0x4012, u64::from(capabilities.long_entry))?;
             write_long_guest()?;
             let mut long_guest = GuestRegisters {
-                rsp: 0x1800,
+                rsp: GUEST_LONG_RSP,
                 ..GuestRegisters::default()
             };
             enter_until_non_interrupt(
@@ -2137,9 +2121,12 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 false,
             )?;
             expect_vmcall(GUEST_LONG_VMCALL_RIP)?;
-            if long_guest.rax != GUEST_LONG_VALUE || long_guest.rbx != GUEST_LONG_VALUE {
-                return Err(Failure::UnexpectedLongGuestValue(long_guest.rbx));
-            }
+            long_guest.expect_registers(&GuestRegisters {
+                rax: GUEST_LONG_VALUE,
+                rbx: GUEST_LONG_VALUE,
+                rsp: GUEST_LONG_RSP,
+                ..GuestRegisters::default()
+            })?;
             let value = active_ept
                 .as_ref()
                 .ok_or(Failure::InvalidEptState)?

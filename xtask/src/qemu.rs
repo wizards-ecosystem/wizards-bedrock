@@ -27,7 +27,7 @@ use crate::qmp::Qmp;
 pub(crate) use self::boot::{boot_check, degraded_check, recovery_check};
 pub(crate) use self::selftest::run_selftest;
 pub(crate) use self::serial::read_record;
-pub(crate) use self::vmx::vmx_smoke;
+pub(crate) use self::vmx::{VMX_SMOKE_PASSED, vmx_smoke};
 
 const DEFAULT_INSTALLATION: Option<&str> = if cfg!(windows) {
     Some(r"C:\Program Files\qemu")

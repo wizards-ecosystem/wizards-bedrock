@@ -9,7 +9,8 @@ use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Rem
 use crate::paths::RunDirectory;
 
 const DEADLINE: Duration = Duration::from_secs(120);
-const MARKER: &str = "[info ] vmx-smoke: expected VM exit";
+pub(crate) const VMX_SMOKE_PASSED: &str =
+    "[info ] vmx-smoke: real-mode and long-mode exits verified";
 
 pub(crate) fn vmx_smoke(run: &RunDirectory) -> Result<()> {
     #[cfg(target_os = "linux")]
@@ -39,7 +40,8 @@ pub(crate) fn vmx_smoke(run: &RunDirectory) -> Result<()> {
         match machine.next(deadline)? {
             Event::Line(line) => {
                 serial::require_no_panic(&line, "VMX smoke")?;
-                if line == MARKER {
+                if line == VMX_SMOKE_PASSED {
+                    ensure!(!expected_exit, "duplicate VMX exit confirmation");
                     expected_exit = true;
                 }
                 match serial::read_record(&line)? {
@@ -58,7 +60,10 @@ pub(crate) fn vmx_smoke(run: &RunDirectory) -> Result<()> {
                     result.expected == 1 && result.is_clean_pass(),
                     "VMX witness failed"
                 );
-                ensure!(expected_exit, "VMX witness reported no expected VM exit");
+                ensure!(
+                    expected_exit,
+                    "VMX witness did not confirm both guest modes"
+                );
                 ensure!(
                     dma_fence && protections && processor,
                     "VMX boot evidence incomplete"

@@ -1052,11 +1052,12 @@ lazy slot pages per region hold up to 64 typed guest frames each. A sealed code 
 read-execute EPT leaf; writable data frames have read-write, non-executable leaves. The mapper
 checks page alignment, range, duplicates, arena ownership and frame kind before publishing a leaf.
 The smoke populates twenty-two guest pages across two regions, including a second slot page and
-five guest paging pages. The real-mode guest accesses the low pages. A separate 64-bit entry uses
-four-level guest paging to read and write the mapped page at guest physical address 2 MiB, then
-checks its register and host frame readback. The witness requires VMX, unrestricted guest
-execution, write-back EPT and single-context INVEPT. With interrupts disabled on that processor,
-the smoke sends a self-reschedule IPI and waits for its APIC request bit before entering the guest.
+five guest page-table frames. The real-mode guest accesses the low pages. A separate 64-bit entry uses
+four-level guest paging to store and reload a 64-bit word at guest physical address 2 MiB. At
+the final `VMCALL`, the host checks all sixteen general registers and reads the word back from
+the owning frame. The witness requires VMX, unrestricted guest execution, IA-32e guest entry,
+write-back EPT and single-context INVEPT. With interrupts disabled on that processor, the smoke
+sends a self-reschedule IPI and waits for its APIC request bit before entering the guest.
 External-interrupt exiting leaves that request pending. The host clears the VMCS, invalidates EPT,
 leaves VMX and waits for native IDT delivery before relaunching the saved guest state on the pinned
 processor. The native reschedule handler owns the only APIC acknowledgment. A bounded exit count
@@ -1079,12 +1080,11 @@ interval loads the preserved VMCS and relaunches the guest at the faulting RIP; 
 `VMCALL` must exit. The active EPT owner releases its frames only after VMCS clear and INVEPT
 succeed. The long-mode entry sets guest CR3 to its arena-owned PML4, enables paging and PAE with
 IA-32e guest controls and EFER, and uses a GDT and TSS in mapped guest RAM. VMX shutdown restores
-CR4 and the host selectors; every populated EPT leaf and directory
-link is cleared, then sealed frames are released with a direct-map flush after interrupts are
-restored. An uncertain clear or invalidation retains the entire arena-backed owner graph. Native
-freeze and snapshot refuse a world with a virtual processor thread. The bounded smoke exercises
-guest interruption and native service, but does not establish sustained guest scheduling or boot
-Linux.
+CR4 and the host selectors; every populated EPT leaf and directory link is cleared, then sealed
+frames are released with a direct-map flush after interrupts are restored. An uncertain clear or
+invalidation retains the entire arena-backed owner graph. Native freeze and snapshot refuse a
+world with a virtual processor thread. The bounded smoke exercises guest interruption and native
+service, but does not establish sustained guest scheduling or boot Linux.
 
 ### Entry block and time page
 
@@ -1726,7 +1726,10 @@ except on the shipped scratch workload. The release self-test runs on two proces
 disk, the last with 4 KiB NVMe blocks. Debug self-test and degraded boots use one processor.
 QMP drives controlled boots over bounded exchanges.
 `cargo xtask vmware` generates `vm/self-test/` or `vm/shipped/` with the same devices in VMware form
-and four virtual CPUs.
+and four virtual CPUs. With `--vmx-smoke` it generates a separate one-processor machine with
+nested virtualization enabled. Its transcript and the opt-in KVM run each require exactly one
+confirmation of both guest modes and a clean one-check verdict. The normal gate compiles the VMX
+image's feature set but never enters a guest.
 
 The `selftest` feature builds the in-kernel checks in `kernel/src/selftest.rs`. They write a
 serial verdict and signal QEMU through its `isa-debug-exit` port. The shipped kernel omits them.
