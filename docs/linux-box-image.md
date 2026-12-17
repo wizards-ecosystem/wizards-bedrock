@@ -36,9 +36,19 @@ entries. Full aligned interior spans use 2 MiB leaves. Page zero and the
 gap up to the kernel stay unmapped. These are temporary guest boot
 tables, not nested translation or a kernel permission policy.
 
-The command builds these bytes in host memory. It does not authenticate
-an image, write guest memory, or boot Linux. A loader must place the
-tables, kernel and boot data in guest RAM and apply the entry state.
+The command remains a header-only planner. With the complete image,
+`linux_boot::load_guest(image, command_line, guest_ram)` instead stages
+the boot pages, GDT and page tables at their guest addresses. It copies
+only the protected body from the image, ignoring setup sectors and
+trailing bytes, and clears the rest of the kernel initialization window.
+The image itself supplies both the header and the body; invalid input
+leaves the destination unchanged.
+
+The caller supplies exclusively owned RAM indexed from guest physical
+address zero. Memory outside the boot data and kernel window is left
+untouched: provision clean pages before exposing that RAM to a guest.
+Neither path authenticates an image, installs nested translation, sets a
+vCPU's state, or boots Linux.
 
 Format references: [Linux/x86 Boot Protocol](https://docs.kernel.org/arch/x86/boot.html)
 and [Zero Page](https://docs.kernel.org/arch/x86/zero-page.html).

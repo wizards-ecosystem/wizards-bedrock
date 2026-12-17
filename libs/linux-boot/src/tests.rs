@@ -393,3 +393,54 @@ fn materializes_only_the_requested_boot_translations() -> Result<(), super::Boot
     }
     Ok(())
 }
+
+#[test]
+fn loads_only_the_declared_bytes_into_guest_ram() -> Result<(), super::BootError> {
+    extern crate std;
+
+    use super::{BOOT_PAGE_BYTES, BootError, Entry64, IDENTITY_TABLE_PAGES, field, load_guest};
+
+    let start = SETUP as usize;
+    let end = start + PROTECTED as usize;
+    let base = MIB as usize;
+    let mut image = std::vec![0; end + 64];
+    image[..HEADER_BYTES].copy_from_slice(&header());
+    image[0x201] = 0x66;
+    image[0x230..0x234].copy_from_slice(&4096u32.to_le_bytes());
+    image[0x238..0x23c].copy_from_slice(&32u32.to_le_bytes());
+    image[0x258..0x260].copy_from_slice(&MIB.to_le_bytes());
+    image[0x260..0x264].copy_from_slice(&4096u32.to_le_bytes());
+    image[start..end].fill(0xa5);
+    image[end..].fill(0xfa);
+    let mut guest = std::vec![0xcc; base * 2];
+    assert!(load_guest(&image[..end - 1], b"ok", &mut guest).is_err());
+    assert!(load_guest(&image, b"bad\0arg", &mut guest).is_err());
+    assert!(load_guest(&image, b"ok", &mut guest[..base + 1]).is_err());
+    assert!(guest.iter().all(|&b| b == 0xcc));
+
+    let plan = load_guest(&image, b"console=ttyS0", &mut guest)?;
+    assert_eq!(plan.entry64().rip, MIB + 0x200);
+    assert_eq!(plan.entry64().rsi, 0x1000);
+    assert_eq!(u32::from_le_bytes(field(&guest, 0x1000 + 0x228)), 0x2000);
+    assert_eq!(&guest[0x2000..0x200d], b"console=ttyS0");
+    assert!(guest[0x200d..0x3000].iter().all(|&b| b == 0));
+    let gdt = Entry64::gdt_bytes();
+    assert_eq!(&guest[0x3000..0x3000 + gdt.len()], gdt);
+    assert!(guest[0x3000 + gdt.len()..0x4000].iter().all(|&b| b == 0));
+    let (pages, _) = guest[Entry64::CR3 as usize..].as_chunks::<BOOT_PAGE_BYTES>();
+    let tables = pages
+        .first_chunk::<IDENTITY_TABLE_PAGES>()
+        .ok_or(BootError::InvalidRam)?;
+    assert_eq!(walk_boot_tables(tables, MIB + 1), Some((MIB + 1, 4096)));
+    assert_eq!(walk_boot_tables(tables, 0xc000), None);
+    assert_eq!(&guest[base..base + PROTECTED as usize], &image[start..end]);
+    assert!(
+        guest[base + PROTECTED as usize..base + 4096]
+            .iter()
+            .all(|&b| b == 0)
+    );
+    for untouched in [0..0x1000, 0xc000..base, base + 4096..guest.len()] {
+        assert!(guest[untouched].iter().all(|&b| b == 0xcc));
+    }
+    Ok(())
+}

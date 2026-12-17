@@ -1,7 +1,10 @@
 use core::fmt;
 use core::ops::Range;
 
-use super::{ImageError, KernelImage, LOADED_HIGH, LoadPlan, MIN_LOAD_ADDRESS, field};
+use super::{
+    Entry64, IDENTITY_TABLE_PAGES, ImageError, KernelImage, LOADED_HIGH, LoadPlan, MIN_LOAD_ADDRESS,
+    field,
+};
 
 pub const BOOT_PAGE_BYTES: usize = 4096;
 pub const STAGING_PREFIX_BYTES: usize = 0x26c;
@@ -145,6 +148,43 @@ pub fn stage_boot(
         parameters,
         command_line: command_range,
     })
+}
+
+pub fn load_guest(
+    image: &[u8],
+    command_line: &[u8],
+    guest: &mut [u8],
+) -> Result<StagedBoot, BootError> {
+    let ram_bytes = guest.len() as u64;
+    let low = guest
+        .get_mut(PARAMS_ADDRESS as usize..super::paging::TABLES_END as usize)
+        .ok_or(BootError::InvalidRam)?;
+    let (pages, _) = low.as_chunks_mut::<BOOT_PAGE_BYTES>();
+    let [params, command, gdt, tables @ ..] = pages else {
+        return Err(BootError::InvalidRam);
+    };
+    let tables: &mut [[u8; BOOT_PAGE_BYTES]; IDENTITY_TABLE_PAGES] =
+        tables.try_into().map_err(|_| BootError::InvalidRam)?;
+    let staged = stage_boot(
+        image,
+        image.len() as u64,
+        ram_bytes,
+        command_line,
+        params,
+        command,
+    )?;
+    let descriptors = Entry64::gdt_bytes();
+    gdt.fill(0);
+    gdt[..descriptors.len()].copy_from_slice(descriptors);
+    staged.write_identity_tables(tables);
+
+    let kernel = staged.kernel();
+    let body = &image[kernel.file.start as usize..kernel.file.end as usize];
+    let window = &mut guest[kernel.reserved.start as usize..kernel.reserved.end as usize];
+    let (destination, tail) = window.split_at_mut(body.len());
+    destination.copy_from_slice(body);
+    tail.fill(0);
+    Ok(staged)
 }
 
 fn write_e820(zero_page: &mut [u8; BOOT_PAGE_BYTES], ram_bytes: u64) {

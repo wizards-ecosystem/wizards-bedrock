@@ -8,7 +8,9 @@ mod boot_params;
 mod entry64;
 mod paging;
 
-pub use boot_params::{BOOT_PAGE_BYTES, BootError, STAGING_PREFIX_BYTES, StagedBoot, stage_boot};
+pub use boot_params::{
+    BOOT_PAGE_BYTES, BootError, STAGING_PREFIX_BYTES, StagedBoot, load_guest, stage_boot,
+};
 
 pub use entry64::{Entry64, IdentityRun};
 pub use paging::IDENTITY_TABLE_PAGES;
