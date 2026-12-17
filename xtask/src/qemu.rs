@@ -43,6 +43,7 @@ const VARS_NAME: &str = "efi-vars.fd";
 const DMA_COVERAGE_NAME: &str = "dma-coverage.bin";
 const DMA_COVERAGE_BYTES: usize = 48;
 const QMP_TIMEOUT: Duration = Duration::from_secs(10);
+const EXIT_POLL: Duration = Duration::from_millis(10);
 const MAX_LINE_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -526,13 +527,30 @@ impl Machine {
 
     fn next(&mut self, deadline: Instant) -> Result<Event> {
         let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            return Ok(Event::TimedOut);
+        }
         match self.lines.recv_timeout(wait) {
             Ok(line) => line.map(Event::Line),
             Err(RecvTimeoutError::Timeout) => Ok(Event::TimedOut),
-            Err(RecvTimeoutError::Disconnected) => {
-                let status = self.child.wait().context("waiting for QEMU")?;
-                Ok(Event::Exited(status))
+            Err(RecvTimeoutError::Disconnected) => self.wait_for_exit(deadline),
+        }
+    }
+
+    fn wait_for_exit(&mut self, deadline: Instant) -> Result<Event> {
+        loop {
+            if let Some(status) = self
+                .child
+                .try_wait()
+                .context("polling QEMU after serial EOF")?
+            {
+                return Ok(Event::Exited(status));
             }
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Ok(Event::TimedOut);
+            }
+            std::thread::sleep(wait.min(EXIT_POLL));
         }
     }
 

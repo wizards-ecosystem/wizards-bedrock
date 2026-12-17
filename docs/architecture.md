@@ -1724,7 +1724,8 @@ block device behind a PCIe root port, EDK2 firmware and the `WZDH` table. Block 
 except on the shipped scratch workload. The release self-test runs on two processors with
 4 KiB NVMe blocks. The shipped workload runs three four-processor machines on the same scratch
 disk, the last with 4 KiB NVMe blocks. Debug self-test and degraded boots use one processor.
-QMP drives controlled boots over bounded exchanges.
+QMP drives controlled boots over bounded exchanges. The serial deadline still applies if QEMU
+closes its output before it exits.
 `cargo xtask vmware` generates `vm/self-test/` or `vm/shipped/` with the same devices in VMware form
 and four virtual CPUs. With `--vmx-smoke` it generates a separate one-processor machine with
 nested virtualization enabled. Its transcript and the opt-in KVM run each require exactly one
