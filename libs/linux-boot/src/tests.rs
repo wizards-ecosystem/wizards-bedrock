@@ -189,6 +189,22 @@ fn stages_guest_owned_boot_pages_without_partial_writes() -> Result<(), super::B
         &mut params,
         &mut command,
     )?;
+    let entry = plan.entry64();
+    assert_eq!(entry.rip, 16 * MIB + 0x200);
+    assert_eq!(entry.rsi, 0x1000);
+    assert_eq!(super::Entry64::RFLAGS, 2);
+    let gdt = super::Entry64::gdt_bytes();
+    assert_eq!(super::Entry64::GDTR_BASE, plan.command_line.end);
+    assert_eq!(usize::from(super::Entry64::GDTR_LIMIT) + 1, gdt.len());
+    assert_eq!(gdt[..16], [0; 16]);
+    assert_eq!(
+        field::<8>(gdt, usize::from(super::Entry64::CS)),
+        [0xff, 0xff, 0, 0, 0, 0x9b, 0xaf, 0],
+    );
+    assert_eq!(
+        field::<8>(gdt, usize::from(super::Entry64::DATA_SELECTOR)),
+        [0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0],
+    );
     assert_eq!(plan.parameters, 0x1000..0x2000, "whole parameter page");
     assert_eq!(plan.command_line, 0x2000..0x3000, "whole command page");
     assert_eq!(
@@ -228,8 +244,8 @@ fn stages_guest_owned_boot_pages_without_partial_writes() -> Result<(), super::B
 
     assert_eq!(params[0x1e8], 4, "E820 count");
     for (index, expected) in [
-        (0, 0x3000, 2),
-        (0x3000, 0x9d000, 1),
+        (0, 0x4000, 2),
+        (0x4000, 0x9c000, 1),
         (0xa0000, 0x60000, 2),
         (MIB, 31 * MIB, 1),
     ]

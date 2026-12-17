@@ -5,8 +5,11 @@ use core::fmt;
 use core::ops::Range;
 
 mod boot_params;
+mod entry64;
 
 pub use boot_params::{BOOT_PAGE_BYTES, BootError, STAGING_PREFIX_BYTES, StagedBoot, stage_boot};
+
+pub use entry64::Entry64;
 
 pub const HEADER_BYTES: usize = 0x264;
 const HEADER_JUMP_BASE: u16 = 0x202;

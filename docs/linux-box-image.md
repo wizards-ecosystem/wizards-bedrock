@@ -19,10 +19,15 @@ and command lines that cannot be represented without truncation. This
 profile supports at most 3 GiB of guest RAM, with no EFI, setup-data
 links or separate initrd.
 
+The planner supplies the 32-byte boot GDT at guest address `0x3000`
+and reserves its page in the memory map. The code and data selectors are
+`0x10` and `0x18`; the initial instruction pointer targets the kernel
+entry, RSI points to the parameter page, and interrupts start disabled.
+
 These are guest addresses. The command does not authenticate the image,
 write guest memory, set up a virtual CPU, or boot Linux. A loader must
-place the pages, set up the 64-bit CPU and identity mappings, and pass
-the parameter page address to Linux. It must keep its own page tables
+place the pages and descriptor bytes, identity-map the boot data and the
+kernel’s full initialization range, and apply the entry state to a 64-bit CPU. It must keep its own page tables
 and stack clear of the staged regions.
 
 Format references: [Linux/x86 Boot Protocol](https://docs.kernel.org/arch/x86/boot.html)

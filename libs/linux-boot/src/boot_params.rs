@@ -11,7 +11,8 @@ const PROTOCOL_2_15: u16 = 0x020f;
 const COMMAND_LINE_LIMIT: usize = 2047;
 const PARAMS_ADDRESS: u32 = 0x1000;
 const CMDLINE_ADDRESS: u32 = 0x2000;
-const LOW_RAM_START: u32 = 0x3000;
+pub(super) const GDT_ADDRESS: u32 = CMDLINE_ADDRESS + BOOT_PAGE_BYTES as u32;
+const LOW_RAM_START: u32 = GDT_ADDRESS + BOOT_PAGE_BYTES as u32;
 const LEGACY_HOLE: u64 = 0xa0000;
 const MAX_RAM: u64 = 3 << 30;
 
@@ -105,7 +106,7 @@ pub fn stage_boot(
     let kernel_base =
         u32::try_from(kernel.destination.start).map_err(|_| ImageError::NoPlacement)?;
     let parameters = u64::from(PARAMS_ADDRESS)..u64::from(CMDLINE_ADDRESS);
-    let command_range = u64::from(CMDLINE_ADDRESS)..u64::from(LOW_RAM_START);
+    let command_range = u64::from(CMDLINE_ADDRESS)..u64::from(GDT_ADDRESS);
 
     zero_page.fill(0);
     command_page.fill(0);

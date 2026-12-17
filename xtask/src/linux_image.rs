@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use linux_boot::{BOOT_PAGE_BYTES, STAGING_PREFIX_BYTES, stage_boot};
+use linux_boot::{BOOT_PAGE_BYTES, Entry64, STAGING_PREFIX_BYTES, stage_boot};
 
 pub(crate) fn report(path: &Path, ram_mib: u32, command_line: &str) -> Result<()> {
     let metadata = path
@@ -28,6 +28,7 @@ pub(crate) fn report(path: &Path, ram_mib: u32, command_line: &str) -> Result<()
         &mut parameters,
         &mut command,
     )?;
+    let entry = staged.entry64();
     let protocol = staged.protocol;
     let plan = staged.kernel;
     println!(
@@ -49,6 +50,17 @@ pub(crate) fn report(path: &Path, ram_mib: u32, command_line: &str) -> Result<()
         staged.parameters.end,
         staged.command_line.start,
         staged.command_line.end
+    );
+    println!(
+        "GDT at {:#x}, limit {:#x}; CS={:#x}, DS/ES/SS={:#x}",
+        Entry64::GDTR_BASE,
+        Entry64::GDTR_LIMIT,
+        Entry64::CS,
+        Entry64::DATA_SELECTOR
+    );
+    println!(
+        "RIP={:#x}, RSI={:#x}, RFLAGS={:#x}",
+        entry.rip, entry.rsi, Entry64::RFLAGS
     );
     Ok(())
 }
