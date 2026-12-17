@@ -108,10 +108,12 @@ boot volume.
 
 The one-processor VMX witness is separate. `cargo xtask check` and `cargo xtask clippy` compile
 it without booting it. To exercise it, run `cargo xtask vmx-smoke` on Linux with nested Intel VMX
-and access to `/dev/kvm`. On Workstation, generate `vm/vmx-smoke/` with
+and read/write access to `/dev/kvm`. The command checks KVM access and locates QEMU and its
+firmware before building the image. On Workstation, generate `vm/vmx-smoke/` with
 `cargo xtask vmware --vmx-smoke`, boot its machine with nested virtualization available, then run
-`cargo xtask qualify-vmware --vmx-smoke`. A pass requires both guest modes; it is not a Linux boot
-or release qualification.
+`cargo xtask qualify-vmware --vmx-smoke` from the same revision. Generate in a clean checkout:
+generation recreates the VM directory. A pass requires both guest modes, a fresh transcript for
+that image, and a matching rebuild. It is not a Linux boot or release qualification.
 
 ## Layout
 
