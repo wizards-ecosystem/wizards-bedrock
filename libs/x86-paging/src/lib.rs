@@ -46,6 +46,30 @@ pub const fn tables_for(pages: u64) -> u64 {
     tables
 }
 
+#[derive(Default)]
+pub struct UserTableFootprint {
+    end_page: u64,
+}
+
+impl UserTableFootprint {
+    /// Counts new tables below the root for successive, nonoverlapping user page ranges.
+    pub fn extend(&mut self, first_page: u64, pages: u64) -> Option<u32> {
+        let end = first_page.checked_add(pages)?;
+        if pages == 0 || first_page < self.end_page || end > USER_MAPPING_END / PAGE_SIZE {
+            return None;
+        }
+        let entries = ENTRIES as u64;
+        let mut tables = 0;
+        for span in [entries, entries.pow(2), entries.pow(3)] {
+            let first_new = (first_page / span).max(self.end_page.div_ceil(span));
+            tables += end.div_ceil(span) - first_new;
+        }
+        let tables = u32::try_from(tables).ok()?;
+        self.end_page = end;
+        Some(tables)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Flags(u64);
 

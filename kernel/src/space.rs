@@ -7,7 +7,7 @@ use wost::arch::current::paging::{AddressSpace, Flush, FrameRef, MapError, UserA
 use wost::mm::SharedFrame;
 use wost::mm::pool::Earmark;
 use wost::mm::slab::Blank;
-use x86_paging::{PAGE_SIZE, user_mapping_fits};
+use x86_paging::{PAGE_SIZE, UserTableFootprint, user_mapping_fits};
 
 use crate::arena::{Local, Pages};
 use crate::memory::{self, Claim, CowPromotion, Foreign, MemoryObject, Source};
@@ -815,6 +815,7 @@ impl Space {
             private,
         };
         let mut seen = [None; memory_object::RECORDS];
+        let mut footprint = UserTableFootprint::default();
         for position in 0..records.count() {
             let record = records.get(position)?;
             let (memory, template) = match record.value.target {
@@ -822,7 +823,7 @@ impl Space {
                 Target::Template(memory) => (memory, true),
                 _ => continue,
             };
-            let tables = u32::try_from(x86_paging::tables_for(record.extent.pages())).ok()?;
+            let tables = footprint.extend(record.extent.first(), record.extent.pages())?;
             plan.frames = plan.frames.checked_add(tables)?;
             if plan.private.as_ref().is_some_and(|(at, _)| *at == position) {
                 plan.frames = plan.frames.checked_add(1)?;

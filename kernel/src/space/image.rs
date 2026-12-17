@@ -5,7 +5,7 @@ use world_tree::NodeRef;
 use wost::arch::current::paging::{AddressSpace, MapError, UserAccess};
 use wost::mm::pool::{self, Earmark};
 use wost::mm::slab::Blank;
-use x86_paging::{Flags, PAGE_SIZE, tables_for};
+use x86_paging::{Flags, PAGE_SIZE, UserTableFootprint};
 
 use super::{CopyState, Mapping, Page, PrivatePage, Source, Space, Target, copy_object, release};
 use crate::arena::{Local, Pages};
@@ -351,13 +351,15 @@ impl Image {
         let mut frames = AddressSpace::user_root_tables(isolated)
             .and_then(|n| n.checked_add(Space::frames_for()))
             .ok_or(status::NO_MEMORY)?;
+        let mut footprint = UserTableFootprint::default();
         for record in records.0.iter().flatten() {
             if !matches!(
                 record.backing,
                 Backing::Shared(_) | Backing::Guard | Backing::Reserved
             ) {
-                let tables =
-                    u32::try_from(tables_for(record.extent.pages())).map_err(|_| status::LIMIT)?;
+                let tables = footprint
+                    .extend(record.extent.first(), record.extent.pages())
+                    .ok_or(status::LIMIT)?;
                 frames = frames.checked_add(tables).ok_or(status::NO_MEMORY)?;
             }
         }
