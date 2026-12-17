@@ -52,6 +52,19 @@ pub struct UserTableFootprint {
 }
 
 impl UserTableFootprint {
+    pub fn for_page_addresses<const N: usize>(mut addresses: [u64; N]) -> Option<u32> {
+        addresses.sort_unstable();
+        let mut footprint = Self::default();
+        let mut total = 0u32;
+        for at in addresses {
+            if !at.is_multiple_of(PAGE_SIZE) {
+                return None;
+            }
+            total = total.checked_add(footprint.extend(at / PAGE_SIZE, 1)?)?;
+        }
+        Some(total)
+    }
+
     /// Counts new tables below the root for successive, nonoverlapping user page ranges.
     pub fn extend(&mut self, first_page: u64, pages: u64) -> Option<u32> {
         let end = first_page.checked_add(pages)?;

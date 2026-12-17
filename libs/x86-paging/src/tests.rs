@@ -54,3 +54,25 @@ fn invalid_extents_leave_the_table_footprint_unchanged() {
     assert_eq!(tables.extend(10, 1), Some(0));
     assert_eq!(tables.extend(limit - 1, 1), Some(3));
 }
+
+#[test]
+fn shared_page_addresses_count_distinct_tables_regardless_of_order() {
+    let addresses = [3 * PAGE_SIZE, PAGE_SIZE, 2 * PAGE_SIZE];
+    assert_eq!(UserTableFootprint::for_page_addresses(addresses), Some(3));
+    let split = [1 << 30, PAGE_SIZE, LARGE_PAGE_SIZE];
+    assert_eq!(UserTableFootprint::for_page_addresses(split), Some(6));
+
+    let pages = [1 << 40, PAGE_SIZE, 1 << 39];
+    assert_eq!(UserTableFootprint::for_page_addresses(pages), Some(9));
+}
+
+#[test]
+fn single_page_addresses_must_be_distinct_aligned_user_pages() {
+    for addresses in [
+        [PAGE_SIZE, PAGE_SIZE, 2 * PAGE_SIZE],
+        [PAGE_SIZE, 1, 2 * PAGE_SIZE],
+        [PAGE_SIZE, USER_MAPPING_END, 2 * PAGE_SIZE],
+    ] {
+        assert_eq!(UserTableFootprint::for_page_addresses(addresses), None);
+    }
+}

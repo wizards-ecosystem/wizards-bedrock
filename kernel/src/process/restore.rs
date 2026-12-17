@@ -4,6 +4,7 @@ use native_abi::ring::status;
 use wost::arch::current::interrupt::UserRegisters;
 use wost::arch::current::task;
 use wost::mm::pool;
+use x86_paging::UserTableFootprint;
 
 use super::{Objects, ObservationRef, Process, ProcessRef, spawn};
 use crate::handle::{Table, TableImage};
@@ -170,6 +171,8 @@ impl Frozen {
             UserIsolation::Shared => false,
             UserIsolation::Paired => true,
         };
+        let shared_tables =
+            UserTableFootprint::for_page_addresses(self.addresses).ok_or(status::BAD_BUFFER)?;
         let node = world.node();
         let permit = world.mapping_read(context).ok_or(status::DEAD)?;
         let thread = thread::reserve(context, node).map_err(|_| status::NO_MEMORY)?;
@@ -179,7 +182,7 @@ impl Frozen {
             .and_then(|n| n.checked_add(Table::frames_for(world.handles())))
             .and_then(|n| n.checked_add(QueueRef::frames_for()?))
             .and_then(|n| n.checked_add(ProcessPool::frames_for(1)?))
-            .and_then(|n| n.checked_add(u32::try_from(3 * x86_paging::tables_for(1)).ok()?))
+            .and_then(|n| n.checked_add(shared_tables))
             .ok_or(status::NO_MEMORY)?;
         let mut earmark =
             pool::earmark(context, world.arena(), frames).map_err(|_| status::NO_MEMORY)?;
