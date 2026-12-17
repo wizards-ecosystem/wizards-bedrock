@@ -323,6 +323,8 @@ impl fmt::Debug for Vcpu {
 }
 
 impl Vcpu {
+    pub const EPT_APERTURE_BYTES: u64 = EPT_GUEST_BYTES;
+
     pub fn new(context: &mut ThreadContext, arena: ArenaId) -> Result<Self, Failure> {
         Ok(Self {
             pages: UnsealedPages::new(context, arena)?,

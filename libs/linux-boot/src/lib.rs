@@ -9,7 +9,8 @@ mod entry64;
 mod paging;
 
 pub use boot_params::{
-    BOOT_PAGE_BYTES, BootError, STAGING_PREFIX_BYTES, StagedBoot, load_guest, stage_boot,
+    BOOT_PAGE_BYTES, BOOTSTRAP_PAGES, BootError, GuestImagePages, STAGING_PREFIX_BYTES, StagedBoot,
+    load_guest, stage_boot,
 };
 
 pub use entry64::{Entry64, IdentityRun};

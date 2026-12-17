@@ -31,6 +31,7 @@ pub enum BootError {
     TruncatedSetupHeader,
     NotPc,
     InvalidRam,
+    BackingTooSmall,
     InvalidCommandLine,
 }
 
@@ -44,6 +45,7 @@ impl fmt::Display for BootError {
             Self::TruncatedSetupHeader => "the declared Linux setup header is truncated",
             Self::NotPc => "this profile only stages the standard PC boot protocol",
             Self::InvalidRam => "guest RAM must be page-aligned, above 1 MiB and at most 3 GiB",
+            Self::BackingTooSmall => "guest RAM exceeds the backing address limit",
             Self::InvalidCommandLine => {
                 "the command line does not fit the guest command page or contains a NUL"
             }
@@ -150,16 +152,12 @@ pub fn stage_boot(
     })
 }
 
-pub fn load_guest(
+fn stage_low_pages(
     image: &[u8],
     command_line: &[u8],
-    guest: &mut [u8],
+    ram_bytes: u64,
+    pages: &mut [[u8; BOOT_PAGE_BYTES]],
 ) -> Result<StagedBoot, BootError> {
-    let ram_bytes = guest.len() as u64;
-    let low = guest
-        .get_mut(PARAMS_ADDRESS as usize..super::paging::TABLES_END as usize)
-        .ok_or(BootError::InvalidRam)?;
-    let (pages, _) = low.as_chunks_mut::<BOOT_PAGE_BYTES>();
     let [params, command, gdt, tables @ ..] = pages else {
         return Err(BootError::InvalidRam);
     };
@@ -177,6 +175,87 @@ pub fn load_guest(
     gdt.fill(0);
     gdt[..descriptors.len()].copy_from_slice(descriptors);
     staged.write_identity_tables(tables);
+    Ok(staged)
+}
+
+pub const BOOTSTRAP_PAGES: usize =
+    ((super::paging::TABLES_END - PARAMS_ADDRESS as u64) / BOOT_PAGE_BYTES as u64) as usize;
+
+pub struct GuestImagePages<'a> {
+    staged: StagedBoot,
+    low: &'a [[u8; BOOT_PAGE_BYTES]; BOOTSTRAP_PAGES],
+    body: &'a [u8],
+    ram_bytes: u64,
+}
+
+impl<'a> GuestImagePages<'a> {
+    /// Keep the shared bootstrap scratch off the kernel stack.
+    pub fn prepare(
+        image: &'a [u8],
+        command_line: &[u8],
+        ram_bytes: u64,
+        backing_limit: u64,
+        scratch: &'a mut [[u8; BOOT_PAGE_BYTES]; BOOTSTRAP_PAGES],
+    ) -> Result<Self, BootError> {
+        if ram_bytes > backing_limit {
+            return Err(BootError::BackingTooSmall);
+        }
+        let staged = stage_low_pages(image, command_line, ram_bytes, scratch)?;
+        let file = &staged.kernel.file;
+        let body = &image[file.start as usize..file.end as usize];
+        Ok(Self {
+            staged,
+            low: scratch,
+            body,
+            ram_bytes,
+        })
+    }
+
+    pub fn ram_bytes(&self) -> u64 {
+        self.ram_bytes
+    }
+
+    pub fn boot(&self) -> &StagedBoot {
+        &self.staged
+    }
+
+    /// Initializes private frame bytes; this grants no mapping or execution permission.
+    pub fn fill_page(&self, address: u64, page: &mut [u8; BOOT_PAGE_BYTES]) -> bool {
+        let bytes = BOOT_PAGE_BYTES as u64;
+        if !address.is_multiple_of(bytes) || address >= self.ram_bytes {
+            return false;
+        }
+        if (u64::from(PARAMS_ADDRESS)..super::paging::TABLES_END).contains(&address) {
+            let index = ((address - u64::from(PARAMS_ADDRESS)) / bytes) as usize;
+            page.copy_from_slice(&self.low[index]);
+            return true;
+        }
+
+        page.fill(0);
+        let destination = &self.staged.kernel.destination;
+        let start = address.max(destination.start);
+        let end = (address + bytes).min(destination.end);
+        if start < end {
+            let offset = (start - address) as usize;
+            let source = (start - destination.start) as usize;
+            let count = (end - start) as usize;
+            page[offset..offset + count].copy_from_slice(&self.body[source..source + count]);
+        }
+        true
+    }
+}
+
+pub fn load_guest(
+    image: &[u8],
+    command_line: &[u8],
+    guest: &mut [u8],
+) -> Result<StagedBoot, BootError> {
+    let ram_bytes = guest.len() as u64;
+    let low = guest
+        .get_mut(PARAMS_ADDRESS as usize..super::paging::TABLES_END as usize)
+        .ok_or(BootError::InvalidRam)?;
+    let (pages, _) = low.as_chunks_mut::<BOOT_PAGE_BYTES>();
+    let staged = stage_low_pages(image, command_line, ram_bytes, pages)?;
 
     let kernel = staged.kernel();
     let body = &image[kernel.file.start as usize..kernel.file.end as usize];

@@ -444,3 +444,48 @@ fn loads_only_the_declared_bytes_into_guest_ram() -> Result<(), super::BootError
     }
     Ok(())
 }
+
+#[test]
+fn fills_independent_guest_frames_before_mapping() -> Result<(), super::BootError> {
+    extern crate std;
+
+    use super::{BOOT_PAGE_BYTES, BOOTSTRAP_PAGES, BootError, GuestImagePages, load_guest};
+
+    let ram = 2 * MIB;
+    let preferred = MIB + BOOT_PAGE_BYTES as u64 - 16;
+    let end = (SETUP + PROTECTED) as usize;
+    let mut image = std::vec![0; end + 32];
+    image[..HEADER_BYTES].copy_from_slice(&header());
+    image[0x201] = 0x66;
+    image[0x230..0x234].copy_from_slice(&16u32.to_le_bytes());
+    image[0x238..0x23c].copy_from_slice(&32u32.to_le_bytes());
+    image[0x258..0x260].copy_from_slice(&preferred.to_le_bytes());
+    image[0x260..0x264].copy_from_slice(&8192u32.to_le_bytes());
+    image[SETUP as usize..end].fill(0x71);
+    image[end..].fill(0xaa);
+
+    let mut scratch = [[0xcc; BOOT_PAGE_BYTES]; BOOTSTRAP_PAGES];
+    assert!(matches!(
+        GuestImagePages::prepare(&image, b"ok", ram, ram - 1, &mut scratch),
+        Err(BootError::BackingTooSmall)
+    ));
+    assert!(GuestImagePages::prepare(&image[..end - 1], b"ok", ram, ram, &mut scratch).is_err());
+    assert!(scratch.as_flattened().iter().all(|&byte| byte == 0xcc));
+
+    let mut reference = std::vec![0; ram as usize];
+    let expected = load_guest(&image, b"ok", &mut reference)?;
+    let pages = GuestImagePages::prepare(&image, b"ok", ram, ram, &mut scratch)?;
+    assert_eq!(pages.ram_bytes(), ram);
+    assert_eq!(pages.boot(), &expected);
+    let mut frame = [0xa5; BOOT_PAGE_BYTES];
+    for invalid in [1, ram, u64::MAX] {
+        assert!(!pages.fill_page(invalid, &mut frame));
+    }
+    assert!(frame.iter().all(|&byte| byte == 0xa5));
+    for (index, expected) in reference.chunks_exact(BOOT_PAGE_BYTES).enumerate().rev() {
+        frame.fill(0xa5);
+        assert!(pages.fill_page((index * BOOT_PAGE_BYTES) as u64, &mut frame));
+        assert_eq!(frame.as_slice(), expected);
+    }
+    Ok(())
+}
