@@ -50,5 +50,32 @@ untouched: provision clean pages before exposing that RAM to a guest.
 Neither path authenticates an image, installs nested translation, sets a
 vCPU's state, or boots Linux.
 
+## Kernel admission (design)
+
+For frame-backed RAM, `GuestImagePages::prepare` takes a complete immutable
+image, a backing limit and eleven pages of caller-owned scratch.
+`fill_page` writes one aligned 4 KiB destination at a time. It does not
+allocate a frame, install a mapping or create a virtual processor.
+
+Use the existing image-store path rather than adding another Limine boot
+module. The loader already receives an optional image-store grant.
+[`ImageOpen` and `ImageRead`](../kernel/src/queue/work.rs) resolve handles
+and send reads through the paying world's file worker. A future stage-only
+request belongs next to them: accept a readable stored-image handle, charge
+the caller's world, and return an inert staged-image handle. Reading an
+image must not grant authority to stage it in someone else's world.
+
+Two pieces are missing before that request can be exposed:
+
+- **Read by range.** The mounted store supplies a length and checked
+  range reads, not a contiguous slice. Plan from the header and exact
+  stored length; fill the kernel body from that same image in bounded
+  worker turns. Keep scratch and frames out of the queue's eight inline
+  work slots.
+- **Own the staging.** Reserve the world's budget before taking frames.
+  A staging owner must explicitly drain child frames on cancellation,
+  read failure, close and world teardown. Publish the handle only after
+  every frame is initialized. Neither EPT nor a vCPU belongs in this step.
+
 Format references: [Linux/x86 Boot Protocol](https://docs.kernel.org/arch/x86/boot.html)
 and [Zero Page](https://docs.kernel.org/arch/x86/zero-page.html).
