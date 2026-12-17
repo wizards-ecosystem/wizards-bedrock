@@ -104,6 +104,10 @@ fn start_others(
 
     let mut started = 0;
     for waiting in waiting {
+        if !time::is_calibrated() {
+            warn!("cpu: the clock is no longer calibrated; no more processors start");
+            break;
+        }
         let apic_id = waiting.apic_id();
         let listed = (0..table.count())
             .filter_map(|index| table.processor(index))
@@ -137,14 +141,14 @@ fn start_others(
         let index = joining.index();
         let stage = &STAGES[index];
         if answer(stage, |seen| seen != STARTED).is_none() {
-            warn!("cpu: processor {apic_id:#x} never reached its counter check; it is not online");
+            stage.store(REFUSED, Ordering::Release);
+            warn!("cpu: processor {apic_id:#x} did not reach its counter check; it is not online");
             continue;
         }
         let forward = time::counter_steps_forward(STEP_ROUNDS);
         if answer(stage, |seen| seen == PASSED || seen == REFUSED) != Some(PASSED) || !forward {
-            warn!(
-                "cpu: processor {apic_id:#x} does not match the boot processor or its counter; it is not online"
-            );
+            stage.store(REFUSED, Ordering::Release);
+            warn!("cpu: processor {apic_id:#x} did not pass its startup checks; it is not online");
             continue;
         }
         if !thread::prepare_processor(context, index) {
@@ -163,15 +167,18 @@ fn start_others(
     }
 }
 
-// The first stage `reached` admits, or `None` after `ANSWER_NS`; a processor may pass several at once.
 fn answer(stage: &AtomicU8, reached: impl Fn(u8) -> bool) -> Option<u8> {
     let deadline = time::now_ns().saturating_add(ANSWER_NS);
     loop {
         let seen = stage.load(Ordering::Acquire);
+        let now = time::now_ns();
+        if !time::is_calibrated() {
+            return None;
+        }
         if reached(seen) {
             return Some(seen);
         }
-        if time::now_ns() >= deadline {
+        if now >= deadline {
             return None;
         }
         core::hint::spin_loop();
@@ -180,17 +187,26 @@ fn answer(stage: &AtomicU8, reached: impl Fn(u8) -> bool) -> Option<u8> {
 
 // The started processor, on its own stack and entry area: check, step the counter, park.
 fn application(index: usize) -> ! {
+    let stage = &STAGES[index];
     let matches = matches_boot_processor() && time::counter_matches_owner();
-    STAGES[index].store(READY, Ordering::Release);
+    if stage
+        .compare_exchange(STARTED, READY, Ordering::Release, Ordering::Relaxed)
+        .is_err()
+    {
+        cpu::halt_forever();
+    }
     let forward = time::counter_steps_forward(STEP_ROUNDS);
     let verdict = if matches && forward { PASSED } else { REFUSED };
-    STAGES[index].store(verdict, Ordering::Release);
-    if verdict == REFUSED {
+    if stage
+        .compare_exchange(READY, verdict, Ordering::Release, Ordering::Relaxed)
+        .is_err()
+        || verdict == REFUSED
+    {
         cpu::halt_forever();
     }
     // Only the boot processor knows whether it was admitted; until then nothing may reach it.
     loop {
-        match STAGES[index].load(Ordering::Acquire) {
+        match stage.load(Ordering::Acquire) {
             ADMITTED => break,
             REFUSED => cpu::halt_forever(),
             _ => core::hint::spin_loop(),
