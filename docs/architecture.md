@@ -1051,9 +1051,10 @@ directory chunks each cover 64 regions, each populated 2 MiB region owns its pag
 lazy slot pages per region hold up to 64 typed guest frames each. A sealed code frame has a
 read-execute EPT leaf; writable data frames have read-write, non-executable leaves. The mapper
 checks page alignment, range, duplicates, arena ownership and frame kind before publishing a leaf.
-The smoke populates seventeen guest pages across two regions, including a second slot page. Its
-real-mode guest accesses only the low pages; the higher GPA exercises owner admission and teardown
-without proving hardware translation there. The witness requires VMX, unrestricted guest
+The smoke populates twenty-two guest pages across two regions, including a second slot page and
+five guest paging pages. The real-mode guest accesses the low pages. A separate 64-bit entry uses
+four-level guest paging to read and write the mapped page at guest physical address 2 MiB, then
+checks its register and host frame readback. The witness requires VMX, unrestricted guest
 execution, write-back EPT and single-context INVEPT. With interrupts disabled on that processor,
 the smoke sends a self-reschedule IPI and waits for its APIC request bit before entering the guest.
 External-interrupt exiting leaves that request pending. The host clears the VMCS, invalidates EPT,
@@ -1076,7 +1077,9 @@ single-context INVEPT before clearing the VMCS and leaving VMX. It restores inte
 frame and waits for the direct-map flush before publishing a read-execute EPT leaf. A new VMXON
 interval loads the preserved VMCS and relaunches the guest at the faulting RIP; the generated
 `VMCALL` must exit. The active EPT owner releases its frames only after VMCS clear and INVEPT
-succeed. VMX shutdown restores CR4 and the host selectors; every populated EPT leaf and directory
+succeed. The long-mode entry sets guest CR3 to its arena-owned PML4, enables paging and PAE with
+IA-32e guest controls and EFER, and uses a GDT and TSS in mapped guest RAM. VMX shutdown restores
+CR4 and the host selectors; every populated EPT leaf and directory
 link is cleared, then sealed frames are released with a direct-map flush after interrupts are
 restored. An uncertain clear or invalidation retains the entire arena-backed owner graph. Native
 freeze and snapshot refuse a world with a virtual processor thread. The bounded smoke exercises

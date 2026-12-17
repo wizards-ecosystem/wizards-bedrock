@@ -1889,6 +1889,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
   Relaunch the preserved guest images on the pinned processor. Bound the smoke's exit count and
   require a pending self-reschedule IPI to exit through this path. An NMI exit is terminal under
   the existing native NMI policy.
+- **D-920** Extend the bounded VMX smoke to a separate IA-32e guest entry after the real-mode
+  witness. Select the IA-32e VM-entry control only when the capability MSR permits it. Prepay and
+  map five guest paging frames in the EPT owner, retain read-execute guest code and read-write
+  non-executable data leaves, and use four-level guest paging to access a data page in the second
+  2 MiB EPT region. Clear the prior VMCS launch state before programming checked long-mode control
+  and segment state. The guest store, load, register and host frame readback qualify that path only
+  on a VMX hardware run; the broader Linux boot remains a separate gate.
 
 ## Build, gate and release
 

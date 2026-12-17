@@ -47,6 +47,11 @@ const UNRESTRICTED_GUEST: u32 = 1 << 7;
 const HOST_ADDRESS_SIZE: u32 = 1 << 9;
 const EXIT_LOAD_EFER: u32 = 1 << 21;
 const ENTRY_LOAD_EFER: u32 = 1 << 15;
+const ENTRY_IA32E_GUEST: u32 = 1 << 9;
+const CR0_PE: u64 = 1;
+const CR0_PG: u64 = 1 << 31;
+const CR4_PAE: u64 = 1 << 5;
+const EFER_LME_LMA: u64 = (1 << 8) | (1 << 10);
 const EXPECTED_EXIT: u64 = 18;
 const EXTERNAL_INTERRUPT_EXIT: u64 = 1;
 const EXCEPTION_OR_NMI_EXIT: u64 = 0;
@@ -70,6 +75,16 @@ const GUEST_SPARSE_GPA: u64 = 0xf000;
 const GUEST_SPARSE_FIRST: u8 = 0xa5;
 const GUEST_SPARSE_RESUMED: u8 = 0xc3;
 const GUEST_GENERATED_GPA: u64 = 0x2000;
+const GUEST_PML4_GPA: u64 = 0x3000;
+const GUEST_PDPT_GPA: u64 = 0x4000;
+const GUEST_PD_GPA: u64 = 0x5000;
+const GUEST_LOW_PT_GPA: u64 = 0x6000;
+const GUEST_HIGH_PT_GPA: u64 = 0x7000;
+const GUEST_LONG_RIP: u64 = 0x100;
+const GUEST_LONG_VMCALL_RIP: u64 = GUEST_LONG_RIP + 26;
+const GUEST_LONG_VALUE: u64 = 0x1122_3344_5566_7788;
+const GUEST_GDT_GVA: u64 = 0x200;
+const GUEST_TSS_GVA: u64 = 0x1100;
 const FIRST_VMCALL_RIP: u64 = 35;
 const SECOND_VMCALL_RIP: u64 = 51;
 const EPT_PAGE_BYTES: u64 = 4096;
@@ -84,6 +99,7 @@ const GUEST_PAGE_SLOTS: usize = 64;
 const INITIAL_GUEST_OWNER_FRAMES: u32 = 4;
 const INITIAL_GUEST_DATA_FRAMES: u32 = 3;
 const EXTRA_GUEST_WITNESS_PAGES: u32 = 13;
+const GUEST_PAGING_FRAMES: u32 = 5;
 const _: () = assert!(
     REGION_CHUNKS * REGIONS_PER_CHUNK == EPT_REGIONS as usize
         && SLOT_PAGES * GUEST_PAGE_SLOTS == EPT_LEAVES as usize,
@@ -193,6 +209,7 @@ pub enum Failure {
     ExternalInterruptBudget,
     ExternalInterruptExitMissing,
     NativeInterruptNotServiced,
+    UnexpectedLongGuestValue(u64),
 }
 
 impl fmt::Display for Failure {
@@ -266,6 +283,9 @@ impl fmt::Display for Failure {
             Self::NativeInterruptNotServiced => {
                 formatter.write_str("native reschedule interrupt was not serviced")
             }
+            Self::UnexpectedLongGuestValue(value) => {
+                write!(formatter, "long-mode guest data holds {value:#x}")
+            }
         }
     }
 }
@@ -299,7 +319,10 @@ impl Vcpu {
         let mut earmark = pool::earmark(
             context,
             arena,
-            INITIAL_GUEST_OWNER_FRAMES + INITIAL_GUEST_DATA_FRAMES + EXTRA_GUEST_WITNESS_PAGES,
+            INITIAL_GUEST_OWNER_FRAMES
+                + INITIAL_GUEST_DATA_FRAMES
+                + EXTRA_GUEST_WITNESS_PAGES
+                + GUEST_PAGING_FRAMES,
         )
         .map_err(|_| Failure::NoMemory)?;
         let extended = earmark
@@ -908,6 +931,15 @@ impl ActiveEpt {
             .ok_or(Failure::GuestDataUnreadable)
     }
 
+    fn high_word(&self) -> Result<u64, Failure> {
+        let ept = self.0.as_ref().ok_or(Failure::InvalidEptState)?;
+        let mut value = [0; 8];
+        ept.pages
+            .read_writable(EPT_REGION_BYTES, 0, &mut value)
+            .then_some(u64::from_le_bytes(value))
+            .ok_or(Failure::GuestDataUnreadable)
+    }
+
     fn revoke_generated(&mut self, eptp: u64) -> Result<(), Failure> {
         let ept = self.0.as_mut().ok_or(Failure::InvalidEptState)?;
         ept.pages.revoke_writable(GUEST_GENERATED_GPA, eptp)
@@ -1003,6 +1035,10 @@ impl UnsealedEpt {
         mut guest: ArenaFrame,
         mut data: ArenaFrame,
     ) -> Result<Self, Failure> {
+        let mut gdt = [0; 40];
+        gdt[8..16].copy_from_slice(&0x00af_9b00_0000_ffffu64.to_le_bytes());
+        gdt[16..24].copy_from_slice(&0x00cf_9300_0000_ffffu64.to_le_bytes());
+        gdt[24..32].copy_from_slice(&0x0000_8b00_1100_0067u64.to_le_bytes());
         if !pml4.write_at(0, &(pdpt.address().get() | 7).to_le_bytes())
             || !pdpt.write_at(0, &(directory.address().get() | 7).to_le_bytes())
             || !directory.write_at(0, &(table.address().get() | 7).to_le_bytes())
@@ -1085,7 +1121,17 @@ impl UnsealedEpt {
                     0x00,
                 ],
             )
+            || !guest.write_at(
+                GUEST_LONG_RIP as usize,
+                &[
+                    0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x48, 0x89, 0x04,
+                    0x25, 0x00, 0x00, 0x20, 0x00, 0x48, 0x8b, 0x1c, 0x25, 0x00, 0x00, 0x20, 0x00,
+                    0x0f, 0x01, 0xc1,
+                ],
+            )
+            || !guest.write_at(GUEST_GDT_GVA as usize, &gdt)
             || !data.write_at(6, &0x0b7fu16.to_le_bytes())
+            || !data.write_at(0x100, &[0; 104])
         {
             return Err(Failure::NoMemory);
         }
@@ -1166,6 +1212,40 @@ impl UnsealedEpt {
                     .unwrap_or_else(|| panic!("guest page witness outran its reservation"));
                 pages.map_guest(context, &mut directory, gpa, GuestPage::Writable(frame))?;
             }
+            let mut guest_pml4 = extras
+                .take(FrameKind::ArenaData)
+                .unwrap_or_else(|| panic!("guest paging outran its reservation"));
+            let mut guest_pdpt = extras
+                .take(FrameKind::ArenaData)
+                .unwrap_or_else(|| panic!("guest paging outran its reservation"));
+            let mut guest_pd = extras
+                .take(FrameKind::ArenaData)
+                .unwrap_or_else(|| panic!("guest paging outran its reservation"));
+            let mut guest_low_pt = extras
+                .take(FrameKind::ArenaData)
+                .unwrap_or_else(|| panic!("guest paging outran its reservation"));
+            let mut guest_high_pt = extras
+                .take(FrameKind::ArenaData)
+                .unwrap_or_else(|| panic!("guest paging outran its reservation"));
+            if !guest_pml4.write_at(0, &(GUEST_PDPT_GPA | 3).to_le_bytes())
+                || !guest_pdpt.write_at(0, &(GUEST_PD_GPA | 3).to_le_bytes())
+                || !guest_pd.write_at(0, &(GUEST_LOW_PT_GPA | 3).to_le_bytes())
+                || !guest_pd.write_at(8, &(GUEST_HIGH_PT_GPA | 3).to_le_bytes())
+                || !guest_low_pt.write_at(0, &(1u64).to_le_bytes())
+                || !guest_low_pt.write_at(8, &(GUEST_DATA_GPA | 3).to_le_bytes())
+                || !guest_high_pt.write_at(0, &(EPT_REGION_BYTES | 3).to_le_bytes())
+            {
+                return Err((Failure::NoMemory, GuestPage::Writable(guest_pml4)));
+            }
+            for (gpa, frame) in [
+                (GUEST_PML4_GPA, guest_pml4),
+                (GUEST_PDPT_GPA, guest_pdpt),
+                (GUEST_PD_GPA, guest_pd),
+                (GUEST_LOW_PT_GPA, guest_low_pt),
+                (GUEST_HIGH_PT_GPA, guest_high_pt),
+            ] {
+                pages.map_guest(context, &mut directory, gpa, GuestPage::Writable(frame))?;
+            }
             Ok(())
         })();
         if let Err((reason, rejected)) = mapping {
@@ -1233,6 +1313,7 @@ struct Capabilities {
     secondary: u32,
     exit: u32,
     entry: u32,
+    long_entry: u32,
 }
 
 impl Capabilities {
@@ -1281,15 +1362,15 @@ impl Capabilities {
             select(VMX_EXIT_CONTROLS, VMX_TRUE_EXIT_CONTROLS),
             HOST_ADDRESS_SIZE | EXIT_LOAD_EFER,
         )?;
-        let entry = control(
-            select(VMX_ENTRY_CONTROLS, VMX_TRUE_ENTRY_CONTROLS),
-            ENTRY_LOAD_EFER,
-        )?;
+        let entry_msr = select(VMX_ENTRY_CONTROLS, VMX_TRUE_ENTRY_CONTROLS);
+        let entry = control(entry_msr, ENTRY_LOAD_EFER)?;
+        let long_entry = control(entry_msr, ENTRY_LOAD_EFER | ENTRY_IA32E_GUEST)?;
         if pin & !(EXTERNAL_INTERRUPT_EXITING | NMI_EXITING | PIN_DEFAULTS) != 0
             || primary & !(ACTIVATE_SECONDARY | PRIMARY_DEFAULTS) != 0
             || secondary != ENABLE_EPT | UNRESTRICTED_GUEST
             || exit & !(HOST_ADDRESS_SIZE | EXIT_LOAD_EFER | EXIT_DEFAULTS) != 0
             || entry & !(ENTRY_LOAD_EFER | ENTRY_DEFAULTS) != 0
+            || long_entry & !(ENTRY_LOAD_EFER | ENTRY_IA32E_GUEST | ENTRY_DEFAULTS) != 0
         {
             return Err(Failure::Unsupported("unhandled mandatory VMX controls"));
         }
@@ -1300,6 +1381,7 @@ impl Capabilities {
             secondary,
             exit,
             entry,
+            long_entry,
         })
     }
 }
@@ -1500,6 +1582,51 @@ fn write_guest() -> Result<(), Failure> {
         (0x6822, 0),
         (0x6824, 0),
         (0x6826, 0),
+    ] {
+        vmwrite(field, value)?;
+    }
+    Ok(())
+}
+
+fn write_long_guest() -> Result<(), Failure> {
+    let guest_cr0 = msr::read(VMX_CR0_FIXED0) | CR0_PE | CR0_PG;
+    let guest_cr4 = msr::read(VMX_CR4_FIXED0) | CR4_PAE;
+    if guest_cr0 & !msr::read(VMX_CR0_FIXED1) != 0
+        || guest_cr4 & !msr::read(VMX_CR4_FIXED1) != 0
+        || guest_cr4 & CR4_OSXSAVE != 0
+    {
+        return Err(Failure::Unsupported("long-mode guest control registers"));
+    }
+    for (index, (selector, limit, access, base)) in [
+        (0x10, u32::MAX, 0xc093, 0),
+        (0x08, u32::MAX, 0xa09b, 0),
+        (0x10, u32::MAX, 0xc093, 0),
+        (0x10, u32::MAX, 0xc093, 0),
+        (0x10, u32::MAX, 0xc093, 0),
+        (0x10, u32::MAX, 0xc093, 0),
+        (0, 0, 1 << 16, 0),
+        (0x18, 0x67, 0x8b, GUEST_TSS_GVA),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        vmwrite(0x800 + 2 * index as u64, selector)?;
+        vmwrite(0x4800 + 2 * index as u64, u64::from(limit))?;
+        vmwrite(0x4814 + 2 * index as u64, access)?;
+        vmwrite(0x6806 + 2 * index as u64, base)?;
+    }
+    for (field, value) in [
+        (0x2806, EFER_LME_LMA),
+        (0x4810, 39),
+        (0x4812, 0),
+        (0x6800, guest_cr0),
+        (0x6802, GUEST_PML4_GPA),
+        (0x6804, guest_cr4),
+        (0x6816, GUEST_GDT_GVA),
+        (0x6818, 0),
+        (0x681c, 0x1800),
+        (GUEST_RIP, GUEST_LONG_RIP),
+        (0x6820, 2),
     ] {
         vmwrite(field, value)?;
     }
@@ -1991,6 +2118,39 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
             )?;
             guest.expect_smoke()?;
             expect_vmcall(GUEST_GENERATED_GPA)?;
+            vmclear(pages.vmcs.address().get())?;
+            status.loaded = false;
+            vmptrld(pages.vmcs.address().get())?;
+            status.loaded = true;
+            vmwrite(0x4012, u64::from(capabilities.long_entry))?;
+            write_long_guest()?;
+            let mut long_guest = GuestRegisters {
+                rsp: 0x1800,
+                ..GuestRegisters::default()
+            };
+            enter_until_non_interrupt(
+                &mut pages,
+                exclusion.as_mut().ok_or(Failure::InvalidEptState)?,
+                &host,
+                &mut status,
+                &mut long_guest,
+                false,
+            )?;
+            expect_vmcall(GUEST_LONG_VMCALL_RIP)?;
+            if long_guest.rax != GUEST_LONG_VALUE || long_guest.rbx != GUEST_LONG_VALUE {
+                return Err(Failure::UnexpectedLongGuestValue(long_guest.rbx));
+            }
+            let value = active_ept
+                .as_ref()
+                .ok_or(Failure::InvalidEptState)?
+                .high_word()?;
+            if value != GUEST_LONG_VALUE {
+                return Err(Failure::UnexpectedLongGuestValue(value));
+            }
+            let actual_host_control = x87_control();
+            if actual_host_control != host_control {
+                return Err(Failure::UnexpectedHostX87Control(actual_host_control));
+            }
             Ok(())
         })();
         let clear_error = status
