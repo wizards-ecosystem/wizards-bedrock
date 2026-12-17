@@ -303,6 +303,9 @@ impl Archive {
         if receipt.bytes > receipt.expanded {
             return Err(status::BAD_BUFFER);
         }
+        if !crate::nvme::world_store_ready() {
+            return Err(status::UNAVAILABLE);
+        }
         let mut archive = Self::new(context, owner, Size(receipt.expanded))?;
         archive.bytes = receipt.bytes;
         crate::nvme::load_world(receipt.digest, receipt.bytes, |offset, data| {
