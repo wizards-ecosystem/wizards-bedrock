@@ -1079,9 +1079,12 @@ frame and waits for the direct-map flush before publishing a read-execute EPT le
 interval loads the preserved VMCS and relaunches the guest at the faulting RIP; the generated
 `VMCALL` must exit. The active EPT owner releases its frames only after VMCS clear and INVEPT
 succeed. The long-mode entry sets guest CR3 to its arena-owned PML4, enables paging and PAE with
-IA-32e guest controls and EFER, and uses a GDT and TSS in mapped guest RAM. VMX shutdown restores
-CR4 and the host selectors; every populated EPT leaf and directory link is cleared, then sealed
-frames are released with a direct-map flush after interrupts are restored. An uncertain clear or
+IA-32e guest controls and EFER, and uses a GDT and TSS in mapped guest RAM. The VMX root interval
+keeps the current VMCS and saved host selectors together. Guest entry requires both. Interrupt
+service and sealing leave root operation only after clearing the current VMCS and invalidating EPT.
+Both reload the preserved VMCS and refresh host state on re-entry. VMX shutdown restores CR4 and
+the host selectors; every populated EPT leaf and directory link is cleared, then sealed frames
+are released with a direct-map flush after interrupts are restored. An uncertain clear or
 invalidation retains the entire arena-backed owner graph. Native freeze and snapshot refuse a
 world with a virtual processor thread. The bounded smoke exercises guest interruption and native
 service, but does not establish sustained guest scheduling or boot Linux.
