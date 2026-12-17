@@ -71,6 +71,7 @@ impl Image {
             *slot = Some(Saved::load(context, owner, input, prior, preceding)?);
         }
         let pages = working_pages(records);
+        image.shared_addresses()?;
         let blocks = u32::try_from(pages.div_ceil(BITS)).map_err(|_| status::LIMIT)?;
         let mut frames = pool::earmark(context, owner.arena(), Pages::<Bitmap>::frames_for(blocks))
             .map_err(|_| status::NO_MEMORY)?;
@@ -82,7 +83,6 @@ impl Image {
                 return Err(status::BAD_BUFFER);
             }
         }
-        image.shared_addresses()?;
         Ok(image)
     }
 
