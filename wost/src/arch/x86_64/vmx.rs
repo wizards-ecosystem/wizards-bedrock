@@ -1856,21 +1856,109 @@ struct VmHost {
     eptp: u64,
 }
 
-struct VmStatus {
-    live: bool,
-    quiescent: bool,
-    loaded: bool,
-    selectors: Option<(u16, u16)>,
+enum VmInterval {
+    Outside,
+    Root {
+        current: bool,
+        selectors: Option<(u16, u16)>,
+    },
+}
+
+impl VmInterval {
+    fn enable(&mut self, pages: &Pages, host: &VmHost) -> Result<(), Failure> {
+        assert!(
+            matches!(self, Self::Outside),
+            "a VMX root interval is already active"
+        );
+        write_cr4(host.cr4 | VMXE);
+        if let Err(reason) = vmxon(pages.vmxon.address().get()) {
+            write_cr4(host.cr4);
+            return Err(reason);
+        }
+        *self = Self::Root {
+            current: false,
+            selectors: None,
+        };
+        Ok(())
+    }
+
+    fn reset_vmcs(&mut self, pages: &Pages) -> Result<(), Failure> {
+        let Self::Root { current, .. } = self else {
+            panic!("clearing a VMCS outside VMX root operation");
+        };
+        vmclear(pages.vmcs.address().get())?;
+        *current = false;
+        Ok(())
+    }
+
+    fn clear_current(&mut self, pages: &Pages) -> Result<(), Failure> {
+        if matches!(self, Self::Root { current: true, .. }) {
+            self.reset_vmcs(pages)?;
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, pages: &Pages) -> Result<(), Failure> {
+        let Self::Root { current, .. } = self else {
+            panic!("loading a VMCS outside VMX root operation");
+        };
+        assert!(!*current, "a VMCS is already current");
+        vmptrld(pages.vmcs.address().get())?;
+        *current = true;
+        Ok(())
+    }
+
+    fn program_host(&mut self, host: &VmHost) -> Result<(), Failure> {
+        let Self::Root {
+            current: true,
+            selectors,
+        } = self
+        else {
+            panic!("a current VMCS is required to program host state");
+        };
+        assert!(
+            selectors.is_none(),
+            "a VMX root interval already owns the host selectors"
+        );
+        *selectors = Some(write_host(host.cr0, host.cr4 | VMXE)?);
+        Ok(())
+    }
+
+    fn restart(&mut self, pages: &Pages, host: &VmHost) -> Result<(), Failure> {
+        self.enable(pages, host)?;
+        self.load(pages)?;
+        self.program_host(host)
+    }
+
+    fn disable(&mut self, host: &VmHost) {
+        if let Self::Root { selectors, .. } = core::mem::replace(self, Self::Outside) {
+            vmxoff();
+            write_cr4(host.cr4);
+            if let Some((ds, es)) = selectors {
+                restore_data_selectors(ds, es);
+            }
+        }
+    }
 }
 
 fn enter_until_non_interrupt(
     pages: &mut Pages,
     exclusion: &mut interrupt::InterruptState,
     host: &VmHost,
-    status: &mut VmStatus,
+    interval: &mut VmInterval,
     guest: &mut GuestRegisters,
     resume: bool,
 ) -> Result<usize, Failure> {
+    assert!(
+        matches!(
+            interval,
+            VmInterval::Root {
+                current: true,
+                selectors: Some(_),
+            }
+        ),
+        "entering a guest requires a current VMCS with host state"
+    );
     let mut resume = resume;
     let mut external_exits = 0;
     for _ in 0..=MAX_EXTERNAL_EXITS {
@@ -1883,27 +1971,11 @@ fn enter_until_non_interrupt(
         match vmread(0x4402)? {
             EXTERNAL_INTERRUPT_EXIT => {
                 external_exits += 1;
-                vmclear(pages.vmcs.address().get())?;
-                status.loaded = false;
+                interval.clear_current(pages)?;
                 invept(host.eptp)?;
-                vmxoff();
-                status.live = false;
-                status.quiescent = true;
-                write_cr4(host.cr4);
-                if let Some((ds, es)) = status.selectors.take() {
-                    restore_data_selectors(ds, es);
-                }
+                interval.disable(host);
                 exclusion.wait_for_interrupt();
-                write_cr4(host.cr4 | VMXE);
-                if let Err(reason) = vmxon(pages.vmxon.address().get()) {
-                    write_cr4(host.cr4);
-                    return Err(reason);
-                }
-                status.live = true;
-                vmptrld(pages.vmcs.address().get())?;
-                status.loaded = true;
-                status.selectors = Some(write_host(host.cr0, host.cr4 | VMXE)?);
-                status.quiescent = false;
+                interval.restart(pages, host)?;
                 resume = false;
             }
             EXCEPTION_OR_NMI_EXIT => {
@@ -1944,31 +2016,20 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
         pages.extended.prepare();
         let capabilities = Capabilities::read(before_cr0, before_cr4)?;
         let eptp = pages.prepare(capabilities.revision)?;
-        write_cr4(before_cr4 | VMXE);
-        let vmxon_result = vmxon(pages.vmxon.address().get());
-        if vmxon_result.is_err() {
-            write_cr4(before_cr4);
-            return vmxon_result;
-        }
         let host = VmHost {
             cr0: before_cr0,
             cr4: before_cr4,
             eptp,
         };
-        let mut status = VmStatus {
-            live: true,
-            quiescent: false,
-            loaded: false,
-            selectors: None,
-        };
+        let mut interval = VmInterval::Outside;
+        interval.enable(&pages, &host)?;
         let mut active_ept = None;
         let result = (|| {
-            vmclear(pages.vmcs.address().get())?;
-            vmptrld(pages.vmcs.address().get())?;
-            status.loaded = true;
+            interval.reset_vmcs(&pages)?;
+            interval.load(&pages)?;
             write_controls(&capabilities, eptp)?;
             write_guest()?;
-            status.selectors = Some(write_host(before_cr0, before_cr4 | VMXE)?);
+            interval.program_host(&host)?;
             active_ept = Some(pages.activate_ept()?);
             let mut guest = GuestRegisters::initial();
             request_smoke_interrupt()?;
@@ -1976,7 +2037,7 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 &mut pages,
                 exclusion.as_mut().ok_or(Failure::InvalidEptState)?,
                 &host,
-                &mut status,
+                &mut interval,
                 &mut guest,
                 false,
             )?;
@@ -1996,7 +2057,7 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 &mut pages,
                 exclusion.as_mut().ok_or(Failure::InvalidEptState)?,
                 &host,
-                &mut status,
+                &mut interval,
                 &mut guest,
                 true,
             )?;
@@ -2038,7 +2099,7 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 &mut pages,
                 exclusion.as_mut().ok_or(Failure::InvalidEptState)?,
                 &host,
-                &mut status,
+                &mut interval,
                 &mut guest,
                 true,
             )?;
@@ -2067,45 +2128,27 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 return Err(Failure::UnexpectedGeneratedCode);
             }
             active.revoke_generated(eptp)?;
-            vmclear(pages.vmcs.address().get())?;
-            status.loaded = false;
-            vmxoff();
-            status.live = false;
-            status.quiescent = true;
-            write_cr4(before_cr4);
-            if let Some((ds, es)) = status.selectors.take() {
-                restore_data_selectors(ds, es);
-            }
+            interval.clear_current(&pages)?;
+            interval.disable(&host);
             exclusion
                 .take()
                 .unwrap_or_else(|| panic!("VMX exclusion vanished before the host flush"))
                 .restore();
             active.seal_generated(context)?;
             exclusion = Some(interrupt::disable());
-            write_cr4(before_cr4 | VMXE);
-            if let Err(reason) = vmxon(pages.vmxon.address().get()) {
-                write_cr4(before_cr4);
-                return Err(reason);
-            }
-            status.live = true;
-            vmptrld(pages.vmcs.address().get())?;
-            status.loaded = true;
-            status.selectors = Some(write_host(before_cr0, before_cr4 | VMXE)?);
-            status.quiescent = false;
+            interval.restart(&pages, &host)?;
             enter_until_non_interrupt(
                 &mut pages,
                 exclusion.as_mut().ok_or(Failure::InvalidEptState)?,
                 &host,
-                &mut status,
+                &mut interval,
                 &mut guest,
                 false,
             )?;
             guest.expect_smoke()?;
             expect_vmcall(GUEST_GENERATED_GPA)?;
-            vmclear(pages.vmcs.address().get())?;
-            status.loaded = false;
-            vmptrld(pages.vmcs.address().get())?;
-            status.loaded = true;
+            interval.reset_vmcs(&pages)?;
+            interval.load(&pages)?;
             vmwrite(0x4012, u64::from(capabilities.long_entry))?;
             write_long_guest()?;
             let mut long_guest = GuestRegisters {
@@ -2116,7 +2159,7 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 &mut pages,
                 exclusion.as_mut().ok_or(Failure::InvalidEptState)?,
                 &host,
-                &mut status,
+                &mut interval,
                 &mut long_guest,
                 false,
             )?;
@@ -2140,16 +2183,13 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
             }
             Ok(())
         })();
-        let clear_error = status
-            .loaded
-            .then(|| vmclear(pages.vmcs.address().get()).err())
-            .flatten();
+        let clear_error = interval.clear_current(&pages).err();
         let invalidation_error = active_ept.take().and_then(|active| {
             if clear_error.is_some() {
-                let error = status.live.then(|| invept(eptp).err()).flatten();
+                let error = invept(eptp).err();
                 drop(active);
                 error
-            } else if !status.live && status.quiescent {
+            } else if matches!(interval, VmInterval::Outside) {
                 match active.retire_quiescent() {
                     Ok(ept) => {
                         pages.ept = Some(ept);
@@ -2167,13 +2207,7 @@ fn smoke(mut pages: Pages, context: &mut ThreadContext) -> Result<(), Failure> {
                 }
             }
         });
-        if status.live {
-            vmxoff();
-            write_cr4(before_cr4);
-        }
-        if let Some((ds, es)) = status.selectors {
-            restore_data_selectors(ds, es);
-        }
+        interval.disable(&host);
         retain_pages = clear_error.is_some();
         match clear_error.or(invalidation_error) {
             Some(reason) => Err(reason),
