@@ -35,8 +35,8 @@ CHECK TASKS:
 NOT IN CI:
     world-check       qualify sixteen world clones and an NVMe resume on both block sizes
     world-probe       run the same functional checks and report times without qualification
-    linux-image-plan <bzImage> <RAM-MiB>
-                      show the x86-64 Linux image copy, memory and entry addresses
+    linux-image-plan <bzImage> <RAM-MiB> [CMDLINE]
+                      plan a Linux kernel load and stage its boot parameters
     vmx-smoke         run an opt-in nested VMX exit witness under KVM
     ipc-bench         generate a channel throughput machine, or run it in QEMU with --
     qualify-drivers   run all six driver checks serially and report every failure
@@ -106,6 +106,7 @@ pub enum Task {
     LinuxImagePlan {
         image: PathBuf,
         ram_mib: u32,
+        command_line: String,
     },
     Vmware {
         kernel: Kernel,
@@ -171,20 +172,27 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
     }
 
     if name == "linux-image-plan" {
-        return match (args.next(), args.next(), args.next()) {
-            (Some(help), None, None) if help == "--help" || help == "-h" => Ok(Task::Help),
-            (Some(image), Some(size), None) => {
+        return match (args.next(), args.next(), args.next(), args.next()) {
+            (Some(help), None, None, None) if help == "--help" || help == "-h" => Ok(Task::Help),
+            (Some(image), Some(size), command_line, None) => {
                 let ram_mib = size
                     .to_str()
                     .and_then(|size| size.parse::<u32>().ok())
                     .filter(|&mib| mib > 0)
                     .context("guest RAM size must be a positive whole number of MiB")?;
+                let command_line = command_line
+                    .as_deref()
+                    .map(|value| value.to_str().context("command line must be valid UTF-8"))
+                    .transpose()?
+                    .unwrap_or_default()
+                    .to_owned();
                 Ok(Task::LinuxImagePlan {
                     image: image.into(),
                     ram_mib,
+                    command_line,
                 })
             }
-            _ => bail!("usage: cargo xtask linux-image-plan <bzImage> <RAM-MiB>"),
+            _ => bail!("usage: cargo xtask linux-image-plan <bzImage> <RAM-MiB> [CMDLINE]"),
         };
     }
 

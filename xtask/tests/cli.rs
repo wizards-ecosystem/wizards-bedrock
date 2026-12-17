@@ -15,10 +15,20 @@ fn linux_image_plan_requires_an_image_and_explicit_memory_budget() {
     use xtask::cli::{Task, parse};
 
     assert_eq!(
-        parse(["linux-image-plan", "reference.bzImage", "256"].map(OsString::from)).ok(),
+        parse(
+            [
+                "linux-image-plan",
+                "reference.bzImage",
+                "256",
+                "console=ttyS0"
+            ]
+            .map(OsString::from)
+        )
+        .ok(),
         Some(Task::LinuxImagePlan {
             image: "reference.bzImage".into(),
             ram_mib: 256,
+            command_line: "console=ttyS0".into(),
         }),
         "valid image plan"
     );
@@ -26,7 +36,13 @@ fn linux_image_plan_requires_an_image_and_explicit_memory_budget() {
         &["linux-image-plan", "reference.bzImage"][..],
         &["linux-image-plan", "reference.bzImage", "0"],
         &["linux-image-plan", "reference.bzImage", "x"],
-        &["linux-image-plan", "reference.bzImage", "256", "extra"],
+        &[
+            "linux-image-plan",
+            "reference.bzImage",
+            "256",
+            "console=ttyS0",
+            "extra",
+        ],
     ] {
         assert!(
             parse(args.iter().copied().map(OsString::from)).is_err(),

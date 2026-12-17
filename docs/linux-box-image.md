@@ -1,24 +1,29 @@
 # Planning a Linux box image
 
-Use an x86-64 relocatable Linux `bzImage` that supports boot protocol 2.12 or later.
-For example, to plan the protected kernel in a 256 MiB guest:
+Use an x86-64 relocatable Linux `bzImage` for a standard PC with boot
+protocol 2.12–2.15. For example:
 
 ```text
-cargo xtask linux-image-plan path/to/bzImage 256
+cargo xtask linux-image-plan path/to/bzImage 256 "console=ttyS0"
 ```
 
-The command reads the setup header and prints three half-open ranges: bytes to
-copy from the file, their destination in the guest, and the larger region the
-kernel can use during initialization. It also prints the 64-bit entry address.
-The file range excludes both the real-mode setup and any trailer outside the declared body.
-This inspection does not authenticate the image, write guest memory, or boot it.
+The second argument is guest RAM in MiB. The quoted command line is
+optional. The command reports which file bytes to copy, where they fit in
+the guest, the space the kernel needs to start, and the entry address.
 
-The host command assumes one contiguous RAM range from 1 MiB to the requested
-limit, capped at 4 GiB. The `linux-boot` crate takes an explicit free range so
-a loader can exclude its page tables, boot parameters, initrd and other
-reservations. It keeps the kernel at or above its preferred address and honors
-its published alignment. If either the code or initialization window does not
-fit, there is no plan. A header whose initialization window is smaller than
-the protected image is rejected, not silently enlarged.
+The planner also stages two complete pages in memory: a 4 KiB Linux
+`boot_params` page and a zero-padded command page. It builds the guest
+memory map itself, reserving the boot pages and the legacy PC memory
+hole. It rejects incomplete headers, kernel ranges that do not fit,
+and command lines that cannot be represented without truncation. This
+profile supports at most 3 GiB of guest RAM, with no EFI, setup-data
+links or separate initrd.
 
-Format reference: [Linux/x86 Boot Protocol](https://docs.kernel.org/arch/x86/boot.html).
+These are guest addresses. The command does not authenticate the image,
+write guest memory, set up a virtual CPU, or boot Linux. A loader must
+place the pages, set up the 64-bit CPU and identity mappings, and pass
+the parameter page address to Linux. It must keep its own page tables
+and stack clear of the staged regions.
+
+Format references: [Linux/x86 Boot Protocol](https://docs.kernel.org/arch/x86/boot.html)
+and [Zero Page](https://docs.kernel.org/arch/x86/zero-page.html).

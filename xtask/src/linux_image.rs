@@ -3,19 +3,33 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use linux_boot::{HEADER_BYTES, KernelImage};
+use linux_boot::{BOOT_PAGE_BYTES, STAGING_PREFIX_BYTES, stage_boot};
 
-pub(crate) fn report(path: &Path, ram_mib: u32) -> Result<()> {
+pub(crate) fn report(path: &Path, ram_mib: u32, command_line: &str) -> Result<()> {
+    let metadata = path
+        .metadata()
+        .with_context(|| format!("examining {}", path.display()))?;
+    ensure!(metadata.is_file(), "expected a regular Linux kernel image");
     let mut image = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let metadata = image.metadata().context("reading Linux image metadata")?;
     ensure!(metadata.is_file(), "expected a regular Linux kernel image");
-    let mut prefix = [0; HEADER_BYTES];
+    let mut prefix = [0; STAGING_PREFIX_BYTES];
     image
         .read_exact(&mut prefix)
         .context("reading Linux setup header")?;
-    let kernel = KernelImage::parse(&prefix, metadata.len())?;
-    let plan = kernel.place(0x100000..(u64::from(ram_mib) << 20))?;
-    let protocol = kernel.protocol();
+
+    let mut parameters = [0; BOOT_PAGE_BYTES];
+    let mut command = [0; BOOT_PAGE_BYTES];
+    let staged = stage_boot(
+        &prefix,
+        metadata.len(),
+        u64::from(ram_mib) << 20,
+        command_line.as_bytes(),
+        &mut parameters,
+        &mut command,
+    )?;
+    let protocol = staged.protocol;
+    let plan = staged.kernel;
     println!(
         "Linux/x86 boot protocol {}.{}",
         protocol >> 8,
@@ -28,6 +42,13 @@ pub(crate) fn report(path: &Path, ram_mib: u32) -> Result<()> {
     println!(
         "reserve guest {:#x}..{:#x}; 64-bit entry {:#x}",
         plan.reserved.start, plan.reserved.end, plan.entry
+    );
+    println!(
+        "boot parameters {:#x}..{:#x}; command page {:#x}..{:#x}",
+        staged.parameters.start,
+        staged.parameters.end,
+        staged.command_line.start,
+        staged.command_line.end
     );
     Ok(())
 }

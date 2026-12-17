@@ -113,3 +113,159 @@ fn refuses_overflow_and_crossing_the_low_memory_boundary() -> Result<(), ImageEr
     }
     Ok(())
 }
+
+#[test]
+fn stages_guest_owned_boot_pages_without_partial_writes() -> Result<(), super::BootError> {
+    use super::{BOOT_PAGE_BYTES, BootError, STAGING_PREFIX_BYTES, field, stage_boot};
+
+    let mut prefix = [0; STAGING_PREFIX_BYTES];
+    prefix[..HEADER_BYTES].copy_from_slice(&header());
+    prefix[0x206..0x208].copy_from_slice(&0x020fu16.to_le_bytes());
+    prefix[0x238..0x23c].copy_from_slice(&16u32.to_le_bytes());
+    for range in [
+        0xc0..0xcc,
+        0x208..0x20c,
+        0x218..0x228,
+        0x240..0x248,
+        0x250..0x258,
+    ] {
+        prefix[range].fill(0xff);
+    }
+    prefix[0x1ef] = 0xff;
+    prefix[0x211] = 0xe3;
+
+    let mut params = [0xaa; BOOT_PAGE_BYTES];
+    let mut command = [0x55; BOOT_PAGE_BYTES];
+    for (bytes, text, refusal) in [
+        (&prefix[..], &b"x\0y"[..], BootError::InvalidCommandLine),
+        (
+            &prefix[..],
+            &b"01234567890123456"[..],
+            BootError::InvalidCommandLine,
+        ),
+        (
+            &prefix[..HEADER_BYTES],
+            &b"ok"[..],
+            BootError::TruncatedSetupHeader,
+        ),
+    ] {
+        let result = stage_boot(
+            bytes,
+            SETUP + PROTECTED,
+            32 * MIB,
+            text,
+            &mut params,
+            &mut command,
+        );
+        assert_eq!(result, Err(refusal), "malformed inputs fail closed");
+    }
+    assert_eq!(
+        stage_boot(
+            &prefix,
+            SETUP + PROTECTED,
+            (3 << 30) + 4096,
+            b"ok",
+            &mut params,
+            &mut command
+        ),
+        Err(BootError::InvalidRam),
+        "refuse guest RAM that reaches the reserved high address space"
+    );
+    assert!(
+        params.iter().all(|&byte| byte == 0xaa),
+        "parameter page unchanged"
+    );
+    assert!(
+        command.iter().all(|&byte| byte == 0x55),
+        "command page unchanged"
+    );
+
+    let text = b"console=ttyS0";
+    let plan = stage_boot(
+        &prefix,
+        SETUP + PROTECTED,
+        32 * MIB,
+        text,
+        &mut params,
+        &mut command,
+    )?;
+    assert_eq!(plan.parameters, 0x1000..0x2000, "whole parameter page");
+    assert_eq!(plan.command_line, 0x2000..0x3000, "whole command page");
+    assert_eq!(
+        plan.kernel.entry,
+        16 * MIB + 0x200,
+        "entry is distinct from load base"
+    );
+    assert_eq!(
+        params[0x214..0x218],
+        (16u32 << 20).to_le_bytes(),
+        "code32_start"
+    );
+    assert_eq!(
+        params[0x228..0x22c],
+        0x2000u32.to_le_bytes(),
+        "command pointer"
+    );
+    assert_eq!(params[0x210..0x212], [0xff, 1], "normalized loader flags");
+    for range in [
+        0x1ef..0x1f0,
+        0xc0..0xcc,
+        0x208..0x20c,
+        0x218..0x228,
+        0x240..0x248,
+        0x250..0x258,
+    ] {
+        assert!(
+            params[range].iter().all(|&byte| byte == 0),
+            "no stale pointer or sentinel"
+        );
+    }
+    assert_eq!(&command[..text.len()], text, "command bytes");
+    assert!(
+        command[text.len()..].iter().all(|&byte| byte == 0),
+        "whole command-page padding is zero"
+    );
+
+    assert_eq!(params[0x1e8], 4, "E820 count");
+    for (index, expected) in [
+        (0, 0x3000, 2),
+        (0x3000, 0x9d000, 1),
+        (0xa0000, 0x60000, 2),
+        (MIB, 31 * MIB, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = 0x2d0 + index * 20;
+        let actual = (
+            u64::from_le_bytes(field(&params, entry)),
+            u64::from_le_bytes(field(&params, entry + 8)),
+            u32::from_le_bytes(field(&params, entry + 16)),
+        );
+        assert_eq!(actual, expected, "E820 entry {index}");
+    }
+
+    prefix[0x206..0x208].copy_from_slice(&0x020eu16.to_le_bytes());
+    assert_eq!(
+        stage_boot(
+            &prefix,
+            SETUP + PROTECTED,
+            32 * MIB,
+            b"ok",
+            &mut params,
+            &mut command
+        ),
+        Err(BootError::UnsupportedHeader),
+        "the burnt 2.14 protocol does not admit a longer setup header"
+    );
+    prefix[0x201] = 0x66;
+    stage_boot(
+        &prefix[..0x268],
+        SETUP + PROTECTED,
+        32 * MIB,
+        b"ok",
+        &mut params,
+        &mut command,
+    )?;
+    Ok(())
+}
