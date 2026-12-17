@@ -522,10 +522,13 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     session.map(0, mapping_only, COW_BASE, 1, flags::MAP_WRITE)?;
     session.simple(Opcode::Close, mapping_only)?;
     let mut page = Data::mapped(BOUNDARY);
-    page.read(0, &mut marker);
+    let stamp = (role + 1).to_le_bytes();
+    let mut alias = Data::mapped(HANDLE_ALIAS);
+    alias.read(0, &mut marker);
     if marker != [0; 8] {
         return Err(Failure::Child);
     }
+    alias.write(size_of::<u64>(), &stamp);
     if role == 0 {
         let sealed = blank_read(&mut session)?;
         session.map(0, sealed, ALIAS_Y, 1, 0)?;
@@ -714,6 +717,12 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     for address in [HANDLE_ALIAS, FAULT_BASE, FAULT_ALIAS] {
         Data::mapped(address).read(0, &mut marker);
         if u64::from_le_bytes(marker) != identity {
+            return Err(Failure::Child);
+        }
+    }
+    for address in [BOUNDARY, HANDLE_ALIAS] {
+        Data::mapped(address).read(size_of::<u64>(), &mut marker);
+        if marker != stamp {
             return Err(Failure::Child);
         }
     }

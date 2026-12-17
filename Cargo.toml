@@ -20,6 +20,7 @@ members = [
     "libs/handle-space",
     "libs/image-authority",
     "libs/image-store",
+    "libs/linux-boot",
     "libs/lock-order",
     "libs/memory-map",
     "libs/memory-object",
@@ -80,6 +81,7 @@ default-members = [
     "libs/handle-space",
     "libs/image-authority",
     "libs/image-store",
+    "libs/linux-boot",
     "libs/lock-order",
     "libs/memory-map",
     "libs/memory-object",
@@ -143,6 +145,7 @@ frame-space = { path = "libs/frame-space" }
 handle-space = { path = "libs/handle-space" }
 image-authority = { path = "libs/image-authority" }
 image-store = { path = "libs/image-store" }
+linux-boot = { path = "libs/linux-boot" }
 lock-order = { path = "libs/lock-order" }
 memory-map = { path = "libs/memory-map" }
 memory-object = { path = "libs/memory-object" }

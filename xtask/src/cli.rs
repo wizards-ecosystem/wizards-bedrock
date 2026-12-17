@@ -1,6 +1,7 @@
 use std::ffi::OsString;
+use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::cargo::Profile;
 use crate::image::{Kernel, PinMode};
@@ -34,6 +35,8 @@ CHECK TASKS:
 NOT IN CI:
     world-check       qualify sixteen world clones and an NVMe resume on both block sizes
     world-probe       run the same functional checks and report times without qualification
+    linux-image-plan <bzImage> <RAM-MiB>
+                      show the x86-64 Linux image copy, memory and entry addresses
     vmx-smoke         run an opt-in nested VMX exit witness under KVM
     ipc-bench         generate a channel throughput machine, or run it in QEMU with --
     qualify-drivers   run all six driver checks serially and report every failure
@@ -100,6 +103,10 @@ pub enum Task {
     WorldCheck,
     WorldProbe,
     VmxSmoke,
+    LinuxImagePlan {
+        image: PathBuf,
+        ram_mib: u32,
+    },
     Vmware {
         kernel: Kernel,
     },
@@ -161,6 +168,24 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
     let name = first.to_string_lossy().into_owned();
     if matches!(name.as_str(), "-h" | "--help" | "help") {
         return Ok(Task::Help);
+    }
+
+    if name == "linux-image-plan" {
+        return match (args.next(), args.next(), args.next()) {
+            (Some(help), None, None) if help == "--help" || help == "-h" => Ok(Task::Help),
+            (Some(image), Some(size), None) => {
+                let ram_mib = size
+                    .to_str()
+                    .and_then(|size| size.parse::<u32>().ok())
+                    .filter(|&mib| mib > 0)
+                    .context("guest RAM size must be a positive whole number of MiB")?;
+                Ok(Task::LinuxImagePlan {
+                    image: image.into(),
+                    ram_mib,
+                })
+            }
+            _ => bail!("usage: cargo xtask linux-image-plan <bzImage> <RAM-MiB>"),
+        };
     }
 
     let mut options = Options::default();
