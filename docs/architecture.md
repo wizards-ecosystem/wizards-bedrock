@@ -1624,8 +1624,10 @@ The boot world can open a digest and verify its manifest root before delegating 
 The full digest fits a 40-byte transit record because an immutable image needs no origin
 count. A namespace sent through a child bootstrap arrives dead. The storage lock holds
 the mount alongside the selected controller. Raw reads, grants and controller readmission
-all use the same check that excludes a mounted view. The host checks the whole disk for equality after
-the child reads across a sparse boundary and EOF on both block sizes.
+all use the same check that excludes a mounted view. The exclusive `Worlds` mount stays recorded
+when the controller stops, so it cannot fall back to raw access. Save preflight and world-store I/O
+both require a live controller with mapped read and write buffers. The host checks the whole disk
+for equality after the child reads across a sparse boundary and EOF on both block sizes.
 
 `libs/fat32` is a read-only, allocation-free FAT32 reader over any `Sectors` source, the same crate
 on the host and in the kernel. The volume starts at sector 2048 of the namespace
