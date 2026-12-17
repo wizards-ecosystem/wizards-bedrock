@@ -271,33 +271,37 @@ enum FramePages {
     Mutable(SpinLock<rank::Object, Pages<Block>>),
     Sealed(Pages<Block>),
     Executable(Source),
-    Cow(SpinLock<rank::Object, Option<CowPages>>),
+    Cow(SpinLock<rank::Object, CowPages>),
 }
 
 #[derive(Debug)]
 enum CowPages {
-    Shared { source: Source, spare: Pages<Block> },
+    Shared(DeferredPages),
+    Promoting,
     Owned(Pages<Block>),
 }
 
+#[derive(Debug)]
+struct DeferredPages {
+    source: Source,
+    spare: Pages<Block>,
+}
+
 pub(crate) struct CowPromotion<'object> {
-    object: &'object MemoryObject,
-    source: Option<Source>,
-    spare: Option<Pages<Block>>,
+    seat: &'object SpinLock<rank::Object, CowPages>,
+    count: u32,
+    backing: Option<DeferredPages>,
 }
 
 impl CowPromotion<'_> {
-    pub(crate) fn copy_pages(&mut self) -> bool {
-        let source = self
-            .source
-            .as_ref()
-            .unwrap_or_else(|| panic!("a promotion lost its source"));
-        let spare = self
-            .spare
+    fn copy_pages(&mut self) -> bool {
+        let count = self.count;
+        let DeferredPages { source, spare } = self
+            .backing
             .as_mut()
-            .unwrap_or_else(|| panic!("a promotion lost its frames"));
+            .unwrap_or_else(|| panic!("a settled promotion has no backing"));
         source.reach().frames.read(None, |blocks| {
-            (0..self.object.pages).all(|page| {
+            (0..count).all(|page| {
                 let Some(Frame::Writable(target)) = slot_mut(spare, page) else {
                     panic!("a deferred copy lost its prepaid page");
                 };
@@ -311,14 +315,10 @@ impl CowPromotion<'_> {
         page: u32,
         inspect: impl FnOnce(&SealedFrame, &ArenaFrame) -> R,
     ) -> R {
-        let source = self
-            .source
+        let DeferredPages { source, spare } = self
+            .backing
             .as_ref()
-            .unwrap_or_else(|| panic!("a promotion lost its source"));
-        let spare = self
-            .spare
-            .as_ref()
-            .unwrap_or_else(|| panic!("a promotion lost its frames"));
+            .unwrap_or_else(|| panic!("a settled promotion has no backing"));
         source.reach().frames.read(None, |blocks| {
             let Frame::Sealed(old) = frame_at(blocks, page) else {
                 panic!("a deferred copy source was not sealed");
@@ -330,40 +330,29 @@ impl CowPromotion<'_> {
         })
     }
 
-    pub(crate) fn abort(mut self) {
-        let source = self
-            .source
+    fn take_backing(&mut self) -> DeferredPages {
+        self.backing
             .take()
-            .unwrap_or_else(|| panic!("a promotion lost its source"));
-        let spare = self
-            .spare
-            .take()
-            .unwrap_or_else(|| panic!("a promotion lost its frames"));
-        let FramePages::Cow(lock) = &self.object.frames else {
-            panic!("a deferred copy changed frame kind during promotion");
-        };
-        let mut state = lock.lock_leaf();
-        assert!(state.is_none(), "a promotion's frame seat was occupied");
-        *state = Some(CowPages::Shared { source, spare });
+            .unwrap_or_else(|| panic!("a promotion was settled twice"))
     }
 
-    pub(crate) fn complete(mut self) {
-        let source = self
-            .source
-            .take()
-            .unwrap_or_else(|| panic!("a promotion lost its source"));
-        let spare = self
-            .spare
-            .take()
-            .unwrap_or_else(|| panic!("a promotion lost its frames"));
-        let FramePages::Cow(lock) = &self.object.frames else {
-            panic!("a deferred copy changed frame kind during promotion");
-        };
-        {
-            let mut state = lock.lock_leaf();
-            assert!(state.is_none(), "a promotion's frame seat was occupied");
-            *state = Some(CowPages::Owned(spare));
-        }
+    fn settle(&self, pages: CowPages) {
+        let mut seat = self.seat.lock_leaf();
+        assert!(
+            matches!(&*seat, CowPages::Promoting),
+            "a promotion's frame seat was occupied"
+        );
+        *seat = pages;
+    }
+
+    fn abort(mut self) {
+        let backing = self.take_backing();
+        self.settle(CowPages::Shared(backing));
+    }
+
+    fn complete(mut self) {
+        let DeferredPages { source, spare } = self.take_backing();
+        self.settle(CowPages::Owned(spare));
         drop(source);
     }
 }
@@ -371,7 +360,7 @@ impl CowPromotion<'_> {
 impl Drop for CowPromotion<'_> {
     fn drop(&mut self) {
         assert!(
-            self.source.is_none() && self.spare.is_none(),
+            self.backing.is_none(),
             "a promotion left its frame seat unsettled"
         );
     }
@@ -514,10 +503,12 @@ impl FramePages {
                         Some(context) => lock.lock(context),
                         None => lock.lock_ranked(),
                     };
-                    match state.as_ref() {
-                        Some(CowPages::Shared { source, .. }) => source.reach(),
-                        Some(CowPages::Owned(blocks)) => return inspect(blocks),
-                        None => panic!("a promoting object was read without its world permit"),
+                    match &*state {
+                        CowPages::Shared(backing) => backing.source.reach(),
+                        CowPages::Owned(blocks) => return inspect(blocks),
+                        CowPages::Promoting => {
+                            panic!("a promoting object was read without its world permit")
+                        }
                     }
                 };
                 source.frames.read(context, inspect)
@@ -540,10 +531,12 @@ impl FramePages {
                     Some(context) => lock.lock(context),
                     None => lock.lock_leaf(),
                 };
-                match state.as_mut() {
-                    Some(CowPages::Owned(blocks)) => Some(edit(blocks)),
-                    Some(CowPages::Shared { .. }) => None,
-                    None => panic!("a promoting object was edited without its world permit"),
+                match &mut *state {
+                    CowPages::Owned(blocks) => Some(edit(blocks)),
+                    CowPages::Shared(_) => None,
+                    CowPages::Promoting => {
+                        panic!("a promoting object was edited without its world permit")
+                    }
                 }
             }
             Self::Sealed(_) | Self::Executable(_) => None,
@@ -552,10 +545,12 @@ impl FramePages {
 
     fn is_shared_cow(&self) -> bool {
         match self {
-            Self::Cow(lock) => match lock.lock_leaf().as_ref() {
-                Some(CowPages::Shared { .. }) => true,
-                Some(CowPages::Owned(_)) => false,
-                None => panic!("a promoting object was inspected without its world permit"),
+            Self::Cow(lock) => match &*lock.lock_leaf() {
+                CowPages::Shared(_) => true,
+                CowPages::Owned(_) => false,
+                CowPages::Promoting => {
+                    panic!("a promoting object was inspected without its world permit")
+                }
             },
             _ => false,
         }
@@ -681,7 +676,8 @@ impl MemoryObject {
         }
         let mut copy = Self::new(earmark, Kind::Sealable, original.pages, 0);
         let spare = core::mem::replace(copy.frames.get_mut(), Pages::EMPTY);
-        copy.frames = FramePages::Cow(SpinLock::new(Some(CowPages::Shared { source, spare })));
+        let backing = DeferredPages { source, spare };
+        copy.frames = FramePages::Cow(SpinLock::new(CowPages::Shared(backing)));
         Some(copy)
     }
 
@@ -696,23 +692,23 @@ impl MemoryObject {
             .map(|_| ())
     }
 
-    pub(crate) fn begin_promotion(&self) -> Option<CowPromotion<'_>> {
-        let FramePages::Cow(lock) = &self.frames else {
+    fn begin_promotion(&self) -> Option<CowPromotion<'_>> {
+        let FramePages::Cow(seat) = &self.frames else {
             return None;
         };
-        let mut state = lock.lock_leaf();
-        match state.take() {
-            Some(CowPages::Shared { source, spare }) => Some(CowPromotion {
-                object: self,
-                source: Some(source),
-                spare: Some(spare),
-            }),
-            Some(owned @ CowPages::Owned(_)) => {
-                *state = Some(owned);
-                None
-            }
-            None => panic!("a deferred copy was promoted twice without its world permit"),
+        let mut state = seat.lock_leaf();
+        if matches!(&*state, CowPages::Owned(_)) {
+            return None;
         }
+        let CowPages::Shared(backing) = core::mem::replace(&mut *state, CowPages::Promoting)
+        else {
+            panic!("a deferred copy was promoted twice without its world permit");
+        };
+        Some(CowPromotion {
+            seat,
+            count: self.pages,
+            backing: Some(backing),
+        })
     }
 
     pub(crate) fn mapping_access(
@@ -1385,10 +1381,10 @@ impl Drop for MemoryObject {
             FramePages::Mutable(lock) => Some(lock.get_mut()),
             FramePages::Sealed(blocks) => Some(blocks),
             FramePages::Executable(_) => None,
-            FramePages::Cow(lock) => match lock.get_mut().as_mut() {
-                Some(CowPages::Shared { spare, .. }) => Some(spare),
-                Some(CowPages::Owned(blocks)) => Some(blocks),
-                None => panic!("a deferred copy was dropped during promotion"),
+            FramePages::Cow(lock) => match lock.get_mut() {
+                CowPages::Shared(backing) => Some(&mut backing.spare),
+                CowPages::Owned(blocks) => Some(blocks),
+                CowPages::Promoting => panic!("a deferred copy was dropped during promotion"),
             },
         };
         if let Some(blocks) = blocks {
