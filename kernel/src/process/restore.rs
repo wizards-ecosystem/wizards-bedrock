@@ -22,12 +22,22 @@ pub(super) struct Continuation {
     base: u64,
 }
 
+#[derive(Debug)]
+#[must_use = "the checkpoint continuation stays parked only while the guard is held"]
+pub(crate) struct CheckpointPark<'process>(&'process Process);
+
+impl Drop for CheckpointPark<'_> {
+    fn drop(&mut self) {
+        self.0.life.lock_leaf().continuation = None;
+    }
+}
+
 impl Process {
-    pub(crate) fn park(&self, registers: &UserRegisters<'_>) -> bool {
+    pub(crate) fn park(&self, registers: &UserRegisters<'_>) -> Option<CheckpointPark<'_>> {
         {
             let life = self.life.lock_leaf();
             if life.threads != 1 || life.ending.is_some() || life.continuation.is_some() {
-                return false;
+                return None;
             }
         }
         if !self
@@ -36,22 +46,18 @@ impl Process {
             .hold()
             .is_some_and(|queue| queue.drained())
         {
-            return false;
+            return None;
         }
         let mut life = self.life.lock_leaf();
         if life.threads != 1 || life.ending.is_some() || life.continuation.is_some() {
-            return false;
+            return None;
         }
         life.continuation = Some(Continuation {
             entry: registers.instruction_pointer(),
             stack: registers.stack_pointer(),
             base: task::read_thread_base(),
         });
-        true
-    }
-
-    pub(crate) fn unpark(&self) {
-        self.life.lock_leaf().continuation = None;
+        Some(CheckpointPark(self))
     }
 }
 

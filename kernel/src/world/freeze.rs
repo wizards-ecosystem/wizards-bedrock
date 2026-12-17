@@ -16,9 +16,7 @@ pub(crate) fn checkpoint(
     if Some(here.world()) == super::root() {
         return Err(status::DENIED);
     }
-    if !process.park(registers) {
-        return Err(status::BUSY);
-    }
+    let _parked = process.park(registers).ok_or(status::BUSY)?;
     let before = {
         let mut life = world.life.lock_leaf();
         if registry::state(here.world()) != Some(WorldState::Live) {
@@ -34,7 +32,6 @@ pub(crate) fn checkpoint(
     while world.life.lock_leaf().capturing && !resumed() {
         thread::yield_now(context);
     }
-    process.unpark();
     Ok(0)
 }
 
