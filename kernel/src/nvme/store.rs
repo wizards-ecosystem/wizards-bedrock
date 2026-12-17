@@ -155,26 +155,38 @@ fn with_store<T>(
     operation(root, &mut medium)
 }
 
+impl super::Storage {
+    fn world_medium(&mut self) -> Result<StoreMedium<'_>, Error> {
+        let Some(Mount::Worlds(partition)) = self.mounted.as_ref() else {
+            return Err(Error::Unclaimed);
+        };
+        let controller = self.controller.as_mut().ok_or(Error::Io)?;
+        if controller.dma.is_settled()
+            || !controller.data.segment().has_mapping()
+            || !controller
+                .write_data
+                .as_ref()
+                .is_some_and(DmaSegment::has_mapping)
+        {
+            return Err(Error::Io);
+        }
+        Ok(StoreMedium {
+            controller,
+            partition: *partition,
+            read_ahead: false,
+        })
+    }
+}
+
 pub(crate) fn world_store_ready() -> bool {
-    matches!(STORAGE.lock().mounted, Some(Mount::Worlds(_)))
+    STORAGE.lock().world_medium().is_ok()
 }
 
 fn with_world_store(
     operation: impl FnOnce(&mut StoreMedium<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut storage = STORAGE.lock();
-    let super::Storage {
-        controller,
-        mounted,
-    } = &mut *storage;
-    let Some(Mount::Worlds(partition)) = mounted.as_ref() else {
-        return Err(Error::Unclaimed);
-    };
-    let mut medium = StoreMedium {
-        controller: controller.as_mut().ok_or(Error::Io)?,
-        partition: *partition,
-        read_ahead: false,
-    };
+    let mut medium = storage.world_medium()?;
     operation(&mut medium)
 }
 
