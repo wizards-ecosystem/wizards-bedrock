@@ -343,7 +343,7 @@ impl Image {
         owner: &World,
         to: &World,
         isolated: bool,
-    ) -> Result<Space, u32> {
+    ) -> Result<(Space, Earmark), u32> {
         if self.owner != owner.node() || !to.scheduler_path().contains(self.owner) {
             return Err(status::DENIED);
         }
@@ -353,10 +353,7 @@ impl Image {
             .ok_or(status::NO_MEMORY)?;
         let mut footprint = UserTableFootprint::default();
         for record in records.0.iter().flatten() {
-            if !matches!(
-                record.backing,
-                Backing::Shared(_) | Backing::Guard | Backing::Reserved
-            ) {
+            if !matches!(record.backing, Backing::Guard | Backing::Reserved) {
                 let tables = footprint
                     .extend(record.extent.first(), record.extent.pages())
                     .ok_or(status::LIMIT)?;
@@ -389,7 +386,7 @@ impl Image {
                 return Err(reason);
             }
         }
-        Ok(space)
+        Ok((space, tables))
     }
 }
 
