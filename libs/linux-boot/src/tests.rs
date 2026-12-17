@@ -285,3 +285,35 @@ fn stages_guest_owned_boot_pages_without_partial_writes() -> Result<(), super::B
     )?;
     Ok(())
 }
+
+#[test]
+fn identity_runs_cover_boot_pages_and_exact_kernel_window() -> Result<(), super::BootError> {
+    use super::{BOOT_PAGE_BYTES, STAGING_PREFIX_BYTES, stage_boot};
+
+    let mut prefix = [0; STAGING_PREFIX_BYTES];
+    prefix[..HEADER_BYTES].copy_from_slice(&header());
+    prefix[0x201] = 0x66;
+    prefix[0x230..0x234].copy_from_slice(&4096u32.to_le_bytes());
+    prefix[0x258..0x260].copy_from_slice(&(16 * MIB + 1).to_le_bytes());
+    prefix[0x260..0x264].copy_from_slice(&((5u32 << 20) + 17).to_le_bytes());
+
+    let plan = stage_boot(
+        &prefix,
+        SETUP + PROTECTED,
+        32 * MIB,
+        b"",
+        &mut [0; BOOT_PAGE_BYTES],
+        &mut [0; BOOT_PAGE_BYTES],
+    )?;
+    let actual = plan.identity_runs().map(|run| (run.bytes, run.page_bytes));
+    assert!(
+        actual.eq([
+            (0x1000..0x4000, 4096),
+            (16 * MIB + 4096..18 * MIB, 4096),
+            (18 * MIB..20 * MIB, 2 * MIB),
+            (20 * MIB..21 * MIB + 8192, 4096),
+        ]),
+        "no alias, hole or extra huge-page mapping"
+    );
+    Ok(())
+}

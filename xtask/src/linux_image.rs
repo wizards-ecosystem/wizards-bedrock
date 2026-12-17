@@ -29,8 +29,8 @@ pub(crate) fn report(path: &Path, ram_mib: u32, command_line: &str) -> Result<()
         &mut command,
     )?;
     let entry = staged.entry64();
-    let protocol = staged.protocol;
-    let plan = staged.kernel;
+    let protocol = staged.protocol();
+    let plan = staged.kernel();
     println!(
         "Linux/x86 boot protocol {}.{}",
         protocol >> 8,
@@ -46,10 +46,10 @@ pub(crate) fn report(path: &Path, ram_mib: u32, command_line: &str) -> Result<()
     );
     println!(
         "boot parameters {:#x}..{:#x}; command page {:#x}..{:#x}",
-        staged.parameters.start,
-        staged.parameters.end,
-        staged.command_line.start,
-        staged.command_line.end
+        staged.parameters().start,
+        staged.parameters().end,
+        staged.command_line().start,
+        staged.command_line().end
     );
     println!(
         "GDT at {:#x}, limit {:#x}; CS={:#x}, DS/ES/SS={:#x}",
@@ -62,5 +62,13 @@ pub(crate) fn report(path: &Path, ram_mib: u32, command_line: &str) -> Result<()
         "RIP={:#x}, RSI={:#x}, RFLAGS={:#x}",
         entry.rip, entry.rsi, Entry64::RFLAGS
     );
+    for run in staged.identity_runs() {
+        println!(
+            "identity map {:#x}..{:#x} with {} KiB pages",
+            run.bytes.start,
+            run.bytes.end,
+            run.page_bytes / 1024
+        );
+    }
     Ok(())
 }

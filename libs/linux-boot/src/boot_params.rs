@@ -60,10 +60,28 @@ impl From<ImageError> for BootError {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedBoot {
-    pub protocol: u16,
-    pub kernel: LoadPlan,
-    pub parameters: Range<u64>,
-    pub command_line: Range<u64>,
+    pub(super) protocol: u16,
+    pub(super) kernel: LoadPlan,
+    pub(super) parameters: Range<u64>,
+    pub(super) command_line: Range<u64>,
+}
+
+impl StagedBoot {
+    pub fn protocol(&self) -> u16 {
+        self.protocol
+    }
+
+    pub fn kernel(&self) -> &LoadPlan {
+        &self.kernel
+    }
+
+    pub fn parameters(&self) -> Range<u64> {
+        self.parameters.clone()
+    }
+
+    pub fn command_line(&self) -> Range<u64> {
+        self.command_line.clone()
+    }
 }
 
 pub fn stage_boot(
