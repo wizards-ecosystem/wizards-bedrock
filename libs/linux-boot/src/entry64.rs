@@ -68,7 +68,7 @@ impl StagedBoot {
     }
 
     pub fn identity_runs(&self) -> impl Iterator<Item = IdentityRun> {
-        let boot = self.parameters.start..Entry64::GDTR_BASE + PAGE;
+        let boot = self.parameters.start..super::paging::TABLES_END;
         [boot, self.kernel.reserved.clone()]
             .into_iter()
             .flat_map(page_runs)

@@ -24,15 +24,21 @@ and reserves its page in the memory map. The code and data selectors are
 `0x10` and `0x18`; the initial instruction pointer targets the kernel
 entry, RSI points to the parameter page, and interrupts start disabled.
 
-The command lists the guest ranges to identity-map: the parameter,
-command and GDT pages, and the full kernel initialization window rounded
-out to 4 KiB. Aligned interiors use 2 MiB pages; partial edges use
-4 KiB pages. The gap between the boot metadata and kernel is not mapped.
+The planner writes four-level x86-64 page tables into eight caller-provided
+4 KiB pages. Their guest placement is `0x4000..0xc000`, reserved in E820;
+`CR3` is `0x4000`. One root and one pointer table cover three possible
+1 GiB directories. Up to three small-page tables cover the boot metadata
+and the kernel window's partial leading and trailing 2 MiB regions.
 
-The command does not authenticate the image, write guest memory, build
-page tables, or boot Linux. A loader must install the listed mappings,
-place the boot data, and apply the entry state to a 64-bit CPU. Its own
-page tables and stack must not overlap these regions.
+Only the boot pages (including these tables) and the rounded kernel
+initialization window are identity-mapped, with supervisor read/write
+entries. Full aligned interior spans use 2 MiB leaves. Page zero and the
+gap up to the kernel stay unmapped. These are temporary guest boot
+tables, not nested translation or a kernel permission policy.
+
+The command builds these bytes in host memory. It does not authenticate
+an image, write guest memory, or boot Linux. A loader must place the
+tables, kernel and boot data in guest RAM and apply the entry state.
 
 Format references: [Linux/x86 Boot Protocol](https://docs.kernel.org/arch/x86/boot.html)
 and [Zero Page](https://docs.kernel.org/arch/x86/zero-page.html).

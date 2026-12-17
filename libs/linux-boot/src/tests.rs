@@ -244,8 +244,8 @@ fn stages_guest_owned_boot_pages_without_partial_writes() -> Result<(), super::B
 
     assert_eq!(params[0x1e8], 4, "E820 count");
     for (index, expected) in [
-        (0, 0x4000, 2),
-        (0x4000, 0x9c000, 1),
+        (0, 0xc000, 2),
+        (0xc000, 0x94000, 1),
         (0xa0000, 0x60000, 2),
         (MIB, 31 * MIB, 1),
     ]
@@ -308,12 +308,88 @@ fn identity_runs_cover_boot_pages_and_exact_kernel_window() -> Result<(), super:
     let actual = plan.identity_runs().map(|run| (run.bytes, run.page_bytes));
     assert!(
         actual.eq([
-            (0x1000..0x4000, 4096),
+            (0x1000..0xc000, 4096),
             (16 * MIB + 4096..18 * MIB, 4096),
             (18 * MIB..20 * MIB, 2 * MIB),
             (20 * MIB..21 * MIB + 8192, 4096),
         ]),
         "no alias, hole or extra huge-page mapping"
     );
+    Ok(())
+}
+
+fn walk_boot_tables(
+    tables: &[[u8; super::BOOT_PAGE_BYTES]; super::IDENTITY_TABLE_PAGES],
+    address: u64,
+) -> Option<(u64, u64)> {
+    let root = super::Entry64::CR3;
+    let mut table_address = root;
+    for shift in [39, 30, 21, 12] {
+        let table_offset = table_address.checked_sub(root)?;
+        let table = tables.get((table_offset / 4096) as usize)?;
+        let slot = ((address >> shift) & 511) as usize;
+        let value = u64::from_le_bytes(super::field(table, slot * 8));
+        if value & 1 == 0 {
+            return None;
+        }
+        assert_eq!(value & 7, 3, "present, writable, supervisor only");
+        let pointer = value & 0x000f_ffff_ffff_f000;
+        if shift == 12 || (shift == 21 && value & 128 != 0) {
+            let size = 1 << shift;
+            assert_eq!(pointer % size, 0);
+            return Some((pointer + address % size, size));
+        }
+        assert_eq!(value & 128, 0, "only 2 MiB leaves use PS");
+        table_address = pointer;
+    }
+    None
+}
+
+#[test]
+fn materializes_only_the_requested_boot_translations() -> Result<(), super::BootError> {
+    use super::{BOOT_PAGE_BYTES, IDENTITY_TABLE_PAGES, STAGING_PREFIX_BYTES, stage_boot};
+
+    let mut prefix = [0; STAGING_PREFIX_BYTES];
+    prefix[..HEADER_BYTES].copy_from_slice(&header());
+    prefix[0x201] = 0x66;
+    prefix[0x230..0x234].copy_from_slice(&4096u32.to_le_bytes());
+    let mut tables = [[0xff; BOOT_PAGE_BYTES]; IDENTITY_TABLE_PAGES];
+    for (preferred, length) in [
+        (MIB, 5 * MIB + 17),
+        ((1 << 30) - 4096, 5 * MIB + 17),
+        (3 * (1 << 30) - 2 * MIB, 2 * MIB),
+    ] {
+        prefix[0x258..0x260].copy_from_slice(&preferred.to_le_bytes());
+        prefix[0x260..0x264].copy_from_slice(&(length as u32).to_le_bytes());
+        let stage = stage_boot(
+            &prefix,
+            SETUP + PROTECTED,
+            3 << 30,
+            b"",
+            &mut [0; BOOT_PAGE_BYTES],
+            &mut [0; BOOT_PAGE_BYTES],
+        )?;
+        stage.write_identity_tables(&mut tables);
+        for address in [0x1000, 0x2fff, 0x3000, 0x4000, 0xbfff] {
+            assert_eq!(walk_boot_tables(&tables, address), Some((address, 4096)));
+        }
+        let end = (preferred + length).next_multiple_of(4096);
+        let first_large = preferred.next_multiple_of(2 * MIB);
+        let last_large = end / (2 * MIB) * (2 * MIB);
+        for address in (preferred..end).step_by(4096) {
+            let size = if (first_large..last_large).contains(&address) {
+                2 * MIB
+            } else {
+                4096
+            };
+            assert_eq!(
+                walk_boot_tables(&tables, address + 1),
+                Some((address + 1, size))
+            );
+        }
+        for address in [0, 0xc000, preferred - 1, end] {
+            assert_eq!(walk_boot_tables(&tables, address), None);
+        }
+    }
     Ok(())
 }

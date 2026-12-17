@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use linux_boot::{BOOT_PAGE_BYTES, Entry64, STAGING_PREFIX_BYTES, stage_boot};
+use linux_boot::{BOOT_PAGE_BYTES, Entry64, IDENTITY_TABLE_PAGES, STAGING_PREFIX_BYTES, stage_boot};
 
 pub(crate) fn report(path: &Path, ram_mib: u32, command_line: &str) -> Result<()> {
     let metadata = path
@@ -61,6 +61,16 @@ pub(crate) fn report(path: &Path, ram_mib: u32, command_line: &str) -> Result<()
     println!(
         "RIP={:#x}, RSI={:#x}, RFLAGS={:#x}",
         entry.rip, entry.rsi, Entry64::RFLAGS
+    );
+    let mut tables = [[0; BOOT_PAGE_BYTES]; IDENTITY_TABLE_PAGES];
+    staged.write_identity_tables(&mut tables);
+    let used = tables
+        .iter()
+        .filter(|page| page.iter().any(|&byte| byte != 0))
+        .count();
+    println!(
+        "CR3={:#x}; {used} populated table pages in {IDENTITY_TABLE_PAGES} reserved pages",
+        Entry64::CR3
     );
     for run in staged.identity_runs() {
         println!(

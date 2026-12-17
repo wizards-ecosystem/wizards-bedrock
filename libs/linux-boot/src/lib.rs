@@ -6,10 +6,12 @@ use core::ops::Range;
 
 mod boot_params;
 mod entry64;
+mod paging;
 
 pub use boot_params::{BOOT_PAGE_BYTES, BootError, STAGING_PREFIX_BYTES, StagedBoot, stage_boot};
 
 pub use entry64::{Entry64, IdentityRun};
+pub use paging::IDENTITY_TABLE_PAGES;
 
 pub const HEADER_BYTES: usize = 0x264;
 const HEADER_JUMP_BASE: u16 = 0x202;

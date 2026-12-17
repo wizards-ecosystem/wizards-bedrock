@@ -12,9 +12,8 @@ const COMMAND_LINE_LIMIT: usize = 2047;
 const PARAMS_ADDRESS: u32 = 0x1000;
 const CMDLINE_ADDRESS: u32 = 0x2000;
 pub(super) const GDT_ADDRESS: u32 = CMDLINE_ADDRESS + BOOT_PAGE_BYTES as u32;
-const LOW_RAM_START: u32 = GDT_ADDRESS + BOOT_PAGE_BYTES as u32;
 const LEGACY_HOLE: u64 = 0xa0000;
-const MAX_RAM: u64 = 3 << 30;
+pub(super) const MAX_RAM: u64 = 3 << 30;
 
 const E820_COUNT: usize = 0x1e8;
 const E820_TABLE: usize = 0x2d0;
@@ -149,7 +148,7 @@ pub fn stage_boot(
 }
 
 fn write_e820(zero_page: &mut [u8; BOOT_PAGE_BYTES], ram_bytes: u64) {
-    let low_ram = u64::from(LOW_RAM_START);
+    let low_ram = super::paging::TABLES_END;
     let entries = [
         (0, low_ram, E820_RESERVED),
         (low_ram, LEGACY_HOLE, E820_RAM),
