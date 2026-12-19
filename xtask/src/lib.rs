@@ -7,6 +7,7 @@ mod debugger;
 mod elf;
 mod image;
 mod json;
+mod linux_image;
 mod model;
 mod paths;
 mod platform_acpi;
@@ -70,6 +71,11 @@ pub fn run(task: Task) -> Result<()> {
         Task::StoreCheck => tasks::store_check(&paths),
         Task::WorldCheck => exercise(&paths, Kernel::Shipped, qemu::store::world::qualify),
         Task::WorldProbe => exercise(&paths, Kernel::Shipped, qemu::store::world::probe),
+        Task::LinuxImagePlan {
+            image,
+            ram_mib,
+            command_line,
+        } => linux_image::report(&image, ram_mib, &command_line),
         Task::VmxSmoke => qemu::vmx_smoke(&paths),
         Task::E1000eCheck { timings: false } => {
             exercise(&paths, Kernel::E1000eWitness, qemu::e1000e::exercise)

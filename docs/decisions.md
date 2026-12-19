@@ -1896,6 +1896,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   2 MiB EPT region. Clear the prior VMCS launch state before programming checked long-mode control
   and segment state. The guest store, load, register and host frame readback qualify that path only
   on a VMX hardware run; the broader Linux boot remains a separate gate.
+- **D-921** Enter Linux through the 64-bit boot protocol entry with all guest RAM identity-mapped
+  by 2 MiB pages. The decompressor reads the BIOS data area and places its trampoline in low
+  memory while it still runs on the loader's tables, before it installs its own. Tables that map
+  only the boot pages and the kernel window gain nothing, because the guest owns all of its RAM.
 
 ## Build, gate and release
 

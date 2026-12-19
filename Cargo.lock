@@ -215,6 +215,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "linux-boot"
+version = "0.5.0"
+
+[[package]]
 name = "lock-order"
 version = "0.5.0"
 dependencies = [
@@ -820,6 +824,7 @@ dependencies = [
  "fatfs",
  "fscommon",
  "image-store",
+ "linux-boot",
  "native-abi",
  "nvme",
  "panic-record",

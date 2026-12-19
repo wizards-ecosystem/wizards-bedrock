@@ -1742,6 +1742,32 @@ nested virtualization enabled. Its transcript and the opt-in KVM run each requir
 confirmation of both guest modes and a clean one-check verdict. The normal gate compiles the VMX
 image's feature set but never enters a guest.
 
+`libs/linux-boot` plans how a Linux kernel enters a guest through the 64-bit boot protocol entry.
+It accepts a relocatable x86-64 bzImage with boot protocol 2.12 to 2.15, a high-loaded 64-bit
+entry and a power-of-two kernel alignment. Guest RAM must be page-aligned, above 1 MiB and at most
+3 GiB. The crate has no EFI handover, follows no setup-data links and loads no separate initrd.
+The protected-mode body, without the setup sectors, goes to the lowest address aligned to the
+kernel alignment at or above both 1 MiB and the image's preferred address. The image's whole
+`init_size` window from there must fit below the end of RAM and below 4 GiB. The guest low pages
+are fixed in `libs/linux-boot/src/layout.rs`: page 0 is unused, the zero page is at `0x1000`, the
+command page at `0x2000`, the boot GDT at `0x3000` and five identity-table pages run from `0x4000`
+to `0x9000`. `stage_boot` writes the zero page and the command page into caller pages. The zero
+page carries the image's setup header with `realmode_swtch`, the initrd and heap fields, the
+hardware subarchitecture and `setup_data` cleared. It sets loader type `0xff`, `code32_start`,
+the command-line pointer and a four-entry E820 map. That map reserves `0` to
+`0x9000`, gives `0x9000` to `0xa0000` as RAM, reserves `0xa0000` to 1 MiB and gives 1 MiB to the
+end of guest RAM as RAM. The command line holds no NUL and fits both the image's `cmdline_size` and
+the page with its terminating NUL. The boot GDT page takes a flat 64-bit code descriptor at
+selector `0x10` and a flat data descriptor at `0x18`, with limit `0x1f`. The crate names both
+descriptors and writes no GDT page. `write_identity_tables` fills one
+PML4, one PDPT and three page directories. They identity-map guest physical 0 up to the end of
+RAM rounded up to 2 MiB, using only 2 MiB supervisor read-write leaves. A directory that RAM does
+not reach stays empty and its PDPT entry stays not-present. The entry state is RIP at the
+kernel's load address plus `0x200`, RSI at the zero page, CR3 at `0x4000` and RFLAGS `0x2`.
+`stage_boot` checks everything before its first write, so a refusal leaves both pages unchanged.
+`cargo xtask linux-image-plan <bzImage> <RAM-MiB> [CMDLINE]` stages an image on the host and
+prints this plan. Nothing in the kernel loads a guest from it.
+
 The `selftest` feature builds the in-kernel checks in `kernel/src/selftest.rs`. They write a
 serial verdict and signal QEMU through its `isa-debug-exit` port. The shipped kernel omits them.
 `cargo xtask ci` checks formatting, Clippy, host tests, the supply chain and vendored digests.
