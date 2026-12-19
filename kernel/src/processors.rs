@@ -140,8 +140,11 @@ fn start_others(
         };
         let index = joining.index();
         let stage = &STAGES[index];
-        if answer(stage, |seen| seen != STARTED).is_none() {
-            stage.store(REFUSED, Ordering::Release);
+        if answer(stage, |seen| seen != STARTED).is_none()
+            && stage
+                .compare_exchange(STARTED, REFUSED, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+        {
             warn!("cpu: processor {apic_id:#x} did not reach its counter check; it is not online");
             continue;
         }
