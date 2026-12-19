@@ -93,6 +93,16 @@ impl Blank for Chunk {
     const BLANK: Self = Self([0; CHUNK]);
 }
 
+pub(super) fn admit_store() -> Result<(), u32> {
+    crate::nvme::admit_world_store().map_err(|reason| {
+        if matches!(reason, Error::Unclaimed) {
+            status::UNAVAILABLE
+        } else {
+            status::IO
+        }
+    })
+}
+
 pub(super) struct Archive {
     pages: Pages<Chunk>,
     offsets: Pages<Offsets>,
@@ -303,9 +313,7 @@ impl Archive {
         if receipt.bytes > receipt.expanded {
             return Err(status::BAD_BUFFER);
         }
-        if !crate::nvme::world_store_ready() {
-            return Err(status::UNAVAILABLE);
-        }
+        admit_store()?;
         let mut archive = Self::new(context, owner, Size(receipt.expanded))?;
         archive.bytes = receipt.bytes;
         crate::nvme::load_world(receipt.digest, receipt.bytes, |offset, data| {

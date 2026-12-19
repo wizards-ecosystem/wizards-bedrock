@@ -178,8 +178,8 @@ impl super::Storage {
     }
 }
 
-pub(crate) fn world_store_ready() -> bool {
-    STORAGE.lock().world_medium().is_ok()
+pub(crate) fn admit_world_store() -> Result<(), Error> {
+    STORAGE.lock().world_medium().map(drop)
 }
 
 fn with_world_store(

@@ -34,7 +34,7 @@ pub(crate) use selftest::{
     read_limits_for_test, timeout_quiesces_for_test, unmapped_write_is_fenced_for_test,
 };
 pub(crate) use store::{
-    StoreGrant, load_world, lookup_image, read_image, save_world, world_store_ready,
+    StoreGrant, admit_world_store, load_world, lookup_image, read_image, save_world,
 };
 pub(crate) use store_check::{exercise_store, mount_world_store, serve_store};
 

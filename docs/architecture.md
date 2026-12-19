@@ -900,8 +900,8 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 51 | `WorldSnapshot` | root captures a frozen direct child with `FREEZE SPAWN INSPECT`. Returns a `SPAWN INSPECT` snapshot handle and process count |
 | 52 | `WorldClone` | root instantiates a snapshot with `SPAWN`. Returns a new world handle and the identity seen at the continuation |
 | 53 | `WorldProcess` | root acquires a process observation by zero-based index in a clone with `INSPECT` |
-| 54 | `WorldSave` | root publishes the resident snapshot on the exclusive world volume and receives a receipt handle and byte count. Without the volume it returns `UNAVAILABLE` |
-| 55 | `WorldLoad` | root restores a receipt with `SPAWN` into a fresh child. Returns the world handle and continuation identity |
+| 54 | `WorldSave` | root publishes the resident snapshot on the exclusive world volume and receives a receipt handle and byte count. Without the volume it returns `UNAVAILABLE`, and `IO` once the volume's controller has stopped |
+| 55 | `WorldLoad` | root restores a receipt with `SPAWN` into a fresh child. Returns the world handle and continuation identity, or `IO` once the volume's controller has stopped |
 | 56 | `WorldDiff` | root compares a page at aligned virtual address `offset` in process ordinal `argument` with `INSPECT` on both resident snapshots (`handle`, `second`). Returns the differing byte count and first differing offset, or 0 and 4096 for equality |
 
 The receipt pins the digest, stored length and expanded length. The archive binds the native entry and ring versions,
@@ -1633,8 +1633,9 @@ the mount alongside the selected controller. Raw reads, grants and controller re
 all use the same check that excludes a mounted view. The exclusive `Worlds` mount stays recorded
 when the controller stops, so it cannot fall back to raw access. Both saving and restoring an
 archive require a live controller with mapped read and write buffers before reserving archive
-memory and again before I/O. The host checks the whole disk for equality after the child reads
-across a sparse boundary and EOF on both block sizes.
+memory and again before I/O. A mounted volume whose controller has stopped answers `IO`. The host
+checks the whole disk for equality after the child reads across a sparse boundary and EOF on both
+block sizes.
 
 `libs/fat32` is a read-only, allocation-free FAT32 reader over any `Sectors` source, the same crate
 on the host and in the kernel. The volume starts at sector 2048 of the namespace

@@ -228,9 +228,7 @@ pub(crate) fn save(
     owner: &World,
     local: Local<Snapshot>,
 ) -> Result<(Local<Snapshot>, u64), u32> {
-    if !crate::nvme::world_store_ready() {
-        return Err(status::UNAVAILABLE);
-    }
+    super::archive::admit_store()?;
     let mut earmark =
         Pool::<Snapshot, 8>::earmark(context, owner.arena(), 1).map_err(|_| status::NO_MEMORY)?;
     let receipt = with_snapshot(owner, local, |backing| {
