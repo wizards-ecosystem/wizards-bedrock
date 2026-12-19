@@ -30,3 +30,17 @@ fn a_narrower_parent_beats_a_wider_leaf() {
     );
     assert!(under_read_only.effective_for(leaf).contains(Flags::USER));
 }
+
+#[test]
+fn sparse_user_extents_reserve_only_distinct_table_frames() {
+    let mut tables = UserTableFootprint::default();
+    let entries = ENTRIES as u64;
+    assert_eq!(tables.extend(1, 1), Some(3));
+    assert_eq!(tables.extend(9, 1), Some(0));
+    assert_eq!(tables.extend(entries - 1, 2), Some(1));
+    assert_eq!(tables.extend(entries.pow(2) - 1, 2), Some(3));
+    assert_eq!(tables.extend(entries.pow(3) - 1, 2), Some(5));
+    assert_eq!(tables.extend(entries.pow(3), 1), None);
+    assert_eq!(tables.extend(USER_MAPPING_END / PAGE_SIZE, 1), None);
+    assert_eq!(tables.extend(entries.pow(3) + 1, 1), Some(0));
+}

@@ -66,7 +66,6 @@ pub(crate) struct Frozen {
     continuation: Continuation,
     table: TableImage,
     ring: RingImage,
-    addresses: [u64; 3],
     space: Image,
     event: u64,
 }
@@ -113,13 +112,11 @@ impl Frozen {
             input,
             preceding.map(|process| &process.space),
         )?;
-        let addresses = space.shared_addresses()?;
         Ok(Self {
             continuation,
             event,
             table,
             ring,
-            addresses,
             space,
         })
     }
@@ -153,12 +150,10 @@ impl Frozen {
                 ))
             })
             .ok_or(status::BUSY)??;
-        let launch = process.launch;
         Ok(Self {
             continuation,
             table,
             ring,
-            addresses: [launch.ring, launch.data, launch.time],
             space,
             event: process.event.load(Ordering::Acquire),
         })
@@ -176,6 +171,7 @@ impl Frozen {
             UserIsolation::Shared => false,
             UserIsolation::Paired => true,
         };
+        let addresses = self.space.shared_addresses()?;
         let node = world.node();
         let permit = world.mapping_read(context).ok_or(status::DEAD)?;
         let thread = thread::reserve(context, node).map_err(|_| status::NO_MEMORY)?;
@@ -185,7 +181,6 @@ impl Frozen {
             .and_then(|n| n.checked_add(Table::frames_for(world.handles())))
             .and_then(|n| n.checked_add(QueueRef::frames_for()?))
             .and_then(|n| n.checked_add(ProcessPool::frames_for(1)?))
-            .and_then(|n| n.checked_add(u32::try_from(3 * x86_paging::tables_for(1)).ok()?))
             .ok_or(status::NO_MEMORY)?;
         let mut earmark =
             pool::earmark(context, world.arena(), frames).map_err(|_| status::NO_MEMORY)?;
@@ -195,22 +190,20 @@ impl Frozen {
         let mixer = world.mixer();
         let shared = self.ring.restore(&mut earmark, self.table.rekey(mixer))?;
         let (ring_page, data_page) = shared.frames();
-        let mut space = self.space.restore(context, owner, world, isolated)?;
+        let (mut space, mut mapping_tables) =
+            self.space.restore(context, owner, world, isolated)?;
         let Continuation { entry, stack, .. } = self.continuation;
         if !space.admits_thread(world, entry, stack) {
             spawn::dismantle(context, world, space, None);
             return Err(status::DENIED);
         }
-        for (at, page) in self
-            .addresses
-            .into_iter()
-            .zip([ring_page, data_page, time_page])
-        {
-            if space.share(&mut earmark, at, page).is_err() {
+        for (at, page) in addresses.into_iter().zip([ring_page, data_page, time_page]) {
+            if space.share(&mut mapping_tables, at, page).is_err() {
                 spawn::dismantle(context, world, space, None);
                 return Err(status::NO_MEMORY);
             }
         }
+        drop(mapping_tables);
         let table = match self.table.restore(&mut earmark, world, &mut space, mixer) {
             Ok(table) => table,
             Err(reason) => {
@@ -223,7 +216,7 @@ impl Frozen {
             spawn::dismantle(context, world, space, None);
             return Err(status::NO_MEMORY);
         };
-        let [ring, data, time] = self.addresses;
+        let [ring, data, time] = addresses;
         let launch = Launch {
             entry,
             stack,
