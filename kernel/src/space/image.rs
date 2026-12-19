@@ -601,7 +601,7 @@ impl Restore<'_> {
         match target {
             Target::Object { memory, first } => {
                 let object = self.to.memories.hold(memory).ok_or(status::DEAD)?;
-                if object.state() == ObjectState::SealedExec {
+                if object.state() == ObjectState::SealedExec || object.has_deferred_copy() {
                     self.prefetch(&object, first, record.extent.pages())?;
                 }
                 space.fill_from(
