@@ -60,7 +60,8 @@ cargo xtask help               every task
   self-test and shipped machines closes a phase.
 - Publish a release after `cargo xtask ci` passes on the exact commit and `cargo xtask qualify-vmware`
   accepts fresh boots of both generated machines. Verify the uploaded artifact digests before
-  publishing. The release owner may complete and publish the release directly.
+  publishing. The release owner may complete and publish the release directly. Release tags are
+  lightweight; make no tracked edit between the qualified commit and its tag.
 
 ## Commits
 
@@ -71,6 +72,8 @@ cargo xtask help               every task
 - The subject is one short declarative line that says what changed and what it bought.
   `git log --oneline` shows the voice.
 - No AI co-author trailers or attribution.
+- This repository is public. Never name the people or private sources behind a design; state the
+  design itself.
 - A design choice with real alternatives gets a new entry in `docs/decisions.md`. Never rewrite a
   landed decision; amend it with a new one.
 
