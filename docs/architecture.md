@@ -1182,9 +1182,10 @@ views into it at spawn: the kernel, the initial file system and the root image. 
 its one channel gives their sizes and the wall time. The monitor creates its guest with 128 MiB of
 RAM and stages Linux through `libs/linux-boot`, with the ACPI page from `libs/box-platform` and a
 seed and generation identifier from `Random`. It unmaps the kernel and the initial file system once
-they are copied. The command line is `console=ttyS0 nolapic tsc=reliable panic=-1` with an early
-console on the same port. `nolapic` holds because the platform has no APIC, and `tsc=reliable`
-because no second clock is fine enough to judge the counter by.
+they are copied. The command line is `console=ttyS0 nolapic tsc=reliable io_delay=none panic=-1`
+with an early console on the same port. `nolapic` holds because the platform has no APIC,
+`tsc=reliable` because no second clock is fine enough to judge the counter by, and `io_delay=none`
+because the models need no pause and each write to the delay port is an exit.
 
 The loop runs the guest until an exit or the earlier of the next device deadline and two
 milliseconds, and passes port exits to `Platform`. It looks at the channel whenever the world's
