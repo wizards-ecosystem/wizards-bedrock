@@ -529,14 +529,14 @@ in it.
 - **Speculation of a load.** Past a mispredicted branch of a load, the processor reads only inside
   the frame or up to 8 bytes from its start. A frame can be shorter than that, so for a hook with
   the effect frame the caller's pointer names memory where reading those 8 bytes is harmless.
-- **Rights policy.** Every derivation of a handle asks the rights policy of the world concerned, and a
-  refusal leaves no new handle. The derivations are these and no others: a duplicate; a handle taken
-  from a table by a message, a call or a reply; a handle that a message or a reply brings into a
-  world, also when a re-homed inbox carries it; the right to answer a call; the staged space and the
-  endpoint a spawn takes, and that endpoint in the new process; a file, directory or stored image
-  that is opened; and the handle a seal gives. A handle that moves between worlds needs the policies
-  of both. A policy never adds a right. The handle of an object just made for the caller is no
-  derivation.
+- **Rights policy.** Every derivation of a handle asks the rights policy of the world concerned, and
+  a refusal leaves no new handle, except that a handle refused to a re-homed inbox arrives dead. The
+  derivations are these and no others: a duplicate; a handle taken from a table by a message, a call
+  or a reply; a handle that a message or a reply brings into a world, also when a re-homed inbox
+  carries it; the right to answer a call; the staged space and the endpoint a spawn takes, and that
+  endpoint in the new process; a file, directory or stored image that is opened; and the handle a
+  seal gives. A handle that moves between worlds needs the policies of both. A policy never adds a
+  right. The handle of an object just made for the caller is no derivation.
 - **One policy.** A world has at most one rights policy. It is there before the world's first process
   or never, does not change while the world exists, and is that of every world created under it. No
   snapshot holds a world that has one.

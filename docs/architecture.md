@@ -2034,8 +2034,9 @@ The code stays in the world that loaded it, charged to the quota named there, an
 its handle. Each world with the policy holds one counted reference and one borrow of the extension
 (`extension::Policy`), which is the only way to run one. It gives up the borrow first, so the last
 reference never meets one. A world gives up its policy before it leaves its ancestors, one of which
-is the loader, and a world closes only after its descendants leave. So the code outlives every world
-that runs it.
+is the loader, and a world closes only after its descendants leave. A creation that unwinds gives it
+up later, but its thread runs in a descendant of the loader, which cannot close before that thread
+is done. So the code outlives every world that runs it.
 
 ### Entry block and time page
 

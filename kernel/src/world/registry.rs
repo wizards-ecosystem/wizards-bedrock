@@ -154,6 +154,8 @@ pub(super) fn prepare(
         .clock
         .start(time.precision_ns, time.recording.is_some(), frame, home)
         .map_err(|_| Refused::NoMemory)?;
+    // Before the record exists, so no name of an earlier world can borrow it.
+    entry.generation.store(arena.generation(), Ordering::SeqCst);
     let record = entry.records.insert(&mut earmark, || {
         World::new(arena, time, path, donation, limits)
     });
@@ -171,7 +173,6 @@ pub(super) fn prepare(
         arena,
         killers: [None; KILLERS],
     });
-    entry.generation.store(arena.generation(), Ordering::SeqCst);
     Ok(NodeRef {
         node: arena.index(),
         generation: arena.generation(),
@@ -250,11 +251,9 @@ pub(super) fn unpublished(node: NodeRef) -> bool {
     let Some(entry) = entry(node) else {
         return false;
     };
-    let Some(world) = entry
-        .records
-        .hold_where(entry.record(), || entry.state() == WorldState::Free)
-        .filter(|world| world.node() == node)
-    else {
+    let Some(world) = entry.records.hold_where(entry.record(), || {
+        entry.is(node) && entry.state() == WorldState::Free
+    }) else {
         return false;
     };
     let _life = world.life.lock_leaf();
