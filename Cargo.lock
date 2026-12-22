@@ -945,6 +945,7 @@ dependencies = [
  "nvme",
  "panic-record",
  "socket-abi",
+ "takeover",
 ]
 
 [[package]]

@@ -12,6 +12,7 @@ pub(crate) const BOXES_BINARY: &str = "bedrock-boxes";
 pub(crate) const NETWORK_BINARY: &str = "bedrock-network";
 pub(crate) const REPLAY_BINARY: &str = "bedrock-replay";
 pub(crate) const DURABLE_BINARY: &str = "bedrock-durable";
+pub(crate) const TAKEOVER_BINARY: &str = "bedrock-takeover";
 // Every package that builds only for the bare-metal target.
 pub(crate) const TARGET_PACKAGES: &[&str] =
     &["wost", KERNEL_PACKAGE, "witness-rt", WITNESS_PACKAGE];

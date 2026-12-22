@@ -1,4 +1,8 @@
-"""Connect each real TAP queue to an isolated, local Ethernet peer."""
+"""Give a program TAP interfaces in a network namespace of their own.
+
+connect PORTS EMULATOR ...   run QEMU with one TAP queue for each local Ethernet peer
+host ADDRESS PROGRAM ...     run a program whose standard input is the other end of ADDRESS/16
+"""
 import fcntl
 import os
 import selectors
@@ -13,28 +17,47 @@ IFF_NO_PI = 0x1000
 IFF_MULTI_QUEUE = 0x0100
 SIOCGIFFLAGS = 0x8913
 SIOCSIFFLAGS = 0x8914
+SIOCSIFADDR = 0x8916
+SIOCSIFNETMASK = 0x891C
 IFF_UP = 0x0001
 SOL_PACKET = 263
 PACKET_IGNORE_OUTGOING = 23
 ETHERTYPE = 0x88B5
 
 
-def open_lane(lane, peer_fd):
-    # Separate interfaces give each lane a deterministic peer without routing host traffic.
-    name = f"bedrock{lane}"
-    request = struct.pack("16sH22x", name.encode(), IFF_TAP | IFF_NO_PI | IFF_MULTI_QUEUE)
+def open_tap(name, queues):
+    request = struct.pack("16sH22x", name.encode(), IFF_TAP | IFF_NO_PI | queues)
     tap = os.open("/dev/net/tun", os.O_RDWR)
     fcntl.ioctl(tap, TUNSETIFF, request)
-    os.set_inheritable(tap, True)
     ipv6 = f"/proc/sys/net/ipv6/conf/{name}/disable_ipv6"
     if os.path.exists(ipv6):
         with open(ipv6, "w", encoding="ascii") as control:
             control.write("1")
+    return tap
+
+
+def bring_up(name):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
         request = struct.pack("16sH22x", name.encode(), 0)
         current = fcntl.ioctl(control, SIOCGIFFLAGS, request)
         flags = struct.unpack_from("H", current, 16)[0] | IFF_UP
         fcntl.ioctl(control, SIOCSIFFLAGS, struct.pack("16sH22x", name.encode(), flags))
+
+
+def set_address(name, address):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
+        for call, value in ((SIOCSIFADDR, address), (SIOCSIFNETMASK, "255.255.0.0")):
+            packed = socket.inet_aton(value)
+            request = struct.pack("16sH2x4s16x", name.encode(), socket.AF_INET, packed)
+            fcntl.ioctl(control, call, request)
+
+
+def open_lane(lane, peer_fd):
+    # Separate interfaces give each lane a deterministic peer without routing host traffic.
+    name = f"bedrock{lane}"
+    tap = open_tap(name, IFF_MULTI_QUEUE)
+    os.set_inheritable(tap, True)
+    bring_up(name)
     ethernet = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
     ethernet.setsockopt(SOL_PACKET, PACKET_IGNORE_OUTGOING, 1)
     ethernet.bind((name, ETHERTYPE))
@@ -59,8 +82,27 @@ def relay(lanes, parent):
                     raise OSError("incomplete Ethernet frame relay")
 
 
+def enter_namespace(*arguments):
+    os.execvp("unshare", [
+        "unshare", "--user", "--map-root-user", "--net", sys.executable, __file__, *arguments
+    ])
+
+
+def run_as_host(address, program):
+    tap = open_tap("bedrock0", 0)
+    set_address("bedrock0", address)
+    bring_up("bedrock0")
+    bring_up("lo")
+    os.dup2(tap, 0)
+    os.execv(program[0], program)
+
+
 def main():
     mode, peers, emulator = sys.argv[1:4]
+    if mode == "host":
+        enter_namespace("inside", *sys.argv[2:])
+    if mode == "inside":
+        run_as_host(peers, sys.argv[3:])
     endpoints = [int(value) for value in peers.split(":")]
     if mode == "connect":
         sockets = []
@@ -70,10 +112,7 @@ def main():
             peer.set_inheritable(True)
             sockets.append(peer)
         fds = ":".join(str(peer.fileno()) for peer in sockets)
-        os.execvp("unshare", [
-            "unshare", "--user", "--map-root-user", "--net",
-            sys.executable, __file__, "relay", fds, emulator, *sys.argv[4:]
-        ])
+        enter_namespace("relay", fds, emulator, *sys.argv[4:])
     lanes = [open_lane(lane, fd) for lane, fd in enumerate(endpoints)]
     parent = os.getpid()
     if os.fork() == 0:
@@ -93,4 +132,4 @@ if __name__ == "__main__":
     try:
         main()
     except OSError as error:
-        sys.exit(f"Cannot start the isolated VirtIO TAP peer: {error}")
+        sys.exit(f"Cannot start the isolated TAP peer: {error}")

@@ -31,3 +31,4 @@ image-store.workspace = true
 
 panic-record.workspace = true
 socket-abi.workspace = true
+takeover.workspace = true

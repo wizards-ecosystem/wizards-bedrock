@@ -97,6 +97,10 @@ pub fn run(task: Task) -> Result<()> {
         Task::CrashLogCheck => exercise(&paths, Kernel::CrashProbe, qemu::crash_log_check),
         Task::ReplayCheck => qemu::replay::check(&paths),
         Task::DurableCheck => qemu::durable::check(&paths),
+        Task::TakeoverCheck { seed } => qemu::takeover::check(&paths, seed),
+        Task::TakeoverNetwork { image, seed } => {
+            qemu::takeover::within_namespace(&paths, &image, seed)
+        }
         Task::QualifyVmware { machine } => vmware::qualify(&paths, machine),
         Task::Check { message_format } => tasks::check(&paths, message_format.as_deref()),
         Task::Clippy => tasks::clippy(&paths),

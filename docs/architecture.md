@@ -3445,6 +3445,37 @@ bytes, one at a time.
 The world that took over has no standby, so its frames are released at once. A broken claim ends the
 gateway with a `native_abi::witness::durable` status that names it and the round.
 
+`cargo xtask takeover-check` is outside the gate and needs a Linux host with KVM. It builds one image
+with the kernel's `qemu-kvm` feature and the program `bedrock-takeover`, which `witness/ring3` does
+not have yet, so the check ends at the build until then. `tools/qemu/network-tap.py` makes a user and
+network namespace with one TAP interface at 10.77.0.1/16, and xtask runs itself again inside it
+(`xtask/src/qemu/takeover.rs`). The machines are children of that process.
+
+- **Hub.** Each machine's card is a `-netdev dgram` on two loopback ports. The hub (`takeover/hub.rs`)
+  forwards frames between the machines and the TAP interface one at a time and learns where an address
+  is, as a switch does. The seed decides whether frames for the service's address go where it was last
+  heard or to every machine. A frame a receiver has no room for is lost.
+- **Client and arbiter.** Both use Linux's own network at 10.77.0.1. The arbiter is
+  `takeover::Arbiter` on UDP port 7101. The client opens one TCP connection to 10.77.0.2 port 7, sends
+  requests of 1 to 3000 drawn bytes one at a time and compares each answer with its own count and hash.
+- **Course.** The first machine must be granted term 1 and serves alone while 4000 answers are timed,
+  after 500 that are not. The second starts and must report that it follows, and the client goes on
+  meanwhile with a pause of up to 20 ms after each answer. The same number is timed again, and the
+  client closes. The machine that holds the term must then end the server and replay its log.
+- **Judged by the frames** (`takeover/judge.rs`). Each sequence number of the service's stream has one
+  value and the stream has one start, whichever machine sent it. Only a machine to whose identity the
+  arbiter granted a term sends from the service's address, and each term has one holder. Once the
+  holder of a later term has sent from that address, no earlier one acknowledges more of the client's
+  stream than had been carried to a machine by then. An answer it sends late is no fault.
+- **Judged by the reports** (`native_abi::witness::takeover`). A machine that reports a term must have
+  been given it. Every digest of a standby is also a primary's, and there is at least one. The
+  survivor's replay ends with the digest of its last checkpoint, and every server ends in the client's
+  state. A panic, a fault, an IOMMU fault, any other exit status or the end of a QEMU fails the check.
+
+Each step has 120 seconds. The check prints its seed, and `--seed=N` draws the same again. It takes no
+machine or link away, so it shows neither a takeover nor the fence. It prints the median and the 99th
+percentile of the answers with no bar.
+
 `cargo xtask echo-check` is outside the gate and needs a Linux host but no privileges. It boots the
 shipped kernel with `bedrock-network` twice, on the VirtIO card and on the 82574L, and talks to all
 three tenants from the host's own TCP stack (`xtask/src/qemu/echo.rs`). QEMU's user network joins

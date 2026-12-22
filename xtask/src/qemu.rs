@@ -11,6 +11,7 @@ mod selftest;
 pub(crate) mod serial;
 pub(crate) mod storage;
 pub(crate) mod store;
+pub(crate) mod takeover;
 #[cfg(test)]
 mod tests;
 mod vmx;
@@ -536,7 +537,12 @@ struct Machine {
 }
 
 impl Machine {
-    fn launch(mut command: Command, control: Control) -> Result<Self> {
+    fn launch(command: Command, control: Control) -> Result<Self> {
+        Self::launch_named(command, control, "")
+    }
+
+    // `name` starts each line of the machine that is shown.
+    fn launch_named(mut command: Command, control: Control, name: &str) -> Result<Self> {
         let listener = match control {
             Control::Qmp => Some(TcpListener::bind("127.0.0.1:0").context("binding QMP")?),
             Control::None => None,
@@ -557,7 +563,7 @@ impl Machine {
         let stdout = child.stdout.take().context("taking QEMU's stdout")?;
         let mut machine = Self {
             child,
-            lines: read_lines(stdout),
+            lines: read_lines(stdout, name.to_owned()),
             qmp: None,
         };
         if let Some(listener) = listener {
@@ -639,7 +645,7 @@ impl Drop for Machine {
     }
 }
 
-fn read_lines(output: impl Read + Send + 'static) -> Receiver<Result<String>> {
+fn read_lines(output: impl Read + Send + 'static, name: String) -> Receiver<Result<String>> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(output);
@@ -652,7 +658,7 @@ fn read_lines(output: impl Read + Send + 'static) -> Receiver<Result<String>> {
             match read {
                 Ok(0) => return,
                 Ok(_) if line.ends_with(b"\n") => {
-                    println!("{}", serial::escaped(&line));
+                    println!("{name}{}", serial::escaped(&line));
                     let text = String::from_utf8_lossy(&line);
                     let text = text.trim_end_matches(['\r', '\n']).to_string();
                     if sender.send(Ok(text)).is_err() {
@@ -663,7 +669,7 @@ fn read_lines(output: impl Read + Send + 'static) -> Receiver<Result<String>> {
                     let _ = sender.send(Err(anyhow::anyhow!("a serial line exceeded its limit")));
                     return;
                 }
-                Ok(_) => println!("{}", serial::escaped(&line)),
+                Ok(_) => println!("{name}{}", serial::escaped(&line)),
                 Err(error) => {
                     let _ = sender.send(Err(error).context("reading QEMU's serial output"));
                     return;

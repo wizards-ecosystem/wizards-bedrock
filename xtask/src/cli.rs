@@ -61,6 +61,8 @@ NOT IN CI:
                       and require an altered log to stop at the altered record
     durable-check     kill a TCP server's world in the middle of a stream, take it over from its
                       copied log and require that its client sees no reset and no wrong byte
+    takeover-check    keep one TCP connection served by two KVM machines through a hub that judges
+                      every frame, and time its answers alone and with a standby; needs a Linux host
     model-check       run TLC over the models (needs java)
     verify            run Verus over the proven crates (needs verus)
     qualify-vmware    check the serial log of a VMware boot of the generated machine
@@ -85,6 +87,7 @@ OPTIONS:
     --per-cpu-pins    ipc-bench: use one world pin publication slot per processor
     --quiescent-pins  ipc-bench: reclaim after observing processor quiescence
     --part=K/N        model-check: run every Nth configuration, starting at the Kth
+    --seed=N          takeover-check: draw the same as the run that printed this seed
     --timings         e1000e-check: report guest publication and wake timings
     --message-format=<FMT>
                       check only: forwarded to cargo
@@ -98,6 +101,8 @@ ENVIRONMENT:
                       edk2 code and variable-store images; override the search
     GDB               gdb used by debug; defaults to gdb on PATH
 ";
+
+pub(crate) const TAKEOVER_NETWORK: &str = "takeover-network";
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Task {
@@ -125,6 +130,14 @@ pub enum Task {
     CrashLogCheck,
     ReplayCheck,
     DurableCheck,
+    TakeoverCheck {
+        seed: Option<u64>,
+    },
+    // `takeover-check` starts this in its network namespace.
+    TakeoverNetwork {
+        image: PathBuf,
+        seed: u64,
+    },
     StoreCheck,
     WorldCheck,
     BoxCheck {
@@ -202,6 +215,7 @@ struct Options {
     four_cpus: bool,
     pins: Option<PinMode>,
     timings: bool,
+    seed: Option<u64>,
     microvm: bool,
     devices: Devices,
     passthrough: Option<Vec<OsString>>,
@@ -246,6 +260,16 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
         };
     }
 
+    if name == TAKEOVER_NETWORK {
+        let (Some(image), Some(seed), None) = (args.next(), args.next(), args.next()) else {
+            bail!("only `takeover-check` runs `{name}`");
+        };
+        return Ok(Task::TakeoverNetwork {
+            image: image.into(),
+            seed: parse_seed(&seed.to_string_lossy())?,
+        });
+    }
+
     let mut options = Options::default();
     while let Some(argument) = args.next() {
         let flag = argument.to_string_lossy().into_owned();
@@ -281,6 +305,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
                 Some(("--message-format", format)) => {
                     options.message_format = Some(format.to_string());
                 }
+                Some(("--seed", seed)) => options.seed = Some(parse_seed(seed)?),
                 Some(("--part", part)) => options.part = Some(Part::parse(part)?),
                 _ => bail!("unknown option `{flag}`"),
             },
@@ -288,6 +313,10 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
     }
     require_options_apply(&name, &options)?;
     task_named(&name, options)
+}
+
+fn parse_seed(seed: &str) -> Result<u64> {
+    seed.parse().context("a seed must be a whole number")
 }
 
 fn require_options_apply(name: &str, options: &Options) -> Result<()> {
@@ -332,6 +361,9 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     }
     if options.timings && name != "e1000e-check" {
         bail!("`--timings` does not apply to `{name}`");
+    }
+    if options.seed.is_some() && name != "takeover-check" {
+        bail!("`--seed` does not apply to `{name}`");
     }
     if options.microvm && name != "box-check" {
         bail!("`--microvm` does not apply to `{name}`");
@@ -386,6 +418,7 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "crash-log-check" => Task::CrashLogCheck,
         "replay-check" => Task::ReplayCheck,
         "durable-check" => Task::DurableCheck,
+        "takeover-check" => Task::TakeoverCheck { seed: options.seed },
         "store-check" => Task::StoreCheck,
         "world-check" if options.kvm => Task::WorldCheck,
         "world-check" => bail!("`world-check` times the host's processor; pass `--kvm`"),
