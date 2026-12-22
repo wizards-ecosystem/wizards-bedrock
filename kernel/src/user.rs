@@ -22,7 +22,7 @@ mod selftest;
 pub(crate) use call::has_called;
 #[cfg(feature = "selftest")]
 pub(crate) use call::refusals;
-pub(crate) use call::{ENTRY_STACK_BYTES, begin, call, cross, report, reports_pending};
+pub(crate) use call::{ENTRY_STACK_BYTES, begin, call, cross, go_on, report, reports_pending};
 #[cfg(feature = "selftest")]
 pub(crate) use construction::{SpawnError, spawn, spawn_in};
 #[cfg(feature = "selftest")]

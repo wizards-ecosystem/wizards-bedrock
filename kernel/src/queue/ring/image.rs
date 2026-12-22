@@ -121,7 +121,12 @@ impl RingImage {
         Self::validated(read()?, read()?, protocol)
     }
 
-    pub(crate) fn restore(&self, earmark: &mut Earmark, rekey: u64) -> Result<SharedQueue, u32> {
+    // Without `rekey` the page keeps the translation it was captured with.
+    pub(crate) fn restore(
+        &self,
+        earmark: &mut Earmark,
+        rekey: Option<u64>,
+    ) -> Result<SharedQueue, u32> {
         let mut pages = earmark
             .take(FrameKind::ArenaData)
             .ok_or(status::NO_MEMORY)?;
@@ -134,7 +139,7 @@ impl RingImage {
             }
         }
         if !data.copy_words_from(&self.data, 0..DATA_BYTES)
-            || !pages.write_at(header::REKEY, &rekey.to_le_bytes())
+            || !rekey.is_none_or(|rekey| pages.write_at(header::REKEY, &rekey.to_le_bytes()))
         {
             return Err(status::BAD_BUFFER);
         }

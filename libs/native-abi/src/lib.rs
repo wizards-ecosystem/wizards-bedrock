@@ -665,6 +665,7 @@ pub mod witness {
         pub const STEADY: u64 = 91;
         pub const FLAKY: u64 = 92;
         pub const CONVERSING: u64 = 93;
+        pub const WANDERING: u64 = 94;
         pub const METERED: u64 = 100;
         pub const TRACE_EXPORTER: u64 = 101;
 

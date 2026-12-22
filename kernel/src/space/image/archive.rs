@@ -33,6 +33,7 @@ impl Image {
         let owner = registry::hold(self.owner).ok_or(status::DEAD)?;
         let records = self.records.get(0).ok_or(status::DEAD)?;
         let count = records.0.iter().flatten().count();
+        out.u64(self.placement)?;
         out.u8(u8::try_from(count).map_err(|_| status::LIMIT)?)?;
         for (position, record) in records.0.iter().flatten().enumerate() {
             record.save(&owner, &records.0[..position], out, preceding)?;
@@ -71,6 +72,7 @@ impl Image {
         if world::root() != Some(owner.node()) {
             return Err(status::DENIED);
         }
+        let placement = input.u64()?;
         let count = usize::from(input.u8()?);
         if !(3..=RECORDS).contains(&count) {
             return Err(status::BAD_BUFFER);
@@ -82,6 +84,7 @@ impl Image {
             records: Pages::build(&mut frames, 1),
             accessed: Pages::build(&mut frames, 0),
             held: Pages::EMPTY,
+            placement,
         };
         let records = image.records.get_mut(0).ok_or(status::DEAD)?;
         for i in 0..count {

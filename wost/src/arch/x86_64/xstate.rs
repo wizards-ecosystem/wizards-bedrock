@@ -24,6 +24,22 @@ const ALIGNED_TO_64: u32 = 1 << 1;
 
 pub(crate) const CEILING: usize = 1024;
 
+const MXCSR_OFFSET: usize = 24;
+
+const MXCSR_RESET: u32 = 0x1F80;
+
+#[repr(C, align(64))]
+struct Area([u8; CEILING]);
+
+// Every component in its reset state. `XRSTOR` loads `MXCSR` from memory even with `XSTATE_BV` zero.
+static INITIAL: Area = {
+    let mut bytes = [0; CEILING];
+    let [low, high, ..] = MXCSR_RESET.to_le_bytes();
+    bytes[MXCSR_OFFSET] = low;
+    bytes[MXCSR_OFFSET + 1] = high;
+    Area(bytes)
+};
+
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 
 static FORM: AtomicU8 = AtomicU8::new(SaveForm::None as u8);
@@ -200,8 +216,8 @@ pub(super) unsafe fn save(area: *mut u8) {
 
 /// # Safety
 ///
-/// `area` must satisfy [`save`]'s requirements and hold either a state [`save`] wrote or one
-/// [`write_initial`] wrote.
+/// `area` must be 64-byte aligned, readable for at least [`bytes`] bytes that nothing writes
+/// meanwhile, and hold either a state [`save`] wrote or one [`write_initial`] wrote.
 pub(super) unsafe fn restore(area: *const u8) {
     if SaveForm::current() == SaveForm::None {
         return;
@@ -210,7 +226,7 @@ pub(super) unsafe fn restore(area: *const u8) {
         user_state_is_isolated(),
         "extended-state controls diverged from the sized restore policy"
     );
-    // SAFETY: the caller supplies an exclusive, aligned area holding a `save` or `write_initial`
+    // SAFETY: the caller supplies an aligned, unchanging area holding a `save` or `write_initial`
     // image, so `XRSTOR` reads only well-formed state, and the assert above re-read the controls.
     unsafe {
         asm!(
@@ -227,17 +243,16 @@ pub(super) unsafe fn restore(area: *const u8) {
 ///
 /// `area` must be writable for [`CEILING`] bytes, with nothing else reading or writing it.
 pub(super) unsafe fn write_initial(area: *mut u8) {
-    const MXCSR_OFFSET: usize = 24;
-    const MXCSR_RESET: u32 = 0x1F80;
-    // SAFETY: the caller's span covers `CEILING` bytes.
-    unsafe { area.write_bytes(0, CEILING) };
-    // `XRSTOR` loads `MXCSR` from memory even with `XSTATE_BV` zero, so it gets the reset value.
-    // SAFETY: the legacy region lies inside that span, and the write needs no alignment.
-    unsafe {
-        area.wrapping_add(MXCSR_OFFSET)
-            .cast::<u32>()
-            .write_unaligned(MXCSR_RESET);
-    }
+    // SAFETY: the caller's span covers `CEILING` bytes and is no part of the immutable `INITIAL`.
+    unsafe { area.copy_from_nonoverlapping(INITIAL.0.as_ptr(), CEILING) };
+}
+
+// The calling thread's extended registers as those of a thread that never ran. The kernel keeps no
+// value in them, so no caller can lose one of its own.
+pub fn reset() {
+    // SAFETY: `INITIAL` is aligned, `CEILING` bytes long, never written and holds the bytes
+    // `write_initial` writes.
+    unsafe { restore(INITIAL.0.as_ptr()) };
 }
 
 /// # Safety

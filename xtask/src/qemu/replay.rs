@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
 use boot_record::{Exit, Record};
-use native_abi::witness::replayed::{REPLAYS, Report};
+use native_abi::witness::replayed::{REPLAYS, Report, WANDERINGS};
 use native_abi::witness::{LOADER_AGREED, SUPERVISOR_AGREED};
 
 use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Remapping, serial};
@@ -35,7 +35,7 @@ pub(crate) fn check(paths: &Paths) -> Result<()> {
         Processors::Four,
         BlockFixture::ReadOnly,
     )?;
-    println!("[xtask] recording two programs and replaying each {REPLAYS} times");
+    println!("[xtask] recording three programs and replaying two of them {REPLAYS} times");
     let mut machine = Machine::launch(command, Control::Qmp)?;
     observe(&mut machine)
 }
@@ -44,7 +44,7 @@ pub(crate) fn check(paths: &Paths) -> Result<()> {
 fn observe(machine: &mut Machine) -> Result<()> {
     let deadline = Instant::now() + DEADLINE;
     let mut records = serial::Records::new(REQUIRED);
-    let (mut steady, mut failing) = (Vec::new(), Vec::new());
+    let (mut steady, mut failing, mut wandered) = (Vec::new(), Vec::new(), Vec::new());
     loop {
         let line = match machine.next(deadline)? {
             Event::Line(line) => line,
@@ -71,6 +71,7 @@ fn observe(machine: &mut Machine) -> Result<()> {
         match Report::decode(exit.status) {
             Some(Report::Steady(state)) => steady.push(state),
             Some(Report::Failing(draw)) => failing.push(draw),
+            Some(Report::Wandered(state)) => wandered.push(state),
             Some(Report::DigestDiffers(replay)) => {
                 bail!("replay {replay} reached the checkpoint with another digest")
             }
@@ -90,18 +91,24 @@ fn observe(machine: &mut Machine) -> Result<()> {
             Some(Report::Unseen) => {
                 bail!("a replay with another random byte did not get a digest of its own")
             }
+            Some(Report::Lost(replay)) => {
+                bail!("replay {replay} of the wandering program went on to another state")
+            }
+            Some(Report::Misled) => {
+                bail!("a replay passed an altered record of a snapshot its world goes on from")
+            }
             None => {}
         }
     }
     records.require_all("replay")?;
-    require_repeats("steady", &steady)?;
-    require_repeats("failing", &failing)?;
+    require_repeats("steady", &steady, REPLAYS as usize + 1)?;
+    require_repeats("failing", &failing, REPLAYS as usize + 1)?;
+    require_repeats("wandering", &wandered, WANDERINGS)?;
     println!("[xtask] every replay ended as recorded and every altered record was found");
     Ok(())
 }
 
-fn require_repeats(program: &str, endings: &[u64]) -> Result<()> {
-    let runs = REPLAYS as usize + 1;
+fn require_repeats(program: &str, endings: &[u64], runs: usize) -> Result<()> {
     ensure!(
         endings.len() == runs,
         "the {program} program ended {} times, not {runs}",

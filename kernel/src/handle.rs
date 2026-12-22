@@ -189,6 +189,15 @@ impl Table {
         }
     }
 
+    // The first endpoint in the table, the one a snapshot carries.
+    pub(crate) fn endpoint(&self, context: &mut ThreadContext) -> Option<ObjectRef> {
+        let mut pages = self.entries.lock(context);
+        (0..self.capacity).find_map(|index| match entry_mut(&mut pages, index)?.held {
+            Some((object, _)) if object.kind() == ObjectType::Endpoint => Some(object),
+            _ => None,
+        })
+    }
+
     // `false` when the slot is at its last generation, so a seal refuses before it changes anything.
     pub(crate) fn renewable(&self, handle: u64) -> bool {
         Slot::decode(handle, self.mixer).is_some_and(|named| {

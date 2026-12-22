@@ -136,6 +136,11 @@ against them. A statement changes only together with the code it governs.
   before a world exists. The log's first record is written before the clone's thread runs and holds
   the ABI versions, the world key, the snapshot's identity, and the identity and time the clone
   starts with.
+- **Later starts.** The log of a recorded world names a snapshot of it only if the capture ended
+  while the world was parked at the checkpoint it leaves next, and it names the newest. A clone made
+  from such a record is served what the captured world is served from there on: the same key,
+  identity, time, handles, ring, memory, placements and registers. What the snapshot lacks is given
+  the same value in both, or no such record is written.
 - **Recorded inputs.** What a recorded world observes through the kernel is a function of its
   snapshot, its log and its own steps. It is served only the calls and operations on one list, no
   handle enters or leaves it but the reply right of a call it receives, and no other world spawns,
@@ -147,11 +152,13 @@ against them. A statement changes only together with the code it governs.
   deadline. A dying world, whose last inputs are not logged, sends nothing. The world also hands
   over all it wrote before it sleeps. What a read shows outside, room in the queue and a call taken
   or abandoned, is not an output in this sense and can be seen first.
-- **Log.** Record sequence numbers start at 1 and have no gap. A record is never dropped while its
-  world can still return to ring 3, and no unread byte of a log with memory of its own is
-  overwritten: a thread without room waits, and a kill ends the wait. The reader's position moves
-  only forward and never past the writer's. No world but the root can map the log's memory, the
-  kernel never reads a recording back or prints from any log, and closing the log ends its world.
+- **Log.** Record sequence numbers start at 1 and have no gap. A replay that begins at a later start
+  takes its number, which must be below 2^63, and requires each one after it. A record is never
+  dropped while its world can still return to ring 3, and no unread byte of a log with memory of its
+  own is overwritten: a thread without room waits, and a kill ends the wait. The reader's position
+  moves only forward and never past the writer's. No world but the root can map the log's memory,
+  the kernel never reads a recording back or prints from any log, and closing the log ends its
+  world.
 - **Replay.** Equal logs give equal states: two replays of one log from one snapshot that both reach
   a record have shown their program the same registers, ring, buffer, time and handles up to it. At
   each point where a recording writes a record, a replay either computes the same record or stops. A
@@ -188,8 +195,8 @@ against them. A statement changes only together with the code it governs.
   index if and only if all bytes match.
 - **Digest.** The digest of a resident snapshot is a function of the save stream without its
   accessed words. That stream decodes one way, so a digest changes with any served time,
-  continuation, handle, ring or mapped byte it holds. A guest and a stored snapshot are refused, and
-  nothing is written unless the whole snapshot was hashed.
+  continuation, handle, ring, placement counter or mapped byte it holds. A guest and a stored
+  snapshot are refused, and nothing is written unless the whole snapshot was hashed.
 
 - **Store resume.** A receipt names exactly the bytes of one published snapshot.
   Loading it requires the same volume owner, length, digest and ABI versions.

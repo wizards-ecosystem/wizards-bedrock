@@ -5,6 +5,7 @@
 
 mod boot_program;
 mod recording;
+mod replay_onward;
 mod replay_programs;
 mod replay_supervisor;
 mod replaying;
@@ -13,7 +14,7 @@ mod spawn;
 mod worlds;
 
 use native_abi::message;
-use native_abi::witness::behaviour::{FLAKY, STEADY, SUPERVISOR};
+use native_abi::witness::behaviour::{FLAKY, STEADY, SUPERVISOR, WANDERING};
 use witness_rt::{Data, Entry};
 
 use boot_program::Failure;
@@ -25,6 +26,7 @@ fn start(entry: &Entry) -> u64 {
         SUPERVISOR => replay_supervisor::run(entry),
         STEADY => replay_programs::steady(entry),
         FLAKY => replay_programs::flaky(entry),
+        WANDERING => replay_programs::wander(entry),
         _ => Err(Failure::Entry),
     };
     result.unwrap_or_else(Failure::exit_status)

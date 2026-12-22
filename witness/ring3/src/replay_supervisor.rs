@@ -1,8 +1,10 @@
+use core::ops::Range;
+
 use native_abi::message::{BYTES, BYTES_AT};
 use native_abi::replay::{Event, HEADER_BYTES, PAIR_BYTES, RECORD_BYTES, Record, check};
 use native_abi::ring::{Opcode, Submission};
 use native_abi::wait;
-use native_abi::witness::behaviour::{FLAKY, STEADY};
+use native_abi::witness::behaviour::{FLAKY, STEADY, WANDERING};
 use native_abi::witness::replayed::{ECHOED, REPLAYS, ROUNDS, Report};
 use native_abi::witness::{self, replayed};
 use witness_rt::{Entry, SharedMemory};
@@ -10,20 +12,21 @@ use witness_rt::{Entry, SharedMemory};
 use crate::boot_program::{BootProgram, Failure, STACK_PAGES};
 use crate::describe;
 use crate::recording::{FROZEN_FRAMES, digest, parked_digest};
+use crate::replay_onward::go_on;
 use crate::replaying::{self, Log, Shape, end, parked, replay_from, start};
 
 // The stream has the pages beyond the kernel's room and never wraps. A recording that outgrew them
 // would wait for room and time out at its checkpoint.
-const SPARE_PAGES: u32 = 16;
+pub(super) const SPARE_PAGES: u32 = 16;
 const LONGEST_DELAY_NS: u64 = 4_000_000;
 // About one run in four fails, so this many passes in a row mean the program is broken.
 const TRIES: u32 = 64;
 
-type Stop = replaying::Stop<Report>;
+pub(super) type Stop = replaying::Stop<Report>;
 
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
-    let [steady, flaky] = [STEADY, FLAKY].map(|argument| Shape {
+    let [steady, flaky, wandering] = [STEADY, FLAKY, WANDERING].map(|argument| Shape {
         frames: FROZEN_FRAMES,
         argument,
         stack_pages: STACK_PAGES,
@@ -35,6 +38,11 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     .and_then(|()| {
         parked(&mut program, flaky, |program, snapshot| {
             repeat_failure(program, snapshot, &log)
+        })
+    })
+    .and_then(|()| {
+        parked(&mut program, wandering, |program, snapshot| {
+            go_on(program, snapshot, &mut log)
         })
     });
     match checked {
@@ -60,6 +68,7 @@ fn repeat_digest(program: &mut BootProgram, snapshot: u64, log: &mut Log) -> Res
         return Err(Failure::Child.into());
     }
     let length = recorded.log.bytes;
+    let stream = usize::try_from(length).map_err(|_| Failure::Child)?;
     for replay in 0..REPLAYS {
         let run = replay_from(program, snapshot, log, length)?;
         match digest(program, run.world)? {
@@ -72,7 +81,7 @@ fn repeat_digest(program: &mut BootProgram, snapshot: u64, log: &mut Log) -> Res
         }
     }
     // The log only supplies a drawn byte, so its replay parks too, with other memory.
-    let (at, _) = find(&log.bytes, length, |event| {
+    let (at, _) = find(&log.bytes, 0..stream, |event| {
         matches!(event, Event::Random(_))
     })?;
     toggle(&mut log.bytes, at + HEADER_BYTES);
@@ -85,7 +94,7 @@ fn repeat_digest(program: &mut BootProgram, snapshot: u64, log: &mut Log) -> Res
     end(program, run, length)?;
     toggle(&mut log.bytes, at + HEADER_BYTES);
     for flip in &FLIPS {
-        let (at, record) = find(&log.bytes, length, flip.chooses)?;
+        let (at, record) = find(&log.bytes, 0..stream, flip.chooses)?;
         let at = at + flip.at;
         toggle(&mut log.bytes, at);
         let run = replay_from(program, snapshot, log, length)?;
@@ -127,7 +136,7 @@ fn repeat_failure(program: &mut BootProgram, snapshot: u64, log: &Log) -> Result
 }
 
 // Sends drawn bytes after a drawn delay.
-fn send_late(program: &mut BootProgram, to: u64) -> Result<(), Failure> {
+pub(super) fn send_late(program: &mut BootProgram, to: u64) -> Result<(), Failure> {
     let mut message = [0; replayed::MESSAGE_BYTES];
     program
         .session
@@ -172,17 +181,16 @@ const FLIPS: [Flip; 3] = [
     },
 ];
 
-// Where the first record that `chooses` accepts begins, and its number.
-fn find(
+// Where the first record in `range` that `chooses` accepts begins, and its number.
+pub(super) fn find(
     log: &SharedMemory,
-    length: u64,
+    range: Range<usize>,
     chooses: fn(&Event<'_>) -> bool,
 ) -> Result<(usize, u32), Failure> {
-    let length = usize::try_from(length).map_err(|_| Failure::Child)?;
     let mut bytes = [0; RECORD_BYTES];
-    let mut at = 0;
-    while at < length {
-        let bytes = &mut bytes[..RECORD_BYTES.min(length - at)];
+    let mut at = range.start;
+    while at < range.end {
+        let bytes = &mut bytes[..RECORD_BYTES.min(range.end - at)];
         log.read(at, bytes);
         let (record, rest) = Record::prefix(bytes).map_err(|_| Failure::Child)?;
         let event = Event::decode(record).ok_or(Failure::Child)?;
@@ -195,7 +203,7 @@ fn find(
     Err(Failure::Child)
 }
 
-fn toggle(log: &mut SharedMemory, at: usize) {
+pub(super) fn toggle(log: &mut SharedMemory, at: usize) {
     let mut byte = [0];
     log.read(at, &mut byte);
     byte[0] ^= 1;

@@ -2,9 +2,9 @@ use core::num::NonZeroU64;
 use core::ops::{Deref, Range};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use native_abi::Call;
 use native_abi::replay::{self as format, Kind, Start};
 use native_abi::ring::{Opcode, Submission, status};
+use native_abi::{Call, Rights};
 use world_tree::{Limits, NodeRef};
 use wost::arch::current::cpu::CounterAccess;
 use wost::mm;
@@ -14,7 +14,9 @@ use wost::sync::{Leaf, SpinLock};
 
 use super::{World, current_is_dying, registry};
 use crate::arena::{Local, Pool};
+use crate::channel::Endpoint;
 use crate::memory::{self, MemoryObject};
+use crate::object::ObjectRef;
 use crate::queue::{Queue, QueueRef};
 use crate::thread::{self, ThreadContext};
 use crate::timepage::WorldClock;
@@ -151,6 +153,22 @@ struct Writer {
     sequence: NonZeroU64,
     // Room for a whole turn is reserved; without it a record of a dying world is dropped.
     open: bool,
+    // The identity the world was cloned under.
+    identity: Option<NonZeroU64>,
+    // The one endpoint with a peer outside the world, and the rights of its handle. In a replay the
+    // log stands for that peer.
+    outside: Option<(Local<Endpoint>, Rights)>,
+    // The newest snapshot taken at the checkpoint the world is parked at.
+    captured: Option<[u8; 16]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Turn {
+    // The world is dying and reaches ring 3 no more.
+    Refused,
+    Served,
+    // The log names a snapshot of the checkpoint the world leaves.
+    WentOn,
 }
 
 pub(crate) type LogPool = Pool<Log, 1>;
@@ -231,6 +249,9 @@ pub(crate) fn create(
             position: 0,
             sequence: NonZeroU64::MIN,
             open: false,
+            identity: None,
+            outside: None,
+            captured: None,
         }),
         published: AtomicU64::new(0),
         acknowledged: AtomicU64::new(handed),
@@ -348,42 +369,72 @@ impl Recording {
     // The first record, before any thread of the world runs.
     pub(super) fn start(
         self,
-        world: &World,
-        identity: u64,
         clock: &WorldClock,
         (snapshot, is_connected): ([u8; 16], bool),
     ) -> Option<()> {
         let log = hold(self.owner, self.log)?;
-        log.writer.lock_leaf().world = Some(world.node());
-        let mut payload = Start {
-            ring: native_abi::ring::VERSION,
-            entry: u32::try_from(native_abi::entry::VERSION).ok()?,
-            time_page: native_abi::timepage::VERSION,
-            is_connected,
-            identity: NonZeroU64::new(identity)?,
-            origin_ns: clock.now_ns(),
-            key: world.key.0,
-            snapshot,
-        };
-        let mut bytes = payload.encode();
-        log.append(Kind::Start, &bytes, None);
-        mm::wipe(&mut bytes);
-        mm::wipe(&mut payload.key);
+        let start = log.describe(clock, snapshot, is_connected)?;
+        log.append_start(start);
         self.publish(&log);
         Some(())
+    }
+
+    pub(super) fn attach(self, world: &World, identity: u64) -> Option<()> {
+        let log = hold(self.owner, self.log)?;
+        let mut writer = log.writer.lock_leaf();
+        writer.world = Some(world.node());
+        writer.identity = NonZeroU64::new(identity);
+        Some(())
+    }
+
+    pub(super) fn connect(self, endpoint: Local<Endpoint>, rights: Rights) {
+        if let Some(log) = hold(self.owner, self.log) {
+            log.writer.lock_leaf().outside = Some((endpoint, rights));
+        }
+    }
+
+    // Only while the capture keeps the world parked, so the world's next turn is the one that leaves.
+    pub(super) fn captured(self, snapshot: [u8; 16]) {
+        if let Some(log) = hold(self.owner, self.log) {
+            log.writer.lock_leaf().captured = Some(snapshot);
+        }
     }
 
     // Once when a call is admitted and once after each wait: hands over what was written, waits for
     // room for all the world can be told before it next waits, and moves its clock. `false` in a
     // dying world, which reaches ring 3 no more.
     pub(crate) fn turn(self, context: &mut ThreadContext, clock: &WorldClock) -> bool {
+        self.pass_turn(context, clock) != Turn::Refused
+    }
+
+    // As `turn`, for a world that leaves its checkpoint. If a snapshot was taken there, the log says
+    // that the world goes on from it, before the time it leaves at.
+    pub(super) fn leave(self, context: &mut ThreadContext, clock: &WorldClock) -> Turn {
+        let followed = match self.replaying() {
+            None => false,
+            Some(replay) => match replay.follow(context, clock) {
+                Some(followed) => followed,
+                None => return Turn::Refused,
+            },
+        };
+        match self.pass_turn(context, clock) {
+            Turn::Served if followed => Turn::WentOn,
+            turn => turn,
+        }
+    }
+
+    fn pass_turn(self, context: &mut ThreadContext, clock: &WorldClock) -> Turn {
         if let Some(replay) = self.replaying()
             && let Some(is_served) = replay.turn(context, clock)
         {
-            return is_served;
+            return if is_served {
+                Turn::Served
+            } else {
+                Turn::Refused
+            };
         }
         let Some(log) = hold(self.owner, self.log) else {
-            return false;
+            return Turn::Refused;
         };
         self.publish(&log);
         let end = {
@@ -395,16 +446,29 @@ impl Recording {
         let is_closed = || log.closed.load(Ordering::Acquire);
         while !has_room() {
             if is_closed() || current_is_dying() {
-                return false;
+                return Turn::Refused;
             }
             log.room.wait_unless(context, || has_room() || is_closed());
         }
         if current_is_dying() {
-            return false;
+            return Turn::Refused;
         }
-        log.writer.lock_leaf().open = true;
+        let captured = {
+            let mut writer = log.writer.lock_leaf();
+            writer.open = true;
+            writer.captured.take()
+        };
+        let start = captured.and_then(|snapshot| log.going_on(context, clock, snapshot));
+        let turn = if start.is_some() {
+            Turn::WentOn
+        } else {
+            Turn::Served
+        };
+        if let Some(start) = start {
+            log.append_start(start);
+        }
         log.append(Kind::Time, &clock.advance().to_le_bytes(), None);
-        true
+        turn
     }
 
     // Before the caller lets ring 3 see what the record holds. A dying world sees nothing more, and
@@ -474,6 +538,64 @@ impl Recording {
 }
 
 impl Held {
+    // The first record of a clone of `snapshot` that is this world.
+    fn describe(
+        &self,
+        clock: &WorldClock,
+        snapshot: [u8; 16],
+        is_connected: bool,
+    ) -> Option<Start> {
+        let Writer {
+            world, identity, ..
+        } = self.writer();
+        Some(Start {
+            ring: native_abi::ring::VERSION,
+            entry: u32::try_from(native_abi::entry::VERSION).ok()?,
+            time_page: native_abi::timepage::VERSION,
+            is_connected,
+            goes_on: false,
+            identity: identity?,
+            origin_ns: clock.now_ns(),
+            key: registry::hold(world?)?.key.0,
+            snapshot,
+        })
+    }
+
+    // The same as the calling world leaves the checkpoint `snapshot` was taken at. `None` when it
+    // holds an open endpoint other than the outside one, whose queue no snapshot has.
+    fn going_on(
+        &self,
+        context: &mut ThreadContext,
+        clock: &WorldClock,
+        snapshot: [u8; 16],
+    ) -> Option<Start> {
+        let (_, process) = thread::current_process()?.hold()?;
+        let (_, table) = process.objects().table.hold()?;
+        let is_connected = match table.endpoint(context) {
+            None | Some(ObjectRef::Dead(_)) => false,
+            Some(ObjectRef::Endpoint(held))
+                if self
+                    .writer()
+                    .outside
+                    .is_some_and(|(outside, _)| outside == held) =>
+            {
+                true
+            }
+            Some(_) => return None,
+        };
+        Some(Start {
+            goes_on: true,
+            ..self.describe(clock, snapshot, is_connected)?
+        })
+    }
+
+    fn append_start(&self, mut start: Start) {
+        let mut bytes = start.encode();
+        self.append(Kind::Start, &bytes, None);
+        mm::wipe(&mut bytes);
+        mm::wipe(&mut start.key);
+    }
+
     fn append(&self, kind: Kind, payload: &[u8], inbound: Option<Inbound<'_>>) {
         let spans = inbound.map_or([0..0, 0..0], |inbound| inbound.spans());
         let length = payload.len() + spans[0].len() + spans[1].len();

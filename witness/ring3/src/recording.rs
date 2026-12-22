@@ -83,12 +83,27 @@ pub(super) fn parked_digest(
     program: &mut BootProgram,
     world: u64,
 ) -> Result<Option<[u8; DIGEST_BYTES]>, Failure> {
+    let Some(snapshot) = capture(program, world)? else {
+        return Ok(None);
+    };
+    let digest = digest_of(program, snapshot)?;
+    program.handle(Opcode::Close, snapshot)?;
+    Ok(Some(digest))
+}
+
+// A snapshot of a world at its checkpoint, where it stays; `None` once the world is ending.
+pub(super) fn capture(program: &mut BootProgram, world: u64) -> Result<Option<u64>, Failure> {
     match freeze(program, world, 1) {
-        Ok(()) => {}
-        Err(Failure::Refused(_, status::DEAD)) => return Ok(None),
-        Err(failure) => return Err(failure),
+        Ok(()) => Ok(Some(program.handle(Opcode::WorldSnapshot, world)?.value)),
+        Err(Failure::Refused(_, status::DEAD)) => Ok(None),
+        Err(failure) => Err(failure),
     }
-    let snapshot = program.handle(Opcode::WorldSnapshot, world)?.value;
+}
+
+pub(super) fn digest_of(
+    program: &mut BootProgram,
+    snapshot: u64,
+) -> Result<[u8; DIGEST_BYTES], Failure> {
     let written = program.session.submit(
         Submission::about(Opcode::WorldDigest, 0, snapshot, 0).bytes(0, 0, DIGEST_BYTES as u32),
     )?;
@@ -97,8 +112,7 @@ pub(super) fn parked_digest(
     }
     let mut digest = [0; DIGEST_BYTES];
     program.data.read(0, &mut digest);
-    program.handle(Opcode::Close, snapshot)?;
-    Ok(Some(digest))
+    Ok(digest)
 }
 
 // A refusal with the words it came with, which `Session::submit` leaves out.

@@ -196,6 +196,9 @@ pub(crate) fn capture(
     };
     let mut earmark =
         Pool::<Snapshot, 8>::earmark(context, owner.arena(), 1).map_err(|_| status::NO_MEMORY)?;
+    if let Some(recording) = world.recording() {
+        recording.captured(image.identity);
+    }
     let snapshot = owner
         .snapshots
         .insert(&mut earmark, || Snapshot(Backing::Resident(image)));
@@ -421,6 +424,7 @@ impl Image {
         if let Some(start) = &mut start
             && (start.snapshot != self.identity
                 || start.origin_ns < self.elapsed
+                || (start.goes_on && start.origin_ns != self.elapsed)
                 || !start.origin_ns.is_multiple_of(time.precision_ns)
                 || endpoint.is_some()
                 || (start.is_connected && self.processes.get(0)?.reconnect_slot().is_none()))
@@ -471,23 +475,25 @@ impl Image {
             identity,
             start.as_ref().map(|start| start.origin_ns),
         );
-        let replay = world.recording().and_then(Recording::replaying);
-        if let Some(replay) = replay {
-            replay.attach(&world).ok_or(status::DEAD)?;
-        } else if let Some(recording) = world.recording() {
-            let origin = (self.identity, endpoint.is_some());
-            recording
-                .start(&world, identity, clock, origin)
-                .ok_or(status::DEAD)?;
+        let recording = world.recording();
+        if let Some(recording) = recording {
+            recording.attach(&world, identity).ok_or(status::DEAD)?;
+            if start.is_none() {
+                let origin = (self.identity, endpoint.is_some());
+                recording.start(clock, origin).ok_or(status::DEAD)?;
+            }
         }
+        let goes_on = start.as_ref().is_some_and(|start| start.goes_on);
         let count = self.processes.installation.installed();
         let mut first = None;
         let observations =
             Set::build(context, &world, count, world.limits, |context, index, _| {
-                let (observation, thread, table) = self
-                    .processes
-                    .get(index)?
-                    .restore(context, owner, &world, identity)?;
+                let (observation, thread, table) = self.processes.get(index)?.restore(
+                    context,
+                    owner,
+                    &world,
+                    (identity, goes_on),
+                )?;
                 first.get_or_insert(table);
                 Ok(Restored {
                     observation,
@@ -506,8 +512,8 @@ impl Image {
                 .and_then(|frames| pool::earmark(context, world.arena(), frames).ok())
                 .ok_or(status::NO_MEMORY)?;
             // The last step that can refuse, so a refusal leaves the endpoint where it was.
-            let moved = match (endpoint, replay) {
-                (Some(endpoint), _) => {
+            let moved = match endpoint {
+                Some(endpoint) => {
                     let from = Peer {
                         world: owner.node(),
                         endpoint,
@@ -515,11 +521,12 @@ impl Image {
                     channel::rehome(&mut earmark, &world, from)
                 }
                 // Nothing is at its other end: the log answers for the peer the recording had.
-                (None, Some(replay)) => channel::alone(&mut earmark, &world)
-                    .filter(|&endpoint| replay.stand_for(endpoint, rights).is_some()),
-                (None, None) => None,
+                None => channel::alone(&mut earmark, &world),
             }
             .ok_or(status::DEAD)?;
+            if let Some(recording) = recording {
+                recording.connect(moved, rights);
+            }
             table.reconnect(context, index, moved);
         }
         *world.restored.lock_leaf() = Some(observations);

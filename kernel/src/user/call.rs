@@ -9,7 +9,7 @@ use native_abi::ring::status;
 use wost::arch::current::interrupt::UserRegisters;
 use wost::arch::current::task;
 use wost::arch::current::vmx::Start;
-use wost::arch::current::{cpu, usercopy};
+use wost::arch::current::{cpu, usercopy, xstate};
 
 use crate::handle::TableRef;
 use crate::process::ProcessRef;
@@ -359,10 +359,26 @@ fn wait_ring(context: &mut thread::ThreadContext, seen: u32) -> u64 {
 
 // A thread a program created starts with its argument in `rdi` and no entry block.
 pub(crate) fn begin(context: &mut thread::ThreadContext, _: usize) {
-    let (Some(start), Some((world, process))) = (
-        thread::current_start(),
-        thread::current_process().and_then(ProcessRef::hold),
-    ) else {
+    let Some(start) = thread::current_start() else {
+        thread::retire(context);
+    };
+    enter(context, start)
+}
+
+// How a world whose log goes on from a snapshot of its checkpoint leaves that checkpoint, whether it
+// was captured there or is a clone of the capture. No register the snapshot lacks carries a value.
+pub(crate) fn go_on(context: &mut thread::ThreadContext, start: thread::Start) -> ! {
+    if let Some(recording) = Recording::current() {
+        let answer = replay::pair(Call::Checkpoint.number(), 0);
+        recording.record(Kind::Return, &answer, None);
+        recording.commit();
+    }
+    xstate::reset();
+    enter(context, start)
+}
+
+fn enter(context: &mut thread::ThreadContext, start: thread::Start) -> ! {
+    let Some((world, process)) = thread::current_process().and_then(ProcessRef::hold) else {
         thread::retire(context);
     };
     let root = process.launch().root;

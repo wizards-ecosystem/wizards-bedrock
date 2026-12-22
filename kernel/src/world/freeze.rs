@@ -4,13 +4,26 @@ use native_abi::ring::status;
 use world_tree::{Barrier, NodeRef, WorldState};
 use wost::arch::current::interrupt::UserRegisters;
 
+use super::recording::Turn;
 use super::registry;
-use crate::thread::{self, ThreadContext};
+use crate::thread::{self, Start, ThreadContext};
 
 pub(crate) fn checkpoint(
     context: &mut ThreadContext,
     registers: &UserRegisters<'_>,
 ) -> Result<u64, u32> {
+    let start = Start {
+        entry: registers.instruction_pointer(),
+        stack: registers.stack_pointer(),
+        argument: 0,
+    };
+    if park(context, registers)? == Turn::WentOn {
+        crate::user::go_on(context, start);
+    }
+    Ok(0)
+}
+
+fn park(context: &mut ThreadContext, registers: &UserRegisters<'_>) -> Result<Turn, u32> {
     let here = thread::current_process().ok_or(status::DENIED)?;
     let (world, process) = here.hold().ok_or(status::DEAD)?;
     if Some(here.world()) == super::root() {
@@ -36,11 +49,11 @@ pub(crate) fn checkpoint(
     while world.life.lock_leaf().capturing && !resumed() {
         thread::yield_now(context);
     }
-    if let Some(recording) = world.recording() {
-        let clock = registry::clock(here.world()).ok_or(status::DEAD)?;
-        recording.turn(context, clock);
-    }
-    Ok(0)
+    let Some(recording) = world.recording() else {
+        return Ok(Turn::Served);
+    };
+    let clock = registry::clock(here.world()).ok_or(status::DEAD)?;
+    Ok(recording.leave(context, clock))
 }
 
 pub(crate) fn freeze(node: NodeRef) -> Result<u32, u32> {

@@ -1,5 +1,9 @@
 pub const REPLAYS: u32 = 100;
 pub const ROUNDS: usize = 8;
+// The checkpoints that the wandering program goes on from, and how often it runs: recorded, replayed
+// from its first snapshot and from one of each checkpoint.
+pub const STOPS: usize = 2;
+pub const WANDERINGS: usize = 2 + STOPS;
 pub const MESSAGE_BYTES: usize = 8;
 // What the recorded program asks the ring to echo, so its completion can be found in the log.
 pub const ECHOED: u64 = 0x5EED_ECC0;
@@ -25,6 +29,12 @@ pub enum Report {
     Unfailing,
     // A replay given another drawn byte ended early or had the same digest.
     Unseen,
+    // As `Steady`, from the program that goes on past its checkpoints.
+    Wandered(u64),
+    // The replay of the wandering program with this index reached another state or ending.
+    Lost(u32),
+    // A replay did not stop at an altered record that says its world goes on.
+    Misled,
 }
 
 const TAG: u64 = 0xb1;
@@ -42,6 +52,9 @@ impl Report {
             Self::Mended(replay) => (7, replay as u64),
             Self::Unfailing => (8, 0),
             Self::Unseen => (9, 0),
+            Self::Wandered(state) => (10, state & VALUE),
+            Self::Lost(replay) => (11, replay as u64),
+            Self::Misled => (12, 0),
         };
         TAG << 56 | kind << 48 | value
     }
@@ -61,6 +74,9 @@ impl Report {
             7 => Self::Mended(index),
             8 => Self::Unfailing,
             9 => Self::Unseen,
+            10 => Self::Wandered(value),
+            11 => Self::Lost(index),
+            12 => Self::Misled,
             _ => return None,
         })
     }

@@ -1163,7 +1163,7 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 18 | `E1000eExchange` | publishes both tails in `rsi` and `rdx` for the 82574L queue `rdi` (`READ WRITE`), waits for both last descriptors and returns the interrupt sequence. The relative timeout in `r10` must be positive and at most five seconds |
 | 19 | `EventWait` | returns the process event count if different from `rdi`, otherwise waits until the absolute world deadline in `rsi`. Zero in `rdi` always observes without waiting |
 | 20 | `EventSignal` | advances the count, wakes all process event waiters and pending `EventRead` operations and returns the new count. Exhaustion returns `LIMIT` without wrapping |
-| 21 | `Checkpoint` | a non-root process parks its sole thread until resumed. Requires a drained ring and no registered buffers. Returns zero on resume, the new identity in a clone or a negative ring status |
+| 21 | `Checkpoint` | a non-root process parks its sole thread until resumed. Requires a drained ring and no registered buffers. Returns zero on resume, the new identity in a clone or a negative ring status. When a snapshot was taken there and the world is recorded, every other register comes back as at the start of a thread |
 | 22 | `GuestStart` | gives guest `rdi` (`EXECUTE`) its first state: RIP `rsi`, RSI `rdx`, CR3 `r10` and GDT base `r8`. Answers `BUSY` once started |
 | 23 | `GuestRun` | runs guest `rdi` (`EXECUTE`) with the `Resume` word in `rsi` until it exits or the world clock reaches `rdx` (`u64::MAX` none), and returns the `Exit` word. Answers `DENIED` before a start, or for a `Resume` that answers no pending read or brings an interrupt the guest cannot take, and `DEAD` once the process is ending |
 | 24 | `GuestRead` | copies `r10` bytes, at most 4096, from guest physical `rsi` of guest `rdi` (`READ`) to user address `rdx`. A range outside guest RAM or an unusable address answers `BAD_BUFFER` |
@@ -1299,13 +1299,14 @@ The kernel never reads a recording back, and `LogAdvance` refuses a root positio
 or past the kernel's.
 
 The stream is a run of `native_abi::replay` records, the format of the block receipts in section 8.
-Sequence numbers start at 1 and rise by one. `Record::prefix` splits the first record off a stream
-and `Event::decode` checks its payload. Integers are little endian.
+Sequence numbers start at 1 and rise by one; a replay that begins at a later `Start` goes on from
+the number that record has. `Record::prefix` splits the first record off a stream and
+`Event::decode` checks its payload. Integers are little endian.
 
 | Kind | Record | Payload |
 |---:|---|---|
 | 1 | `BlockCommit` | a block receipt, never in a log |
-| 2 | `Start` | 80 bytes: the ring, entry and time page versions and 1 if the clone was given an endpoint, else 0 (`u32` each), the clone identity, the world time it starts at, the 32-byte world key, the snapshot's 16-byte identity |
+| 2 | `Start` | 80 bytes: the ring, entry and time page versions and the flags (`u32` each), the clone identity, the world time it starts at, the 32-byte world key, the snapshot's 16-byte identity |
 | 3 | `Time` | the world time now served |
 | 4 | `Completion` | the 32-byte ring completion, its zero last word replaced by the pending slot it came from, counted from 1, or 0 for one answered at once, then what a successful `ChannelRead` left in buffer 0 |
 | 5 | `Return` | the call number and `rax`, then what `Call`, `Receive` or `ReplyReceive` left in buffer 0 |
@@ -1314,7 +1315,9 @@ and `Event::decode` checks its payload. Integers are little endian.
 | 9 | `Reply` | the status (`u32`) of the reply half of a `ReplyReceive` |
 | 10 | `Pending` | nothing: a submission that waits, which a later `Completion` ends |
 
-Bytes from buffer 0 are the descriptor's 32-byte header and, on success, the message. `Start` comes
+Bytes from buffer 0 are the descriptor's 32-byte header and, on success, the message. Bit 0 of the
+flags of a `Start` says that the world has an endpoint whose peer is outside it, bit 1 that the
+record is a later one, and any other bit is refused. A `Start` comes
 first and `End` last. Between them each call writes a `Time`, the completions and random bytes in
 the order the world gets them, another `Time` after each wait and a `Return`. A `Reply` stands
 before the receive that follows it: whether its right is spent depends on the caller outside, and
@@ -1341,6 +1344,21 @@ makes room in the queue, and taking a call marks it as taken, or abandons it whe
 its reply right, before the records of the turn that read it are the root's. A recorded world makes
 no ring calls, and a read or timer that ends by `Cancel` or a deadline shows nothing outside.
 
+**Later starts.** A recorded world can be captured at every `Checkpoint` it stops at. Such a capture
+gives its identity to the log while the world is still parked. As the world leaves the checkpoint,
+it writes a `Start` with bit 1 set, which names the newest snapshot taken there and gives the key,
+the identity and the served time the world goes on with. It stands before the `Time` of the turn
+that leaves and in the room of that turn. A snapshot whose capture is not finished when the world
+leaves is not named, and a world that was not captured writes nothing. A snapshot keeps no queue, so
+a world that then holds an open endpoint other than the outside one writes no later `Start` either,
+and its log replays from its earlier ones.
+
+A clone of the named snapshot is the same world from there on, so nothing may tell the two apart.
+The snapshot has the handles, the ring, the memory, the world time and the place where the kernel
+next puts a mapping. It has no registers. So the captured world leaves the checkpoint through the
+same entry as the clone (`user::go_on`), with its general and extended registers as a new thread has
+them.
+
 The log's handle cannot be copied or moved. Closing it, or the end of the root process that holds
 it, ends the recorded world first, so no world runs on unlogged. A pending `LogAdvance` then answers
 `DEAD`. Once a world is dying nothing more is logged but its `End`, so a log is always what a live
@@ -1354,22 +1372,30 @@ input from the log, does everything else itself, and is held to the log at each 
 would write there.
 
 **Start.** The root puts the `Start` record at byte 0 of the object before it submits. The kernel
-reads it first and answers `DENIED`, before a world exists, unless it is a valid record 1 whose ring,
-entry and time page versions are this kernel's, whose snapshot identity is the one named by
-`handle`, and whose time is on the snapshot's grid and not before its capture. A snapshot draws its
-identity when it is captured or loaded, so a log replays only from the snapshot object it was
-recorded from, in the boot that holds it. The clone takes the key, the identity and the time from
-the record. If the recorded clone was given an endpoint, the replay has one in the same slot whose
-peer is closed: nothing sent on it can arrive anywhere, and the kernel knows it as the one endpoint
-the log answers for.
+reads it first and answers `DENIED`, before a world exists, unless it is a valid `Start`, with
+number 1 or with bit 1 set and a number below 2^63, whose ring, entry and time page versions are
+this kernel's, whose snapshot identity is the one named by `handle`, and whose time is on the
+snapshot's grid and not before its capture. A snapshot draws its identity when it is captured or
+loaded, so a log replays only from the snapshot object it was recorded from, in the boot that holds
+it. The clone takes the key, the identity and the time from the record. If the recorded clone was
+given an endpoint, the replay has one in the same slot whose peer is closed: nothing sent on it can
+arrive anywhere, and the kernel knows it as the one endpoint the log answers for.
+
+A replay that begins at a later `Start` is not a new clone to its program. `Checkpoint` answers 0,
+the ring page keeps the translation it was captured with, the time page has the identity of the
+world as its generation, and the next placement is drawn where the captured world would draw it. The
+time must be the capture's own, and a key that does not fit the snapshot's handles is refused. A
+replay that began earlier and meets the record as it leaves the same checkpoint compares the
+versions, the key, the identity, the time and the endpoint with its own and stops if one differs. It
+does not compare the snapshot, which exists only where the recording ran.
 
 **Handing the log over.** The positions keep their owners and change their work. The root writes
 records at their positions, modulo the object's size, and hands them over with `LogAdvance`, at most
 the object's size past the kernel's position. The kernel's position says what it consumed, and so
-which bytes the root may fill again. A thread waits only at the start of a turn, until the records up
-to the next `Time`, `Return` or `End` are there, and before it exits or retires on a fault, until its
-`End` is there. A log that stops short leaves it waiting, and a kill, a close of the log or a
-takeover ends the wait.
+which bytes the root may fill again. A thread waits only at the start of a turn, until the records
+up to the next `Time`, `Return`, `Start` or `End` are there, and before it exits or retires on a
+fault, until its `End` is there. A log that stops short leaves it waiting, and a kill, a close of
+the log or a takeover ends the wait.
 
 **Reading.** The root can write the object while the kernel reads it. The scan for the end of a turn
 looks only at headers and decides only when to go on. Then each record is copied once into the log's
@@ -1464,6 +1490,9 @@ keeps its copy of the log before it lets an output go further loses no input tha
 on. The kernel does not know of the lost world: the root sees to it that only one of the two is
 heard.
 
+A replay that was captured at a checkpoint and goes on live there writes its own later `Start`, so a
+world that was taken over can be followed from its later snapshots as any recorded one.
+
 **Endings.** A world killed after the log is used up gets its `End` written, also if it had not yet
 gone on live. One killed before that ends as a replay the root kills early, with no `End`.
 
@@ -1479,10 +1508,11 @@ one meaning, so equal digests are equal snapshots in all that it holds:
   and position of every handle;
 - the ring cursor, the drained ring's payload and buffer 0, which hold every completion still
   unread;
-- every mapping with its access, backing and bytes, and the objects its handles name.
+- every mapping with its access, backing and bytes, the objects its handles name, and the counter
+  that the next placement is drawn from.
 
 It does not hold what a snapshot does not hold: messages queued on an endpoint and whether its peer
-is open, where the kernel would next place a mapping, how far the world's generator has run, and the
+is open, how far the world's generator has run, and the
 registers of the parked thread other than its instruction pointer, stack pointer and thread base. A
 difference in one of those shows only once it reaches a record or a later digest. The identities of
 the snapshot and of the clone are left out, since they name the copy and not its state. A snapshot
@@ -1493,7 +1523,8 @@ of 512 bytes, so the thread stays preemptible for as long as a large world takes
 `WorldSave`.
 
 A log holds no digest. A digest needs a parked world and a capture, which the root asks for from
-outside, so there is no point in the stream that a replay could check one at by itself. The root
+outside, so there is no point in the stream that a replay could check one at by itself, and a later
+`Start` names a snapshot and not its digest. The root
 compares the digests of two captures taken at the same `Checkpoint`.
 
 ### Guests
@@ -3289,7 +3320,7 @@ carries the feature's marker.
 `cargo xtask replay-check` is outside the gate. It boots the shipped kernel once with a third ring 3
 program, `bedrock-replay` (`witness/ring3/src/replay_service.rs`), in place of the witness. Its
 supervisor (`replay_supervisor.rs`) records two programs of `replay_programs.rs` and replays each
-log 100 times from the snapshot it was recorded from:
+log 100 times from the snapshot it was recorded from, and a third that goes on past its checkpoints:
 
 - The steady program races a message against a timer eight times and draws random bytes after each.
   It folds every answer, time and byte into one word, writes that word to a page it maps at an
@@ -3299,6 +3330,12 @@ log 100 times from the snapshot it was recorded from:
 - The flaky program copies a drawn number of bytes to a drawn place in a slot and fails when they do
   not fit, about one run in four. The supervisor records runs until one fails. Every replay of that
   log must fail with the same draw.
+- The wandering program stops at two checkpoints and is captured at each. After each it reads a
+  message, reserves and maps memory, opens and closes handles and draws, and all it is told ends in
+  its status. Its log replays from its first record, and from each later `Start` on the snapshot
+  that this names (`replay_onward.rs`). Each replay must reach every checkpoint left in the state it
+  was recorded in and end as recorded. A replay that meets a later `Start` with one bit of its time
+  changed must stop at that record.
 
 Then one byte of the steady log is changed at a time: in the value of a completion, in the value a
 call returned and in a sequence number. Each replay must stop before its checkpoint and name that
@@ -3306,11 +3343,11 @@ record and that check. A replay with one drawn byte changed must reach the check
 supplies those bytes and does not compare them, and its digest must be another one. That shows that
 the digest covers memory.
 
-The task counts the kernel's `exit` records: 101 equal ones from each program, and the supervisor's
-agreement. A supervisor that finds a claim broken exits with a `native_abi::witness::replayed`
-status that names it, and the task prints that. The log memory holds the whole stream beside the
-room the kernel keeps for a turn, so this check covers neither a log that wraps nor one handed over
-in parts.
+The task counts the kernel's `exit` records: 101 equal ones from each of the first two programs,
+four from the third, and the supervisor's agreement. A supervisor that finds a claim broken exits
+with a `native_abi::witness::replayed` status that names it, and the task prints that. The log
+memory holds the whole stream beside the room the kernel keeps for a turn, so this check covers
+neither a log that wraps nor one handed over in parts.
 
 `cargo xtask durable-check` is outside the gate. It boots the shipped kernel with a fourth program,
 `bedrock-durable` (`witness/ring3/src/durable_service.rs`), on one machine without a network card.

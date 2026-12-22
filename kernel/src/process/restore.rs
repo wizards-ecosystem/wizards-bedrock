@@ -14,7 +14,7 @@ use crate::space::Image;
 use crate::thread::{self, Start, ThreadContext};
 use crate::user::Launch;
 use crate::world::archive::{Read, Write};
-use crate::world::{ObservationPool, ProcessPool, TablePool, World, registry};
+use crate::world::{ObservationPool, ProcessPool, Recording, TablePool, World, registry};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Continuation {
@@ -172,7 +172,7 @@ impl Frozen {
         context: &mut ThreadContext,
         owner: &World,
         world: &World,
-        identity: u64,
+        (identity, goes_on): (u64, bool),
     ) -> Result<(ObservationRef, thread::Unstarted, TableRef), u32> {
         let isolated = match crate::interrupts::user_isolation() {
             UserIsolation::Closed => return Err(status::DENIED),
@@ -196,10 +196,18 @@ impl Frozen {
             .and_then(crate::timepage::WorldClock::frame)
             .ok_or(status::DEAD)?;
         let mixer = world.mixer();
-        let shared = self.ring.restore(&mut earmark, self.table.rekey(mixer))?;
+        let rekey = self.table.rekey(mixer);
+        // The world itself, whose program already holds handles for this table.
+        if goes_on && rekey != 0 {
+            return Err(status::DENIED);
+        }
+        let shared = self
+            .ring
+            .restore(&mut earmark, (!goes_on).then_some(rekey))?;
         let (ring_page, data_page) = shared.frames();
         let (mut space, mut mapping_tables) =
-            self.space.restore(context, owner, world, isolated)?;
+            self.space
+                .restore(context, owner, world, (isolated, goes_on))?;
         let Continuation { entry, stack, .. } = self.continuation;
         if !space.admits_thread(world, entry, stack) {
             spawn::dismantle(context, world, space, None);
@@ -232,10 +240,11 @@ impl Frozen {
             return Err(status::NO_MEMORY);
         };
         let [ring, data, time] = addresses;
+        let argument = if goes_on { 0 } else { identity };
         let launch = Launch {
             entry,
             stack,
-            argument: identity,
+            argument,
             operand: 0,
             bootstrap_handle: 0,
             which: identity,
@@ -261,12 +270,12 @@ impl Frozen {
         let start = Start {
             entry,
             stack,
-            argument: identity,
+            argument,
         };
         let prepared = thread::prepare_in_space(
             context,
             "resume",
-            resume,
+            if goes_on { resume_inside } else { resume },
             binding.with_counter(world.counter()),
             (process, Some(start)),
             Some(thread),
@@ -298,6 +307,23 @@ impl Frozen {
 }
 
 fn resume(context: &mut ThreadContext, arg: usize) {
+    continue_from(context);
+    crate::user::begin(context, arg);
+}
+
+// The rest of the `Checkpoint` that the captured world is in.
+fn resume_inside(context: &mut ThreadContext, _: usize) {
+    continue_from(context);
+    let is_served = Recording::current()
+        .zip(thread::current_process().and_then(|here| registry::clock(here.world())))
+        .is_some_and(|(recording, clock)| recording.turn(context, clock));
+    match thread::current_start() {
+        Some(start) if is_served => crate::user::go_on(context, start),
+        _ => thread::retire(context),
+    }
+}
+
+fn continue_from(context: &mut ThreadContext) {
     let ready = thread::current_process().and_then(|here| {
         let (_world, process) = here.hold()?;
         process.life.lock_leaf().continuation.take()
@@ -305,5 +331,4 @@ fn resume(context: &mut ThreadContext, arg: usize) {
     if !ready.is_some_and(|saved| task::set_thread_base(saved.base)) {
         thread::retire(context);
     }
-    crate::user::begin(context, arg);
 }

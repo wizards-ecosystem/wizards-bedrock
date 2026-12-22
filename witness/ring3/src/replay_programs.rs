@@ -67,20 +67,63 @@ pub(super) fn steady(entry: &Entry) -> Result<u64, Failure> {
         heard.word(now());
         heard.bytes(&draw(&mut session, &data)?);
     }
-    let reserved = session
-        .submit(Submission::simple(Opcode::Reserve, 0, RESERVED_PAGES))?
-        .value;
-    let kept = reserved + RESERVED_PAGES * PAGE_BYTES as u64;
-    let memory = session.memory(1)?;
-    session.map(0, memory, kept, 1, flags::MAP_WRITE)?;
-    heard.word(kept);
-    Data::mapped(kept).write(0, &heard.0.to_le_bytes());
+    place(&mut session, &mut heard, 1)?;
     if witness_rt::checkpoint() != 0 {
         return Err(Failure::Child);
     }
     heard.word(now());
     heard.bytes(&draw(&mut session, &data)?);
     Ok(replayed::Report::Steady(heard.0).encode())
+}
+
+const WANDERED_PAGES: u32 = 64;
+
+// Goes on past two checkpoints. What it reserves, maps, opens and hears after each depends on the
+// state of its world that no snapshot of its memory shows.
+pub(super) fn wander(entry: &Entry) -> Result<u64, Failure> {
+    let (mut session, mut data, link) = begin(entry)?;
+    let now = || witness_rt::time_word(entry, timepage::NOW_NS);
+    let mut heard = Heard(0);
+    heard.bytes(&draw(&mut session, &data)?);
+    let mut kept = place(&mut session, &mut heard, WANDERED_PAGES)?;
+    for _ in 0..replayed::STOPS {
+        if witness_rt::checkpoint() != 0 {
+            return Err(Failure::Child);
+        }
+        heard.word(now());
+        describe(&mut data, BYTE_CAPACITY, replayed::MESSAGE_BYTES);
+        session.simple(Opcode::ChannelRead, link)?;
+        let mut message = [0; replayed::MESSAGE_BYTES];
+        data.read(BYTES_AT, &mut message);
+        heard.bytes(&message);
+        let next = place(&mut session, &mut heard, 1)?;
+        session.simple(Opcode::Close, kept)?;
+        kept = place(&mut session, &mut heard, 1)?;
+        session.simple(Opcode::Close, next)?;
+        heard.word(kept);
+        heard.bytes(&draw(&mut session, &data)?);
+    }
+    Ok(replayed::Report::Wandered(heard.0).encode())
+}
+
+// Maps pages at an address the kernel draws, fills them from all that was heard and returns them.
+fn place(session: &mut Session, heard: &mut Heard, pages: u32) -> Result<u64, Failure> {
+    let reserved = session
+        .submit(Submission::simple(Opcode::Reserve, 0, RESERVED_PAGES))?
+        .value;
+    let kept = reserved + RESERVED_PAGES * PAGE_BYTES as u64;
+    let memory = session.memory(pages)?;
+    session.map(0, memory, kept, pages, flags::MAP_WRITE)?;
+    heard.word(kept);
+    heard.word(memory);
+    for page in 0..u64::from(pages) {
+        let mut mapped = Data::mapped(kept + page * PAGE_BYTES as u64);
+        for at in (0..PAGE_BYTES).step_by(8) {
+            heard.word(at as u64);
+            mapped.write(at, &heard.0.to_le_bytes());
+        }
+    }
+    Ok(memory)
 }
 
 const SLOT_BYTES: usize = 64;

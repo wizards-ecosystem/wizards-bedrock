@@ -115,7 +115,8 @@ impl<'a> Record<'a> {
     }
 }
 
-// What a clone starts from beside its snapshot.
+// What a clone starts from beside its snapshot, or what a recorded world goes on from after a
+// checkpoint it was captured at.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Start {
     pub ring: u32,
@@ -123,6 +124,8 @@ pub struct Start {
     pub time_page: u32,
     // Whether the clone was given an endpoint whose peer is outside it.
     pub is_connected: bool,
+    // The world left the checkpoint `snapshot` was taken at. A clone of it is this same world.
+    pub goes_on: bool,
     pub identity: NonZeroU64,
     pub origin_ns: u64,
     pub key: [u8; 32],
@@ -142,13 +145,22 @@ impl fmt::Debug for Start {
 
 impl Start {
     pub const BYTES: usize = 80;
+    const CONNECTED: u32 = 1 << 0;
+    const GOES_ON: u32 = 1 << 1;
 
     pub fn encode(&self) -> [u8; Self::BYTES] {
         let mut bytes = [0; Self::BYTES];
         bytes[..4].copy_from_slice(&self.ring.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.entry.to_le_bytes());
         bytes[8..12].copy_from_slice(&self.time_page.to_le_bytes());
-        bytes[12..16].copy_from_slice(&u32::from(self.is_connected).to_le_bytes());
+        let mut flags = 0;
+        if self.is_connected {
+            flags |= Self::CONNECTED;
+        }
+        if self.goes_on {
+            flags |= Self::GOES_ON;
+        }
+        bytes[12..16].copy_from_slice(&flags.to_le_bytes());
         bytes[16..24].copy_from_slice(&self.identity.get().to_le_bytes());
         bytes[24..32].copy_from_slice(&self.origin_ns.to_le_bytes());
         bytes[32..64].copy_from_slice(&self.key);
@@ -162,18 +174,18 @@ impl Start {
         let (key, snapshot) = rest.split_first_chunk::<32>()?;
         let versions = u128::from_le_bytes(*versions);
         let words = u128::from_le_bytes(*words);
-        let is_connected = match versions >> 96 {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
+        let flags = (versions >> 96) as u32;
+        if flags & !(Self::CONNECTED | Self::GOES_ON) != 0 {
+            return None;
+        }
         // The world gets its identity as the answer of a call, where a set sign bit is a refusal.
         let identity = NonZeroU64::new(words as u64).filter(|id| id.leading_zeros() != 0)?;
         Some(Self {
             ring: versions as u32,
             entry: (versions >> 32) as u32,
             time_page: (versions >> 64) as u32,
-            is_connected,
+            is_connected: flags & Self::CONNECTED != 0,
+            goes_on: flags & Self::GOES_ON != 0,
             identity,
             origin_ns: (words >> 64) as u64,
             key: *key,
@@ -310,7 +322,11 @@ pub const TURN_BYTES: usize = {
     let read = entry + INBOUND_BYTES;
     let submissions = SUBMISSIONS as usize;
     let returned = HEADER_BYTES + PAIR_BYTES + INBOUND_BYTES;
-    TIME_BYTES + submissions * draw + (COMPLETIONS as usize - submissions) * read + returned
+    START_BYTES
+        + TIME_BYTES
+        + submissions * draw
+        + (COMPLETIONS as usize - submissions) * read
+        + returned
 };
 
 // What a replay found wrong with the first record it could not follow. The last `LogAdvance` of its
@@ -342,6 +358,7 @@ mod tests {
             entry: 4,
             time_page: 3,
             is_connected: true,
+            goes_on: true,
             identity: NonZeroU64::MIN,
             origin_ns: 7_000_000,
             key: [0xA5; 32],

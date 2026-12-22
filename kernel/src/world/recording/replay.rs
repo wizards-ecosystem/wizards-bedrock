@@ -1,4 +1,5 @@
 use core::fmt;
+use core::num::NonZeroU64;
 use core::sync::atomic::Ordering;
 
 use native_abi::message::{BYTES, FLAGS_AT, HANDLES, REPLY};
@@ -25,15 +26,12 @@ pub(super) struct Next {
     bytes: [u8; RECORD_BYTES],
     // 0 while no record is held.
     length: usize,
-    // The one endpoint whose peer the log stands for, and the rights of its handle.
-    outside: Option<(Local<Endpoint>, Rights)>,
 }
 
 impl Next {
     pub(super) const EMPTY: Self = Self {
         bytes: [0; RECORD_BYTES],
         length: 0,
-        outside: None,
     };
 }
 
@@ -93,7 +91,10 @@ impl Recording {
                 _ => None,
             })
             .filter(|start| {
-                start.ring == native_abi::ring::VERSION
+                let first = log.writer().sequence;
+                // The upper half is refused, so no log runs out of numbers.
+                (first == NonZeroU64::MIN || start.goes_on && first.leading_zeros() != 0)
+                    && start.ring == native_abi::ring::VERSION
                     && u64::from(start.entry) == native_abi::entry::VERSION
                     && start.time_page == native_abi::timepage::VERSION
             })
@@ -124,23 +125,42 @@ impl Replaying {
         self.log()?.look(read)
     }
 
-    pub(in crate::world) fn attach(self, world: &World) -> Option<()> {
-        self.log()?.writer.lock_leaf().world = Some(world.node());
-        Some(())
-    }
-
-    pub(in crate::world) fn stand_for(
-        self,
-        endpoint: Local<Endpoint>,
-        rights: Rights,
-    ) -> Option<()> {
-        self.log()?.next.as_ref()?.lock_leaf().outside = Some((endpoint, rights));
-        Some(())
-    }
-
     pub(crate) fn outside(self) -> Option<Local<Endpoint>> {
-        let (endpoint, _) = self.log()?.next.as_ref()?.lock_leaf().outside?;
+        let (endpoint, _) = self.log()?.writer().outside?;
         Some(endpoint)
+    }
+
+    // Passes the record of a world that went on from a snapshot of its checkpoint, which must say what
+    // this one could say of itself. `None` in a world that stopped.
+    pub(super) fn follow(self, context: &mut ThreadContext, clock: &WorldClock) -> Option<bool> {
+        let log = self.log()?;
+        self.0.publish(&log);
+        if !log.await_turn(context) {
+            return None;
+        }
+        if log.went_live() {
+            return Some(false);
+        }
+        let logged = log.look(|event| match event {
+            Event::Start(start) => Some(start),
+            _ => None,
+        });
+        let Some(mut logged) = logged else {
+            return Some(false);
+        };
+        let own = log.going_on(context, clock, logged.snapshot);
+        let agrees = own.is_some_and(|mut own| {
+            let agrees = own == logged;
+            mm::wipe(&mut own.key);
+            agrees
+        });
+        mm::wipe(&mut logged.key);
+        if !agrees {
+            log.refuse(check::KIND);
+            return None;
+        }
+        log.pass();
+        Some(true)
     }
 
     // As `Recording::turn`: the log says what time it is, and a thread that had to wait does not.
@@ -326,18 +346,20 @@ impl Held {
         &self,
         is_connected: bool,
     ) -> Result<Option<(Local<Endpoint>, Rights)>, u32> {
-        let next = self.next.as_ref().ok_or(status::DENIED)?;
+        if self.next.is_none() {
+            return Err(status::DENIED);
+        }
         if self.closed.load(Ordering::Acquire)
             || self.ended.load(Ordering::Acquire)
             || self.check.load(Ordering::Acquire) != 0
         {
             return Err(status::DEAD);
         }
-        let outside = next.lock_leaf().outside;
+        let mut writer = self.writer.lock_leaf();
+        let outside = writer.outside;
         if outside.is_some() != is_connected {
             return Err(status::DENIED);
         }
-        let mut writer = self.writer.lock_leaf();
         if writer.stage != Stage::Fed {
             return Err(status::BUSY);
         }
@@ -407,7 +429,8 @@ impl Held {
     }
 
     // Whether the root handed over everything up to the record that closes this turn: its next
-    // `Time`, `Return` or `End`. Only a guess of when to go on, since the root can still change what
+    // `Time`, `Return` or `End`, or a `Start`, which the world passes before it waits for the `Time`
+    // behind it. Only a guess of when to go on, since the root can still change what
     // it reads. More bytes than any turn takes, or a header no kernel wrote, are left to `load`.
     fn has_turn(&self, end: u64) -> bool {
         let from = self.writer().position;
@@ -429,7 +452,9 @@ impl Held {
             if left < length as u64 {
                 return is_ample;
             }
-            if matches!(kind, Kind::Return | Kind::End) || (kind == Kind::Time && at != from) {
+            if matches!(kind, Kind::Start | Kind::Return | Kind::End)
+                || (kind == Kind::Time && at != from)
+            {
                 return true;
             }
             at += length as u64;
@@ -496,15 +521,19 @@ impl Held {
             next.lock_leaf().bytes[done..done + run.len()].copy_from_slice(run);
             done += run.len();
         }
-        let mut next = next.lock_leaf();
-        let record = Record::read(&next.bytes[..length]).ok_or(check::FORMAT)?;
-        if Event::decode(record).is_none() {
-            return Err(check::FORMAT);
-        }
-        if record.sequence != writer.sequence {
+        let sequence = {
+            let next = next.lock_leaf();
+            Record::read(&next.bytes[..length])
+                .filter(|&record| Event::decode(record).is_some())
+                .map(|record| record.sequence)
+                .ok_or(check::FORMAT)?
+        };
+        if writer.position == 0 {
+            self.writer.lock_leaf().sequence = sequence;
+        } else if sequence != writer.sequence {
             return Err(check::SEQUENCE);
         }
-        next.length = length;
+        next.lock_leaf().length = length;
         Ok(())
     }
 
@@ -530,6 +559,7 @@ impl Held {
         let mut writer = self.writer.lock_leaf();
         writer.position += length as u64;
         writer.sequence = writer.sequence.saturating_add(1);
+        writer.captured = None;
     }
 
     fn compare(&self, kind: Kind, payload: &[u8], inbound: Option<Inbound<'_>>) -> Result<(), u64> {

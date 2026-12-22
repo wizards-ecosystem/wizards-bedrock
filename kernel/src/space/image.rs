@@ -21,6 +21,8 @@ pub(crate) struct Image {
     records: Pages<Records>,
     accessed: Pages<Bitmap>,
     held: Pages<Held>,
+    // Where the space's next placement draws from, for a clone that is the same world.
+    placement: u64,
 }
 
 // Each captured object beside the owner's sealed copy of it.
@@ -247,6 +249,7 @@ impl Image {
             records: Pages::build(&mut earmark, 1),
             accessed: Pages::build(&mut earmark, blocks),
             held: Pages::EMPTY,
+            placement: space.placement_cursor(),
         };
         let records = image.records.get_mut(0).ok_or(status::DEAD)?;
         let mut page = 0;
@@ -420,7 +423,7 @@ impl Image {
         context: &mut ThreadContext,
         owner: &World,
         to: &World,
-        isolated: bool,
+        (isolated, goes_on): (bool, bool),
     ) -> Result<(Space, Earmark), u32> {
         if self.owner != owner.node() || !to.scheduler_path().contains(self.owner) {
             return Err(status::DENIED);
@@ -447,6 +450,9 @@ impl Image {
         }
         .map_err(|_| status::NO_MEMORY)?;
         let mut space = Space::new(address, to.placement_seed(), &mut tables);
+        if goes_on {
+            space.counter = self.placement;
+        }
         let mut restore = Restore {
             context,
             owner,
