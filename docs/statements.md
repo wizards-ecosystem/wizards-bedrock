@@ -473,7 +473,8 @@ in it.
   and value, and no input makes it panic.
 - **Hostile program.** Nothing a program writes into its session or its channel makes the stack
   read or write outside that session's object, wait for the program, panic or end. A message of no
-  known form, or one out of its order, ends the session and touches no other.
+  known form, or a request out of its order, ends the session and touches no other. The channel is
+  not read after the greeting.
 - **Separate tenants.** A session acts on the one tenant the supervisor opened it for. No message
   names a tenant, and an area, a claim and a listener are looked up only among that tenant's.
 - **Claims.** Each accepted connection is adopted at most once, by the first session of its tenant that

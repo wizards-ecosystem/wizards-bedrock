@@ -180,13 +180,15 @@ impl Client {
 
     fn ask(&mut self, request: Request) -> Result<Event, Failure> {
         self.request(request)?;
+        // Its own count, since `wait` must still see a raise that also told of a connection.
+        let mut seen = self.seen;
         loop {
             if let Some(answer) = self.take_event()? {
                 return Ok(answer);
             }
             self.flush()?;
             if self.events.prepare_sleep().map_err(broken)? {
-                self.sleep()?;
+                seen = sleep(seen)?;
             }
             self.events.end_sleep();
         }
@@ -240,7 +242,7 @@ impl Client {
             }
         }
         if idle {
-            self.sleep()?;
+            self.seen = sleep(self.seen)?;
         }
         self.events.end_sleep();
         for slot in &mut self.slots {
@@ -253,13 +255,12 @@ impl Client {
             Some(_) => Err(Failure::Child),
         }
     }
+}
 
-    fn sleep(&mut self) -> Result<(), Failure> {
-        let count = crate::event::wait(self.seen, u64::MAX);
-        if count.cast_signed() <= 0 {
-            return Err(Failure::Child);
-        }
-        self.seen = count;
-        Ok(())
-    }
+// Answers the count once it is not `seen`.
+fn sleep(seen: u64) -> Result<u64, Failure> {
+    let count = crate::event::wait(seen, u64::MAX);
+    (count.cast_signed() > 0)
+        .then_some(count)
+        .ok_or(Failure::Child)
 }

@@ -222,13 +222,18 @@ impl Attachment {
                 slot.blocked = false;
                 Ok(Some(Event::Adopted(Ok(()))))
             }
-            Request::Close { area } => match &mut self.slots[area.index()].stream {
-                Some(stream) if !stream.closing => {
-                    stream.closing = true;
-                    Ok(None)
+            Request::Close { area } => {
+                let slot = &mut self.slots[area.index()];
+                match &mut slot.stream {
+                    Some(stream) if !stream.closing => {
+                        stream.closing = true;
+                        // The program is given nothing more, so room for it is no reason to wake.
+                        slot.blocked = false;
+                        Ok(None)
+                    }
+                    _ => Err(Failure::Child),
                 }
-                _ => Err(Failure::Child),
-            },
+            }
         }
     }
 
@@ -244,14 +249,20 @@ impl Attachment {
         if self.event == 0 {
             return Ok(true);
         }
-        let mut idle = if self.events.has_room().map_err(broken)? {
+        let room = self.events.has_room().map_err(broken)?;
+        let mut idle = if room {
             self.requests.prepare_sleep()
         } else {
             self.events.prepare_sleep()
         }
         .map_err(broken)?;
-        for slot in self.slots.iter_mut().filter(|slot| slot.stream.is_some()) {
+        for slot in &mut self.slots {
+            let Some(stream) = &slot.stream else {
+                continue;
+            };
             if slot.drained {
+                // A close waits only for room to tell of it.
+                idle &= !(room && stream.closing);
                 idle &= slot.outbound.prepare_sleep().map_err(broken)?;
             }
             if slot.blocked {
