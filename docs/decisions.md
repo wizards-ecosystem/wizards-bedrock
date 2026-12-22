@@ -2629,6 +2629,60 @@ number and is added here, as one entry or as an amending id on the entry it chan
   where no capture is admitted. Exports and imports are compared by digest and by a replay from the
   import, and an increment must be at most a quarter of the whole. One machine makes and reads them
   all, so two unlike machines are covered only by altering the stream's header. Amends D-1067.
+- **D-1115** `cargo xtask takeover-check` runs the machines, the arbiter and the client in one
+  network and PID namespace, joined by a hub of its own that carries one frame at a time. Every
+  frame then has one place in one order, and a claim about what was sent before what can be judged.
+  A check that is killed leaves no machine behind, not even a stopped one.
+- **D-1116** A takeover is judged by the frames, and a machine's reports only add to that. A machine
+  that is wrong about its role would report the same mistake.
+- **D-1117** The harness reads the link between the machines and holds a paired primary to what its
+  standby had confirmed. That shows a primary that does not wait in normal operation, where a loss
+  would have to fall in the right microseconds.
+- **D-1118** A loss falls while the hub holds every frame, at a moment named by the exchange and not
+  by a clock. It ends as the next term is granted, some time after the service answers again, or at
+  a drawn time whatever has happened by then, because the old and the new primary meet only around
+  the grant. A seed repeats the kinds, moments, ends and order of the losses. It does not repeat the
+  timing or which kind of standby a machine becomes.
+- **D-1119** No loss falls while a term is asked for and not yet granted. A term granted to a
+  machine that dies before it learns of it has no successor, and the arbiter alone cannot mend that.
+- **D-1120** An old holder may still send what was already acknowledged by the time its successor
+  spoke. It has five seconds to fall silent, from when its loss has ended and the successor has
+  spoken. Late answers harm nobody, and a machine that never stops is still caught.
+- **D-1121** The check prints the delay and the client's longest wait from each loss until the pair
+  is whole again, and holds neither to a target. The delay of a pair includes the hub's reading of
+  the link and a second machine on the same host, and hosted machines differ too much for one limit.
+- **D-1122** A machine of the pair reports by the exit status of a program and leaves the verdict to
+  the host. The shipped kernel then needs no channel of its own for the check.
+- **D-1123** Each loss explains exactly one new term, or none or one if it ended at a time of its
+  own. The check compares the newest term with that before each loss and before the end, so a pair
+  that splits when nothing was taken away fails.
+- **D-1124** A standby's digest must also be a primary's. The one exception at each takeover is its
+  newest digest, if the primary it followed was killed and had reported nothing after the last
+  digest the two share. A digest that a live replay reached has a report of its own, since an
+  imported snapshot shows nothing about the replay.
+- **D-1125** A machine that holds a world keeps a base snapshot and every log byte since its
+  `Start`, apart from the kernel's log. Takeover, joining and the final check all start from these
+  two. A base is replaced only once the standby has answered with the same digest. A machine that
+  finds its copy wrong serves nobody from it: it begins again with a new identity, or stops if it
+  has already claimed, and the primary goes on alone.
+- **D-1126** A checkpoint is asked for by an empty message. The holder stops giving the world
+  frames, asks, and freezes when the world says it goes. After a takeover it probes instead, since
+  the word may have been lost with the old holder, and it empties the channel before the world goes
+  on.
+- **D-1127** A joiner gets the current base and the kept log. No checkpoint is taken for it, and the
+  pair forms only when it lacks at most 64 KiB, so no frame waits for a snapshot's transfer.
+- **D-1128** The standby waits 2 seconds without a word and the primary 3. Signs of life go out
+  every 200 ms, and the longest pause seen without a loss was about a quarter of a second. The
+  standby is the shorter one so that it asks first when only the link is lost. A joiner has 30
+  seconds, and the holder drops it as soon as the world or the kept log would have to wait for it.
+- **D-1129** Snapshot work stays in the main loop, because only the process that made a snapshot can
+  use it. The cost is a pause of about 10 ms to a quarter of a second for each MiB of log, depending
+  on the host. Revisit if the kernel can digest in the background.
+- **D-1130** A standby acknowledges before its replay gets the log. An acknowledgement says the log
+  is held, not replayed, so the holder's frames need not wait for the replay.
+- **D-1131** A holder with a live world announces the service's address each second and when a
+  joiner connects, since a late frame or a lost announcement can point a switch at the wrong
+  machine. One that claims does not, because it may already have lost the term.
 
 ## Build, gate and release
 
