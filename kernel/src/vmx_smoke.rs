@@ -1,3 +1,5 @@
+use core::fmt;
+
 use boot_record::{Record, Verdict};
 use native_abi::guest::{Event, Exit, Resume, Width};
 use wost::arch::current::vmx::{self, Clock, Counter, Guest, Refusal, RunRefusal, Start};
@@ -49,6 +51,18 @@ enum Failure {
     Wrong(&'static str, u64),
 }
 
+impl fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(reason) => write!(formatter, "{reason}"),
+            Self::Run(reason) => write!(formatter, "the guest could not run: {reason:?}"),
+            Self::Arena(reason) => write!(formatter, "{reason}"),
+            Self::Unexpected(what, exit) => write!(formatter, "{what} exited with {exit:?}"),
+            Self::Wrong(what, found) => write!(formatter, "{what} is {found:#x}"),
+        }
+    }
+}
+
 impl From<Refusal> for Failure {
     fn from(reason: Refusal) -> Self {
         Self::Refused(reason)
@@ -60,7 +74,7 @@ pub(crate) fn run(context: &mut ThreadContext) {
     let result = exercise(context);
     match &result {
         Ok(()) => info!("vmx-smoke: guest exits, interrupts and clones verified"),
-        Err(reason) => error!("vmx-smoke: {reason:?}"),
+        Err(reason) => error!("vmx-smoke: {reason}"),
     }
     let passed = result.is_ok();
     info!(

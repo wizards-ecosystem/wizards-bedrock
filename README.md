@@ -52,7 +52,7 @@ cargo xtask e1000e-check       compare fenced and kernel 82574L on four CPUs in 
 cargo xtask net-check          exchange Ethernet batches across a fenced driver reconnect
 cargo xtask net-bench          compare four-processor VirtIO networking on Linux TAP
 cargo xtask vmware             generate vm/self-test/ (add --shipped for vm/shipped/)
-cargo xtask vmx-smoke          run real-mode and long-mode guests under QEMU with nested VMX
+cargo xtask vmx-smoke          run a small 64-bit guest and four clones under QEMU with nested VMX
 cargo xtask linux-image        write the reference Linux kernel, initramfs and root to target/linux/
 cargo xtask linux-image-plan   plan a bzImage's guest load and 64-bit entry for a RAM size
 cargo xtask ipc-bench          generate vm/ipc-bench/ for cross-world channel throughput

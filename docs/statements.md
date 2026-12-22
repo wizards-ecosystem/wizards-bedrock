@@ -16,7 +16,8 @@ against them. A statement changes only together with the code it governs.
 - **W^X per frame.** A frame is writable or sealed. In every address space, the direct map included,
   no mapping of a writable frame is executable and no mapping of a sealed frame is writable. A frame
   becomes sealed only when no writable mapping of it remains in any table or TLB, and writable again
-  only after it is released and no mapping of it remains.
+  only after it is released and no mapping of it remains. A guest's nested tables are the one
+  exception: they let the guest execute its own writable pages, which no address space maps.
 - **Zero on crossing.** A frame that passes from one owner to another holds only zeros at that
   moment. Memory that ring 3 or a device can reach is built only from frames known to be zero.
 - **Boot provenance.** Only the memory map the bootloader handed over can start the allocator or

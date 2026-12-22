@@ -510,7 +510,7 @@ pub fn enable_speculation_controls() -> Speculation {
     posture
 }
 
-fn speculation_posture() -> Speculation {
+pub(super) fn speculation_posture() -> Speculation {
     // A nonexistent leaf may alias another answer and must not authorize the capabilities MSR read.
     let leaf = if max_leaf(0) >= 7 {
         cpuid(7, 0)

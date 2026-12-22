@@ -331,7 +331,7 @@ impl AddressSpace {
         }
         let table = PhysicalAddress::from_entry(entry);
         // A kernel-frame table from a self-test door is not this space's to return.
-        if !ArenaFrame::is_linked_table(table, arena) {
+        if !ArenaFrame::is_linked(table, arena, FrameKind::Table) {
             return;
         }
         let Ok(entries) = Entries::at(table) else {
@@ -387,7 +387,7 @@ impl Drop for Pruned {
             head.write(Entry::ABSENT);
             // SAFETY: `prune` unlinked this table of the arena from its one slot and put it on
             // this list only, so no other token for it exists.
-            let frame = unsafe { ArenaFrame::from_link(table, arena) };
+            let frame = unsafe { ArenaFrame::from_link(table, arena, FrameKind::Table) };
             if complete {
                 drop(frame);
             } else {

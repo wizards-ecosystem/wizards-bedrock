@@ -389,6 +389,10 @@ impl Mappings {
         (self.readable.load(Ordering::Acquire), ever, awaited)
     }
 
+    fn is_untouched(&self) -> bool {
+        !self.ever.load(Ordering::Acquire)
+    }
+
     fn retire(&self) -> Flush {
         let (readable, _, flush) = self.seal();
         assert!(
@@ -434,7 +438,7 @@ impl ArenaFrame {
         self.kind
     }
 
-    fn span(&self) -> DirectSpan<'_> {
+    pub(super) fn span(&self) -> DirectSpan<'_> {
         // SAFETY: this handle keeps the frame charged to its arena, its leaf is writable while it
         // is an `ArenaFrame`, and its bytes back no Rust value.
         let span = unsafe { DirectSpan::from_proven_run(self.address(), FRAME_BYTES as u64) };
@@ -460,41 +464,48 @@ impl ArenaFrame {
         &self.mappings
     }
 
-    // A page table names its tables by their links alone; the frame stays charged and counted as
-    // a token until `from_link` rebuilds it.
+    // A table names the frames below it by their links alone; a linked frame stays charged and
+    // counted as a token until `from_link` rebuilds it.
     pub(crate) fn into_link(self) -> super::PhysicalAddress {
         assert!(
-            self.kind == FrameKind::Table,
-            "only a page-table frame lives as a link"
+            self.kind != FrameKind::ArenaObject && self.mappings.is_untouched(),
+            "only a table or a data frame no user leaf ever named lives as a link"
         );
         ManuallyDrop::new(self).address()
     }
 
-    // Whether `address` is a table frame of `arena`, as `into_link` left it.
-    pub(crate) fn is_linked_table(address: super::PhysicalAddress, arena: ArenaId) -> bool {
+    // Whether `address` is a frame of `arena` and `kind`, as `into_link` left it.
+    pub(crate) fn is_linked(
+        address: super::PhysicalAddress,
+        arena: ArenaId,
+        kind: FrameKind,
+    ) -> bool {
         let Ok(frame) = usize::try_from(address.get() / FRAME_BYTES as u64) else {
             return false;
         };
         let _guard = FRAMES.lock_leaf();
         let record = table::read(frame);
-        matches!(record.owner(), Owner::Arena(index, FrameKind::Table) if index == arena.record())
-            && record.access() == Access::Writable
+        record.owner() == Owner::Arena(arena.record(), kind) && record.access() == Access::Writable
     }
 
     /// # Safety
     ///
     /// `address` came from `into_link` on a token of `arena`, and no token for it was rebuilt
     /// since, so the result is the frame's only handle.
-    pub(crate) unsafe fn from_link(address: super::PhysicalAddress, arena: ArenaId) -> Self {
+    pub(crate) unsafe fn from_link(
+        address: super::PhysicalAddress,
+        arena: ArenaId,
+        kind: FrameKind,
+    ) -> Self {
         assert!(
-            Self::is_linked_table(address, arena),
-            "a table link at {:#x} names no table frame of its arena",
+            Self::is_linked(address, arena, kind),
+            "a link at {:#x} names no {kind:?} frame of its arena",
             address.get()
         );
         Self {
             frame: (address.get() / FRAME_BYTES as u64) as usize,
             arena,
-            kind: FrameKind::Table,
+            kind,
             mappings: Mappings::new(),
         }
     }

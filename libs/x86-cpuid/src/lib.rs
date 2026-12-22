@@ -28,6 +28,7 @@ mod capability {
     pub(super) const RDCL_NO: u64 = 1 << 0;
     pub(super) const IBRS_ALL: u64 = 1 << 1;
     pub(super) const RSBA: u64 = 1 << 2;
+    pub(super) const SKIP_L1DFL_VMENTRY: u64 = 1 << 3;
     pub(super) const MDS_NO: u64 = 1 << 5;
     pub(super) const TAA_NO: u64 = 1 << 8;
     pub(super) const SBDR_SSDP_NO: u64 = 1 << 13;
@@ -268,6 +269,15 @@ impl Speculation {
 
     pub const fn has_predictor_barrier(&self) -> bool {
         self.predictor_barrier
+    }
+
+    // Whether a guest that fills its own page tables cannot read this processor's L1 data cache.
+    pub const fn guests_cannot_sample_l1(&self) -> bool {
+        self.rdcl_no() || self.has(capability::SKIP_L1DFL_VMENTRY)
+    }
+
+    pub const fn capabilities(&self) -> Option<u64> {
+        self.capabilities
     }
 
     const fn rdcl_no(&self) -> bool {

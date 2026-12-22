@@ -187,11 +187,10 @@ cooperative leaf's continuations, drained rings and private memory handles.
 `cargo xtask world-check` measures sixteen concurrent clones and resume from
 the store on both supported NVMe block sizes.
 
-Phase 12 has an opt-in VMX witness, not a Linux box. It exercises a pinned virtual processor,
-real-mode exits and a long-mode store and load at guest physical address 2 MiB. To qualify that
-path, run the witness under KVM and check a fresh Workstation transcript. Compiling the image
-does not exercise VMX. Linux boot, guest devices and cloning a booted box remain separate
-requirements. `cargo xtask linux-image` builds the reference kernel, initramfs and root image, and
+Phase 12 has the guest engine and an opt-in witness, not a Linux box. The witness runs a small
+64-bit guest through port access, interrupts, a freeze and four clones. To qualify that path, run
+it under KVM and check a fresh Workstation transcript. Compiling the image does not exercise VMX.
+Linux boot, guest devices and cloning a booted box remain separate requirements. `cargo xtask linux-image` builds the reference kernel, initramfs and root image, and
 `cargo xtask linux-image-plan` plans a Linux image's load and entry state. No Bedrock guest is
 loaded from either.
 

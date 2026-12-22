@@ -407,7 +407,7 @@ static MDS_CLEAR: AtomicU8 = AtomicU8::new(0);
 // Read-only in the stripped root, so `verw` writes no scratch byte onto the scrubbed stack.
 #[used]
 #[unsafe(link_section = ".kpti.rodata.verw_selector")]
-static KPTI_VERW_SELECTOR: u16 = segment::KERNEL_DATA_BITS;
+pub(super) static KPTI_VERW_SELECTOR: u16 = segment::KERNEL_DATA_BITS;
 
 pub fn enable_buffer_clear() {
     MDS_CLEAR.store(1, Ordering::Release);

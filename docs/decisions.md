@@ -1906,6 +1906,21 @@ number and is added here, as one entry or as an amending id on the entry it chan
   published there include squashfs but neither erofs nor ext4. The format is read-only by
   construction, and stored blocks need no compressor in `xtask` and no inflation in the guest.
   `crun` and `jq` are the static binaries of their projects' tagged releases for the same reason.
+- **D-923** A guest's virtual processor is a value its caller runs, not an attribute of a thread
+  (replaces D-908). The box's monitor already has a thread that waits for the next exit, and a
+  second thread would add a switch to every port access. Nothing of the guest stays on a processor
+  between runs, so the caller may migrate and a freeze needs no cooperation from the guest.
+- **D-924** The nested tables are the only record of a guest's frames, and guest pages are writable
+  and executable inside the guest alone (replaces D-914, D-916 and D-917). An operating system
+  writes and runs its own pages constantly, and the sealed-code path cost an exit and a machine-wide
+  flush for each. The guest gains nothing by it, since no address space of the host maps its pages.
+- **D-925** A clone links the image's nested tables instead of filling an empty space on demand.
+  Reads of the image then take no exit, and a write costs one copy of the page and at most three
+  tables. The image is a separate copy in the root arena, because frames cannot change arenas and
+  the frozen box may be deleted before its clones.
+- **D-926** The guest starts and stays in 64-bit mode with no local APIC, no extended state past
+  SSE and no hardware random source. Linux needs none of them, each would add state to every
+  freeze, and a random instruction would let copies diverge from what the box's stream gives them.
 
 ## Build, gate and release
 

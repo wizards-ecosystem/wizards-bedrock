@@ -1,8 +1,10 @@
+pub(crate) mod counted;
 mod direct;
 mod dma;
 mod firmware;
 mod frame;
 pub mod heap;
+pub(crate) mod nested;
 pub mod pool;
 #[cfg(feature = "selftest")]
 mod selftest;

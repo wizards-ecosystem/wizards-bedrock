@@ -135,11 +135,11 @@ impl AddressSpace {
             return;
         };
         let mut found = |table: PhysicalAddress| {
-            if ArenaFrame::is_linked_table(table, arena) {
+            if ArenaFrame::is_linked(table, arena, FrameKind::Table) {
                 // SAFETY: the table frames of this arena under these roots were linked by
                 // `into_link` for this space alone, each in one slot, and the walk visits each
                 // slot once, so this is each frame's only token.
-                each(unsafe { ArenaFrame::from_link(table, arena) });
+                each(unsafe { ArenaFrame::from_link(table, arena, FrameKind::Table) });
             }
         };
         below(roots.full_root(), 0..ENTRIES / 2, 0, &mut found);

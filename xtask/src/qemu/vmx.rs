@@ -14,7 +14,7 @@ use crate::paths::{Paths, RunDirectory};
 
 const DEADLINE: Duration = Duration::from_secs(120);
 pub(crate) const VMX_SMOKE_PASSED: &str =
-    "[info ] vmx-smoke: real-mode and long-mode exits verified";
+    "[info ] vmx-smoke: guest exits, interrupts and clones verified";
 
 pub(crate) fn vmx_smoke(paths: &Paths) -> Result<()> {
     require_kvm()?;
@@ -65,10 +65,7 @@ pub(crate) fn vmx_smoke(paths: &Paths) -> Result<()> {
                     result.expected == 1 && result.is_clean_pass(),
                     "VMX witness failed"
                 );
-                ensure!(
-                    expected_exit,
-                    "VMX witness did not confirm both guest modes"
-                );
+                ensure!(expected_exit, "VMX witness did not confirm its guest");
                 ensure!(
                     dma_fence && protections && processor,
                     "VMX boot evidence incomplete"

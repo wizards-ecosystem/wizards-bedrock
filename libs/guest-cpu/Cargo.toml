@@ -1,0 +1,14 @@
+[package]
+name = "guest-cpu"
+description = "What a guest's virtual processor may see and change, and its nested page entries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+native-abi.workspace = true

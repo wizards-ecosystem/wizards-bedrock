@@ -21,6 +21,7 @@ bedrock-sha256.workspace = true
 e1000e.workspace = true
 address.workspace = true
 frame-space.workspace = true
+guest-cpu.workspace = true
 memory-map.workspace = true
 mmio-range.workspace = true
 native-abi.workspace = true

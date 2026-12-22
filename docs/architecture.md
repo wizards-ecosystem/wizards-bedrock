@@ -1046,51 +1046,43 @@ The kernel restores all processes before allowing any to return to user mode.
 
 ### Virtual processor entry
 
-The opt-in VMX smoke image allocates one VMXON region, VMCS, a four-level EPT root and guest
-frames from the root arena. A dedicated world thread owns this virtual processor and starts pinned
-to one host processor. EPT tables remain charged `Table` tokens separate from native page-table
-links. An arena-backed owner graph spans the first 1 GiB of guest physical space: eight lazy
-directory chunks each cover 64 regions, each populated 2 MiB region owns its page table, and eight
-lazy slot pages per region hold up to 64 typed guest frames each. A sealed code frame has a
-read-execute EPT leaf; writable data frames have read-write, non-executable leaves. The mapper
-checks page alignment, range, duplicates, arena ownership and frame kind before publishing a leaf.
-The smoke populates twenty-two guest pages across two regions, including a second slot page and
-five guest page-table frames. The real-mode guest accesses the low pages. A separate 64-bit entry uses
-four-level guest paging to store and reload a 64-bit word at guest physical address 2 MiB. At
-the final `VMCALL`, the host checks all sixteen general registers and reads the word back from
-the owning frame. The witness requires VMX, unrestricted guest execution, IA-32e guest entry,
-write-back EPT and single-context INVEPT. With interrupts disabled on that processor, the smoke
-sends a self-reschedule IPI and waits for its APIC request bit before entering the guest.
-External-interrupt exiting leaves that request pending. The host clears the VMCS, invalidates EPT,
-leaves VMX and waits for native IDT delivery before relaunching the saved guest state on the pinned
-processor. The native reschedule handler owns the only APIC acknowledgment. A bounded exit count
-also handles external interrupts between later guest entries. An NMI exit is terminal, matching the
-native NMI policy. The real-mode guest writes both data pages, issues `VMCALL`, then resumes the
-same VMCS through a second `VMCALL`. The host checks both exits,
-advances guest RIP and reads back data from both adjacent and sparse guest pages. Each entry
-installs its own host stack and return RIP. A guest register image retains all general registers
-across the two entries; the exit path
-restores the host's callee-saved registers before returning to Rust. One additional arena frame
-holds separate host and guest XSTATE images. Entry saves host state and restores guest state;
-exit saves guest state and restores host state before handling the exit. The guest cannot set
-CR4.OSXSAVE. The smoke guest changes its 16-bit registers and x87 control word, then writes
-retained values to the data pages after `VMRESUME`.
-The guest also writes a `VMCALL` into a third, writable page, then jumps into it. The resulting
-EPT instruction-fetch violation identifies the page. The host clears its writable leaf and runs
-single-context INVEPT before clearing the VMCS and leaving VMX. It restores interrupts, seals the
-frame and waits for the direct-map flush before publishing a read-execute EPT leaf. A new VMXON
-interval loads the preserved VMCS and relaunches the guest at the faulting RIP; the generated
-`VMCALL` must exit. The active EPT owner releases its frames only after VMCS clear and INVEPT
-succeed. The long-mode entry sets guest CR3 to its arena-owned PML4, enables paging and PAE with
-IA-32e guest controls and EFER, and uses a GDT and TSS in mapped guest RAM. The VMX root interval
-keeps the current VMCS and saved host selectors together. Guest entry requires both. Interrupt
-service and sealing leave root operation only after clearing the current VMCS and invalidating EPT.
-Both reload the preserved VMCS and refresh host state on re-entry. VMX shutdown restores CR4 and
-the host selectors; every populated EPT leaf and directory link is cleared, then sealed frames
-are released with a direct-map flush after interrupts are restored. An uncertain clear or
-invalidation retains the entire arena-backed owner graph. Native freeze and snapshot refuse a
-world with a virtual processor thread. The bounded smoke exercises guest interruption and native
-service, but does not establish sustained guest scheduling or boot Linux.
+`wost::arch::current::vmx::Guest` is guest RAM from physical address zero and one virtual processor
+in 64-bit mode, for an Intel processor with VMX, nested paging, true controls and the preemption
+timer. `supported` refuses any other processor, and one whose L1 data cache a guest could read. The
+rules that need no hardware are in `libs/guest-cpu`: the CPUID answers, which control register bits
+and model-specific registers the guest may have, how events are delivered again, and the form of a
+nested entry.
+
+`run` keeps the guest on a processor for one interval at a time. An interval disables interrupts,
+enters VMX root operation, loads the control structure, swaps extended state and enters the guest.
+It ends by clearing the control structure and leaving root operation, so nothing of the guest stays
+on the processor and the thread may resume it on another. A host interrupt ends the interval with
+the interrupt still pending. The processor then delivers it through the native table, and the
+caller's `proceed` decides whether the guest goes on. An NMI or machine check that arrives while
+the guest runs is terminal, as it is natively. An interval writes only the host fields that differ
+from the last ones written, and drops cached nested translations when the guest last ran elsewhere
+or its tables changed under it.
+
+The engine answers CPUID, control and debug register, model-specific register, time stamp counter,
+`HLT` and cache exits itself. `run` returns for port access, a halt, an open interrupt window, a
+deadline, an access past the end of RAM, a page the arena cannot supply, and a shutdown, which
+includes any attempt to leave 64-bit mode. String port access is unsupported. Breakpoint registers
+hold what the guest writes and never arm. An interrupt handed to `run` stays pending until the
+guest can take it, and is held again when an exit cuts its delivery short. The time stamp counter
+is the processor's plus an offset, or a value the caller serves on each read.
+
+`mm::nested::NestedSpace` holds the memory. The processor walks four levels of tables whose entries
+alone name the frames below them. A page is absent until the first touch, which takes a zeroed
+frame from the guest's arena. `freeze` copies the touched pages, their tables and the processor
+state into another arena as a counted `GuestImage`. `restore` links the image's top table into an
+empty space without write permission, so its cost does not depend on RAM or on what the image
+holds. Reads then go straight to the image. The first write below a shared entry copies the tables
+on its path, at most three, and the one page. Dropping a guest frees what it owns. The last holder
+of an image frees the image.
+
+The opt-in `vmx-smoke` image runs a small 64-bit guest that writes and reads ports, checks a masked
+CPUID leaf, halts, and counts interrupts. It then freezes the guest and runs four copies against
+the same image, each with its own count.
 
 ### Devices of a box
 
@@ -1783,7 +1775,7 @@ closes its output before it exits.
 `cargo xtask vmware` generates `vm/self-test/` or `vm/shipped/` with the same devices in VMware form
 and four virtual CPUs. With `--vmx-smoke` it generates a separate one-processor machine with
 nested virtualization enabled. Its transcript and the opt-in KVM run each require exactly one
-confirmation of both guest modes and a clean one-check verdict. The normal gate compiles the VMX
+confirmation of the guest and its clones and a clean one-check verdict. The normal gate compiles the VMX
 image's feature set but never enters a guest.
 
 `libs/linux-boot` plans how a Linux kernel enters a guest through the 64-bit boot protocol entry.

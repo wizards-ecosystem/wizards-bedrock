@@ -18,6 +18,7 @@ members = [
     "libs/entropy",
     "libs/fat32",
     "libs/frame-space",
+    "libs/guest-cpu",
     "libs/handle-space",
     "libs/image-authority",
     "libs/image-store",
@@ -80,6 +81,7 @@ default-members = [
     "libs/entropy",
     "libs/fat32",
     "libs/frame-space",
+    "libs/guest-cpu",
     "libs/handle-space",
     "libs/image-authority",
     "libs/image-store",
@@ -145,6 +147,7 @@ elf64 = { path = "libs/elf64" }
 entropy = { path = "libs/entropy" }
 fat32 = { path = "libs/fat32" }
 frame-space = { path = "libs/frame-space" }
+guest-cpu = { path = "libs/guest-cpu" }
 handle-space = { path = "libs/handle-space" }
 image-authority = { path = "libs/image-authority" }
 image-store = { path = "libs/image-store" }
