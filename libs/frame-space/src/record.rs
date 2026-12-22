@@ -228,8 +228,10 @@ impl Record {
     )]
     pub fn quarantined(self, arena: ArenaIndex) -> Option<Self> {
         match self.owner {
-            Owner::Arena(index, FrameKind::ArenaData | FrameKind::Table)
-                if index.0 == arena.0 && matches!(self.access, Access::Writable) =>
+            Owner::Arena(index, kind)
+                if index.0 == arena.0
+                    && matches!(kind, FrameKind::ArenaData | FrameKind::Table)
+                    && matches!(self.access, Access::Writable) =>
             {
                 Some(Self {
                     owner: Owner::Device,

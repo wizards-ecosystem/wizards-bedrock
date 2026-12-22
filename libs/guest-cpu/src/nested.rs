@@ -124,7 +124,7 @@ proof fn lemma_device(address: u64)
             let entry = Entry((address & ADDRESS) | READ | WRITE | IGNORE_GUEST_TYPE | DEVICE);
             &&& entry.spec_state() == State::Device
             &&& entry.0 == proof::frame(address) | 0x0020_0000_0000_0043
-            &&& entry.0 & EXECUTE == 0
+            &&& entry.0 & 4 == 0
         }),
 {
     lemma_bits();
