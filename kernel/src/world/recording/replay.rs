@@ -96,8 +96,11 @@ impl Recording {
 
     // A replay ends where its log does, so its thread waits here for the ending it will be held to.
     pub(crate) fn await_ending(self, context: &mut ThreadContext) {
-        if let Some(log) = self.replaying().and_then(Replaying::log) {
-            log.await_turn(context);
+        if let Some(log) = self.replaying().and_then(Replaying::log)
+            && log.await_turn(context)
+            && log.is_cut()
+        {
+            log.kill();
         }
     }
 }
@@ -448,16 +451,21 @@ impl Held {
     // A killed recording may end anywhere, so there the replay is killed too. Anything else that the
     // world did not expect stops it.
     fn refuse(&self, reason: u64) {
-        let killed = self.look(|event| match event {
+        if self.is_cut() {
+            self.kill();
+        } else {
+            self.stop(reason);
+        }
+    }
+
+    fn is_cut(&self) -> bool {
+        self.look(|event| match event {
             Event::End {
                 kind: wait::KILLED, ..
             } => Some(()),
             _ => None,
-        });
-        match killed {
-            Some(()) => self.kill(),
-            None => self.stop(reason),
-        }
+        })
+        .is_some()
     }
 
     // The first failure stands, and a stopped world never enters ring 3 again.
