@@ -2601,6 +2601,34 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-1108** Log positions between machines count from the start of the world's one log, across
   snapshots and takeovers, and are ends of whole records, because a takeover accepts no part of a
   record and each kernel counts from the start its own replay began at.
+- **D-1109** A recorded world that leaves a checkpoint where it was captured writes a later `Start`,
+  which names the newest finished snapshot taken there, and leaves with the registers of a new
+  thread. A snapshot has no registers, so this is the only state that both the world and a clone of
+  that snapshot can have. None is written while the world holds an open endpoint other than its
+  outside one, since no snapshot has that endpoint's queue. So one log goes on across any number of
+  snapshots, and a follower may drop all of it before the newest one it holds. Amends D-1026 and the
+  `Start` record.
+- **D-1110** A replay passes a later `Start` only where a capture would be admitted. The record
+  comes from the root, and without the check a forged one would let a thread enter ring 3 at a place
+  and on a stack that nobody had looked at.
+- **D-1111** `WorldExport` and `WorldImport` carry a resident snapshot as one stream in a memory
+  object, whole or as what differs from a base, and keep the identity drawn at its capture. A log
+  can then replay on a machine where its world never ran. A digest as identity was left out, because
+  it would hash the whole image while the world stands still. The SHA-256 at the end of the stream
+  finds damage and not forgery, so an identity names one image only among streams that a kernel
+  exported. Amends D-1026, by which a log replayed only in the machine that still held the snapshot.
+- **D-1112** An import names the caller's code quota, because a stream can carry executable pages
+  and must bring in no more code than `MemorySeal` would with the same handle.
+- **D-1113** A snapshot stream names the cache colours, the enabled extended-state components and
+  the feature words of its processor, and an import that finds one different on its own is refused
+  `UNAVAILABLE`. A frame grant is a mask of colours, and a program may have chosen its instructions
+  by the features. Translating the mask would change the digest and still not move the program. The
+  words that name the model are left out, so machines of like features qualify.
+- **D-1114** `cargo xtask replay-check` also runs a program that goes on past two snapshots, one
+  that calls out of its world while its log wraps and is handed over in parts, and one that parks
+  where no capture is admitted. Exports and imports are compared by digest and by a replay from the
+  import, and an increment must be at most a quarter of the whole. One machine makes and reads them
+  all, so two unlike machines are covered only by altering the stream's header. Amends D-1067.
 
 ## Build, gate and release
 
