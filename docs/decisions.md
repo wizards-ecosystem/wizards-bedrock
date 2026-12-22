@@ -2071,6 +2071,44 @@ number and is added here, as one entry or as an amending id on the entry it chan
   hold every right the slot kept, because granting the slot's rights regardless would let a clone
   widen a weakened endpoint.
 
+## Networking
+
+- **D-974** The network protocol core is `libs/net-core`, written here, IPv4 only, with no unsafe
+  code, no allocation and no dependency. An existing stack was the alternative. The only sound
+  candidate carries a licence outside the closed list, draws initial sequence numbers from a shared
+  generator that a peer can predict, lets any reset inside the window end a connection, and treats a
+  sequence mistake as a panic, which would end the service for every tenant. The cost is a TCP with
+  no field history, so nothing is claimed for it until it has run against another system with loss
+  and reordering.
+- **D-975** The core accepts untagged Ethernet, ARP for IPv4 and whole IPv4 datagrams, and answers
+  anything else with a typed error. A fragment is counted and dropped. That departs from RFC 1122,
+  because reassembly holds memory for a peer that has proved nothing.
+- **D-976** TCP state holds positions and takes its storage on each call. A byte ring is a head, a
+  length and a capacity, and out of order data is at most four ranges with the farthest dropped when
+  full. Sequence numbers have named comparisons and a window test instead of ordering operators.
+  Connection state stays plain data that moves with its world, a peer cannot grow it, and an order
+  that is wrong across the wrap cannot be written as `<`.
+- **D-977** An initial sequence number is a 4 microsecond clock plus SipHash-2-4 of both addresses
+  and ports under a 128-bit key given to the generator. A peer that sees its own numbers learns
+  nothing about another connection's. The hash is written in the crate because it is short and built
+  for short inputs.
+
+## Extensions
+
+- **D-978** An extension is written in the typed form that `libs/extension-form` defines and checks,
+  never as machine code. Control is structured, every loop has a constant count of 1 to 256, and
+  there is no jump, call, store or clock, so one forward pass bounds the running time and the kernel
+  needs no search over paths. The hook's verdict is a linear obligation: every path gives it once,
+  nothing follows it in its block, and a repeat body may not always give it.
+- **D-979** The cost of an instruction is fixed in the form as the most machine instructions its
+  emitted code may execute, and the emitter must keep to it. The declared cost must cover the
+  inferred one and stay within the hook's limit, 256 for `RIGHTS` and 4096 for `INGRESS`, so a
+  program's time is known before any code exists.
+- **D-980** Each program has one encoding, and `if` and `repeat` close with different instructions,
+  so the meaning and cost of an instruction never depend on its neighbours. A read outside the frame
+  and a verdict outside the hook's set both give the hook's closed verdict, because a filter that
+  fails must refuse.
+
 ## Build, gate and release
 
 - **D-881** Resolve the Bedrock workspace from the directory where `xtask` runs.
