@@ -1804,8 +1804,8 @@ answer, and the answer is one line that starts with `box: `.
 | `reseed` | looks in the kernel log for a reseed after a virtual machine fork | `box: reseed yes` or `no` |
 | `off` | powers the machine off | `box: off` |
 
-Any other line answers `box: unknown command`. Because `id` draws late, copies of a box frozen
-before its first `id` each draw their own value. `run` takes tar and gzip layers with whiteouts and
+Any other line answers `box: unknown command`. Copies of a box frozen before its first
+`id` each draw their own value once a new VM generation has made the kernel reseed. `run` takes tar and gzip layers with whiteouts and
 the image's command, environment, directory and numeric user; it fails on a user given by name.
 
 The `selftest` feature builds the in-kernel checks in `kernel/src/selftest.rs`. They write a
