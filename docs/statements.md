@@ -357,6 +357,20 @@ in it.
 - **Network of a box.** A box sends frames only under its own address, and receives only frames for
   that address or for broadcast. No frame passes between boxes inside the machine.
 
+## Extensions
+
+- **Form.** Each program has one encoding: decoding an accepted program and encoding it again gives
+  the same bytes. Any other bytes are refused, and no input makes the decoder or the checker panic,
+  overflow or take more than one pass over at most 448 instructions.
+- **Checker.** An accepted program, on every context and frame, reads only registers it has written,
+  words its hook has and bytes inside the frame. It ends after at most its declared cost in machine
+  instructions, provided the emitted code keeps to the cost of each instruction, and gives exactly
+  one verdict. A load outside the frame ends it with the hook's closed verdict. It stores nothing
+  and observes nothing but the effects its hook admits, so no address reaches it unless the hook
+  supplies one.
+- **Proof of checking.** A `Checked` value exists only for bytes the checker accepted for the hook
+  the caller named, and those bytes cannot change while it exists.
+
 ## Storage
 
 - **Publication.** Data reaches stable storage before a root names it. A manifest or index

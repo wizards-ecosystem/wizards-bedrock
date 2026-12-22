@@ -1341,6 +1341,81 @@ A box's turn ends after 32 messages or once it has ended 32 console lines, and a
 one message are shown. A box earns a report for its first `box: ready` and for one answer to each
 command typed into it. The manager ignores any other.
 
+### The form of an extension
+
+An extension is a small program that answers one question for the system, such as whether a request
+for a right is refused. `libs/extension-form` defines its binary form, the checker that decides
+whether it may run in ring 0, and an assembler that builds it in a caller's array. Nothing loads
+one yet.
+
+A program is a 20-byte header and at most 448 instructions of 8 bytes. The header holds the magic
+`WZXF`, the version (1), the hook, the declared effects, the register count, the declared cost
+(`u32`) and one type byte for each of 8 registers. An instruction is `op, a, b, c, imm: u32`, little
+endian: `a` is the register written, `b` and `c` are the registers read. The decoder accepts each
+instruction in one encoding only, so an unused field or reserved bit that is not zero refuses the
+program. A register is a `Word` (`u64`) or a `Flag` (0 or 1) for the whole program.
+
+| Instruction | Meaning | Cost |
+|---|---|---:|
+| `constant` | `a = imm` | 1 |
+| `constant high` | `a = imm << 32` with the low half of `b` | 3 |
+| `move` | `a = b` | 1 |
+| `add`, `multiply` | wrapping | 2 |
+| `subtract` | wrapping | 3 |
+| `and`, `or`, `xor` | on three words or three flags | 2 |
+| `shift left`, `shift right` | `b` by `c`; 0 when `c` is 64 or more | 7 |
+| `equal`, `less` | the flag `b == c`, or `b < c` unsigned | 3 |
+| `input` | `a` = word `imm` of the hook's context | 1 |
+| `load` | `a` = `c` bytes (1, 2, 4 or 8) of the frame at `b + imm`, in network byte order | 16 |
+| `if` | runs the first arm when the flag `b` is 1, else the second | 2 |
+| `else` | starts the second arm; without it that arm is empty | 1 |
+| `end if` | | 0 |
+| `repeat` | runs its body `imm` times, 1 to 256 | 1 |
+| `end repeat` | charged on each pass | 2 |
+| `decide` | gives the word `b` as the verdict | 4 |
+| `decide constant` | gives `imm` as the verdict | 2 |
+
+`b + imm` does not wrap: a load that is not wholly inside the frame ends the program with the
+hook's closed verdict. A verdict outside the hook's set counts as the closed one. The cost is the
+most machine instructions the emitted code may execute for that instruction. Entry has a further 8
+and exit, with the closed verdict, 10.
+
+| Hook | Context words | Effects | Cost limit | Verdicts, closed first |
+|---|---|---|---:|---|
+| `RIGHTS` | site, object type, rights held, rights asked, 1 for another world's object | context | 256 | refuse, allow |
+| `INGRESS` | frame length | context, frame | 4096 | drop, pass |
+
+The checker (`checker.rs`) makes one forward pass with a stack of 8 blocks. The judgement is
+`W |- s : W', c`. Under the program's register types and declared effects, block `s`, entered with
+the registers `W` written, costs at most `c` and leaves `W'` written. `W'` is `done` when every path
+through `s` gives the verdict. The meet of `done` and `X` is `X`; the meet of two sets is their
+intersection. `cost(i)` is the table above.
+
+- **Empty.** `W |- (nothing) : W, 0`.
+- **Plain instruction.** `W |- i : W + a, cost(i)` if every register read is in `W`, every register
+  has the type the table gives it, and the effect of `i` is declared. `input` has the effect context
+  and needs `imm` below the hook's count of words. `load` has the effect frame.
+- **Sequence.** `W |- s; i : W2, c1 + c2` if `W |- s : W1, c1`, `W1` is not `done` and
+  `W1 |- i : W2, c2`. Nothing follows a verdict in its block.
+- **Decide.** `W |- decide b : done, 4` if `b` is a word in `W`. `W |- decide constant : done, 2`.
+- **If.** `W |- if b s1 else s2 end : W1 meet W2, 2 + max(c1 + 1, c2)` if `b` is a flag in `W`,
+  `W |- s1 : W1, c1` and `W |- s2 : W2, c2`. Without `else` the cost is `2 + c1` and `W2` is `W`.
+- **Repeat.** `W |- repeat n s end : W1, 1 + n * (c + 2)` if `W |- s : W1, c` and `W1` is not `done`.
+  The body runs at least once, so what it writes stays written. A later pass starts with more
+  written than the first, so checking the first is enough.
+- **Program.** A program is accepted if `{} |- s : done, c`, `c + 18` is at most the declared cost,
+  the declared cost is at most the hook's limit, the declared effects are among the hook's, its
+  hook is the one the caller asked for, and blocks nest at most 8 deep.
+
+Every sum and product is checked in 32 bits, and one that overflows refuses the program. An empty
+arm or body is allowed. No rule yields an address, a store, a jump or a call.
+
+`Checked` borrows the bytes it accepted and has private fields, and `check` is the only function
+that makes one. It decodes instructions on demand. `if` and `repeat` have different ends, so an
+emitter that keeps its own stack of open blocks meets each end with its matching block on top. The
+assembler infers the effects and the exact cost and runs the same rules before it writes the header,
+so a program it finishes is one the checker accepts.
+
 ### Entry block and time page
 
 A program starts at its ELF entry with `RSP` 16-byte aligned on a 64-byte entry block: version
