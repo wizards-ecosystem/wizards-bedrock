@@ -40,18 +40,18 @@ Linux and also runs native worlds directly; hardware Bedrock does not drive
 natively reaches that Linux by passthrough. The laptop is the owner's
 showcase; nothing here claims a general-purpose consumer desktop.
 
-The design aims past the current state of the art at each layer:
+Verified kernels with fine-grained locking, checkpoints of a whole system, failover by log
+replay and clones in under a millisecond each exist in other systems. What Bedrock adds is all
+of it on one kernel object, the world, with proofs of the rules that make it safe together:
 
-| Layer | What Bedrock adds |
-|---|---|
-| Proof | A proof of the kernel that covers its fine-grained locking across processors |
-| Memory | Arenas per world and cache-colour-aware frames from the first allocator |
-| Worlds | Copy of a whole running world, kernel state and live rings included, in under a millisecond |
-| Time | One kernel-owned clock that serves replay, timing protection and the proofs at once |
-| Devices | Device queues as capabilities, fenced restartable drivers, completions without kernel entry where the processor allows |
-| Extensions | A proven checker for kernel extensions in place of a symbolic verifier |
-| Durability | A world that survives the loss of its machine, unmodified, with replies held only until a standby has its inputs |
-| Networking | A durable world carries its network state in its own memory, so freezing or moving it keeps its connections |
+| Part | What Bedrock adds | So far |
+|---|---|---|
+| One object | A world is frozen, cloned, recorded, replayed and taken over as one kernel object, under one set of rules for what enters and leaves it | Works on one machine |
+| Copy | A world of four processes is cloned with its kernel records and drained rings in under a millisecond of processor time | Measured by `cargo xtask world-check` |
+| Takeover | A world goes on when its machine is lost, at the exact point its log reached, as long as the arbiter can be reached. A reply waits only until the standby holds the inputs before it | Works on one machine; two machines are the rest of Phase 16 |
+| Proof | Machine-checked proofs of the commit rule, the takeover, the fence and the derivation of handles, in the crates the kernel calls | Milestone 4 |
+| Extensions | One small checker admits programs into the kernel, and its proof takes the place of a symbolic verifier. eBPF enters through the same form | The checker runs; its proof is in milestone 4 |
+| Rights | A world's own policy program decides every derivation of a handle in it | Works; the logic around it is proven in milestone 4 |
 
 ## 2. Design choices fixed here
 
@@ -65,7 +65,7 @@ The design aims past the current state of the art at each layer:
 | Clock and randomness | A world never touches the hardware clock or random-number instructions unless granted. Each world runs in a mode: normal (a fast kernel clock page at a precision the kernel sets, the default), recorded (served and logged, for replay and durability) or raw (a granted right; the world is then neither replayable nor timing protected). A copied world receives fresh randomness. Handle numbers and address layout come from a per-world seed |
 | Multi-core | Application processors start right after the process and IPC basics, with fine-grained locking from the first bring-up. This replaces the earlier plan of a late multi-core phase that started from one big kernel lock |
 | Drivers | Native drivers exist only where speed is the product: NVMe, the server NICs and the virtual devices of clouds and VMs. A native driver is safe Rust that reaches hardware only through tokens `wost` issues (D-13), sharded per core with one queue pair, one vector and one single-producer ring per core and no shared mutable state on the data path. It runs as a fenced process with its own address space, IOMMU domain and budget; small latency-sensitive drivers may run inside a budgeted kernel executor from the same source. Rings and buffers belong to the client, so a restarted driver is reconnected, not repaired. The intent log of submitted-but-incomplete operations is part of the ring contract, so storage restart is reset and resubmit. All other hardware is passed to a driver world: a Linux guest whose own drivers run the device behind the IOMMU and restart without touching the kernel |
-| Network stack | A program on top of the kernel, never inside it. The kernel hands out device queues; a stack service holds the protocol core, which stays a platform-independent crate so a world can carry its own stack over its own queue with no interface change. Programs see one socket interface whatever the home. Queues between driver, stack and program are batched shared memory, which is what sets the per-packet cost. There is no in-kernel network stack, and the driver order stays virtio-net, then e1000 |
+| Network stack | A program on top of the kernel, never inside it. The kernel hands out device queues; a stack service holds the protocol core, which stays a platform-independent crate so a world can carry its own stack over its own queue with no interface change. A durable world does, so freezing it or taking it over keeps its connections. Programs see one socket interface whatever the home. Queues between driver, stack and program are batched shared memory, which is what sets the per-packet cost. There is no in-kernel network stack, and the driver order stays virtio-net, then e1000 |
 | Kernel extensions | Programs in the typed intermediate form run in kernel hook points (driver ingress, ring filters, every rights derivation, world lifecycle, scheduling, tracepoints). The kernel holds only a type, effect and linearity checker for a small typed intermediate form and a tested emitter; no symbolic verifier and no compiler. Running time is bounded in the form's types. eBPF bytecode is accepted through a second front end that lifts into the same form and fails closed |
 | Native ABI | The native ABI stays language neutral; Rust uses it through safe wrappers |
 | World management | Only the world manager, a Rust program in the root world, creates, starts, stops, clones and kills worlds (D-743). On a server it acts only on orders from one control system fixed at install and proven by a key (D-744). A tenant's world reaches only its own network and holds no channel to the manager or another world (D-745). Screen and input are decided when the laptop comes up |
@@ -92,8 +92,10 @@ The design aims past the current state of the art at each layer:
  13  Networking                            witness: echo over the fenced NIC
  14  Extensions and the checker            witness: filter and rights policy
  15  Replay                                witness: record once, replay 100
- 16  Durable worlds                        witness: power off mid-stream
-     milestone 4: networking, the checker, replay, the commit rule, locking
+ 16  Durable worlds, on one machine        witness: kill mid-stream
+     then across two machines              witness: power off mid-stream
+     milestone 4: the checker, the commit rule, takeover, the fence,
+     handle derivation, networking, replay, locking
  17  Schedulers and the runtime contract   witness: tail latency
  18  Operability                           witness: crash log read offline
  19  The laptop showcase                   witness: Linux on the HP ENVY
@@ -107,6 +109,10 @@ boot (D-18); a phase that adds concurrency adds its model (D-84). A
 milestone closes when the proofs of everything built since the last one
 check against their written statements, and what they find is fixed before
 the next phase starts. A new check needs no mutation run (D-454).
+
+Takeover across two machines and milestone 4 come before Phase 17.
+Schedulers make a working base faster. The takeover and its proofs are what
+the base is for, and they settle rules that a scheduler must then keep.
 
 ## 4. Mechanisms by phase
 
