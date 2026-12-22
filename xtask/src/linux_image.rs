@@ -27,6 +27,8 @@ const MODULES: &[&str] = &[
     "kernel/fs/overlayfs/overlay.ko",
 ];
 
+pub(crate) const ARTIFACTS: [&str; 3] = ["vmlinuz", "initramfs", "root.img"];
+
 pub(crate) fn build(paths: &Paths) -> Result<()> {
     let inputs = Inputs::open(paths)?;
     let kernel = inputs.read("kernel")?;
@@ -49,11 +51,7 @@ pub(crate) fn build(paths: &Paths) -> Result<()> {
     let directory = paths.target_dir().join("linux");
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("creating {}", directory.display()))?;
-    for (name, bytes) in [
-        ("vmlinuz", kernel),
-        ("initramfs", initramfs),
-        ("root.img", root),
-    ] {
+    for (name, bytes) in ARTIFACTS.into_iter().zip([kernel, initramfs, root]) {
         let path = directory.join(name);
         std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
         println!(

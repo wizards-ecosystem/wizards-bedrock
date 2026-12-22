@@ -20,7 +20,7 @@ use crate::packet::read_packet;
 use crate::{MILLISECOND, call, uptime};
 
 pub(super) const RAM_BYTES: u64 = 128 << 20;
-pub(super) const STACK_PAGES: u32 = 32;
+pub(super) const STACK_PAGES: u32 = 16;
 // Every box's guest has this address, since a clone keeps what its image was booted with.
 pub(super) const ADDRESS: [u8; 6] = [0x02, 0x42, 0x4f, 0x58, 0, 0];
 // Where the manager maps the kernel, the initial file system and the root image.

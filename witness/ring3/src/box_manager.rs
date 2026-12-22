@@ -150,6 +150,8 @@ impl Manager {
                 match source {
                     Ok(image) => self.clone_box(slot, image, subject, group)?,
                     Err(source) => {
+                        // Between commands, so the copy does not repeat one under way.
+                        self.settle(source, |running| running.unanswered == 0)?;
                         let Some(image) = self.capture(source)? else {
                             return Ok(Ok(()));
                         };

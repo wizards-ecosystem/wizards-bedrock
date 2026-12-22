@@ -1,4 +1,5 @@
 mod boot;
+pub(crate) mod boxes;
 pub(crate) mod e1000e;
 pub(crate) mod network;
 pub(crate) mod nvme;
@@ -68,6 +69,7 @@ enum BlockFixture {
     Scratch,
     Store(u8),
     NvmeBench,
+    Boxes,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,6 +111,7 @@ enum Acceleration {
 struct Installation {
     acceleration: Acceleration,
     native_4k: bool,
+    memory_mib: u32,
     emulator: PathBuf,
     code_firmware: PathBuf,
     vars_firmware: PathBuf,
@@ -123,6 +126,7 @@ impl Installation {
         Ok(Self {
             acceleration: Acceleration::Tcg,
             native_4k: false,
+            memory_mib: 512,
             code_firmware: firmware("QEMU_FIRMWARE_CODE", directory, CODE_FIRMWARE)?,
             vars_firmware: firmware("QEMU_FIRMWARE_VARS", directory, VARS_FIRMWARE)?,
             emulator,
@@ -185,7 +189,7 @@ impl Installation {
                 storage::write_nvme_bench_namespace(&namespace, self.native_4k)?;
                 "wizard0"
             }
-            BlockFixture::ReadOnly | BlockFixture::Scratch => {
+            BlockFixture::ReadOnly | BlockFixture::Scratch | BlockFixture::Boxes => {
                 storage::write_namespace(&namespace)?;
                 "wizard0"
             }
@@ -221,7 +225,7 @@ impl Installation {
                 "-machine",
                 &machine,
             ])
-            .args(["-cpu", cpu, "-m", "512M"])
+            .args(["-cpu", cpu, "-m", &format!("{}M", self.memory_mib)])
             .args(["-smp", &processors.count().to_string()]);
         if self.acceleration == Acceleration::Kvm {
             // Host faults on untouched guest memory would count against the kernel's timings.
@@ -274,6 +278,15 @@ impl Installation {
                 command.args([
                     "-blockdev",
                     "driver=null-co,node-name=wizardblk,size=1048576,read-only=on,read-zeroes=on",
+                ]);
+            }
+            BlockFixture::Boxes => {
+                command.args([
+                    "-blockdev",
+                    &format!(
+                        "driver=raw,node-name=wizardblk,read-only=on,file.driver=file,file.filename={}",
+                        boxes::MEDIA_NAME
+                    ),
                 ]);
             }
             BlockFixture::Scratch => {

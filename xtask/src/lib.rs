@@ -77,6 +77,7 @@ pub fn run(task: Task) -> Result<()> {
             Kernel::ShippedOnKvm,
             qemu::store::world::qualify_on_kvm,
         ),
+        Task::BoxCheck => qemu::boxes::check(&paths),
         Task::WorldProbe => exercise(&paths, Kernel::Shipped, qemu::store::world::probe),
         Task::LinuxImagePlan {
             image,

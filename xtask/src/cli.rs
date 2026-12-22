@@ -36,6 +36,8 @@ CHECK TASKS:
 NOT IN CI:
     world-check       qualify sixteen world clones and an NVMe resume on both block sizes
     world-probe       run the same functional checks and report times without qualification
+    box-check --kvm   boot one Linux box, clone it sixteen times and require every answer;
+                      needs nested VMX and 2 GiB
     linux-image       build target/linux/ from pinned downloads: vmlinuz, initramfs, root.img
     linux-image-plan <bzImage> <RAM-MiB> [CMDLINE [INITRAMFS]]
                       plan a Linux kernel load and stage its boot parameters
@@ -64,6 +66,7 @@ OPTIONS:
     --vmx-smoke       vmware tasks: select the nested VMX exit witness
     --four-cpus       test-boot: repeat the self-test boot with four processors
     --kvm             world-check: measure on the host processor through /dev/kvm
+                      box-check: required, since a guest needs the host's VMX
     --per-cpu-pins    ipc-bench: use one world pin publication slot per processor
     --quiescent-pins  ipc-bench: reclaim after observing processor quiescence
     --part=K/N        model-check: run every Nth configuration, starting at the Kth
@@ -107,6 +110,7 @@ pub enum Task {
     WorldCheck {
         kvm: bool,
     },
+    BoxCheck,
     WorldProbe,
     VmxSmoke,
     LinuxImage,
@@ -279,7 +283,7 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     if options.four_cpus && name != "test-boot" {
         bail!("`--four-cpus` does not apply to `{name}`");
     }
-    if options.kvm && name != "world-check" {
+    if options.kvm && !matches!(name, "world-check" | "box-check") {
         bail!("`--kvm` does not apply to `{name}`");
     }
     if options.pins.is_some() && name != "ipc-bench" {
@@ -331,6 +335,8 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "net-check" => Task::NetCheck,
         "store-check" => Task::StoreCheck,
         "world-check" => Task::WorldCheck { kvm: options.kvm },
+        "box-check" if options.kvm => Task::BoxCheck,
+        "box-check" => bail!("`box-check` runs guests on the host's VMX; pass `--kvm`"),
         "world-probe" => Task::WorldProbe,
         "linux-image" => Task::LinuxImage,
         "vmx-smoke" => Task::VmxSmoke,

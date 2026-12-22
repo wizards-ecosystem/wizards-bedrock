@@ -864,6 +864,7 @@ dependencies = [
  "anyhow",
  "bedrock-sha256",
  "boot-record",
+ "box-order",
  "checkpoint",
  "elf64",
  "fatfs",

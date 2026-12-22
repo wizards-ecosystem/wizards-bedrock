@@ -117,8 +117,27 @@ pub(crate) fn build(
     destination: &Path,
     qualification: Option<u128>,
 ) -> Result<()> {
+    build_with_program(
+        paths,
+        profile,
+        kernel,
+        paths::WITNESS_PACKAGE,
+        destination,
+        qualification,
+    )
+}
+
+// `program` is the ring 3 binary the image's loader starts.
+pub(crate) fn build_with_program(
+    paths: &Paths,
+    profile: Profile,
+    kernel: Kernel,
+    program: &str,
+    destination: &Path,
+    qualification: Option<u128>,
+) -> Result<()> {
     let bytes = cargo::build_kernel(paths, profile, kernel.features())?;
-    let payloads = witness::build(paths)?;
+    let payloads = witness::build(paths, program)?;
     println!("[xtask] creating disk image {}", destination.display());
     let partial = destination.with_extension("partial");
     let assembled = paths::create_read_write(&partial)
