@@ -23,6 +23,8 @@ pub enum Report {
     // The replay with this index did not fail as its recording had.
     Mended(u32),
     Unfailing,
+    // A replay given another drawn byte ended early or had the same digest.
+    Unseen,
 }
 
 const TAG: u64 = 0xb1;
@@ -39,6 +41,7 @@ impl Report {
             Self::Misplaced(record) => (6, record as u64),
             Self::Mended(replay) => (7, replay as u64),
             Self::Unfailing => (8, 0),
+            Self::Unseen => (9, 0),
         };
         TAG << 56 | kind << 48 | value
     }
@@ -57,6 +60,7 @@ impl Report {
             6 => Self::Misplaced(index),
             7 => Self::Mended(index),
             8 => Self::Unfailing,
+            9 => Self::Unseen,
             _ => return None,
         })
     }

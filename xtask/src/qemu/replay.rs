@@ -87,6 +87,9 @@ fn observe(machine: &mut Machine) -> Result<()> {
                 bail!("replay {replay} of the failing run did not fail as it had")
             }
             Some(Report::Unfailing) => bail!("the flaky program never failed"),
+            Some(Report::Unseen) => {
+                bail!("a replay with another random byte did not get a digest of its own")
+            }
             None => {}
         }
     }

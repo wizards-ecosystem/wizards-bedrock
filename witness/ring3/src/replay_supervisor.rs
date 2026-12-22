@@ -132,8 +132,22 @@ fn repeat_digest(program: &mut BootProgram, snapshot: u64, log: &mut Log) -> Res
             return Err(Stop::Found(Report::Strayed(replay)));
         }
     }
+    // The log only supplies a drawn byte, so its replay parks too, with other memory.
+    let (at, _) = find(&log.bytes, length, |event| {
+        matches!(event, Event::Random(_))
+    })?;
+    toggle(&mut log.bytes, at + HEADER_BYTES);
+    let run = replay_from(program, snapshot, log, length)?;
+    if parked_digest(program, run.world)?.is_none_or(|other| other == captured) {
+        return Err(Stop::Found(Report::Unseen));
+    }
+    // Killed where it is parked, since its exit would not be the recorded one.
+    program.handle(Opcode::WorldKill, run.world)?;
+    end(program, run, length)?;
+    toggle(&mut log.bytes, at + HEADER_BYTES);
     for flip in &FLIPS {
-        let (at, record) = flip.find(&log.bytes, length)?;
+        let (at, record) = find(&log.bytes, length, flip.chooses)?;
+        let at = at + flip.at;
         toggle(&mut log.bytes, at);
         let run = replay_from(program, snapshot, log, length)?;
         if digest(program, run.world)?.is_some() {
@@ -222,18 +236,31 @@ fn end(program: &mut BootProgram, run: Run, position: u64) -> Result<Ended, Fail
 
 // The digest of a world at its checkpoint, which it then leaves; `None` once the world is ending.
 fn digest(program: &mut BootProgram, world: u64) -> Result<Option<[u8; DIGEST_BYTES]>, Failure> {
+    let digest = parked_digest(program, world)?;
+    if digest.is_some() {
+        program.handle(Opcode::WorldResume, world)?;
+    }
+    Ok(digest)
+}
+
+fn parked_digest(
+    program: &mut BootProgram,
+    world: u64,
+) -> Result<Option<[u8; DIGEST_BYTES]>, Failure> {
     match freeze(program, world, 1) {
         Ok(()) => {}
         Err(Failure::Refused(_, status::DEAD)) => return Ok(None),
         Err(failure) => return Err(failure),
     }
     let snapshot = program.handle(Opcode::WorldSnapshot, world)?.value;
-    program.session.submit(
+    let written = program.session.submit(
         Submission::about(Opcode::WorldDigest, 0, snapshot, 0).bytes(0, 0, DIGEST_BYTES as u32),
     )?;
+    if written.value != DIGEST_BYTES as u64 {
+        return Err(Failure::Child);
+    }
     let mut digest = [0; DIGEST_BYTES];
     program.data.read(0, &mut digest);
-    program.handle(Opcode::WorldResume, world)?;
     program.handle(Opcode::Close, snapshot)?;
     Ok(Some(digest))
 }
@@ -284,25 +311,27 @@ const FLIPS: [Flip; 3] = [
     },
 ];
 
-impl Flip {
-    // Where the byte lies, and the number of its record.
-    fn find(&self, log: &SharedMemory, length: u64) -> Result<(usize, u32), Failure> {
-        let length = usize::try_from(length).map_err(|_| Failure::Child)?;
-        let mut bytes = [0; RECORD_BYTES];
-        let mut at = 0;
-        while at < length {
-            let bytes = &mut bytes[..RECORD_BYTES.min(length - at)];
-            log.read(at, bytes);
-            let (record, rest) = Record::prefix(bytes).map_err(|_| Failure::Child)?;
-            let event = Event::decode(record).ok_or(Failure::Child)?;
-            if (self.chooses)(&event) {
-                let record = u32::try_from(record.sequence.get()).map_err(|_| Failure::Child)?;
-                return Ok((at + self.at, record));
-            }
-            at += bytes.len() - rest.len();
+// Where the first record that `chooses` accepts begins, and its number.
+fn find(
+    log: &SharedMemory,
+    length: u64,
+    chooses: fn(&Event<'_>) -> bool,
+) -> Result<(usize, u32), Failure> {
+    let length = usize::try_from(length).map_err(|_| Failure::Child)?;
+    let mut bytes = [0; RECORD_BYTES];
+    let mut at = 0;
+    while at < length {
+        let bytes = &mut bytes[..RECORD_BYTES.min(length - at)];
+        log.read(at, bytes);
+        let (record, rest) = Record::prefix(bytes).map_err(|_| Failure::Child)?;
+        let event = Event::decode(record).ok_or(Failure::Child)?;
+        if chooses(&event) {
+            let record = u32::try_from(record.sequence.get()).map_err(|_| Failure::Child)?;
+            return Ok((at, record));
         }
-        Err(Failure::Child)
+        at += bytes.len() - rest.len();
     }
+    Err(Failure::Child)
 }
 
 fn toggle(log: &mut SharedMemory, at: usize) {

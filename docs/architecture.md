@@ -1402,7 +1402,8 @@ one meaning, so equal digests are equal snapshots in all that it holds:
 - every mapping with its access, backing and bytes, and the objects its handles name.
 
 It does not hold what a snapshot does not hold: messages queued on an endpoint and whether its peer
-is open, where the kernel would next place a mapping, and how far the world's generator has run. A
+is open, where the kernel would next place a mapping, how far the world's generator has run, and the
+registers of the parked thread other than its instruction pointer, stack pointer and thread base. A
 difference in one of those shows only once it reaches a record or a later digest. The identities of
 the snapshot and of the clone are left out, since they name the copy and not its state. A snapshot
 with a guest is refused, since the stream has no form for one.
@@ -2942,8 +2943,9 @@ log 100 times from the snapshot it was recorded from:
 
 Then one byte of the steady log is changed at a time: in the value of a completion, in the value a
 call returned and in a sequence number. Each replay must stop before its checkpoint and name that
-record and that check. A changed message or random byte is not tried, since a log supplies those and
-does not compare them.
+record and that check. A replay with one drawn byte changed must reach the checkpoint, since a log
+supplies those bytes and does not compare them, and its digest must be another one. That shows that
+the digest covers memory.
 
 The task counts the kernel's `exit` records: 101 equal ones from each program, and the supervisor's
 agreement. A supervisor that finds a claim broken exits with a `native_abi::witness::replayed`
