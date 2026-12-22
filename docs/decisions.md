@@ -2247,6 +2247,57 @@ number and is added here, as one entry or as an amending id on the entry it chan
   an older program's tail could follow a new one, and a processor that is steered or runs on
   speculatively could decode them. It costs one instruction for each value, so the form charges one
   more for a constant and a load and two for the high half.
+- **D-1049** Ring 0 runs a supplied program only through a chain of typed values, each made from the
+  one before: a checked program, a draft of emitted code, sealed code and mapped code. No caller can
+  map a byte the emitter did not write, and every other mapping call still refuses an executable
+  page.
+- **D-1050** Extension code lives in a fixed window in the top-level slot of the device window.
+  Activation reserves it, so no root changes later. The roots ring 3 runs on do not map it, and
+  every general map and unmap call refuses it.
+- **D-1051** Each arena node has 8 places for code, each of 16 pages: up to 8 of code, then at least
+  8 unmapped. A place is found from its arena's index, so no world can use up another's, and the
+  ninth live extension of a world answers `LIMIT`.
+- **D-1052** Extension code is not placed at random. The kernel image is linked at a fixed address,
+  so ring 0 addresses are known already. What its author must not know is the bytes, and a fresh
+  random word for each load hides them. Before the generator is seeded a load answers `UNAVAILABLE`.
+- **D-1053** Running an extension borrows its code, so no processor is inside when it ends. Its end
+  clears the leaves, waits for the flush, gives up the place and then returns the frames. The place
+  comes back only after the flush, since a stale translation could otherwise run reused memory.
+- **D-1054** `ExtensionLoad` names a code quota with `MODIFY` and is charged the pages its code
+  needs. A world without executable authority then cannot bring code into ring 0. The credit follows
+  the code's end.
+- **D-1055** An extension handle carries `TRANSFER` and `WRITE` and cannot be duplicated, so one
+  handle and the worlds it is attached to are all that keep the code.
+- **D-1056** A handle table takes rights only as a `policy::Allowed`, which is made by asking the
+  world's rights policy, or by stating that the object is new or that its receiving world was
+  already asked. A list of call sites would miss the next one added. Code that adds a handle cannot
+  compile without one of the three.
+- **D-1057** A handle that moves between worlds needs the policies of both. The sender's is asked
+  when the handle leaves its table and the receiver's before it enters an inbox or a reply, so a
+  refusal reaches the sender with every handle restored. Asking only at the read would leave a
+  message no reader could take. A re-home asks the new world, and what it refuses arrives dead.
+- **D-1058** The right to answer a call is asked before the call commits and again when the read
+  installs it. The second asking covers a call that a re-home carried into another world. A refusal
+  there drops the right, so the caller gets `ABANDONED`.
+- **D-1059** `ExtensionAttach` takes a descendant of the caller's that never began a spawn, once. A
+  policy that could arrive or change later would leave handles it never judged, and every read of it
+  would need a lock. It answers `BUSY` while another operation holds the world's record, since the
+  write needs the record alone.
+- **D-1060** A new world shares its parent's policy, and a second one cannot be added below it. One
+  world runs one program, so a derivation has a fixed cost. A narrower policy for a grandchild must
+  be part of the program its ancestor attaches.
+- **D-1061** A policy's code stays in the loader's world and on the quota named there. Each world
+  with the policy holds a counted reference, so the loader may close its handle. A world closes only
+  after its descendants leave, so the code outlives its users.
+- **D-1062** A snapshot refuses a world with a policy. A clone is a child of the root, which has
+  none, so it would escape. Carrying the policy into clones would need the extension inside the
+  stored image, and nothing needs that yet.
+- **D-1063** Creating a new object asks nothing. The policy decides which rights pass on, and world
+  limits and quotas decide what may be made. The creator holds full rights to its new object, and
+  every copy, move or seal of it is asked.
+- **D-1064** A world has one extension load at a time and another answers `BUSY`. A draft takes 32
+  KiB of kernel heap that no world pays for, and a flag for each world bounds that without letting
+  one world delay another.
 
 ## Operability
 
