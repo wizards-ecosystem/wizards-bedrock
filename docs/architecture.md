@@ -3447,31 +3447,47 @@ gateway with a `native_abi::witness::durable` status that names it and the round
 
 `cargo xtask takeover-check` is outside the gate and needs a Linux host with KVM. It builds one image
 with the kernel's `qemu-kvm` feature and the program `bedrock-takeover`, which `witness/ring3` does
-not have yet, so the check ends at the build until then. `tools/qemu/network-tap.py` makes a user and
-network namespace with one TAP interface at 10.77.0.1/16, and xtask runs itself again inside it
-(`xtask/src/qemu/takeover.rs`). The machines are children of that process.
+not have yet, so the check ends at the build until then. `tools/qemu/network-tap.py` makes a user,
+network and PID namespace with one TAP interface at 10.77.0.1/16, and xtask runs itself again inside
+it (`xtask/src/qemu/takeover.rs`). The machines are children of that process, which is the first of
+the PID namespace. When it or the xtask that started it ends in any way, the kernel kills them all,
+also one that is stopped.
 
 - **Hub.** Each machine's card is a `-netdev dgram` on two loopback ports. The hub (`takeover/hub.rs`)
   forwards frames between the machines and the TAP interface one at a time and learns where an address
-  is, as a switch does. Frames for the service's address go where it was last heard or, after half of
-  the losses, to every machine. A frame a receiver has no room for is lost.
+  is from every frame it carries, as a switch does. Frames for the service's address go where it was
+  last heard or, after half of the losses, to every machine. So a late frame of an old primary moves
+  the address back, and the client's wait shows it. A frame a receiver has no room for is lost.
 - **Client and arbiter.** Both use Linux's own network at 10.77.0.1. The arbiter is
   `takeover::Arbiter` on UDP port 7101. The client opens one TCP connection to 10.77.0.2 port 7 for
   the whole check, sends requests of 1 to 3000 drawn bytes one at a time and compares each answer with
   its own count and hash. It pauses up to 20 ms between two requests while nothing is timed or lost.
-- **Losses** (`takeover/loss.rs`). Five kinds, each at least twice: the primary killed, the standby
-  killed, the link between the two cut, the primary cut off from everybody, and the primary stopped
-  with SIGSTOP and continued with what had queued. Each falls at a drawn point: before a request is
-  whole, between a request and its answer, between two requests, or after a part of a later snapshot
-  that is not the last. The hub holds every frame while it checks the point and takes the machine or
-  link away, and tries again at the next request if the point has passed. No frame that a machine
-  sends after that moment is carried. No loss falls while a machine asks for a term. The link, the
-  cut and the stop end up to a second after the service answers again. Then the machine that lost its
-  term must follow again, or a new one is started and must follow. So each loss but the last is
-  followed by another, met by the pair that the first one left.
+- **Losses** (`takeover/loss.rs`). Six kinds, each at least twice: the primary killed, the standby
+  killed, the link between the two cut, the primary cut off from everybody, and the primary or the
+  standby stopped with SIGSTOP and continued with what had queued. Each falls at a drawn point: after
+  a part of a request and a pause, in which the part may reach the standby's log, between a request
+  and its answer, between two requests, or after a part of a later snapshot that is not the last. The
+  hub holds every frame while it checks the point and takes the machine or link away, and tries again
+  at the next request if the point has passed. No frame that a machine sends after that moment is
+  carried. No loss falls while a machine asks for a term.
+- **Ends.** Of the two losses of a kind that is not a kill, one ends at a drawn time of up to 6
+  seconds from its start, whatever has happened by then. The other ends as the arbiter's grant of the
+  next term is carried, before its holder has spoken, or up to a second after the service answers
+  again. Then the pair must be whole: the machine that lost its term gives up what it had and follows
+  again, and after a kill a new machine joins. One standby is killed after a primary was, so that a
+  primary that was a standby itself loses the other one. In half of the seeds the last primary is
+  killed after the client's connection has ended, up to 300 ms later or once the standby has the
+  server's last checkpoint, and the survivor must end like any other.
+- **Terms.** A loss is followed by exactly one new term. One that ended at a time of its own may also
+  leave the pair in its term, which counts once five seconds pass without a claim. The check compares
+  the newest term with this before each loss and before the end, so a pair that splits when nothing
+  was taken away fails.
 - **Delay.** Standbys are killed first, until the same primary was timed with both kinds and alone:
-  4000 answers each, after 500 that are not timed. The check prints the median, the 99th percentile
-  and, for each loss, the longest time between two answers. It holds none of them to a target.
+  4000 answers each, after 500 that are not timed. The check prints the median and the 99th
+  percentile. The delay of a pair includes the hub's reading of the link and the work of a second
+  machine on the same host, so it is more than two hosts would show. For each loss the check prints
+  the longest wait for an answer until the pair is whole again, with any second stall that the return
+  of the old primary brings. It holds none of them to a target.
 - **Judged by the frames** (`takeover/judge.rs`). The hub reads the link's TCP streams
   (`takeover/link.rs`) and holds the machines to these rules:
   - Each sequence number of the service's stream has one value and the stream has one start, whichever
@@ -3483,16 +3499,22 @@ network namespace with one TAP interface at 10.77.0.1/16, and xtask runs itself 
     While the link is cut nothing is confirmed, so this limit stands still.
   - Once the holder of a later term has sent from the service's address, no earlier one acknowledges
     more than had been carried by then. An answer it sends late is no fault until five seconds after
-    the loss has ended. From then on it sends nothing from that address.
+    the loss has ended and the new holder has spoken. From then on it sends nothing from that
+    address.
   - The holder of the newest term never acknowledges less than the client has been told before.
 - **Judged by the reports** (`native_abi::witness::takeover`). A machine that reports a term must have
-  been given it. Every digest of a standby is also a primary's, but for the newest that a standby had
-  when it took over, since the primary may have been lost before it reported the same. The survivor's
-  replay ends with the digest of its last checkpoint, and every server ends in the client's state. A
-  panic, a fault, an IOMMU fault, any other exit status or the end of a QEMU that was not killed fails
-  the check.
+  been given it. One that follows another term has given up its copy of the last. Every digest of a
+  standby is also a primary's, with one exception for each takeover: the newest that the standby had,
+  if the primary it followed was killed and had reported nothing after the last digest the two share.
+  In a whole run at least one digest that a standby's live replay reached is among them. The
+  survivor's replay ends with the digest of its last checkpoint, and every server ends in the
+  client's state. A panic, a fault, an IOMMU fault, any other exit status or the end of a QEMU that
+  was not killed fails the check.
 
-Each step has 120 seconds. The check prints its seed, and `--seed=N` draws the same losses again.
+Each step has 120 seconds. The check prints its seed. `--seed=N` repeats the kinds, points, ends and
+order of the losses and how the service's frames are carried. It does not repeat what depends on the
+machines and the host: which kind of standby a machine becomes and so how many more standbys are
+killed for the delay, how many requests are answered, and when within a request a loss falls.
 `--loss=KIND` tries one kind twice and times nothing.
 
 `cargo xtask echo-check` is outside the gate and needs a Linux host but no privileges. It boots the

@@ -3,9 +3,11 @@
 connect PORTS EMULATOR ...   run QEMU with one TAP queue for each local Ethernet peer
 host ADDRESS PROGRAM ...     run a program whose standard input is the other end of ADDRESS/16
 """
+import ctypes
 import fcntl
 import os
 import selectors
+import signal
 import socket
 import struct
 import sys
@@ -23,6 +25,7 @@ IFF_UP = 0x0001
 SOL_PACKET = 263
 PACKET_IGNORE_OUTGOING = 23
 ETHERTYPE = 0x88B5
+PR_SET_PDEATHSIG = 1
 
 
 def open_tap(name, queues):
@@ -82,10 +85,20 @@ def relay(lanes, parent):
                     raise OSError("incomplete Ethernet frame relay")
 
 
-def enter_namespace(*arguments):
+def enter_namespace(options, *arguments):
     os.execvp("unshare", [
-        "unshare", "--user", "--map-root-user", "--net", sys.executable, __file__, *arguments
+        "unshare", "--user", "--map-root-user", "--net", *options,
+        sys.executable, __file__, *arguments
     ])
+
+
+def enter_as_host(parent, *arguments):
+    # `unshare` ends with the parent, its child with `unshare`, and the namespace with that child.
+    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "cannot follow the parent's end")
+    if os.getppid() != parent:
+        raise OSError("the parent has ended")
+    enter_namespace(["--pid", "--fork", "--kill-child"], "inside", *arguments)
 
 
 def run_as_host(address, program):
@@ -98,9 +111,10 @@ def run_as_host(address, program):
 
 
 def main():
+    parent = os.getppid()
     mode, peers, emulator = sys.argv[1:4]
     if mode == "host":
-        enter_namespace("inside", *sys.argv[2:])
+        enter_as_host(parent, *sys.argv[2:])
     if mode == "inside":
         run_as_host(peers, sys.argv[3:])
     endpoints = [int(value) for value in peers.split(":")]
@@ -112,7 +126,7 @@ def main():
             peer.set_inheritable(True)
             sockets.append(peer)
         fds = ":".join(str(peer.fileno()) for peer in sockets)
-        enter_namespace("relay", fds, emulator, *sys.argv[4:])
+        enter_namespace([], "relay", fds, emulator, *sys.argv[4:])
     lanes = [open_lane(lane, fd) for lane, fd in enumerate(endpoints)]
     parent = os.getpid()
     if os.fork() == 0:

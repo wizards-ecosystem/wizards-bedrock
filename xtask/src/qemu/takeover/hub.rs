@@ -6,12 +6,13 @@ use std::net::UdpSocket;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use anyhow::{Context, Error, Result, anyhow, bail, ensure};
 use net_core::wire::ethernet;
 
 use super::judge::{Judge, Station};
-use super::loss::{Loss, Planned, Point};
+use super::loss::{End, Loss, Planned, Point};
 use super::{SERVICE_HARDWARE, watch};
 
 // The namespace is this check's own, so nothing else takes these ports.
@@ -21,8 +22,6 @@ const LONGEST_FRAME: usize = 2048;
 // A machine's own address is this prefix and two bytes of its identity, the first not zero.
 const PREFIX: [u8; 4] = [0x02, 0x42, 0x54, 0x4b];
 
-// Joins the machines and the host's TAP interface, and shows the judge each frame before anybody
-// receives it.
 pub(super) struct Hub {
     tap: File,
     state: Mutex<State>,
@@ -52,16 +51,15 @@ enum Reach {
     Nobody,
 }
 
-// A loss that has been ordered and falls on a frame of its own.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Strike {
     pub(super) planned: Planned,
     pub(super) primary: usize,
     pub(super) standby: usize,
-    // Of the machine that is killed or stopped.
     pub(super) process: Option<u32>,
     pub(super) term: u64,
-    pub(super) has_fallen: bool,
+    pub(super) fallen_at: Option<Instant>,
+    pub(super) has_ended: bool,
 }
 
 impl Hub {
@@ -91,7 +89,6 @@ impl Hub {
         Ok(hub)
     }
 
-    // Opens a port for one more machine and gives the network backend that reaches it.
     pub(super) fn attach(self: &Arc<Self>) -> Result<String> {
         let mut state = self.state()?;
         let index = state.ports.len();
@@ -123,7 +120,6 @@ impl Hub {
         ))
     }
 
-    // The machine with the newest term.
     pub(super) fn holder(&self) -> Result<Option<usize>> {
         Ok(self.state()?.judge.holder())
     }
@@ -132,18 +128,24 @@ impl Hub {
         Ok(self.state()?.judge.newest_term())
     }
 
+    pub(super) fn holder_of(&self, term: u64) -> Result<Option<usize>> {
+        Ok(self.state()?.judge.holder_of(term))
+    }
+
+    pub(super) fn is_contested(&self) -> Result<bool> {
+        Ok(self.state()?.judge.is_contested())
+    }
+
     pub(super) fn term_of(&self, machine: usize) -> Result<Option<u64>> {
         Ok(self.state()?.judge.term_of(machine))
     }
 
-    // Orders a loss, which falls once the exchange is at its point.
     pub(super) fn arm(&self, strike: Strike) -> Result<()> {
         self.state()?.strike = Some(strike);
         Ok(())
     }
 
-    // Lets the loss fall if the client's `written` bytes were carried and exactly `answered` bytes
-    // of answers have left. Says whether it has.
+    // Falls only if `written` client bytes were carried and exactly `answered` bytes have left.
     pub(super) fn strike(&self, written: u32, answered: usize) -> Result<bool> {
         loop {
             let mut state = self.state()?;
@@ -160,31 +162,28 @@ impl Hub {
         }
     }
 
-    pub(super) fn has_struck(&self) -> Result<bool> {
-        Ok(self.state()?.strike.is_some_and(|strike| strike.has_fallen))
+    pub(super) fn strike_now(&self) -> Result<bool> {
+        self.state()?.strike()
     }
 
-    // Whether the holder of a term granted since the loss has answered for the service.
+    // Set from when a loss is ordered until the pair is whole again.
+    pub(super) fn strike_at_hand(&self) -> Result<Option<Strike>> {
+        Ok(self.state()?.strike)
+    }
+
+    pub(super) fn mend(&self) -> Result<()> {
+        self.state()?.strike = None;
+        Ok(())
+    }
+
     pub(super) fn has_recovered(&self) -> Result<bool> {
         let state = self.state()?;
         let lost = state.strike.map_or(0, |strike| strike.term);
         Ok(state.judge.spoken() > lost)
     }
 
-    // Ends the loss, and lets a machine that was stopped go on.
-    pub(super) fn heal(&self) -> Result<()> {
-        let mut state = self.state()?;
-        let strike = state.strike.take().context("nothing was lost")?;
-        state.cut = None;
-        if strike.planned.loss.is_final() {
-            return Ok(());
-        }
-        state.ports[strike.primary].reach = Reach::Whole;
-        state.judge.returns(strike.primary);
-        if let Some(process) = strike.process {
-            signal(process, "CONT")?;
-        }
-        Ok(())
+    pub(super) fn end_loss(&self) -> Result<()> {
+        self.state()?.end_loss()
     }
 
     fn state(&self) -> Result<MutexGuard<'_, State>> {
@@ -236,11 +235,17 @@ impl Hub {
             }
         }
         if state.judge.is_transferring()
-            && state
-                .strike
-                .is_some_and(|strike| strike.planned.point == Point::Transfer && !strike.has_fallen)
+            && state.strike.is_some_and(|strike| {
+                strike.planned.point == Point::Transfer && strike.fallen_at.is_none()
+            })
         {
             state.strike()?;
+        }
+        if state.strike.is_some_and(|strike| {
+            strike.planned.end == End::Granted && strike.fallen_at.is_some() && !strike.has_ended
+        }) && state.judge.newest_term() > state.strike.map(|strike| strike.term)
+        {
+            state.end_loss()?;
         }
         Ok(())
     }
@@ -260,7 +265,7 @@ impl State {
         let Some(strike) = &mut self.strike else {
             bail!("no loss was ordered");
         };
-        if strike.has_fallen {
+        if strike.fallen_at.is_some() {
             return Ok(true);
         }
         // A term granted to a machine that dies before it learns of it has no successor.
@@ -271,7 +276,7 @@ impl State {
             self.judge.newest_term() == Some(strike.term),
             "the pair split and nothing was taken away"
         );
-        strike.has_fallen = true;
+        strike.fallen_at = Some(Instant::now());
         let Strike {
             planned,
             primary,
@@ -280,11 +285,13 @@ impl State {
             ..
         } = *strike;
         self.is_service_shared = planned.is_service_shared;
+        self.judge.holds_again(primary);
         match planned.loss {
             Loss::PrimaryKilled | Loss::PrimaryCutOff => self.ports[primary].reach = Reach::Nobody,
             Loss::StandbyKilled => self.ports[standby].reach = Reach::Nobody,
             Loss::LinkCut => self.cut = Some((primary, standby)),
             Loss::PrimaryStopped => self.ports[primary].reach = Reach::Mute,
+            Loss::StandbyStopped => self.ports[standby].reach = Reach::Mute,
         }
         if let Some(process) = process {
             let name = if planned.loss.is_final() {
@@ -295,6 +302,26 @@ impl State {
             signal(process, name)?;
         }
         Ok(true)
+    }
+
+    fn end_loss(&mut self) -> Result<()> {
+        let strike = self.strike.as_mut().context("nothing was lost")?;
+        strike.has_ended = true;
+        let Strike {
+            primary,
+            standby,
+            process,
+            ..
+        } = *strike;
+        self.cut = None;
+        for machine in [primary, standby] {
+            self.ports[machine].reach = Reach::Whole;
+        }
+        self.judge.returns(primary);
+        if let Some(process) = process {
+            signal(process, "CONT")?;
+        }
+        Ok(())
     }
 }
 

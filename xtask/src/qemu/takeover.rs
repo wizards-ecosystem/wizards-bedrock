@@ -22,7 +22,7 @@ use takeover::{Arbiter, Ask};
 
 use self::client::{Order, Word};
 use self::hub::{Hub, Strike};
-use self::loss::{Loss, Planned, Point, Toll};
+use self::loss::{End, Loss, Planned, Point, Toll};
 use self::machine::Guest;
 use super::Installation;
 use crate::cargo::Profile;
@@ -36,12 +36,11 @@ const SERVICE: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
 const SERVICE_PORT: u16 = 7;
 const SERVICE_HARDWARE: MacAddress = MacAddress([0x02, 0x42, 0x54, 0x4b, 0, 2]);
 
-// For each step of the check, and long past what a step takes.
 const STEP: Duration = Duration::from_secs(120);
-// Running time after the last report, so a panic or a stray claim it caused shows.
 const SETTLE: Duration = Duration::from_secs(2);
-// How long a loss may go on once the service answers again.
-const LONGEST_LOSS_MS: u64 = 1000;
+// No machine of a pair that is whole waits so long for a word before it asks for the next term.
+const PATIENCE: Duration = Duration::from_secs(5);
+const LONGEST_LAST_MS: u64 = 300;
 // By then one kind of standby has not been drawn in one check of 2000.
 const MOST_STANDBYS: usize = 12;
 
@@ -77,7 +76,6 @@ pub(crate) fn check(paths: &Paths, seed: Option<u64>, loss: Option<Loss>) -> Res
     Ok(())
 }
 
-// Runs in the namespace `check` enters, whose own network ends at this process's standard input.
 pub(crate) fn within_namespace(
     paths: &Paths,
     image: &Path,
@@ -106,6 +104,7 @@ pub(crate) fn within_namespace(
         toll: Toll::default(),
         delays: Vec::new(),
         course: "before any loss".to_owned(),
+        terms: 1,
     };
 
     check.launch()?;
@@ -132,35 +131,47 @@ struct Check<'a> {
     found: Receiver<Error>,
     orders: Sender<Order>,
     words: Receiver<Word>,
-    // The losses to try.
     kinds: Vec<Loss>,
     toll: Toll,
     delays: Vec<(String, Option<Standby>)>,
     // Where the check is, for a fault it finds.
     course: String,
+    // The newest term that the losses so far explain.
+    terms: u64,
 }
 
 impl Check<'_> {
     fn run(&mut self, draw: &mut Draw) -> Result<()> {
-        // One primary serves with both kinds of standby and alone, so the delays compare.
         let is_whole = self.kinds.len() == Loss::ALL.len();
+        let mut more = Draw(draw.next());
         let mut planned = loss::plan(&self.kinds, draw);
+        let last = (draw.below(2) == 0).then(|| {
+            (draw.below(2) == 0).then(|| Duration::from_millis(draw.below(LONGEST_LAST_MS)))
+        });
         self.join()?;
         if is_whole {
-            let (standbys, others) = planned
-                .into_iter()
-                .partition(|planned| planned.loss == Loss::StandbyKilled);
-            planned = others;
-            self.measure_with_each(standbys, draw)?;
+            self.measure_with_each(take_standby(&mut planned)?, &mut more)?;
+            // A primary that was a standby itself loses the other one.
+            let later = take_standby(&mut planned)?;
+            let first = planned
+                .iter()
+                .position(|planned| planned.loss == Loss::PrimaryKilled)
+                .context("no primary is to be killed")?;
+            let left = (planned.len() - first) as u64;
+            planned.insert(first + 1 + draw.below(left) as usize, later);
         }
         for planned in planned {
-            self.lose(planned, draw)?;
+            self.lose(planned)?;
         }
 
+        self.require_pair()?;
         self.order(Order::Finish)?;
         let Word::Finished(state) = self.hear("the client's connection to end")? else {
             bail!("the client did not say what state it ended in");
         };
+        if let Some(delay) = last {
+            self.lose_last(delay)?;
+        }
         let holder = self.holder()?;
         self.until("the survivor to replay its log", |check| {
             Ok(check.guests[holder].has_ended())
@@ -179,8 +190,8 @@ impl Check<'_> {
         Ok(())
     }
 
-    // Loses standbys until the delay with both kinds is known.
-    fn measure_with_each(&mut self, mut planned: Vec<Planned>, draw: &mut Draw) -> Result<()> {
+    fn measure_with_each(&mut self, first: Planned, draw: &mut Draw) -> Result<()> {
+        let mut next = first;
         loop {
             let (primary, term) = (self.holder()?, self.term()?);
             let standby = self.follower(term).context("no machine follows")?;
@@ -188,31 +199,16 @@ impl Check<'_> {
             if !self.delays.iter().any(|(_, known)| *known == kind) {
                 self.measure(primary, kind)?;
             }
-            let is_known = self
-                .delays
-                .iter()
-                .filter(|(_, kind)| kind.is_some())
-                .count()
-                == 2;
-            let next = match planned.pop() {
-                Some(next) => next,
-                None if is_known => return Ok(()),
-                None => Planned {
-                    loss: Loss::StandbyKilled,
-                    point: Point::ALL[draw.below(Point::ALL.len() as u64) as usize],
-                    is_service_shared: draw.below(2) == 0,
-                },
-            };
+            let known = self.delays.iter().filter(|(_, kind)| kind.is_some());
+            if known.count() == 2 && self.toll.count() != 0 {
+                return Ok(());
+            }
             ensure!(
                 self.toll.count() < MOST_STANDBYS,
                 "{MOST_STANDBYS} standbys were all of one kind"
             );
-            self.take_away(next)?;
-            self.hub.heal()?;
-            if self.delays.iter().all(|(_, kind)| kind.is_some()) {
-                self.measure(primary, None)?;
-            }
-            self.join()?;
+            self.lose(next)?;
+            next = loss::one_more_standby(draw);
         }
     }
 
@@ -238,7 +234,6 @@ impl Check<'_> {
         Ok(())
     }
 
-    // Starts one more machine and waits until it could take over.
     fn join(&mut self) -> Result<()> {
         self.launch()?;
         self.until_followed(self.guests.len() - 1)
@@ -265,62 +260,150 @@ impl Check<'_> {
             .position(|guest| !guest.is_gone() && guest.follows(term).is_some())
     }
 
-    // Loses what is planned and ends with a pair again.
-    fn lose(&mut self, planned: Planned, draw: &mut Draw) -> Result<()> {
-        let (primary, standby) = self.take_away(planned)?;
-        if planned.loss.is_final() {
-            self.hub.heal()?;
-            return self.join();
-        }
-        self.settle(Duration::from_millis(draw.below(LONGEST_LOSS_MS)))?;
-        self.hub.heal()?;
-        let holder = self.holder()?;
+    fn require_pair(&self) -> Result<()> {
+        let term = self.term()?;
         ensure!(
-            planned.loss == Loss::LinkCut || holder == standby,
-            "machine {} holds the newest term, and it was the one taken away",
-            holder + 1
+            term == self.terms && !self.hub.is_contested()? && self.follower(term).is_some(),
+            "the pair split and nothing was taken away: the losses explain term {}, and term {term} \
+             was granted",
+            self.terms
         );
-        self.until_followed(if holder == primary { standby } else { primary })
+        Ok(())
     }
 
-    fn take_away(&mut self, planned: Planned) -> Result<(usize, usize)> {
+    fn lose(&mut self, planned: Planned) -> Result<()> {
+        self.require_pair()?;
         let (primary, term) = (self.holder()?, self.term()?);
         let standby = self.follower(term).context("no machine follows")?;
-        let Planned { loss, point, .. } = planned;
+        let Planned {
+            loss, point, end, ..
+        } = planned;
         let delivery = if planned.is_service_shared {
             "to every machine"
         } else {
             "as a switch would"
         };
         self.course = format!(
-            "at loss {}, {} {}, with machine {} as primary and {} as standby, the service's \
+            "at loss {}, {} {} {}, with machine {} as primary and {} as standby, the service's \
              frames carried {delivery}",
             self.toll.count() + 1,
             loss.name(),
             point.describe(),
+            end.describe(),
             primary + 1,
             standby + 1
         );
         println!("[xtask] takeover: {}", self.course);
-        let victim = match loss {
+        let strike = self.strike(planned, primary, standby);
+        self.order(Order::Lose(strike))?;
+        self.until("the loss to fall", |check| Ok(check.fallen_at()?.is_some()))?;
+        match end {
+            End::Never => {}
+            End::Granted => self.until("the loss to end with the next grant", |check| {
+                let strike = check.hub.strike_at_hand()?;
+                Ok(strike.is_some_and(|strike| strike.has_ended))
+            })?,
+            End::Answered(time) => {
+                self.until_answered()?;
+                self.settle(time)?;
+                self.hub.end_loss()?;
+            }
+            End::After(time) => {
+                let fallen_at = self.fallen_at()?.context("no loss fell")?;
+                self.settle(time.saturating_sub(fallen_at.elapsed()))?;
+                self.hub.end_loss()?;
+            }
+        }
+        // One that ends so early may leave the pair as it was.
+        let is_open = matches!(end, End::After(_));
+        if is_open {
+            let ended_at = Instant::now();
+            self.until("the pair to go on or part", |check| {
+                Ok(!check.hub.is_contested()?
+                    && (check.term()? != term || ended_at.elapsed() > PATIENCE))
+            })?;
+        } else {
+            self.until_answered()?;
+        }
+        if !is_open || self.term()? != term {
+            self.terms = term + 1;
+        }
+        let holder = self.holder()?;
+        let expected = match loss {
+            _ if is_open => holder,
+            Loss::PrimaryKilled | Loss::PrimaryCutOff | Loss::PrimaryStopped => standby,
+            Loss::StandbyKilled | Loss::StandbyStopped => primary,
+            Loss::LinkCut => holder,
+        };
+        ensure!(
+            holder == expected,
+            "machine {} holds the newest term, and it was the one taken away",
+            holder + 1
+        );
+        if loss.is_final() {
+            if loss == Loss::StandbyKilled && self.is_to_be_timed_alone() {
+                self.mend(planned)?;
+                self.measure(primary, None)?;
+                return self.join();
+            }
+            self.join()?;
+        } else {
+            let other = if holder == primary { standby } else { primary };
+            let terms = self.terms;
+            self.until(
+                &format!(
+                    "machine {} to give up what it had before term {terms}",
+                    other + 1
+                ),
+                |check| Ok(check.guests[other].is_past(terms)),
+            )?;
+            self.until_followed(other)?;
+        }
+        self.require_pair()?;
+        self.mend(planned)
+    }
+
+    fn is_to_be_timed_alone(&self) -> bool {
+        !self.delays.is_empty() && self.delays.iter().all(|(_, kind)| kind.is_some())
+    }
+
+    fn strike(&mut self, planned: Planned, primary: usize, standby: usize) -> Strike {
+        let victim = match planned.loss {
             Loss::PrimaryKilled | Loss::PrimaryStopped => Some(primary),
-            Loss::StandbyKilled => Some(standby),
+            Loss::StandbyKilled | Loss::StandbyStopped => Some(standby),
             Loss::LinkCut | Loss::PrimaryCutOff => None,
         };
-        if loss.is_final()
+        if planned.loss.is_final()
             && let Some(victim) = victim
         {
             self.guests[victim].doom();
         }
-        self.order(Order::Lose(Strike {
+        Strike {
             planned,
             primary,
             standby,
             process: victim.map(|victim| self.guests[victim].process()),
-            term,
-            has_fallen: false,
-        }))?;
-        let Word::Recovered(silence) = self.hear("the service to answer after the loss")? else {
+            term: self.terms,
+            fallen_at: None,
+            has_ended: false,
+        }
+    }
+
+    fn fallen_at(&self) -> Result<Option<Instant>> {
+        let strike = self.hub.strike_at_hand()?;
+        Ok(strike.and_then(|strike| strike.fallen_at))
+    }
+
+    fn until_answered(&mut self) -> Result<()> {
+        self.until("the service to answer after the loss", |check| {
+            check.hub.has_recovered()
+        })
+    }
+
+    // The client counts the loss as over from here on.
+    fn mend(&mut self, planned: Planned) -> Result<()> {
+        self.hub.mend()?;
+        let Word::Recovered(silence) = self.hear("the client to be answered")? else {
             bail!("the client did not say how it fared");
         };
         println!(
@@ -328,7 +411,43 @@ impl Check<'_> {
             silence.as_millis()
         );
         self.toll.add(planned, silence);
-        Ok((primary, standby))
+        Ok(())
+    }
+
+    fn lose_last(&mut self, delay: Option<Duration>) -> Result<()> {
+        let (primary, term) = (self.holder()?, self.term()?);
+        let standby = self.follower(term).context("no machine follows")?;
+        self.course = format!(
+            "at the end, machine {} killed {}, with machine {} as standby",
+            primary + 1,
+            delay.map_or_else(
+                || "once the standby had the last checkpoint".to_owned(),
+                |delay| format!("{} ms after the connection", delay.as_millis())
+            ),
+            standby + 1
+        );
+        println!("[xtask] takeover: {}", self.course);
+        match delay {
+            Some(delay) => self.settle(delay)?,
+            None => self.until("the standby to have the last checkpoint", |check| {
+                let last = check.guests[primary].last_digest();
+                Ok(last.is_some_and(|last| check.guests[standby].has(last)))
+            })?,
+        }
+        self.require_pair()?;
+        let planned = Planned {
+            loss: Loss::PrimaryKilled,
+            point: Point::Idle,
+            end: End::Never,
+            is_service_shared: true,
+        };
+        let strike = self.strike(planned, primary, standby);
+        self.hub.arm(strike)?;
+        self.until("the primary to be killed", |check| check.hub.strike_now())?;
+        self.terms = term + 1;
+        self.until("the survivor to be granted the next term", |check| {
+            Ok(check.guests[standby].term() == Some(check.terms))
+        })
     }
 
     fn launch(&mut self) -> Result<()> {
@@ -344,7 +463,6 @@ impl Check<'_> {
         Ok(())
     }
 
-    // Takes what the machines and the threads have to say, and fails at the first fault.
     fn step(&mut self) -> Result<()> {
         if let Ok(fault) = self.found.try_recv() {
             return Err(fault);
@@ -431,13 +549,21 @@ impl Check<'_> {
                     .any(|digest| given.contains(digest)),
             "no replay of a standby reached a checkpoint of a primary"
         );
+        let mut excused = Vec::new();
+        for guest in &self.guests {
+            for &(term, count) in &guest.takeovers {
+                let primary = self.hub.holder_of(term)?.context("nobody held a term")?;
+                let primary = &self.guests[primary];
+                if primary.is_doomed() {
+                    excused.extend(guest.unconfirmed(count, primary));
+                }
+            }
+        }
         let mut lost = 0;
         for digest in &taken {
             if !given.contains(digest) {
                 ensure!(
-                    self.guests
-                        .iter()
-                        .any(|guest| guest.unconfirmed == Some(*digest)),
+                    excused.contains(digest),
                     "a standby had the digest {digest:012x}, which no primary reported"
                 );
                 lost += 1;
@@ -468,7 +594,6 @@ fn report_processor() -> Result<()> {
     Ok(())
 }
 
-// Runs a thread whose failure fails the check.
 fn watch(
     faults: &Sender<Error>,
     name: &'static str,
@@ -503,6 +628,14 @@ fn arbitrate(door: &UdpSocket) -> Result<()> {
     }
 }
 
+fn take_standby(planned: &mut Vec<Planned>) -> Result<Planned> {
+    let index = planned
+        .iter()
+        .position(|planned| planned.loss == Loss::StandbyKilled)
+        .context("no standby is to be killed")?;
+    Ok(planned.remove(index))
+}
+
 #[cfg(unix)]
 fn tap() -> Result<File> {
     use std::os::fd::AsFd;
@@ -519,7 +652,6 @@ fn tap() -> Result<File> {
     bail!("a TAP interface needs a Linux host")
 }
 
-// SplitMix64: a seed gives the same draws again.
 struct Draw(u64);
 
 impl Draw {

@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use net_core::sequence::SequenceNumber;
 use net_core::wire::tcp::{self, Flags};
 
-// Puts the bytes of each direction of the connections between machines in order.
 #[derive(Default)]
 pub(super) struct Flows(HashMap<(SocketAddrV4, SocketAddrV4), Flow>);
 
@@ -15,7 +14,7 @@ struct Flow {
 }
 
 impl Flows {
-    // The bytes that are in order and not yet consumed. The caller leaves those it cannot use yet.
+    // The caller leaves the bytes it cannot use yet.
     pub(super) fn take(
         &mut self,
         way: (SocketAddrV4, SocketAddrV4),

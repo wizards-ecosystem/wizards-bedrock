@@ -4,23 +4,28 @@ use anyhow::{Context, Result, ensure};
 
 use super::Draw;
 
+const LONGEST_AFTER_MS: u64 = 1000;
+// Three seconds past the patience of a primary, which is the longer one.
+const LONGEST_MS: u64 = 6000;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Loss {
     PrimaryKilled,
     StandbyKilled,
-    // Between the machines alone, so either may win the next term.
     LinkCut,
     PrimaryCutOff,
     PrimaryStopped,
+    StandbyStopped,
 }
 
 impl Loss {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::PrimaryKilled,
         Self::StandbyKilled,
         Self::LinkCut,
         Self::PrimaryCutOff,
         Self::PrimaryStopped,
+        Self::StandbyStopped,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -30,6 +35,7 @@ impl Loss {
             Self::LinkCut => "link-cut",
             Self::PrimaryCutOff => "primary-cut-off",
             Self::PrimaryStopped => "primary-stopped",
+            Self::StandbyStopped => "standby-stopped",
         }
     }
 
@@ -38,15 +44,11 @@ impl Loss {
     }
 }
 
-// Where in the exchange with the client a loss falls.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Point {
-    // A part of a request has reached the primary.
     Unfinished,
-    // A whole request has, and no answer has left.
     Unanswered,
     Idle,
-    // The standby has some of a later snapshot and not all.
     Transfer,
 }
 
@@ -69,15 +71,45 @@ impl Point {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum End {
+    Never,
+    // As the arbiter's answer that grants the next term is carried.
+    Granted,
+    Answered(Duration),
+    After(Duration),
+}
+
+impl End {
+    fn draw(loss: Loss, is_early: bool, draw: &mut Draw) -> Self {
+        if loss.is_final() {
+            Self::Never
+        } else if is_early {
+            Self::After(Duration::from_millis(draw.below(LONGEST_MS)))
+        } else if draw.below(2) == 0 {
+            Self::Granted
+        } else {
+            Self::Answered(Duration::from_millis(draw.below(LONGEST_AFTER_MS)))
+        }
+    }
+
+    pub(super) fn describe(self) -> String {
+        match self {
+            Self::Never => "for good".to_owned(),
+            Self::Granted => "until the next term is granted".to_owned(),
+            Self::Answered(time) => format!("until {} ms after the next answer", time.as_millis()),
+            Self::After(time) => format!("for {} ms", time.as_millis()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Planned {
     pub(super) loss: Loss,
     pub(super) point: Point,
-    // From this loss on frames for the service go to every machine, or else only where a switch
-    // would send them.
+    pub(super) end: End,
     pub(super) is_service_shared: bool,
 }
 
-// Each kind twice, once with either way to carry the service's frames.
 pub(super) fn plan(kinds: &[Loss], draw: &mut Draw) -> Vec<Planned> {
     let mut points: Vec<Point> = Point::ALL
         .into_iter()
@@ -85,21 +117,31 @@ pub(super) fn plan(kinds: &[Loss], draw: &mut Draw) -> Vec<Planned> {
         .take((2 * kinds.len()).next_multiple_of(Point::ALL.len()))
         .collect();
     draw.shuffle(&mut points);
-    let mut planned: Vec<Planned> = kinds
-        .iter()
-        .flat_map(|&loss| [(loss, true), (loss, false)])
-        .zip(points)
-        .map(|((loss, is_service_shared), point)| Planned {
-            loss,
-            point,
-            is_service_shared,
-        })
-        .collect();
+    let mut planned = Vec::new();
+    for (&loss, points) in kinds.iter().zip(points.chunks(2)) {
+        let is_first_early = draw.below(2) == 0;
+        for (&point, is_service_shared) in points.iter().zip([true, false]) {
+            planned.push(Planned {
+                loss,
+                point,
+                end: End::draw(loss, is_service_shared == is_first_early, draw),
+                is_service_shared,
+            });
+        }
+    }
     draw.shuffle(&mut planned);
     planned
 }
 
-// What the losses of one check were and what each cost the client.
+pub(super) fn one_more_standby(draw: &mut Draw) -> Planned {
+    Planned {
+        loss: Loss::StandbyKilled,
+        point: Point::ALL[draw.below(Point::ALL.len() as u64) as usize],
+        end: End::Never,
+        is_service_shared: draw.below(2) == 0,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Toll(Vec<(Planned, Duration)>);
 

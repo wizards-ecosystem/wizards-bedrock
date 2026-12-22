@@ -30,8 +30,7 @@ pub enum Report {
     Strayed(u64),
     // A program of the machine failed with this exit status.
     Broken(u64),
-    // The same digest as `Digest`, at a checkpoint that a standby's replay of the log it receives
-    // reached.
+    // The same digest, at a checkpoint that a standby reached by replaying the log as it arrived.
     Reached(u64),
 }
 

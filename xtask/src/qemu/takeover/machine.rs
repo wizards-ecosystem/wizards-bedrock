@@ -16,13 +16,18 @@ const POLL: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Digest {
-    // From the holder of a term.
     Given(u64),
-    // From a machine that has a copy.
     Taken(u64),
 }
 
-// One machine and what it has said.
+impl Digest {
+    const fn value(self) -> u64 {
+        match self {
+            Self::Given(digest) | Self::Taken(digest) => digest,
+        }
+    }
+}
+
 pub(super) struct Guest {
     pub(super) number: usize,
     // Before the directory, so that QEMU has let go of its files.
@@ -31,15 +36,12 @@ pub(super) struct Guest {
     term: Option<u64>,
     follows: Option<(u64, Standby)>,
     digests: Vec<Digest>,
-    // The newest digest it had taken when it took over. The primary may have been lost before it
-    // reported the same.
-    pub(super) unconfirmed: Option<u64>,
-    // The end of its QEMU is part of the check.
+    pub(super) takeovers: Vec<(u64, usize)>,
     is_doomed: bool,
     is_gone: bool,
     pub(super) served: Vec<u64>,
     has_replayed: bool,
-    // Of the digests, those that its replay of a log it was receiving came to.
+    // Also in `digests`.
     pub(super) reached: Vec<u64>,
 }
 
@@ -68,7 +70,7 @@ impl Guest {
             term: None,
             follows: None,
             digests: Vec::new(),
-            unconfirmed: None,
+            takeovers: Vec::new(),
             is_doomed: false,
             is_gone: false,
             served: Vec::new(),
@@ -81,7 +83,6 @@ impl Guest {
         self.term
     }
 
-    // As a standby in this term.
     pub(super) fn follows(&self, term: u64) -> Option<Standby> {
         self.follows
             .filter(|(followed, _)| *followed == term)
@@ -92,12 +93,40 @@ impl Guest {
         self.machine.child.id()
     }
 
+    pub(super) const fn is_doomed(&self) -> bool {
+        self.is_doomed
+    }
+
     pub(super) const fn doom(&mut self) {
         self.is_doomed = true;
     }
 
     pub(super) const fn is_gone(&self) -> bool {
         self.is_gone
+    }
+
+    pub(super) fn is_past(&self, term: u64) -> bool {
+        self.term.is_none_or(|held| held >= term)
+            && self.follows.is_none_or(|(followed, _)| followed >= term)
+    }
+
+    pub(super) fn last_digest(&self) -> Option<u64> {
+        self.digests
+            .last()
+            .filter(|_| !self.served.is_empty())
+            .map(|digest| digest.value())
+    }
+
+    pub(super) fn has(&self, digest: u64) -> bool {
+        self.digests.iter().any(|it| it.value() == digest)
+    }
+
+    // `lost` can have been killed before it said so only if it said nothing after what both share.
+    pub(super) fn unconfirmed(&self, count: usize, lost: &Self) -> Option<u64> {
+        let (newest, earlier) = self.digests[..count].split_last()?;
+        let shared = earlier.iter().rev().find(|it| lost.has(it.value()))?;
+        let last = lost.digests.last()?;
+        (last.value() == shared.value()).then(|| newest.value())
     }
 
     pub(super) const fn has_ended(&self) -> bool {
@@ -126,7 +155,6 @@ impl Guest {
         self.machine.report_hang();
     }
 
-    // The next report, or none once the machine has been silent for a moment.
     pub(super) fn next(&mut self) -> Result<Option<Report>> {
         let number = self.number;
         if self.is_gone {
@@ -173,8 +201,8 @@ impl Guest {
                     granted == Some(term),
                     "machine {number} claims term {term}, and the arbiter gave it {granted:?}"
                 );
-                if self.follows.is_some() {
-                    self.unconfirmed = self.taken().last();
+                if let Some((followed, _)) = self.follows {
+                    self.takeovers.push((followed, self.digests.len()));
                 }
                 self.term = Some(term);
                 self.follows = None;
@@ -192,6 +220,11 @@ impl Guest {
                     self.term.is_none(),
                     "machine {number} holds {:?} and follows in term {term}",
                     self.term
+                );
+                ensure!(
+                    self.follows.is_none(),
+                    "machine {number} follows in term {term} and never gave up the copy of {:?}",
+                    self.follows
                 );
                 self.follows = Some((term, standby));
             }

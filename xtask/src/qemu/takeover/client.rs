@@ -25,7 +25,6 @@ const RETRY: Duration = Duration::from_millis(200);
 
 pub(super) enum Order {
     Measure,
-    // Reach the loss's point again and again until it has fallen there.
     Lose(Strike),
     Finish,
 }
@@ -33,13 +32,11 @@ pub(super) enum Order {
 pub(super) enum Word {
     Connected,
     Measured(Delay),
-    // The service answers again after a loss, and this was the longest time between two answers.
+    // The pair is whole again, and this was the longest wait for an answer since the loss.
     Recovered(Duration),
-    // The state the server must have ended with.
     Finished(u64),
 }
 
-// From the first byte of a request to the last of its answer.
 pub(super) struct Delay {
     median: Duration,
     p99: Duration,
@@ -67,7 +64,6 @@ impl fmt::Display for Delay {
     }
 }
 
-// One connection from the first order to the last. It asks on between orders.
 pub(super) fn converse(
     draw: Draw,
     hub: Arc<Hub>,
@@ -81,7 +77,6 @@ pub(super) fn converse(
         draw,
         hub,
         written: 0,
-        answered_at: Instant::now(),
         took: Duration::ZERO,
         requests: 0,
         hash: 0xcbf2_9ce4_8422_2325,
@@ -104,8 +99,7 @@ pub(super) fn converse(
             }
             Err(TryRecvError::Empty) => {
                 client.ask()?;
-                let pause = client.draw.below(LONGEST_PAUSE_US);
-                std::thread::sleep(Duration::from_micros(pause));
+                client.pause();
                 continue;
             }
             Err(TryRecvError::Disconnected) => return Ok(()),
@@ -136,8 +130,6 @@ struct Client {
     hub: Arc<Hub>,
     // As a sequence number counts.
     written: u32,
-    answered_at: Instant,
-    // The last answer.
     took: Duration,
     requests: u64,
     hash: u64,
@@ -149,7 +141,6 @@ impl Client {
         Ok(self.took)
     }
 
-    // Says whether the loss fell in this request.
     fn ask_until(&mut self, point: Option<Point>) -> Result<bool> {
         let length = self.draw.below(LONGEST_PAYLOAD) + 1;
         let mut request = (length as u16).to_le_bytes().to_vec();
@@ -171,15 +162,20 @@ impl Client {
         };
         let (first, rest) = request.split_at(first);
         self.write(first)?;
-        if !rest.is_empty() {
-            has_struck = self.strike()?;
-            self.write(rest)?;
-        } else if point == Some(Point::Unanswered) {
-            let pause = self.draw.below(self.took.as_nanos().max(1) as u64);
+        // A part has no answer to wait for, so it can have reached the standby's log in this time.
+        let longest = match point {
+            Some(Point::Unfinished) => 2 * self.took,
+            _ => self.took,
+        };
+        if matches!(point, Some(Point::Unfinished | Point::Unanswered)) {
+            let pause = self.draw.below(longest.as_nanos().max(1) as u64);
             while started.elapsed() < Duration::from_nanos(pause) {
                 core::hint::spin_loop();
             }
             has_struck = self.strike()?;
+        }
+        if !rest.is_empty() {
+            self.write(rest)?;
         }
         self.stream
             .read_exact(&mut answer)
@@ -192,7 +188,6 @@ impl Client {
             self.requests,
             u128::from_le_bytes(answer)
         );
-        self.answered_at = Instant::now();
         Ok(has_struck)
     }
 
@@ -201,6 +196,11 @@ impl Client {
         self.stream
             .write_all(bytes)
             .with_context(|| format!("sending request {}", self.requests))
+    }
+
+    fn pause(&mut self) {
+        let pause = self.draw.below(LONGEST_PAUSE_US);
+        std::thread::sleep(Duration::from_micros(pause));
     }
 
     // Before the answer to the request at hand.
@@ -212,9 +212,7 @@ impl Client {
     fn lose(&mut self, strike: Strike) -> Result<Duration> {
         self.hub.arm(strike)?;
         let point = strike.planned.point;
-        let mut silence;
         loop {
-            let before = self.answered_at;
             let has_struck = match point {
                 Point::Unfinished | Point::Unanswered => self.ask_until(Some(point))?,
                 Point::Idle => {
@@ -225,18 +223,20 @@ impl Client {
                 }
                 Point::Transfer => {
                     self.ask()?;
-                    self.hub.has_struck()?
+                    self.hub
+                        .strike_at_hand()?
+                        .is_none_or(|strike| strike.fallen_at.is_some())
                 }
             };
-            silence = self.answered_at - before;
             if has_struck {
                 break;
             }
         }
-        while !self.hub.has_recovered()? {
-            let before = self.answered_at;
+        let mut silence = self.took;
+        while self.hub.strike_at_hand()?.is_some() {
+            self.pause();
             self.ask()?;
-            silence = silence.max(self.answered_at - before);
+            silence = silence.max(self.took);
         }
         Ok(silence)
     }

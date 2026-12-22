@@ -91,7 +91,8 @@ OPTIONS:
     --part=K/N        model-check: run every Nth configuration, starting at the Kth
     --seed=N          takeover-check: draw the same as the run that printed this seed
     --loss=KIND       takeover-check: try one kind of loss alone and time nothing: primary-killed,
-                      standby-killed, link-cut, primary-cut-off or primary-stopped
+                      standby-killed, link-cut, primary-cut-off, primary-stopped or
+                      standby-stopped
     --timings         e1000e-check: report guest publication and wake timings
     --message-format=<FMT>
                       check only: forwarded to cargo

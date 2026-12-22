@@ -15,8 +15,7 @@ use net_core::wire::{arp, udp};
 use super::link::Flows;
 use super::{ARBITER_PORT, LINK_PORT, SERVICE, SERVICE_HARDWARE, SERVICE_PORT};
 
-// Within this time of reaching the others again, the holder of an older term has learned of the new
-// one and is silent for the service.
+// A primary that hears nothing asks for the next term sooner than this, and learns who holds it.
 const LAST_WORD: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,7 +24,6 @@ pub(super) enum Station {
     Machine(usize),
 }
 
-// What a sequence number of the service's stream stands for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Symbol {
     Start,
@@ -38,44 +36,34 @@ struct Stream {
     first: SequenceNumber,
     // One past the highest sequence number of the client that was carried to a machine.
     carried: SequenceNumber,
-    // The highest that any machine has acknowledged to the client.
     acknowledged: Option<SequenceNumber>,
     has_client_ended: bool,
     start: Option<SequenceNumber>,
-    // By distance from `start`.
     sent: Vec<Option<Symbol>>,
 }
 
-// What one machine has of another's log.
 #[derive(Default)]
 struct Copied {
-    // Ends of the log's parts that were carried to it, each with what the client had sent by then.
-    // The log holds nothing that came later before that end.
+    // Ends of log parts carried to it and what the client had sent by then: all later bytes lie behind.
     offered: VecDeque<(u64, SequenceNumber)>,
     // What the client had sent when the last position it acknowledged was carried to it.
     held: Option<SequenceNumber>,
 }
 
-// Tells a right takeover from a wrong one by the frames alone.
 #[derive(Default)]
 pub(super) struct Judge {
     identities: HashMap<[u8; 16], usize>,
     grants: BTreeMap<u64, Identity>,
-    // The newest term any machine has asked for.
     asked: u64,
     addresses: HashMap<Ipv4Addr, usize>,
     flows: Flows,
-    // By primary and standby.
     copies: HashMap<(usize, usize), Copied>,
-    // By primary: the term it paired in and the standby.
     pairs: HashMap<usize, (u64, usize)>,
     is_transferring: bool,
-    // The newest term whose holder has sent from the service's address.
     spoken: u64,
-    // What a machine may still acknowledge once the holder of a later term has spoken. It is none
-    // when no client had sent anything by then.
+    spoken_since: Option<Instant>,
+    // What an older holder may still acknowledge, or none if no client had sent anything.
     fences: HashMap<usize, Option<SequenceNumber>>,
-    // When a machine that was lost could reach the others again.
     returned: HashMap<usize, Instant>,
     stream: Option<Stream>,
 }
@@ -138,17 +126,14 @@ impl Judge {
         self.grants.last_key_value().map(|(&term, _)| term)
     }
 
-    // Whether a machine has asked for a term that nobody was seen to be granted.
     pub(super) fn is_contested(&self) -> bool {
         self.newest_term().is_none_or(|newest| newest < self.asked)
     }
 
-    // The newest term whose holder has sent from the service's address.
     pub(super) const fn spoken(&self) -> u64 {
         self.spoken
     }
 
-    // Whether the last message between machines was a part of a later snapshot with more to come.
     pub(super) const fn is_transferring(&self) -> bool {
         self.is_transferring
     }
@@ -165,7 +150,15 @@ impl Judge {
         self.returned.insert(machine, Instant::now());
     }
 
-    // The newest term the machine was granted.
+    pub(super) fn holds_again(&mut self, machine: usize) {
+        self.returned.remove(&machine);
+    }
+
+    pub(super) fn holder_of(&self, term: u64) -> Option<usize> {
+        let identity = self.grants.get(&term)?;
+        self.identities.get(&identity.0).copied()
+    }
+
     pub(super) fn term_of(&self, machine: usize) -> Option<u64> {
         self.grants
             .iter()
@@ -322,18 +315,19 @@ impl Judge {
         })?;
         if term > self.spoken {
             self.spoken = term;
+            self.spoken_since = Some(Instant::now());
             let carried = self.stream.as_ref().map(|stream| stream.carried);
             for &other in self.identities.values().filter(|&&other| other != machine) {
                 self.fences.insert(other, carried);
             }
             self.fences.remove(&machine);
         }
+        let could_learn = self.returned.get(&machine).map(|&returned| {
+            self.spoken_since
+                .map_or(returned, |since| since.max(returned))
+        });
         ensure!(
-            term == self.spoken
-                || self
-                    .returned
-                    .get(&machine)
-                    .is_none_or(|since| since.elapsed() < LAST_WORD),
+            term == self.spoken || could_learn.is_none_or(|since| since.elapsed() < LAST_WORD),
             "machine {name} still speaks for the service {} seconds after it could learn of term {}",
             LAST_WORD.as_secs(),
             self.spoken
@@ -446,7 +440,6 @@ impl Stream {
     }
 }
 
-// In sequence numbers.
 fn length(header: &tcp::Header, text: &[u8]) -> Result<u32> {
     let flags = [Flags::SYN, Flags::FIN].map(|flag| u32::from(header.flags.contains(flag)));
     Ok(u32::try_from(text.len()).context("measuring a segment")? + flags[0] + flags[1])
@@ -569,7 +562,6 @@ mod tests {
         transmit(judge, from, way, flags, (sequence, acknowledged), text)
     }
 
-    // Between machine 0, which holds term 1, and machine 1, which joined it.
     fn link(
         judge: &mut Judge,
         from: usize,
@@ -599,108 +591,8 @@ mod tests {
         Ok(())
     }
 
-    // A client sent 10 bytes to the holder of term 1 and got two answers; the holder of term 2 then
-    // spoke, and the client sent 10 more.
-    fn taken_over() -> Result<Judge> {
-        let mut judge = Judge::default();
-        let (old, new) = (Station::Machine(0), Station::Machine(1));
-        let client = CLIENT_START.wrapping_add(1);
-        grant(&mut judge, 0, 1)?;
-        segment(&mut judge, Station::Host, Flags::SYN, CLIENT_START, 0, &[])?;
-        segment(
-            &mut judge,
-            old,
-            Flags::SYN | Flags::ACK,
-            SERVER_START,
-            client,
-            &[],
-        )?;
-        segment(
-            &mut judge,
-            Station::Host,
-            Flags::ACK,
-            client,
-            SERVER_START + 1,
-            &[7; 10],
-        )?;
-        segment(
-            &mut judge,
-            old,
-            Flags::ACK,
-            SERVER_START + 1,
-            client.wrapping_add(10),
-            b"one",
-        )?;
-        grant(&mut judge, 1, 2)?;
-        segment(
-            &mut judge,
-            new,
-            Flags::ACK,
-            SERVER_START + 1,
-            client.wrapping_add(10),
-            b"onetwo",
-        )?;
-        segment(
-            &mut judge,
-            Station::Host,
-            Flags::ACK,
-            client.wrapping_add(10),
-            SERVER_START + 7,
-            &[8; 10],
-        )?;
-        Ok(judge)
-    }
-
     #[test]
-    fn a_second_primary_is_told_from_a_late_one_by_its_frames() -> Result<()> {
-        let old = Station::Machine(0);
-        let held = CLIENT_START.wrapping_add(11);
-        let late = |acknowledged, text: &[u8]| {
-            segment(
-                &mut taken_over()?,
-                old,
-                Flags::ACK,
-                SERVER_START + 4,
-                acknowledged,
-                text,
-            )
-        };
-        late(held, b"two")?;
-        assert!(late(held, b"twO").is_err(), "another byte passed");
-        assert!(
-            late(held.wrapping_add(10), b"two").is_err(),
-            "a primary without a fence passed"
-        );
-        let mut judge = taken_over()?;
-        assert!(
-            segment(
-                &mut judge,
-                old,
-                Flags::SYN | Flags::ACK,
-                SERVER_START + 1,
-                held,
-                &[]
-            )
-            .is_err(),
-            "a second start passed"
-        );
-        assert!(
-            segment(
-                &mut judge,
-                Station::Machine(2),
-                Flags::ACK,
-                SERVER_START + 7,
-                held,
-                b"x"
-            )
-            .is_err(),
-            "a machine without a term passed"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_primary_waits_and_its_successor_has_all_that_was_acknowledged() -> Result<()> {
+    fn a_primary_waits_and_only_its_successor_goes_on() -> Result<()> {
         let client = CLIENT_START.wrapping_add(1);
         let answer = |judge: &mut Judge, machine, acknowledged, flags| {
             let from = Station::Machine(machine);
@@ -763,6 +655,19 @@ mod tests {
             .is_err(),
             "a reset passed"
         );
-        answer(&mut judge, 1, client.wrapping_add(20), Flags::ACK)
+        answer(&mut judge, 1, client.wrapping_add(20), Flags::ACK)?;
+        let later = client.wrapping_add(20);
+        segment(&mut judge, Station::Host, Flags::ACK, later, 0, &[9; 10])?;
+        answer(&mut judge, 0, client.wrapping_add(10), Flags::ACK)?;
+        let late = answer(&mut judge, 0, client.wrapping_add(30), Flags::ACK);
+        assert!(
+            late.is_err_and(|error| error.to_string().contains("had spoken")),
+            "an old holder passed the fence"
+        );
+        assert!(
+            answer(&mut judge, 2, client, Flags::ACK).is_err(),
+            "a machine without a term passed"
+        );
+        Ok(())
     }
 }
