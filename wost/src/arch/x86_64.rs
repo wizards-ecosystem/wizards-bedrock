@@ -15,7 +15,6 @@ pub(crate) mod shared_memory;
 mod table;
 pub mod task;
 pub mod usercopy;
-#[cfg(feature = "vmx-smoke")]
 pub mod vmx;
 pub mod vtd;
 pub mod xstate;

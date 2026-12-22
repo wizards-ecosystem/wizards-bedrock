@@ -473,6 +473,11 @@ pub(crate) fn recovery_deadline(now: u64) -> Option<u64> {
     (owns_clock() && revoked_at().is_some()).then(|| now.saturating_add(WATCHDOG_NS))
 }
 
+#[cfg(feature = "vmx-smoke")]
+pub(crate) fn counter_hz() -> u64 {
+    TSC_HZ.load(Ordering::Relaxed)
+}
+
 pub(crate) fn uptime_ms() -> u64 {
     now_ns() / NANOSECONDS_PER_MS
 }

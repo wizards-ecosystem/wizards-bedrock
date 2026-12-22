@@ -790,6 +790,7 @@ dependencies = [
  "lock-order",
  "memory-map",
  "mmio-range",
+ "native-abi",
  "nvme",
  "object-pool",
  "pci-config",

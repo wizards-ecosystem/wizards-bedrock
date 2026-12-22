@@ -535,7 +535,7 @@ impl Queue {
                 .map(|generation| (generation, 0))
             }),
             Opcode::E1000eQueue => e1000e::queue(process, submission),
-            Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
+            Opcode::GuestCreate | Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
         })
     }
 
@@ -1144,7 +1144,7 @@ impl Fields {
                 buffer: true,
                 ..none
             },
-            Opcode::Unknown(_) => return None,
+            Opcode::GuestCreate | Opcode::Unknown(_) => return None,
         })
     }
 

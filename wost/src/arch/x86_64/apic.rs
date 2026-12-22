@@ -419,24 +419,6 @@ pub(super) fn send_reschedule(destination: u32) {
     }
 }
 
-#[cfg(feature = "vmx-smoke")]
-pub(super) fn reschedule_pending() -> bool {
-    let Some(vector) = InterruptVector::new(RESCHEDULE_VECTOR.load(Ordering::Acquire)) else {
-        return false;
-    };
-    let Some(registers) = ready_registers() else {
-        return false;
-    };
-    let requests = registers.bank(register::INTERRUPT_REQUEST);
-    let index = usize::from(vector.get());
-    requests[index / 32] & (1 << (index % 32)) != 0
-}
-
-#[cfg(feature = "vmx-smoke")]
-pub(super) fn reschedule_in_service() -> bool {
-    InterruptVector::new(RESCHEDULE_VECTOR.load(Ordering::Acquire)).is_some_and(owns_in_service)
-}
-
 pub(super) fn is_shootdown(vector: u8) -> bool {
     vector != 0 && vector == SHOOTDOWN_VECTOR.load(Ordering::Acquire)
 }

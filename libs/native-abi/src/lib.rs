@@ -5,6 +5,7 @@
     deny(clippy::expect_used, clippy::panic, clippy::unwrap_used)
 )]
 
+pub mod guest;
 pub mod replay;
 mod rights;
 pub mod ring;
@@ -694,6 +695,10 @@ pub enum Call {
     EventWait,
     EventSignal,
     Checkpoint,
+    GuestStart,
+    GuestRun,
+    GuestRead,
+    GuestWrite,
     Unknown(u64),
 }
 
@@ -720,6 +725,10 @@ impl Call {
             19 => Self::EventWait,
             20 => Self::EventSignal,
             21 => Self::Checkpoint,
+            22 => Self::GuestStart,
+            23 => Self::GuestRun,
+            24 => Self::GuestRead,
+            25 => Self::GuestWrite,
             other => Self::Unknown(other),
         }
     }
@@ -746,6 +755,10 @@ impl Call {
             Self::EventWait => 19,
             Self::EventSignal => 20,
             Self::Checkpoint => 21,
+            Self::GuestStart => 22,
+            Self::GuestRun => 23,
+            Self::GuestRead => 24,
+            Self::GuestWrite => 25,
             Self::Unknown(other) => other,
         }
     }

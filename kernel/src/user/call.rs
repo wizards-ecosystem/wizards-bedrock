@@ -204,6 +204,9 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
             };
             registers.set_return(answer);
         }
+        Call::GuestStart | Call::GuestRun | Call::GuestRead | Call::GuestWrite => {
+            registers.set_return(ENOSYS);
+        }
         Call::Unknown(number) => {
             // Answered, so a program can tell a wrong call from a dropped one.
             registers.set_return(ENOSYS);

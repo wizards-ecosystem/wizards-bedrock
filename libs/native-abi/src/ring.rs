@@ -141,6 +141,7 @@ pub enum Opcode {
     WorldSave,
     WorldLoad,
     WorldDiff,
+    GuestCreate,
     WorldInspect,
     ProcessSpawn,
     Wait,
@@ -220,6 +221,7 @@ impl Opcode {
             54 => Self::WorldSave,
             55 => Self::WorldLoad,
             56 => Self::WorldDiff,
+            57 => Self::GuestCreate,
             other => Self::Unknown(other),
         }
     }
@@ -276,6 +278,7 @@ impl Opcode {
             Self::WorldSave => 54,
             Self::WorldLoad => 55,
             Self::WorldDiff => 56,
+            Self::GuestCreate => 57,
             Self::Unknown(other) => other,
         }
     }
