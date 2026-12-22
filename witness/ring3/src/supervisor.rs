@@ -1,4 +1,5 @@
 use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use native_abi::ring::{Opcode, Submission, flags, status};
 use native_abi::witness::behaviour::{ECHO, FAULT};
@@ -13,6 +14,7 @@ pub(super) const CHILD_FRAMES: u32 = 8192;
 const SMALL_FRAMES: u32 = 512;
 const PROBE_FRAMES_PER_COLOUR: u32 = 8;
 const INVALID_OPCODE_VECTOR: u64 = 6;
+static COLOURS: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
@@ -120,19 +122,15 @@ pub(super) fn create_world(
     frames: u32,
     threads: u32,
 ) -> Result<u64, Failure> {
-    let colours = match program.colours {
-        Some(colours) => colours,
-        None => {
-            let probe = request_world(program, PROBE_FRAMES_PER_COLOUR, 1)?;
-            let reserved = usage(program, probe).map(|(reserved, _)| reserved);
-            retire_world(program, probe)?;
-            let colours = u32::try_from(reserved? / u64::from(PROBE_FRAMES_PER_COLOUR))
-                .ok()
-                .and_then(NonZeroU32::new)
-                .ok_or(Failure::Child)?;
-            *program.colours.insert(colours)
-        }
-    };
+    if COLOURS.load(Ordering::Relaxed) == 0 {
+        let probe = request_world(program, PROBE_FRAMES_PER_COLOUR, 1)?;
+        let reserved = usage(program, probe).map(|(reserved, _)| reserved);
+        retire_world(program, probe)?;
+        let colours = u32::try_from(reserved? / u64::from(PROBE_FRAMES_PER_COLOUR))
+            .map_err(|_| Failure::Child)?;
+        COLOURS.store(colours, Ordering::Relaxed);
+    }
+    let colours = NonZeroU32::new(COLOURS.load(Ordering::Relaxed)).ok_or(Failure::Child)?;
     request_world(program, frames.div_ceil(colours.get()), threads)
 }
 
