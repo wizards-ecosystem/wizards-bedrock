@@ -1083,7 +1083,7 @@ that read and the call ends the wait at once.
 | 63 | `EventRead` | completes with the calling process's event count once it differs from `argument`, at once when it already does. It has no deadline and accepts cancellation. Answers `LIMIT` at the last count and `NO_ROOM` without a free pending slot |
 | 64 | `ExtensionLoad` | checks and emits the rights program of `length` bytes at `at` in buffer 0, and charges its pages to the caller's own code quota `handle` (`MODIFY WRITE`). Completes with an extension handle `TRANSFER WRITE`. Answers `DENIED` for a program the checker refuses, `NO_QUOTA`, `LIMIT` past 8 live extensions of the world, `BUSY` while another load of the world runs, and `UNAVAILABLE` before the random generator is seeded |
 | 65 | `ExtensionAttach` | makes the extension `second` (`WRITE`) of the caller's world the rights policy of the world `handle` (`KILL`), a descendant of the caller's that never had a process. Completes with 0. Answers `DENIED` for any other world, one that has a policy or one that began a spawn, `DEAD` for a world that is gone or dying and `BUSY` while another operation holds the world's record |
-| 66 | `LogTakeOver` | makes what the replay log `handle` (`WRITE`) was handed all that it will be, after which its world goes on live and writes the same log. The endpoint `second` leaves the caller's table and gives the world's outside endpoint its peer; it is zero for a world recorded without one. Completes with the position where the world's own records start. Answers `DENIED` for the log of a recording and where the endpoint is missing, extra or short of rights, `BUSY` for a second takeover, while another prepares and while the world is frozen, `DEAD` once the log ended, was closed or stopped, and `NO_MEMORY`. A refusal leaves the endpoint with the caller and the replay as it was |
+| 66 | `LogTakeOver` | makes what the replay log `handle` (`WRITE`) was handed all that it will be, after which its world goes on live and writes the same log. The endpoint `second` leaves the caller's table and gives the world's outside endpoint its peer; it is zero for a world recorded without one. Completes with the position where the world's own records start. Answers `DENIED` for the log of a recording and where the endpoint is missing, extra or short of rights, `BUSY` for a second takeover, while another prepares and, with an endpoint, while the world is frozen, `DEAD` once the log ended, was closed or stopped, and `NO_MEMORY` when the caller's own world has no frame to lend for the step. A refusal leaves the endpoint with the caller and the replay as it was. A world that ends while the operation runs can still give `OK`: the endpoint is then spent and its peer finds the channel closed |
 | 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). With flag bit 0 `REPLAY` it instead replays the log whose `Start` the object already holds at byte 0, and `second` is zero. Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover and for a `Start` of another snapshot or ABI, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
 | 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument`, or in a replay hands over the bytes written before it, and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the root cannot have reached, which after `LogTakeOver` is one past the kernel's, `DEAD` once the log has ended at `second`, with the last record's number in `value` and in `extra` why a replay stopped (`replay::check`, 0 for no fault), and `NO_ROOM` without a free pending slot |
 | 69 | `WorldDigest` | root writes the SHA-256 of the resident snapshot `handle` (`INSPECT`) into `buffer` at `at` and receives 32. A `length` below 32, or a range outside the buffer, answers `BAD_BUFFER`, and a stored snapshot or one with a guest `DENIED` |
@@ -1330,11 +1330,13 @@ and the reaper once that thread is gone.
 
 **Before anything leaves.** The records become the root's earlier where someone outside could learn
 of them. The thread hands over all it wrote before a `ChannelWrite`, a `Close`, a call or a reply
-takes effect, and before a wait in which it may sleep. So a message that depends on an input is
-never seen outside before that input is in the log the root can read. A dying world logs no more
-inputs, so it sends nothing either: those operations answer `CANCELLED`, which no program sees. One
-effect can still be seen first: taking a message makes room in the queue, and taking a call marks it
-as taken, before the record of the read is the root's.
+takes effect, before it gives up a call at its deadline or in a kill, and before a wait in which it
+may sleep. So a message that depends on an input is never seen outside before that input is in the
+log the root can read. A dying world logs no more inputs, so it sends nothing either: those
+operations answer `CANCELLED`, which no program sees. Only a read is seen first. Taking a message
+makes room in the queue, and taking a call marks it as taken, or abandons it where a policy refuses
+its reply right, before the records of the turn that read it are the root's. A recorded world makes
+no ring calls, and a read or timer that ends by `Cancel` or a deadline shows nothing outside.
 
 The log's handle cannot be copied or moved. Closing it, or the end of the root process that holds
 it, ends the recorded world first, so no world runs on unlogged. A pending `LogAdvance` then answers
@@ -1435,12 +1437,12 @@ A log can end after any record. What the replay does there:
 | The log ends | The world |
 |---|---|
 | Before the `Time` of a call, or of a wait that ended | the call is served live, with a `Time` from the clock that goes on |
-| After a `Time` | the rest of the call runs live in the same turn: due timers settle, reads are tried, submissions are served |
+| After a `Time` | the rest of the call runs live in the same turn: due timers settle, then `RingEnter` serves the submissions and `RingWait` tries the parked reads |
 | Between two completions, or after `Pending` | what the log completed stays completed, and what it left pending is settled live |
 | Inside a draw of `Random` | the bytes the log holds are kept and the rest come from the generator |
 | After a `ChannelWrite`, before its `Completion` | the message is sent to the new peer, whether or not the old one got it |
 | After a read, before its `Completion` | the read takes the next message of the new peer |
-| Inside a `Call`, before its `Return` | the call is sent to the new peer and waits for what is left of its deadline |
+| Inside a `Call`, before its `Return` | the call is sent to the new peer and waits for what is left of its deadline. If a `Time` after its wait is past the deadline it is not sent: it answers `TIMED_OUT` with `DELIVERED`, since the lost peer may have taken it |
 | Inside a `Receive` or `EventWait` | it waits live, for what is left of its deadline |
 | Inside a `ReplyReceive` | before the `Reply` the reply answers `PEER_CLOSED` and its right is spent, since its caller is gone; after it the receive goes on live |
 | Before a `Return` | the call returns what it computed |

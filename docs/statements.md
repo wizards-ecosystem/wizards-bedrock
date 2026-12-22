@@ -143,9 +143,10 @@ against them. A statement changes only together with the code it governs.
   reader's, before ring 3 runs again and can see the page, ring, buffer or register that carries
   them.
 - **Recorded outputs.** No message, call, reply or close of a recorded world takes effect outside it
-  before every earlier record is the reader's. A dying world, whose last inputs are not logged,
-  sends nothing. The world also hands over all it wrote before it sleeps. Room made in a queue by a
-  read is not an output in this sense and can be seen first.
+  before every earlier record is the reader's, and neither does the end of a call it gives up at its
+  deadline. A dying world, whose last inputs are not logged, sends nothing. The world also hands
+  over all it wrote before it sleeps. What a read shows outside, room in the queue and a call taken
+  or abandoned, is not an output in this sense and can be seen first.
 - **Log.** Record sequence numbers start at 1 and have no gap. A record is never dropped while its
   world can still return to ring 3, and no unread byte of a log with memory of its own is
   overwritten: a thread without room waits, and a kill ends the wait. The reader's position moves
@@ -159,16 +160,20 @@ against them. A statement changes only together with the code it governs.
   and only the copy is checked and used. No log byte can panic the kernel, make it read outside the
   log's memory or write outside the replay's own descriptor and room. A log that ends early makes the
   thread wait until more is handed over, the log is taken over or the world is killed.
-- **Replay confinement.** Nothing leaves a replay before it goes on live. Until then the log alone
-  answers for its outside endpoint, writes there are answered and not sent, and a reply right it
-  mints names no caller. A replay that fails a check is killed before its thread can return to
-  ring 3, and its log answers with the number of the record and the check that failed.
+- **Replay confinement.** No message, call or reply leaves a replay before it goes on live. Until
+  then the log alone answers for its outside endpoint, writes there are answered and not sent, and a
+  reply right it mints names no caller. One thing shows earlier: once a takeover has connected the
+  endpoint, a `Close` of it that the program repeats from the log, or the end of the world, closes
+  the new peer while records may still be unread. A replay that fails a check is killed before its
+  thread can return to ring 3, and its log answers with the number of the record and the check that
+  failed.
 - **Takeover.** A replay goes on live only after its root said that the log is final, used every
   record it was handed and agreed with each. From there it writes the same log with no gap in the
-  sequence, and replays of the whole log agree. Each input the log holds is taken once, and none
-  after the switch comes from the log. The world gains the peer of the one endpoint the root gave up
-  and no other authority. Its time never goes back, and its thread does not sleep before it has
-  looked at what came in earlier.
+  sequence, and replays of the whole log agree. A log that has ended takes no further record, taken
+  over or not. Each input the log holds is taken once, and none after the switch comes from the log.
+  A call whose wait the log shows past its deadline is not sent again. The world gains the peer of
+  the one endpoint the root gave up and no other authority. Its time never goes back, and its thread
+  does not sleep before it has looked at what came in earlier.
 - **Takeover limits.** An output whose record was lost with the first world leaves twice, and an
   input that world took without a record the reader has is gone unless its sender repeats it. The
   kernel does not stop the first world: the root must see that it is no longer heard.

@@ -784,6 +784,8 @@ impl Queue {
             } else {
                 CallEvent::Timeout
             };
+            // The peer can see the call end, so the log first holds the time that ended it.
+            self.commit();
             // A peer that is copying its reply in finishes in one pinned step; that outcome stands.
             match give_up(self, call, event) {
                 Some(code) => return code,
@@ -815,6 +817,7 @@ impl Queue {
 
     // A call whose peer is the log: nothing is sent, and the outcome is the one the log holds next.
     // `None` where the call has a peer to go to, which it gets when a taken over log ends inside it.
+    // Past its deadline it is not sent again: a server may have seen it end, and may have taken it.
     fn call_outside(
         &self,
         process: &mut Process<'_, '_>,
@@ -822,7 +825,8 @@ impl Queue {
         exchange: Exchange,
         (buffer, room): (u32, Room),
     ) -> Option<u32> {
-        while let Some(replay) = self.outside(to) {
+        let mut replay = self.outside(to)?;
+        loop {
             if let Some(supplied) = replay.supplied().filter(|supplied| {
                 supplied.status != status::TIMED_OUT || self.is_past(exchange.deadline)
             }) {
@@ -836,8 +840,15 @@ impl Queue {
                 return Some(status::CANCELLED);
             }
             self.turn(process.context);
+            match self.outside(to) {
+                Some(next) => replay = next,
+                None => break,
+            }
         }
-        None
+        self.is_past(exchange.deadline).then(|| {
+            self.flag(buffer, exchange.at, DELIVERED);
+            status::TIMED_OUT
+        })
     }
 
     // Reads the endpoint's head message into the descriptor, or waits for one until the deadline,
@@ -923,9 +934,7 @@ impl Queue {
                 self.turn(context);
                 continue;
             }
-            if let Some(recording) = self.recording {
-                recording.commit();
-            }
+            self.commit();
             let mut full = false;
             let sleeper = thread::wait_armed(context, self.until(exchange.deadline), |sleeper| {
                 match channel::arm(&world, endpoint, Reader::Thread(sleeper)) {

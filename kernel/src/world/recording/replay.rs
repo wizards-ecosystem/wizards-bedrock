@@ -8,7 +8,7 @@ use native_abi::replay::{
 use native_abi::ring::status;
 use native_abi::{Call, Rights, wait};
 use wost::mm;
-use wost::mm::pool;
+use wost::mm::pool::{self, Refused};
 use wost::sync::{Leaf, SpinLock};
 
 use super::{COPY_CHUNK, Direction, Held, Inbound, Recording, Stage, Writer, hold};
@@ -303,6 +303,10 @@ impl Held {
             Stage::Fed | Stage::Claimed => return false,
             Stage::Final => {}
         }
+        // The teardown settles what was pending after the last record.
+        if self.ended.load(Ordering::Acquire) {
+            return false;
+        }
         if position != self.acknowledged.load(Ordering::Acquire)
             || self.check.load(Ordering::Acquire) != 0
         {
@@ -360,7 +364,10 @@ impl Held {
             _ => status::DEAD,
         })?;
         let mut earmark =
-            pool::earmark(context, world.arena(), 1).map_err(|_| status::NO_MEMORY)?;
+            pool::earmark(context, owner.arena(), 1).map_err(|refused| match refused {
+                Refused::Stale => status::DEAD,
+                _ => status::NO_MEMORY,
+            })?;
         let from = Peer {
             world: owner.node(),
             endpoint: from,

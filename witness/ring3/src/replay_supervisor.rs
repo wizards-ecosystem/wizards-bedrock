@@ -9,7 +9,7 @@ use witness_rt::{Entry, SharedMemory};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES};
 use crate::describe;
-use crate::recording::{FROZEN_FRAMES, Finish, finish, freeze};
+use crate::recording::{FROZEN_FRAMES, Finish, digest, finish, freeze, parked_digest};
 use crate::worlds::{create_world, retire_world};
 
 // The kernel keeps room for its largest turn, so the stream itself has the pages beyond that and
@@ -20,7 +20,6 @@ const LOG_BASE: u64 = SharedMemory::WINDOW.start;
 const LONGEST_DELAY_NS: u64 = 4_000_000;
 // About one run in four fails, so this many passes in a row mean the program is broken.
 const TRIES: u32 = 64;
-const DIGEST_BYTES: usize = 32;
 
 enum Stop {
     Failed(Failure),
@@ -232,37 +231,6 @@ fn end(program: &mut BootProgram, run: Run, position: u64) -> Result<Ended, Fail
     program.handle(Opcode::Close, run.world)?;
     program.handle(Opcode::Close, run.log)?;
     Ok(Ended { log, ending })
-}
-
-// The digest of a world at its checkpoint, which it then leaves; `None` once the world is ending.
-fn digest(program: &mut BootProgram, world: u64) -> Result<Option<[u8; DIGEST_BYTES]>, Failure> {
-    let digest = parked_digest(program, world)?;
-    if digest.is_some() {
-        program.handle(Opcode::WorldResume, world)?;
-    }
-    Ok(digest)
-}
-
-fn parked_digest(
-    program: &mut BootProgram,
-    world: u64,
-) -> Result<Option<[u8; DIGEST_BYTES]>, Failure> {
-    match freeze(program, world, 1) {
-        Ok(()) => {}
-        Err(Failure::Refused(_, status::DEAD)) => return Ok(None),
-        Err(failure) => return Err(failure),
-    }
-    let snapshot = program.handle(Opcode::WorldSnapshot, world)?.value;
-    let written = program.session.submit(
-        Submission::about(Opcode::WorldDigest, 0, snapshot, 0).bytes(0, 0, DIGEST_BYTES as u32),
-    )?;
-    if written.value != DIGEST_BYTES as u64 {
-        return Err(Failure::Child);
-    }
-    let mut digest = [0; DIGEST_BYTES];
-    program.data.read(0, &mut digest);
-    program.handle(Opcode::Close, snapshot)?;
-    Ok(Some(digest))
 }
 
 // Sends drawn bytes after a drawn delay.

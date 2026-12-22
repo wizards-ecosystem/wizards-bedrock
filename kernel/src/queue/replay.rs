@@ -24,6 +24,12 @@ impl Queue {
             .filter(|replay| replay.outside() == Some(endpoint))
     }
 
+    pub(super) fn commit(&self) {
+        if let Some(recording) = self.recording {
+            recording.commit();
+        }
+    }
+
     pub(super) fn may_sleep(&self) -> bool {
         self.recording.is_none_or(Recording::may_sleep)
     }

@@ -6,6 +6,7 @@ use crate::boot_program::{BootProgram, Failure, Session};
 // Each process of a machine with paired roots needs two sets of tables.
 pub(super) const FROZEN_FRAMES: u32 = 1024;
 const PARK_NS: u64 = 2_000_000_000;
+const DIGEST_BYTES: usize = 32;
 
 pub(super) fn freeze(program: &mut BootProgram, world: u64, processes: u64) -> Result<(), Failure> {
     let start = witness_rt::call(Call::Uptime, 0);
@@ -50,6 +51,40 @@ pub(super) fn finish(session: &mut Session, log: u64, position: u64) -> Result<F
             _ => return Err(Failure::Child),
         }
     }
+}
+
+// The digest of a world at its checkpoint, which it then leaves; `None` once the world is ending.
+pub(super) fn digest(
+    program: &mut BootProgram,
+    world: u64,
+) -> Result<Option<[u8; DIGEST_BYTES]>, Failure> {
+    let digest = parked_digest(program, world)?;
+    if digest.is_some() {
+        program.handle(Opcode::WorldResume, world)?;
+    }
+    Ok(digest)
+}
+
+pub(super) fn parked_digest(
+    program: &mut BootProgram,
+    world: u64,
+) -> Result<Option<[u8; DIGEST_BYTES]>, Failure> {
+    match freeze(program, world, 1) {
+        Ok(()) => {}
+        Err(Failure::Refused(_, status::DEAD)) => return Ok(None),
+        Err(failure) => return Err(failure),
+    }
+    let snapshot = program.handle(Opcode::WorldSnapshot, world)?.value;
+    let written = program.session.submit(
+        Submission::about(Opcode::WorldDigest, 0, snapshot, 0).bytes(0, 0, DIGEST_BYTES as u32),
+    )?;
+    if written.value != DIGEST_BYTES as u64 {
+        return Err(Failure::Child);
+    }
+    let mut digest = [0; DIGEST_BYTES];
+    program.data.read(0, &mut digest);
+    program.handle(Opcode::Close, snapshot)?;
+    Ok(Some(digest))
 }
 
 // A refusal with the words it came with, which `Session::submit` leaves out.

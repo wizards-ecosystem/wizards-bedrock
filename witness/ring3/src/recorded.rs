@@ -12,7 +12,7 @@ use witness_rt::{Data, Entry};
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
 use crate::packet::{read_packet, send_packet};
-use crate::recording::{FROZEN_FRAMES, finish, freeze};
+use crate::recording::{FROZEN_FRAMES, digest, finish, freeze};
 use crate::supervisor::{retire_world, with_world};
 
 const LOG_PAGES: u32 = LOG_BYTES.div_ceil(PAGE_BYTES) as u32;
@@ -28,6 +28,8 @@ const ROUNDS: u64 = 4;
 // Room for the whole conversation, so its log never wraps and nothing needs to be given back.
 const SPARE_PAGES: u32 = 4;
 const ANSWER_BYTES: usize = 16;
+// Far beyond the run, so it is still pending when the program exits.
+const PENDING_NS: u64 = 3_600_000_000_000;
 
 pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
     parked(program, RECORDED, record_and_replay)?;
@@ -56,9 +58,11 @@ fn parked(
 }
 
 // The world is killed in the middle of a conversation. A replay of what its log held after the last
-// answer goes on with a new peer, which asks the next question and never repeats one.
+// answer goes on with a new peer, which asks the next question and never repeats one. The one log of
+// both runs then replays as if there had been one world.
 fn lose_and_take_over(program: &mut BootProgram, snapshot: u64) -> Result<(), Failure> {
     let memory = program.session.memory(LOG_PAGES + SPARE_PAGES)?;
+    program.session.map(0, memory, LOG_BASE, LOG_PAGES, 0)?;
     let old = program.handle(Opcode::ChannelCreate, 0)?;
     let lost = program.session.submit(Submission {
         second: old.extra,
@@ -82,16 +86,11 @@ fn lose_and_take_over(program: &mut BootProgram, snapshot: u64) -> Result<(), Fa
     program.handle(Opcode::Close, old.value)?;
 
     let new = program.handle(Opcode::ChannelCreate, 0)?;
-    let started = program.session.submit(Submission {
-        flags: flags::REPLAY,
-        ..Submission::about(Opcode::WorldRecord, 0, snapshot, memory)
-    })?;
-    let (world, log) = (started.value, started.extra);
-    let process = program.handle(Opcode::WorldProcess, world)?.value;
-    advance(&mut program.session, log, handed, 0)?;
+    let run = start_replay(program, snapshot, memory)?;
+    advance(&mut program.session, run.log, handed, 0)?;
     let take_over = Submission {
         second: new.extra,
-        ..Submission::about(Opcode::LogTakeOver, 0, log, 0)
+        ..Submission::about(Opcode::LogTakeOver, 0, run.log, 0)
     };
     if program.session.submit(take_over)?.value != handed
         || !matches!(
@@ -118,17 +117,75 @@ fn lose_and_take_over(program: &mut BootProgram, snapshot: u64) -> Result<(), Fa
             return Err(Failure::Child);
         }
     }
-    let log_end = finish(&mut program.session, log, handed)?;
-    if program.wait(process)? != (wait::EXITED, witness::AGREED)
-        || log_end.check != 0
-        || log_end.bytes <= handed
+    let left = digest(program, run.world)?.ok_or(Failure::Child)?;
+    let joined = finish(&mut program.session, run.log, handed)?;
+    if program.wait(run.process)? != (wait::EXITED, witness::AGREED)
+        || joined.check != 0
+        || joined.bytes <= handed
     {
         return Err(Failure::Child);
     }
-    retire_world(program, world)?;
-    for handle in [log, new.value, memory] {
+    retire_world(program, run.world)?;
+    program.handle(Opcode::Close, run.log)?;
+    program.handle(Opcode::Close, new.value)?;
+
+    let mut before = [0; HEADER_BYTES + COMPLETION_BYTES];
+    copy_out(joined.bytes, &mut before);
+    let peer = program.handle(Opcode::ChannelCreate, 0)?;
+    let run = start_replay(program, snapshot, memory)?;
+    advance(&mut program.session, run.log, joined.bytes, 0)?;
+    // The world cannot pass its last checkpoint yet, so its log is taken over before it ends.
+    let end = program.session.submit(Submission {
+        second: peer.extra,
+        ..Submission::about(Opcode::LogTakeOver, 0, run.log, 0)
+    })?;
+    if end.value != joined.bytes || digest(program, run.world)? != Some(left) {
+        return Err(Failure::Child);
+    }
+    let again = finish(&mut program.session, run.log, joined.bytes)?;
+    if program.wait(run.process)? != (wait::EXITED, witness::AGREED)
+        || (again.record, again.check, again.bytes) != (joined.record, 0, joined.bytes)
+    {
+        return Err(Failure::Child);
+    }
+    retire_world(program, run.world)?;
+    // Its pending timer was cancelled after its `End`, which nothing may follow.
+    let mut after = [0; HEADER_BYTES + COMPLETION_BYTES];
+    copy_out(joined.bytes, &mut after);
+    if after != before {
+        return Err(Failure::Child);
+    }
+    unmap_log(program)?;
+    for handle in [run.log, peer.value, memory] {
         program.handle(Opcode::Close, handle)?;
     }
+    Ok(())
+}
+
+struct Run {
+    world: u64,
+    log: u64,
+    process: u64,
+}
+
+fn start_replay(program: &mut BootProgram, snapshot: u64, memory: u64) -> Result<Run, Failure> {
+    let started = program.session.submit(Submission {
+        flags: flags::REPLAY,
+        ..Submission::about(Opcode::WorldRecord, 0, snapshot, memory)
+    })?;
+    Ok(Run {
+        world: started.value,
+        log: started.extra,
+        process: program.handle(Opcode::WorldProcess, started.value)?.value,
+    })
+}
+
+fn unmap_log(program: &mut BootProgram) -> Result<(), Failure> {
+    program.session.submit(Submission {
+        argument: LOG_BASE,
+        length: LOG_PAGES,
+        ..Submission::simple(Opcode::Unmap, 0, 0)
+    })?;
     Ok(())
 }
 
@@ -157,9 +214,13 @@ pub(super) fn converse(entry: &Entry) -> Result<(), Failure> {
         let answer = (u128::from(round) | u128::from(sum) << 64).to_le_bytes();
         send_packet(&mut session, &mut data, link, &answer, &[])?;
         if round == ROUNDS {
-            return Ok(());
+            break;
         }
     }
+    witness_rt::checkpoint();
+    session.publish(&[Submission::simple(Opcode::Timer, 0, PENDING_NS)])?;
+    witness_rt::call(Call::RingEnter, 0);
+    Ok(())
 }
 
 fn record_and_replay(program: &mut BootProgram, snapshot: u64) -> Result<(), Failure> {
@@ -167,11 +228,7 @@ fn record_and_replay(program: &mut BootProgram, snapshot: u64) -> Result<(), Fai
     program.session.map(0, memory, LOG_BASE, LOG_PAGES, 0)?;
     let recorded = record(program, snapshot, memory)?;
     replay(program, snapshot, memory, &recorded)?;
-    program.session.submit(Submission {
-        argument: LOG_BASE,
-        length: LOG_PAGES,
-        ..Submission::simple(Opcode::Unmap, 0, 0)
-    })?;
+    unmap_log(program)?;
     program.handle(Opcode::Close, memory)?;
     Ok(())
 }
@@ -184,12 +241,11 @@ fn replay(
     memory: u64,
     recorded: &Seen,
 ) -> Result<(), Failure> {
-    let started = program.session.submit(Submission {
-        flags: flags::REPLAY,
-        ..Submission::about(Opcode::WorldRecord, 0, snapshot, memory)
-    })?;
-    let (world, log) = (started.value, started.extra);
-    let process = program.handle(Opcode::WorldProcess, world)?.value;
+    let Run {
+        world,
+        log,
+        process,
+    } = start_replay(program, snapshot, memory)?;
     let log_end = finish(&mut program.session, log, recorded.bytes)?;
     let ended = program.wait(process)?;
     if (log_end.record, log_end.check) != (recorded.records, 0)

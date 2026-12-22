@@ -836,7 +836,8 @@ pub(crate) fn rehome(earmark: &mut Earmark, world: &World, from: Peer) -> Option
 }
 
 // As `rehome`, into `to`, an endpoint of this world that never had a peer or a message, which keeps
-// its handle. Where the world closed `to` already, `from` closes with it.
+// its handle and its frame. The earmark lends a frame for the step and may be any arena's. Where the
+// world closed `to` already, `from` closes with it.
 pub(crate) fn connect(
     earmark: &mut Earmark,
     world: &World,
@@ -849,7 +850,7 @@ pub(crate) fn connect(
         }
         return true;
     }
-    let mut spare = None;
+    let mut lent = None;
     let moved = rehome_into(world, from, home_frame(earmark), |bytes, inbox, link| {
         let hold = held(world, to);
         let mut state = hold.state.lock_leaf();
@@ -857,12 +858,13 @@ pub(crate) fn connect(
             state.link == Link::PeerClosed && state.inbox.count() == 0,
             "an endpoint with a past took another one's place"
         );
-        spare = Some(core::mem::replace(&mut state.bytes, bytes));
+        copy_frame(&bytes, &mut state.bytes);
         state.inbox = inbox;
         state.link = link;
+        lent = Some(bytes);
         to
     });
-    drop(spare);
+    drop(lent);
     release_pinned(world, to);
     moved.is_some()
 }
