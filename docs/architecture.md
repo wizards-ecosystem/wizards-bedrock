@@ -1092,13 +1092,13 @@ it for a guest. It is the first function, in enumeration order, that meets all o
 
 - it is not one of the NVMe controllers that storage tried, up to the one it chose, and no other
   driver holds it;
-- it is an endpoint alone in its slot, on bus 0 or directly behind a bridge on bus 0, so its
-  requests reach the remapping unit under its own number;
+- it is an endpoint alone in its slot, on bus 0 or directly behind a bridge on bus 0 that is also
+  alone in its slot, so its requests reach the remapping unit under its own number;
 - it has a function level reset and MSI-X, and it is not a display;
 - all its BARs are memory, fill whole pages and fit together in a window of 256 MiB.
 
 `libs/pci-config` decides which functions stand alone, where the BARs go and how many messages may
-wait.
+wait and how fast they may come.
 
 The function is reset before its first use and after each use. A reset waits up to 100 ms for the
 function's own requests to end, waits 100 ms after it, and gives the function a second to answer.
@@ -1123,7 +1123,8 @@ the processor that runs the guest and any `DeviceMessage` of the world. The next
 takes the message: it unmasks the vector and returns the `DeviceMessage` event to the monitor. A
 message the device sends meanwhile stays in its pending bit and arrives after the unmask. A guest
 can also aim its device's DMA writes at that entry, which the mask does not stop. After eight
-messages that no run took, the handler turns bus mastering off until the next reset.
+messages that no run took, or 25,000 within 100 ms, the handler turns bus mastering off until the
+next reset.
 
 A guest with a device cannot be frozen, so a snapshot of its world answers `DENIED`. When the last
 reference to the guest goes, the kernel removes the BAR mappings, turns bus mastering off, resets

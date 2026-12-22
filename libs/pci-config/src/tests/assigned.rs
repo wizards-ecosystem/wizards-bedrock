@@ -20,3 +20,16 @@ fn windows_are_aligned_whole_pages_inside_the_limit() {
         assert_eq!(place([memory(size), None, None, None, None, None]), None);
     }
 }
+
+#[test]
+fn a_device_whose_every_message_is_taken_still_has_a_rate() {
+    let mut messages = Messages::default();
+    let mut admitted = |now| {
+        messages.take();
+        messages.admit(now)
+    };
+    let start = 7_000_000_000;
+    assert!((0..25_000).all(|sent| admitted(start + sent)));
+    assert!(!admitted(start + 25_000));
+    assert!(admitted(start + 100_000_000));
+}

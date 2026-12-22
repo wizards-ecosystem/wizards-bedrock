@@ -430,10 +430,8 @@ pub(crate) fn disable_bus_master_for_retirement_with_leases<const N: usize>(
         CommandPhase::Installed => None,
         CommandPhase::Restoring(word) => Some(word),
     };
-    // A trap handler may already have taken bus mastering away.
-    if current != state.installed
-        && current != state.installed & !command::BUS_MASTER
-        && pending != Some(current)
+    // A trap handler may have taken bus mastering away, or the device may have reset itself.
+    if current != state.installed && current & command::BUS_MASTER != 0 && pending != Some(current)
     {
         return Err(EnableError::Changed(current));
     }

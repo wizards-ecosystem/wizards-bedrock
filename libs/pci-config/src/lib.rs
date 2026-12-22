@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use claims::FunctionLease;
 use command_state::{CommandPhase, CommandProbe};
 
-pub use assigned::{Untaken, is_assignable, place_windows};
+pub use assigned::{Messages, is_assignable, place_windows};
 pub use bar::Bar;
 use bar::{MemoryWidth, memory_window_size};
 pub use capability::{

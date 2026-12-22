@@ -3,8 +3,8 @@ use core::sync::atomic::Ordering;
 
 use native_abi::guest::{DEVICE_WINDOW, DEVICE_WINDOW_BYTES, DeviceBar, DeviceFacts};
 use pci_config::{
-    Address, Bar, Capabilities, FunctionLevelReset, MemoryBarRange, Msix, MsixControl, Untaken,
-    header, is_assignable, place_windows,
+    Address, Bar, Capabilities, FunctionLevelReset, HeaderType, MemoryBarRange, Messages, Msix,
+    MsixControl, header, is_assignable, place_windows,
 };
 use timebase::PollLimit;
 use wost::arch::current::pci::{FunctionReset, MappedBar, read};
@@ -180,7 +180,7 @@ impl Device {
             msix: self.msix,
             generation,
             queue,
-            untaken: Untaken::default(),
+            messages: Messages::default(),
         });
         self.lease
             .set_msix(self.msix, MsixControl::Enabled)
@@ -252,7 +252,12 @@ fn show(
 fn level_reset(function: &Function) -> Option<FunctionLevelReset> {
     let at = function.at;
     let near = at.bus() == 0
-        || pci::topology_upstream_bridge(at.bus()).is_some_and(|bridge| bridge.bus() == 0);
+        || pci::topology_upstream_bridge(at.bus()).is_some_and(|bridge| {
+            let word = bridge.at(header::HEADER_TYPE).and_then(read);
+            let shared = word
+                .is_none_or(|word| HeaderType::from_bits((word >> 16) as u8).is_multifunction());
+            bridge.bus() == 0 && bridge.function() == 0 && !shared
+        });
     if !is_assignable(at, function.header, function.class, near) {
         return None;
     }

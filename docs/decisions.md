@@ -1680,6 +1680,15 @@ number and is added here, as one entry or as an amending id on the entry it chan
   no mask stops that. The handler takes bus mastering away after eight messages without a run of
   the guest between them. A correct device sends at most two, one before the mask and one already
   on its way, so the bound costs it nothing.
+- **D-947** Extend D-955. A guest whose monitor runs it in a loop takes every message at once, and
+  the handler then costs the processor that the route names more than the guest pays. The handler
+  also takes bus mastering away above 25,000 messages in 100 ms. Each message that a guest takes
+  costs an exit, a return to ring 3 and an entry, which does not fit in 4 us with the mask and its
+  release, so a correct device should stay below that. Holding the mask longer would not stop
+  forged writes.
+- **D-948** A device behind a bridge is spare only when the bridge is alone in its slot. The
+  functions of one slot may forward requests to each other below the remapping unit. Reading their
+  access control capability would admit more devices, and waits for a machine that needs it.
 - **D-956** The spare NVMe controller in `box-check` proves the mechanism, because QEMU gives it a
   function level reset and Linux drives it by a legacy interrupt. Alpine's initial file system
   lacks the NVMe module, so the module input is its module image. The host's `unsquashfs` reads it,

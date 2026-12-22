@@ -166,7 +166,8 @@ in it.
 - **Messages of an owned device.** A device's interrupt raises the one vector the kernel gave it and
   no other. The guest reaches neither the message table nor configuration space. A message is held
   until a run of the guest takes it, and messages that come before then can arrive as one. A device
-  that sends more than eight before a run takes them loses bus mastering until its next reset.
+  that sends more than eight before a run takes them, or more than 25,000 in 100 ms, loses bus
+  mastering until its next reset.
 - **Registers.** The guest reaches a model specific register without an exit only where the
   processor swaps its value: SYSENTER and the segment bases, and reads of the syscall registers and
   the processor number. Every other access exits, and one the engine does not name faults. What a

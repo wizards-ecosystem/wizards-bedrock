@@ -2,7 +2,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use native_abi::guest::DeviceFacts;
 use native_abi::ring::status;
-use pci_config::{Address, Msix, Untaken};
+use pci_config::{Address, Messages, Msix};
 use world_tree::{NodeRef, WorldState};
 use wost::arch::current::pci::{self, MappedBar};
 use wost::arch::current::percpu;
@@ -13,7 +13,7 @@ use crate::pci::{enumerate, mask_message};
 use crate::queue::QueueRef;
 use crate::thread::ThreadContext;
 use crate::world::registry;
-use crate::{info, rank, warn};
+use crate::{info, rank, time, warn};
 
 mod device;
 
@@ -50,7 +50,7 @@ struct Line {
     msix: Msix,
     generation: u64,
     queue: QueueRef,
-    untaken: Untaken,
+    messages: Messages,
 }
 
 // Takes the first function that qualifies, but none of the `tried` NVMe controllers from which
@@ -194,7 +194,7 @@ pub(crate) fn take_message() -> bool {
         return false;
     }
     if let Some(line) = LINE.lock_leaf().as_mut() {
-        line.untaken.take();
+        line.messages.take();
         let _unmasked = mask_message(&mut line.table, line.msix, 0, false);
     }
     true
@@ -208,7 +208,7 @@ pub(crate) fn on_interrupt() {
             return;
         };
         let masked = mask_message(&mut line.table, line.msix, 0, true).is_some();
-        let honest = line.untaken.admit();
+        let honest = line.messages.admit(time::now_ns());
         WAITING.store(line.generation, Ordering::SeqCst);
         let forged = !masked || !honest;
         (line.queue, forged.then_some(line.function))
