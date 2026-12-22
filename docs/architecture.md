@@ -1229,7 +1229,8 @@ monitor holds or left pending. That ends the box as crashed, and no other.
 A box belongs to one trust group for life. The common image is taken after the guest reports itself
 ready and before anything is typed into it, so it holds nothing of any group. The manager asks the
 monitor to checkpoint, freezes the world, takes the snapshot and resumes the world. A clone gets a
-fresh channel through `WorldClone`. The manager gives a box 90 seconds to answer and then kills it.
+fresh channel through `WorldClone`. The manager gives a box 90 seconds to take what it is sent and as
+long to answer, and then kills it.
 
 The images, the key and the orders come from read-only boot media. A driver world on the fenced
 VirtIO block device reads them in batches of 32 sectors, and the manager copies each batch into an

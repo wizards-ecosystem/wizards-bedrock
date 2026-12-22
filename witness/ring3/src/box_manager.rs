@@ -364,12 +364,16 @@ impl Manager {
 
     // Types commands, each a line, into the box's console.
     fn enter(&mut self, slot: usize, text: &[u8]) -> Result<(), Failure> {
+        let deadline = uptime().saturating_add(ANSWER_NS);
         while !text.is_empty()
             && let Some(running) = &mut self.boxes[slot]
         {
             if post(&mut self.program, running.channel, CONSOLE, text)? {
                 running.unanswered += text.iter().filter(|&&byte| byte == b'\n').count() as u32;
                 break;
+            }
+            if uptime() > deadline {
+                self.crash(slot, status::TIMED_OUT)?;
             }
             self.sweep()?;
             self.pause()?;
