@@ -61,7 +61,7 @@ pub enum Fault {
 }
 
 const HEADER_BYTES: usize = 8;
-const PART_HEADER_BYTES: usize = 64;
+const PART_HEADER_BYTES: usize = 96;
 // The most bytes of a snapshot or a log that one message carries.
 pub const CHUNK_BYTES: usize = 16 << 10;
 // The longest message, so a buffer of this size always holds the next one whole.
@@ -88,6 +88,8 @@ pub struct Part<'a> {
     pub snapshot: [u8; 16],
     // The snapshot this one is an increment over.
     pub base: Option<[u8; 16]>,
+    // What the world hashes to there, for the receiver to compare before it relies on its copy.
+    pub digest: [u8; 32],
     // Where the log's `Start` record that names this snapshot begins.
     pub position: u64,
     pub total: u64,
@@ -143,6 +145,7 @@ impl<'a> Message<'a> {
                 writer.word(part.term)?;
                 writer.put(&part.snapshot)?;
                 writer.put(&part.base.unwrap_or(NONE))?;
+                writer.put(&part.digest)?;
                 writer.word(part.position)?;
                 writer.word(part.total)?;
                 writer.word(part.offset)?;
@@ -221,6 +224,7 @@ impl<'a> Message<'a> {
                     NONE => None,
                     base => Some(base),
                 },
+                digest: reader.take()?,
                 position: reader.word()?,
                 total: reader.word()?,
                 offset: reader.word()?,

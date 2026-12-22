@@ -2683,6 +2683,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-1131** A holder with a live world announces the service's address each second and when a
   joiner connects, since a late frame or a lost announcement can point a switch at the wrong
   machine. One that claims does not, because it may already have lost the term.
+- **D-1132** Each part of a snapshot names the digest its holder found, and a standby compares its
+  own with it before it relies on the snapshot. The holder's comparison of the standby's answer
+  stays, but a holder lost right after a wrong answer could not have kept that standby from taking
+  over. Amends D-1125.
 
 ## Build, gate and release
 

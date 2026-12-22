@@ -6,6 +6,7 @@ use witness_rt::SharedMemory;
 
 use crate::boot_program::{BootProgram, Failure};
 use crate::durable_link::SERVER_FRAMES;
+use crate::takeover_world::{Checkpoint, Digest};
 
 const AT: u64 = SharedMemory::WINDOW.start + (1 << 28);
 // Every page the server's world can hold, and beside them its shared code and its records.
@@ -17,6 +18,7 @@ pub(super) const PART_BYTES: usize = 8 << 10;
 struct Heading {
     snapshot: [u8; 16],
     base: Option<[u8; 16]>,
+    digest: Digest,
     position: u64,
     total: u64,
 }
@@ -57,14 +59,14 @@ impl Stream {
     pub(super) fn export(
         &mut self,
         program: &mut BootProgram,
-        (snapshot, position): (u64, u64),
+        checkpoint: &Checkpoint,
         base: u64,
     ) -> Result<(), Failure> {
         let total = program
             .session
             .submit(Submission {
                 second: base,
-                ..Submission::about(Opcode::WorldExport, 0, snapshot, self.memory)
+                ..Submission::about(Opcode::WorldExport, 0, checkpoint.snapshot, self.memory)
             })?
             .value;
         let mut header = [0; Header::BYTES];
@@ -73,7 +75,8 @@ impl Stream {
         self.heading = Some(Heading {
             snapshot: header.identity,
             base: header.base,
-            position,
+            digest: checkpoint.digest,
+            position: checkpoint.position,
             total,
         });
         self.done = 0;
@@ -94,6 +97,7 @@ impl Stream {
             term,
             snapshot: heading.snapshot,
             base: heading.base,
+            digest: heading.digest,
             position: heading.position,
             total: heading.total,
             offset: self.done,
@@ -111,6 +115,7 @@ impl Stream {
         let heading = Heading {
             snapshot: part.snapshot,
             base: part.base,
+            digest: part.digest,
             position: part.position,
             total: part.total,
         };

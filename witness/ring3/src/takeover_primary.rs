@@ -376,16 +376,14 @@ impl Machine {
         }
         if !peer.is_offered {
             peer.is_offered = true;
-            let whole = (base.snapshot, base.position);
-            self.stream.export(&mut self.program, whole, 0)?;
+            self.stream.export(&mut self.program, base, 0)?;
         } else if peer.has_base
             && let Some(next) = &mut self.next
             && !next.is_offered
         {
             next.is_offered = true;
-            let later = (next.checkpoint.snapshot, next.checkpoint.position);
             self.stream
-                .export(&mut self.program, later, base.snapshot)?;
+                .export(&mut self.program, &next.checkpoint, base.snapshot)?;
         }
         Ok(())
     }

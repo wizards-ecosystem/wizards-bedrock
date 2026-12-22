@@ -8,7 +8,7 @@ use crate::recording::digest_of;
 use crate::takeover_link::Broken;
 use crate::takeover_machine::{Machine, Peer, SIGN_NS, first_bits};
 use crate::takeover_primary::{Next, Stage};
-use crate::takeover_world::{Checkpoint, Reached, World};
+use crate::takeover_world::{Checkpoint, Digest, Reached, World};
 
 // How this machine keeps the holder's world, from its joining to the end of the term.
 pub(super) struct Copying {
@@ -33,8 +33,8 @@ enum Heard {
     Alive(Grant),
     Pairing(Pairing),
     Stored,
-    // The snapshot whose `Start` lies here has come in whole.
-    Snapshot(u64),
+    // The snapshot whose `Start` lies here has come in whole, and must have this digest.
+    Snapshot(u64, Digest),
 }
 
 impl Machine {
@@ -131,7 +131,7 @@ impl Machine {
                     !is_following && self.member.follow(pairing)
                 }
                 Heard::Stored => self.base.is_none() || self.member.hold(term, self.history.whole),
-                Heard::Snapshot(position) => self.receive_snapshot(position)?,
+                Heard::Snapshot(position, digest) => self.receive_snapshot(position, digest)?,
             };
             if !is_right {
                 return Ok(false);
@@ -165,7 +165,7 @@ impl Machine {
                     peer.sent = Some(part.position);
                 }
                 if self.stream.take(&part).ok_or(Broken)? {
-                    Heard::Snapshot(part.position)
+                    Heard::Snapshot(part.position, part.digest)
                 } else {
                     Heard::Stored
                 }
@@ -174,12 +174,18 @@ impl Machine {
         }))
     }
 
-    fn receive_snapshot(&mut self, position: u64) -> Result<bool, Failure> {
+    fn receive_snapshot(&mut self, position: u64, digest: Digest) -> Result<bool, Failure> {
         let base = self.base.as_ref().map_or(0, |base| base.snapshot);
         let Some(snapshot) = self.stream.import(&mut self.program, base)? else {
             return Ok(false);
         };
         let checkpoint = Checkpoint::of(&mut self.program, snapshot, position)?;
+        // The base this machine has stays, and the log goes on from there.
+        if checkpoint.digest != digest {
+            self.program.handle(Opcode::Close, snapshot)?;
+            self.tell(Report::DigestDiffers)?;
+            return Ok(false);
+        }
         self.next = Some(Next::over(checkpoint));
         self.tell(Report::Digest(first_bits(&checkpoint.digest)))?;
         Ok(true)
@@ -211,8 +217,8 @@ impl Machine {
         }
         while let Some(world) = &mut self.world
             && let Some(position) = world.follow(&mut self.program, &mut self.log, &self.history)?
+            && world.park(&mut self.program)?
         {
-            world.freeze(&mut self.program)?;
             let snapshot = world.capture(&mut self.program)?;
             world.resume(&mut self.program)?;
             let digest = digest_of(&mut self.program, snapshot)?;
@@ -292,6 +298,9 @@ impl Machine {
     // `released` is all that this machine ever told the lost primary it holds.
     pub(super) fn take_over(&mut self, now: u64, term: u64, released: u64) -> Result<(), Failure> {
         self.leave_peer();
+        if !self.agree()? {
+            return Err(Failure::Child);
+        }
         self.adopt()?;
         self.history.cut(released);
         let mut check = self.ending.take().map(|over| over.check);

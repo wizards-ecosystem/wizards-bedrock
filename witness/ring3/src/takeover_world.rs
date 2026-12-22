@@ -214,7 +214,16 @@ impl World {
         Ok(self.stop.filter(|&stop| stop == self.origin + self.seen))
     }
 
-    // For a world that has said that it goes to a checkpoint, or whose log shows it there.
+    // For a replay whose log shows it at a checkpoint. Answers false if it left the log there.
+    pub(super) fn park(&self, program: &mut BootProgram) -> Result<bool, Failure> {
+        match self.freeze(program) {
+            Ok(()) => Ok(true),
+            Err(Failure::Refused(_, status::DEAD)) => Ok(false),
+            Err(failure) => Err(failure),
+        }
+    }
+
+    // For a world that has said that it goes to a checkpoint.
     pub(super) fn freeze(&self, program: &mut BootProgram) -> Result<(), Failure> {
         freeze(program, self.run.world, 1)
     }
@@ -248,8 +257,9 @@ impl World {
     ) -> Result<(Reached, Option<Over>), Failure> {
         let mut last = None;
         loop {
-            if let Some(position) = self.follow(program, log, history)? {
-                self.freeze(program)?;
+            if let Some(position) = self.follow(program, log, history)?
+                && self.park(program)?
+            {
                 let snapshot = self.capture(program)?;
                 self.resume(program)?;
                 last = Some((position, digest_of(program, snapshot)?));

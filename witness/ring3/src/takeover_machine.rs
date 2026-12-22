@@ -251,9 +251,15 @@ impl Machine {
     // Until when this machine goes on without a word from the other one.
     fn patience(&self) -> Option<u64> {
         match self.member.role() {
-            Role::Paired { claims: false, .. } => {
-                let waiting = self.withheld.first().map(|(_, held)| held.since);
-                Some(waiting.unwrap_or(u64::MAX).min(self.heard_at) + PRIMARY_NS)
+            Role::Paired {
+                claims: false,
+                pair,
+                ..
+            } => {
+                let first = self.withheld.first().map(|(_, held)| held);
+                let waiting = first.filter(|held| held.position > pair.held);
+                let since = waiting.map_or(u64::MAX, |held| held.since);
+                Some(since.min(self.heard_at) + PRIMARY_NS)
             }
             Role::Alone { .. } if self.peer.is_some() => Some(self.heard_at + JOINER_NS),
             Role::Following { claims: false, .. } | Role::Joining { .. } => {
