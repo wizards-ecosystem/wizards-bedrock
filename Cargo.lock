@@ -852,6 +852,8 @@ dependencies = [
  "address",
  "bedrock-sha256",
  "e1000e",
+ "extension-code",
+ "extension-form",
  "frame-space",
  "guest-cpu",
  "limine",

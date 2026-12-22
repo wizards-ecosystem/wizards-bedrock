@@ -18,6 +18,9 @@ against them. A statement changes only together with the code it governs.
   becomes sealed only when no writable mapping of it remains in any table or TLB, and writable again
   only after it is released and no mapping of it remains. A guest's nested tables are the one
   exception: they let the guest execute its own writable pages, which no address space maps.
+- **Kernel execution.** In the kernel half only the image's text and the sealed frames of live
+  extensions are executable. No leaf there is accessible to ring 3, and no stripped root maps the
+  code window.
 - **Zero on crossing.** A frame that passes from one owner to another holds only zeros at that
   moment. Memory that ring 3 or a device can reach is built only from frames known to be zero.
 - **Crash log.** The crash log's bytes belong to no frame record. No allocation, device mapping, DMA
@@ -518,6 +521,11 @@ in it.
   blinds the program's values is random and unknown to its author. The context pointer names every
   word of the hook. For a hook with the effect frame, the frame pointer names `frame_length`
   readable bytes, fewer than 2^63.
+- **Kernel door.** Every byte in the code window is one the emitter wrote for a checked program or
+  a trap it wrote after one, and no safe caller can add another. The code is entered only at its
+  first byte. It is mapped only after its frames are sealed and every processor has serialized past
+  their writing. No processor runs it once its owner drops, and its frames and its place are used
+  again only after every processor has flushed its translations.
 - **Speculation of a load.** Past a mispredicted branch of a load, the processor reads only inside
   the frame or up to 8 bytes from its start. A frame can be shorter than that, so for a hook with
   the effect frame the caller's pointer names memory where reading those 8 bytes is harmless.

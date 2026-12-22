@@ -462,7 +462,9 @@ and `map_user` takes a `USegment`, which it refuses to map executable. Executabl
 only as a `SealedSegment` through `map_user_sealed`, which refuses `WRITABLE`, or as a sealed arena
 frame through `map_frame` (`paging/user.rs`), which maps one arena data frame by reference: a
 writable one never executable and a sealed one never writable, counted in the frame's token until
-`clear_frame` removes that leaf. Programs load only through `map_frame`. A program's space is made
+`clear_frame` removes that leaf. Programs load only through `map_frame`. The kernel half has two
+kinds of executable leaf: the image's text, and the code of loaded extensions, which only
+`map_code` maps (`paging/code.rs`, section 6). A program's space is made
 by `for_user` or `for_user_isolated` from an earmark of its world, and `map_frame` takes every table
 it links from an earmark too: each is an arena frame of kind `Table`, held by the space and returned
 zeroed to that arena when `reclaim` empties it, so a shortage is a refusal of the earmark before
@@ -488,8 +490,8 @@ that slot, and then asks the other processors that may hold the translation thro
 framebuffer and firmware byte handed out at boot before writing `CR3`, and refuses while NX is off
 or a higher-half top-level entry is user-accessible. The kernel space is private to
 `kernel/src/mem.rs`, which exports operations on it and never the `AddressSpace`. Activation
-reserves the top-level entries of the device window and the entry window, and no higher-half
-top-level table is made afterwards, so every user root shares one kernel topology.
+reserves the top-level entries of the device window, the code window and the entry window, and no
+higher-half top-level table is made afterwards, so every user root shares one kernel topology.
 
 The image is mapped by linker-symbol class, the entry enclave included. The direct map, at the
 bootloader's offset, covers usable memory, bootloader and module memory, and the framebuffer and
@@ -545,6 +547,7 @@ kernel-half shootdowns.
 | `0xffffffff80000000` | kernel image |
 | bootloader's offset | direct map of physical memory |
 | `0xffffff0000000000` to `0xffffff0100000000` | device window: MMIO, uncached and never executable |
+| `0xffffff4000000000` to `0xffffff4040000000` | code window: 8 places of 64 KiB for each arena, for the code of extensions |
 | `0xfffffe8000000000` | entry window: one 128 KiB entry area per processor (section 3) |
 | `0xfffffe0000000000` | stack arena: the boot thread's stack, then the task stack window 1 GiB up |
 | below `0x0000800000000000` (`USER_END`) | user half; mappings end one page lower (`USER_MAPPING_END`) |
@@ -1939,6 +1942,34 @@ undoes it. A trap follows every jump to an exit, the return and the last instruc
 rest of the array, so a processor that runs straight on past a jump finds no code there. No path
 executes a trap, so none is counted. The array must be the whole mapping, or what else the mapping
 holds must be traps too.
+
+### Loading an extension
+
+`wost::arch::current::extension` is the only way from bytes a program supplied to code that ring 0
+runs. It takes the bytes of a program and never machine code. `Draft::rights` runs the checker and
+the emitter, `Draft::seal` writes the code to sealed frames, `AddressSpace::map_code` maps them and
+`Code::decide_rights` enters them. Each step takes the value the step before it returned, and
+nothing else makes one, so no caller can have ring 0 run a byte the emitter did not write.
+
+`emit` writes into 8 pages of the kernel's heap, which never execute and go back when the load
+ends. The code then takes the whole pages it needs, 1 to 8, as arena data frames of the loader's
+world. They are written with the traps that fill the last page, then sealed. That flush also makes
+every other processor execute a serializing instruction before the code can run.
+
+The code window gives each arena node 8 places of 16 pages. The code starts at the first page of its
+place, and at least 8 pages after it stay unmapped. The place follows from the arena, so one world
+cannot use up another's. The leaves are present and nothing else: not writable, not for ring 3, not
+global and not owned. The window is in the kernel half, so every full root has it. The stripped roots
+do not. Its page tables are kernel frames made on first use, at most 513 of them, and are kept. No
+other mapping or unmapping call accepts an address in the window. The addresses are not random,
+because the image has a fixed address too. The random word of each load is what hides the bytes.
+
+`Code::decide_rights` borrows the code while it runs, so when a `Code` drops no processor is inside.
+Its drop clears the leaves, waits for the kernel flush, gives up the place and then releases the
+frames to their arena. It needs interrupts on and no spin lock held, as every release of a sealed
+frame does. Running needs neither: the code takes no lock, has a bounded length and may be
+interrupted or preempted at any instruction. The call is an ordinary indirect call. Enhanced IBRS
+and the IBPB at a change of user root cover it, as they cover the kernel's others.
 
 ### Entry block and time page
 

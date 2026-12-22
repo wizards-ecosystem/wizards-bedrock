@@ -1,4 +1,5 @@
 mod activation;
+mod code;
 mod device;
 mod direct;
 mod error;
@@ -12,6 +13,8 @@ mod walk;
 
 pub use activation::activate;
 pub(crate) use activation::{active_root, is_active};
+pub(super) use code::CodePlace;
+pub use code::{Code, SealedCode};
 pub use device::{
     AdmittedDeviceRange, BarMapFailure, BarUnmapFailure, BarUnmapOutcome, DeviceMapping,
     DeviceUnmapFailure, ReleasableDevice, RetiringDevice, admit_device_range,
@@ -40,6 +43,7 @@ use super::task::Released;
 use crate::mm::pool::{ArenaId, Earmark, FrameKind};
 use crate::mm::{self, PhysicalAddress};
 use crate::sync::{Leaf, SpinLock};
+use code::{CODE_WINDOW_END, CODE_WINDOW_START, code_window_overlap};
 use device::{DEVICE_WINDOW_END, DEVICE_WINDOW_START, DeviceExtent};
 use map::Grain;
 use stack::{StackIdentity, protected_stack_overlap};

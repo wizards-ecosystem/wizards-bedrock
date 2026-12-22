@@ -3,8 +3,9 @@ use x86_paging::{ENTRIES, Flags, Level, PAGE_SIZE, TablePrivilege};
 
 use super::kpti::{EnclaveMapping, EntryEnclave};
 use super::{
-    AddressSpace, DEVICE_WINDOW_END, DEVICE_WINDOW_START, MapError, Reach, TableRoot,
-    current_mapping_root, entry_slot, translate_in, visit_present_leaves, walk,
+    AddressSpace, CODE_WINDOW_END, CODE_WINDOW_START, DEVICE_WINDOW_END, DEVICE_WINDOW_START,
+    MapError, Reach, TableRoot, current_mapping_root, entry_slot, translate_in,
+    visit_present_leaves, walk,
 };
 use crate::boot::Section;
 use crate::mm::pool::Earmark;
@@ -72,6 +73,7 @@ impl AddressSpace {
         let entry_window_end = super::percpu::WINDOW + super::percpu::WINDOW_BYTES;
         for (start, end) in [
             (DEVICE_WINDOW_START, DEVICE_WINDOW_END),
+            (CODE_WINDOW_START, CODE_WINDOW_END),
             (super::percpu::WINDOW, entry_window_end),
         ] {
             assert_eq!(

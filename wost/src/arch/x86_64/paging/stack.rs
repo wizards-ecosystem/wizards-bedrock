@@ -6,8 +6,8 @@ use x86_paging::{Flags, LARGE_PAGE_SIZE, Level, PAGE_SIZE, TablePrivilege, page_
 use super::super::task::{Entry, STACK_FRAMES, Task};
 use super::{
     AddressSpace, AddressSpaceRoots, Flush, MapError, PERMANENT_STACKS, TASK_WINDOW, TableRoot,
-    clear_mapping_slot, current_mapping_root, entry_slot, is_user_address, leaf_in, percpu,
-    translate_in, walk,
+    clear_mapping_slot, code_window_overlap, current_mapping_root, entry_slot, is_user_address,
+    leaf_in, percpu, translate_in, walk,
 };
 use crate::mm::pool::{ArenaFrame, FrameKind};
 use crate::mm::{self, PhysicalAddress};
@@ -374,6 +374,7 @@ pub(super) fn protected_stack_overlap(
     permanent_stack_overlap(roots, base, len)
         .or_else(|| task_window_overlap(base, len))
         .or_else(|| entry_window_overlap(base, len))
+        .or_else(|| code_window_overlap(base, len))
 }
 
 // Only processor bring-up writes the entry window, and nothing unmaps it.

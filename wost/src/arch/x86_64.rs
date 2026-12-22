@@ -1,6 +1,7 @@
 pub mod apic;
 pub(crate) mod cache;
 pub mod cpu;
+pub mod extension;
 pub mod interrupt;
 pub(super) mod kpti;
 mod msr;
