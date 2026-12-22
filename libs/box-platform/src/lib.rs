@@ -175,13 +175,22 @@ impl Platform {
         }
     }
 
+    // A tick waits a whole period after the guest has served the last one, so a guest whose handler
+    // takes longer than the period still runs.
     pub fn advance(&mut self, now_ns: u64) {
+        if self.interrupts.is_busy(TIMER_INTERRUPT) {
+            self.timer.postpone(now_ns);
+            return;
+        }
         if self.timer.expire(now_ns) {
             self.interrupts.pulse(TIMER_INTERRUPT);
         }
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
+        if self.interrupts.is_busy(TIMER_INTERRUPT) {
+            return None;
+        }
         self.timer.deadline()
     }
 

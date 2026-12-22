@@ -1086,7 +1086,9 @@ gets a copy of the image instead, and its arena pays for it. A guest is never sa
 
 `wost::arch::current::vmx::Guest` is guest RAM from physical address zero and one virtual processor
 in 64-bit mode, for an Intel processor with VMX, nested paging, true controls and the preemption
-timer. `supported` refuses any other processor, and one whose L1 data cache a guest could read. The
+timer. `supported` refuses any other processor, and one whose L1 data cache a guest could read or
+whose branches a guest could steer. Every exit clears the branch history and refills the return
+predictor before the first return. The
 rules that need no hardware are in `libs/guest-cpu`: the CPUID answers, which control register bits
 and model-specific registers the guest may have, how events are delivered again, and the form of a
 nested entry.
@@ -1128,7 +1130,9 @@ the same image, each with its own count.
 `libs/box-platform` models the machine a Linux guest sees. `Platform` is the whole of it: plain
 `Copy` data with no pointer, so a clone of the process that holds it carries the devices unchanged.
 The caller passes each port access with its width and the current monotonic nanoseconds. No model
-reads a clock. `next_deadline` names the next time `advance` has work to do.
+reads a clock. `next_deadline` names the next time `advance` has work to do. A periodic timer tick
+comes no sooner than one period after the guest ended the last one, so a guest whose handler takes
+longer than the period still makes progress. Ticks it was too slow for are dropped.
 
 The guest has one processor and reaches every device by port I/O. It has no APIC, HPET or MMIO.
 
