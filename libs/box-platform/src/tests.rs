@@ -377,12 +377,19 @@ fn the_timer_interrupts_at_its_deadline() {
     load(&mut guest, 0x34, 10_000_000);
     guest.platform.advance(12_000_000);
     assert_eq!(guest.platform.acknowledge_interrupt(), Some(VECTOR_BASE));
-    let served = 20_000_000;
-    let end = guest.platform.write_port(0x20, Width::Byte, 0x20, served);
-    assert_eq!(end, Effect::Nothing);
+    for (port, value, now) in [
+        (0x21, 1, 12_000_000),
+        (0x20, 0x20, 12_000_000),
+        (0x21, 0, 20_000_000),
+    ] {
+        let effect = guest.platform.write_port(port, Width::Byte, value, now);
+        assert_eq!(effect, Effect::Nothing);
+    }
+    guest.platform.advance(20_000_000);
     assert!(!guest.platform.interrupt_pending(), "ticks piled up");
-    let next = guest.platform.next_deadline();
-    assert!(next.is_some_and(|next| next + 1_000 >= served + period.div_ceil(1_193_182)));
+    assert_eq!(guest.platform.next_deadline(), Some(28_000_000));
+    guest.platform.advance(28_000_000);
+    assert_eq!(guest.platform.acknowledge_interrupt(), Some(VECTOR_BASE));
 }
 
 struct Aml<'a> {

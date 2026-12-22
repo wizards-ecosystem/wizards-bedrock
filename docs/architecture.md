@@ -1130,9 +1130,10 @@ the same image, each with its own count.
 `libs/box-platform` models the machine a Linux guest sees. `Platform` is the whole of it: plain
 `Copy` data with no pointer, so a clone of the process that holds it carries the devices unchanged.
 The caller passes each port access with its width and the current monotonic nanoseconds. No model
-reads a clock. `next_deadline` names the next time `advance` has work to do. A periodic timer tick
-comes no sooner than one period after the guest ended the last one, so a guest whose handler takes
-longer than the period still makes progress. Ticks it was too slow for are dropped.
+reads a clock. `next_deadline` names the next time `advance` has work to do. After a timer
+tick the guest has as long to itself as it took to serve that tick, up to the end of its handler,
+where it unmasks the line. A guest whose handler takes longer than the period still makes progress,
+and periodic ticks it was too slow for are dropped.
 
 The guest has one processor and reaches every device by port I/O. It has no APIC, HPET or MMIO.
 
@@ -1182,8 +1183,9 @@ views into it at spawn: the kernel, the initial file system and the root image. 
 its one channel gives their sizes and the wall time. The monitor creates its guest with 128 MiB of
 RAM and stages Linux through `libs/linux-boot`, with the ACPI page from `libs/box-platform` and a
 seed and generation identifier from `Random`. It unmaps the kernel and the initial file system once
-they are copied. The command line is `console=ttyS0 nolapic tsc=reliable io_delay=none panic=-1`
-with an early console on the same port. `nolapic` holds because the platform has no APIC,
+they are copied. The command line is `console=ttyS0 loglevel=5 nolapic tsc=reliable
+io_delay=none panic=-1` with an early console on the same port. `loglevel=5` keeps the boot from
+spending most of its exits on its own log. `nolapic` holds because the platform has no APIC,
 `tsc=reliable` because no second clock is fine enough to judge the counter by, and `io_delay=none`
 because the models need no pause and each write to the delay port is an exit.
 

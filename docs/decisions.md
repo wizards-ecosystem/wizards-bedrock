@@ -1652,6 +1652,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   manager also refuses a copy or an image that would leave it under 1024 frames, because a guest
   chooses how much memory its image takes and a report needs some. A reservation for reports would
   need a world that spawns them itself.
+- **D-944** Amend D-941. After a tick the guest has as long to itself as it took to serve that tick,
+  counted until it unmasks the line. Linux ends the interrupt first and unmasks the line last, so a
+  period counted from the end can pass inside the handler. The rule holds for one-shot ticks too,
+  which are never dropped. A box boots with `loglevel=5`, since each printed character costs exits.
 
 ## DMA isolation and PCI
 

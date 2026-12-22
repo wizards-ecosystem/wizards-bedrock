@@ -146,6 +146,9 @@ impl Fixed {
 pub struct Platform {
     interrupts: InterruptController,
     timer: Timer,
+    // When the tick the guest is serving came.
+    tick: Option<u64>,
+    resting_until: u64,
     serial: Uart,
     clock: Clock,
     power: PowerRegisters,
@@ -167,6 +170,8 @@ impl Platform {
         Self {
             interrupts: InterruptController::new(level_lines),
             timer: Timer::new(),
+            tick: None,
+            resting_until: 0,
             serial: Uart::new(),
             clock: Clock::new(wall_seconds, now_ns),
             power: PowerRegisters::new(),
@@ -175,15 +180,15 @@ impl Platform {
         }
     }
 
-    // A tick waits a whole period after the guest has served the last one, so a guest whose handler
-    // takes longer than the period still runs.
+    // After a tick the guest has as long to itself as it took to serve that tick, so one whose
+    // handler takes longer than the period still runs.
     pub fn advance(&mut self, now_ns: u64) {
         if self.interrupts.is_busy(TIMER_INTERRUPT) {
-            self.timer.postpone(now_ns);
             return;
         }
-        if self.timer.expire(now_ns) {
+        if now_ns >= self.resting_until && self.timer.expire(now_ns) {
             self.interrupts.pulse(TIMER_INTERRUPT);
+            self.tick = Some(now_ns);
         }
     }
 
@@ -191,7 +196,7 @@ impl Platform {
         if self.interrupts.is_busy(TIMER_INTERRUPT) {
             return None;
         }
-        self.timer.deadline()
+        self.timer.deadline().map(|due| due.max(self.resting_until))
     }
 
     pub fn interrupt_pending(&self) -> bool {
@@ -255,6 +260,11 @@ impl Platform {
             }
             effect
         };
+        if !self.interrupts.is_busy(TIMER_INTERRUPT)
+            && let Some(tick) = self.tick.take()
+        {
+            self.resting_until = now_ns.saturating_add(now_ns.saturating_sub(tick));
+        }
         self.route_interrupts();
         effect
     }

@@ -213,14 +213,14 @@ impl InterruptController {
         self.chip_mut(chip).set_line(line % LINES, high);
     }
 
-    // Whether the guest has yet to take or to end an interrupt on `line`.
+    // Whether the guest has yet to take, end or unmask an interrupt on `line`.
     pub(crate) fn is_busy(&self, line: u8) -> bool {
         let chip = if line < LINES {
             &self.master
         } else {
             &self.slave
         };
-        (chip.requests() | chip.in_service) & 1 << (line % LINES) != 0
+        (chip.requests() | chip.in_service | chip.mask) & 1 << (line % LINES) != 0
     }
 
     pub(crate) fn pulse(&mut self, line: u8) {

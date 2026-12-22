@@ -215,14 +215,6 @@ impl Timer {
         })
     }
 
-    pub(crate) fn postpone(&mut self, now: u64) {
-        if let (Mode::Rate | Mode::Square, Some(reload), Some(due)) =
-            (self.tick.mode, self.tick.reload, self.due)
-        {
-            self.due = Some(due.max(self.tick.elapsed(now) + u64::from(reload)));
-        }
-    }
-
     pub(crate) fn expire(&mut self, now: u64) -> bool {
         let elapsed = self.tick.elapsed(now);
         if self.due.is_none_or(|due| elapsed < due) {

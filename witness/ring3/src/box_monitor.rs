@@ -31,7 +31,7 @@ const KERNEL: u64 = 0x5000_0000;
 const INITRAMFS: u64 = 0x6000_0000;
 const ROOT: u64 = 0x4000_0000;
 const COMMAND_LINE: &[u8] =
-    b"console=ttyS0 nolapic tsc=reliable io_delay=none panic=-1 earlycon=uart8250,io,0x3f8";
+    b"console=ttyS0 loglevel=5 nolapic tsc=reliable io_delay=none panic=-1 earlycon=uart8250,io,0x3f8";
 const BLOCK: usize = 0;
 const NETWORK: usize = 1;
 const ENTROPY: usize = 2;
