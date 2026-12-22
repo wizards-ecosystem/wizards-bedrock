@@ -6,6 +6,7 @@ use net_core::wire::ethernet::MacAddress;
 use witness_rt::{Entry, Ring};
 
 use crate::boot_program::{Failure, Session};
+use crate::network_filter::Filters;
 use crate::network_link::{self, DriverSide, FRAME, MESSAGE_BYTES};
 use crate::nic::{self, Awaited, E1000e, Lent, Nic, Virtio};
 use crate::{E1000E_DRIVER, VIRTIO_DRIVER, network_setup};
@@ -38,6 +39,7 @@ fn serve<N: Nic>() -> Result<Infallible, Failure> {
         queue,
         mut nic,
     } = nic::take::<N>()?;
+    let mut filters = Filters::receive(ring, &mut data, channel)?;
     let mut link = {
         let mut session = Session::over(Ring::mapped(ring));
         let (tenants, link) = network_setup::receive(&mut session, &mut data, channel)?;
@@ -46,7 +48,7 @@ fn serve<N: Nic>() -> Result<Infallible, Failure> {
     let mut waits = Waits::over(Ring::mapped(ring), queue);
     let mut frame = [0; MESSAGE_BYTES];
     loop {
-        let received = nic.receive(|frame| deliver(&mut link, frame))?;
+        let received = nic.receive(|frame| deliver(&mut link, &mut filters, frame))?;
         let mut asleep = false;
         for (_, ring) in link.incoming.iter_mut().flatten() {
             asleep |= ring.publish();
@@ -90,16 +92,19 @@ fn serve<N: Nic>() -> Result<Infallible, Failure> {
     }
 }
 
-fn deliver(link: &mut DriverSide, frame: &[u8]) -> Result<(), Failure> {
+fn deliver(link: &mut DriverSide, filters: &mut Filters, frame: &[u8]) -> Result<(), Failure> {
     let Some(destination) = frame.first_chunk().copied().map(MacAddress) else {
         return Ok(());
     };
     let broadcast = destination == MacAddress::BROADCAST;
-    for (tenant, ring) in link.incoming.iter_mut().flatten() {
+    for (index, port) in link.incoming.iter_mut().enumerate() {
+        let Some((tenant, ring)) = port else {
+            continue;
+        };
         if !broadcast && tenant.hardware != destination {
             continue;
         }
-        if !ring.push(FRAME, frame).map_err(network_link::broken)? {
+        if filters.pass(index, frame) && !ring.push(FRAME, frame).map_err(network_link::broken)? {
             ring.count_loss();
         }
         if !broadcast {

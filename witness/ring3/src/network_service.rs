@@ -9,6 +9,7 @@ mod gate;
 mod network_client;
 mod network_driver;
 mod network_echo;
+mod network_filter;
 mod network_link;
 mod network_poll;
 mod network_session;

@@ -793,6 +793,8 @@ dependencies = [
 name = "witness-rt"
 version = "0.5.0"
 dependencies = [
+ "extension-code",
+ "extension-form",
  "native-abi",
 ]
 

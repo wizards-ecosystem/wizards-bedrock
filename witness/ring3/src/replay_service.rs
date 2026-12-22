@@ -3,10 +3,6 @@
 // Denied, since `forbid` would refuse the `#[allow(unsafe_code)]` glue `witness_rt::entry!` expands.
 #![deny(unsafe_code)]
 
-#[expect(
-    dead_code,
-    reason = "this supervisor takes no grant past its image and quota"
-)]
 mod boot_program;
 mod recording;
 mod replay_programs;

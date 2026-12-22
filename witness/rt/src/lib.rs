@@ -1,8 +1,10 @@
 #![expect(
     unsafe_code,
-    reason = "the ring 3 runtime: entry, call gate, ring access and probes"
+    reason = "the ring 3 runtime: entry, call gate, ring access, probes and filter code"
 )]
 #![no_std]
+
+mod ingress;
 
 use core::arch::asm;
 use core::cell::Cell;
@@ -17,6 +19,8 @@ use native_abi::ring::{
     SUBMISSION_BYTES, SUBMISSIONS, Submission, flags, header, status,
 };
 use native_abi::{Call, GATE_VECTOR, PAGE_BYTES, entry, witness};
+
+pub use ingress::{IngressFilter, Refused};
 
 const ALIGNMENT_CHECK: u64 = 1 << 18;
 
@@ -460,6 +464,14 @@ impl Ring {
     }
 
     pub fn submit(&mut self, index: u32, submission: Submission) {
+        assert!(
+            !ingress::reaches_code(submission),
+            "a submission names the addresses of a filter's code"
+        );
+        self.enqueue(index, submission);
+    }
+
+    fn enqueue(&self, index: u32, submission: Submission) {
         let slot = (index % SUBMISSIONS) as usize;
         let entry = self.at::<[u8; SUBMISSION_BYTES]>(ENTRIES_AT + slot * SUBMISSION_BYTES);
         // SAFETY: the slot lies inside the mapped entry page, aligned to its entry size.
@@ -503,7 +515,7 @@ impl Ring {
             return None;
         }
         let next = index.wrapping_add(1);
-        self.submit(index, submission);
+        self.enqueue(index, submission);
         self.publish_submission_tail(next);
         call(Call::RingEnter, 0);
         if self.completion_tail() == index {

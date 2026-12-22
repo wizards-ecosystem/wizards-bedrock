@@ -12,7 +12,7 @@ pub(super) use self::virtio::Virtio;
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::packet::{offer_packet, read_packet};
 use crate::queue_pages::{Loan, open_pair, send_pair};
-use crate::worlds::{CHILD_FRAMES, create_world, retire_world};
+use crate::worlds::{CHILD_FRAMES, CHILD_HANDLES, create_world_holding, retire_world};
 
 const QUEUE: u64 = 0x4000_0000;
 const STACK_BASE: u64 = 0x4010_0000;
@@ -68,11 +68,13 @@ static HANDOVER: Handover = Handover {
     addresses: [const { [const { AtomicU64::new(0) }; 2] }; MOST_PAIRS],
 };
 
-// The world, process and channel of a driver that owns the card's first pair, if there is a card.
+// The world, code quota, process and channel of a driver that owns the card's first pair, if there
+// is a card.
 pub(super) fn start<N: Nic>(
     program: &mut BootProgram,
     role: u64,
-) -> Result<Option<(u64, u64, u64)>, Failure> {
+    code_pages: u32,
+) -> Result<Option<(u64, u64, u64, u64)>, Failure> {
     let memory = program.session.submit(Submission {
         second: 1,
         flags: N::MEMORY,
@@ -83,9 +85,9 @@ pub(super) fn start<N: Nic>(
         Err(Failure::Refused(_, status::UNAVAILABLE)) => return Ok(None),
         Err(failure) => return Err(failure),
     };
-    let world = create_world(program, CHILD_FRAMES, 2)?;
+    let (world, quota) = create_world_holding(program, CHILD_FRAMES, 2, CHILD_HANDLES, code_pages)?;
     match launch::<N>(program, world, memory, role) {
-        Ok((process, channel)) => Ok(Some((world, process, channel))),
+        Ok((process, channel)) => Ok(Some((world, quota, process, channel))),
         Err(failure) => {
             let _ = retire_world(program, world);
             Err(failure)

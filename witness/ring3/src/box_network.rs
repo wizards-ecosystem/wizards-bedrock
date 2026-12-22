@@ -24,11 +24,11 @@ impl TimedWait for E1000e {
 
 // The channel that carries frames to and from the network, one per message, if there is a NIC.
 pub(super) fn connect(program: &mut BootProgram) -> Result<Option<u64>, Failure> {
-    let started = match nic::start::<Virtio>(program, VIRTIO_NETWORK)? {
-        None => nic::start::<E1000e>(program, E1000E_NETWORK)?,
+    let started = match nic::start::<Virtio>(program, VIRTIO_NETWORK, 0)? {
+        None => nic::start::<E1000e>(program, E1000E_NETWORK, 0)?,
         started => started,
     };
-    let Some((_, process, channel)) = started else {
+    let Some((_, _, process, channel)) = started else {
         return Ok(None);
     };
     program.handle(Opcode::Close, process)?;

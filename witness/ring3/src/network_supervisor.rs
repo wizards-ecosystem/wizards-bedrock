@@ -8,6 +8,7 @@ use net_core::wire::ipv4::Ipv4Address;
 use witness_rt::Entry;
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES};
+use crate::network_filter::{self, Offered, Program};
 use crate::network_link;
 use crate::network_setup::{self, COPIES_BYTES, Copies, ENDPOINT, Order, Place, Tally};
 use crate::network_stack::{self, HANDLES};
@@ -20,11 +21,13 @@ use crate::{E1000E_DRIVER, ECHO, STACK, VIRTIO_DRIVER};
 struct Row {
     tenant: Interface,
     program: u64,
+    // The first and last TCP port that frames may reach. Without them every frame may.
+    ports: Option<(u16, u16)>,
 }
 
-const TOPOLOGY: [Row; 2] = [row(1, 65, ECHO), row(2, 66, ECHO)];
+const TOPOLOGY: [Row; 2] = [row(1, 65, ECHO, None), row(2, 66, ECHO, Some((7, 7)))];
 
-const fn row(number: u8, host: u8, program: u64) -> Row {
+const fn row(number: u8, host: u8, program: u64, ports: Option<(u16, u16)>) -> Row {
     Row {
         tenant: Interface {
             hardware: MacAddress([0x02, 0x42, 0x4e, 0x45, 0, number]),
@@ -33,8 +36,25 @@ const fn row(number: u8, host: u8, program: u64) -> Row {
             gateway: Some(Ipv4Address::new(10, 0, 2, 2)),
         },
         program,
+        ports,
     }
 }
+
+const FILTERS: [Option<Program>; TOPOLOGY.len()] = {
+    let mut filters = [None; TOPOLOGY.len()];
+    let mut index = 0;
+    while index < TOPOLOGY.len() {
+        if let Some((first, last)) = TOPOLOGY[index].ports {
+            let address = TOPOLOGY[index].tenant.address;
+            match network_filter::services(address, first, last) {
+                Ok(program) => filters[index] = Some(program),
+                Err(_) => panic!("the filter of a tenant breaks the form"),
+            }
+        }
+        index += 1;
+    }
+    filters
+};
 
 // The driver, the stack and each program.
 const PROCESSES: usize = 2 + TOPOLOGY.len();
@@ -47,21 +67,25 @@ const _: () = assert!(
 // the exit status of the one that did.
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
-    let started = match nic::start::<Virtio>(&mut program, VIRTIO_DRIVER)? {
-        None => nic::start::<E1000e>(&mut program, E1000E_DRIVER)?,
+    // Each filter's code takes one page.
+    let code_pages = FILTERS.iter().flatten().count() as u32;
+    let started = match nic::start::<Virtio>(&mut program, VIRTIO_DRIVER, code_pages)? {
+        None => nic::start::<E1000e>(&mut program, E1000E_DRIVER, code_pages)?,
         started => started,
     };
-    let Some((world, driver, channel)) = started else {
+    let Some((world, quota, driver, channel)) = started else {
         show(&mut program, format_args!("network: no card\n"))?;
         return Err(Failure::Refused(Opcode::MemoryCreate, status::UNAVAILABLE));
     };
     retiring(&mut program, world, |program| {
+        let (session, data) = (&mut program.session, &mut program.data);
+        let filters = Offered::send(session, data, channel, &FILTERS, quota)?;
         let frames = network_stack::frames(TOPOLOGY.len());
-        let world = create_world_holding(program, frames, 1, HANDLES)?;
+        let (world, _) = create_world_holding(program, frames, 1, HANDLES, 0)?;
         retiring(program, world, |program| {
             let stack = join(program, channel, world)?;
             let mut programs = [const { None }; TOPOLOGY.len()];
-            let ended = supervise(program, driver, &stack, &mut programs);
+            let ended = supervise(program, driver, &stack, &filters, &mut programs);
             let mut retired = Ok(());
             for running in programs.into_iter().flatten() {
                 retired = retired.and(retire_world(program, running.world));
@@ -118,10 +142,11 @@ fn supervise(
     program: &mut BootProgram,
     driver: u64,
     stack: &Stack,
+    filters: &Offered,
     programs: &mut [Option<Running>; TOPOLOGY.len()],
 ) -> Result<u64, Failure> {
     let mut event = None;
-    let started = start_all(program, stack, &mut event, programs);
+    let started = start_all(program, stack, filters, &mut event, programs);
     while_stack_lives(started)?;
     loop {
         let mut processes = [Some(driver); PROCESSES];
@@ -141,7 +166,7 @@ fn supervise(
                     let ended = ended?;
                     retired?;
                     if let Some(event) = event {
-                        while_stack_lives(end(program, stack, event, tenant, ended))?;
+                        while_stack_lives(end(program, stack, filters, event, tenant, ended))?;
                     }
                 }
                 continue;
@@ -166,6 +191,7 @@ fn while_stack_lives(result: Result<(), Failure>) -> Result<(), Failure> {
 fn start_all(
     program: &mut BootProgram,
     stack: &Stack,
+    filters: &Offered,
     event: &mut Option<u64>,
     programs: &mut [Option<Running>; TOPOLOGY.len()],
 ) -> Result<(), Failure> {
@@ -173,6 +199,13 @@ fn start_all(
     let ([], [opened]) = read_packet(session, data, stack.control)?;
     *event = Some(opened);
     for (tenant, (row, running)) in TOPOLOGY.iter().zip(programs).enumerate() {
+        if filters.is_unfit(tenant) {
+            show(
+                program,
+                format_args!("network: the filter of tenant {tenant} was refused\n"),
+            )?;
+            continue;
+        }
         start(program, stack, opened, tenant, row, running)?;
     }
     Ok(())
@@ -209,10 +242,12 @@ fn start(
     network_link::raise(event)
 }
 
-// Ends the session of a program whose world is gone, and shows what the stack has copied until now.
+// Ends the session of a program whose world is gone, and shows what the stack has copied and the
+// filters have refused until now.
 fn end(
     program: &mut BootProgram,
     stack: &Stack,
+    filters: &Offered,
     event: u64,
     tenant: usize,
     (kind, detail): (u64, u64),
@@ -237,6 +272,14 @@ fn end(
             program,
             format_args!("network: {name}: {messages} copies of {bytes} bytes\n"),
         )?;
+    }
+    for tenant in 0..TOPOLOGY.len() {
+        if let Some(refused) = filters.refused(tenant) {
+            show(
+                program,
+                format_args!("network: the filter of tenant {tenant} refused {refused} frames\n"),
+            )?;
+        }
     }
     Ok(())
 }
