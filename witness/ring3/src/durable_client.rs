@@ -71,6 +71,11 @@ impl<'a> Client<'a> {
         Ok(self.is_waiting && self.filled + self.status()?.readable < ANSWER_BYTES)
     }
 
+    // Whether the server took the connection, before which no request leaves.
+    pub(super) fn is_open(&self) -> Result<bool, Failure> {
+        Ok(self.status()?.state != State::SynSent)
+    }
+
     pub(super) fn is_finished(&self) -> Result<bool, Failure> {
         Ok(self.status()?.state == State::TimeWait)
     }

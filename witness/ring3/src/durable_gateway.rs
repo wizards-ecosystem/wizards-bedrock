@@ -169,6 +169,7 @@ fn lose_once(
         placed: 0,
         logged: 0,
         needed: 0,
+        is_asking: false,
         lost_after: 1 + (drawn >> u32::BITS) as u32 % (REQUESTS - STEPS as u32),
         steps: drawn % STEPS,
         lost: None,
@@ -231,6 +232,8 @@ struct Gateway<'a> {
     placed: u32,
     logged: u32,
     needed: u32,
+    // Part of the last request is not placed yet, so `needed` is still that of the one before.
+    is_asking: bool,
     lost_after: u32,
     steps: u64,
     lost: Option<Loss>,
@@ -249,7 +252,7 @@ impl Gateway<'_> {
         let mut arriving = [0; FRAME_BYTES];
         loop {
             let now = self.now(until)?;
-            let asked = self.client.step(self.program, now)?;
+            self.is_asking |= self.client.step(self.program, now)?;
             loop {
                 if self.held.is_none() {
                     self.held = self.client.transmit(now, &mut sending);
@@ -266,8 +269,9 @@ impl Gateway<'_> {
             if self.held.is_none() && self.client.is_finished()? {
                 return Ok(());
             }
-            if asked {
+            if self.is_asking && self.held.is_none() && self.client.is_open()? {
                 self.needed = self.placed;
+                self.is_asking = false;
             }
             self.follow()?;
             while waits_for_log && self.lost.is_none() && self.logged < self.placed {
