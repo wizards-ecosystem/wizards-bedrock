@@ -139,6 +139,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `address` | physical addresses below the page-table limit |
 | `bedrock-sha256` | SHA-256 over resident and streaming bytes |
 | `boot-record` | the versioned one-line records a boot is judged by |
+| `box-platform` | the devices a Linux guest sees: interrupt controller, timer, serial port, clock, power ports, PCI, virtio and ACPI tables |
 | `channel-state` | inbox rings, bounded reader queues and the call cell machine |
 | `checkpoint` | copy-on-write checkpoints for a fenced extent |
 | `e1000e` | Intel 82574L register and descriptor operations |

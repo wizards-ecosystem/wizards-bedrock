@@ -273,6 +273,17 @@ against them. A statement changes only together with the code it governs.
   live loan. A replacement cannot acquire it while a prior claim, mapping or revocation
   survives. A failed drain withholds the pages from reuse. An interrupt notification
   does not establish completion of an I/O operation.
+- **Devices of a box.** A hostile guest controls every port value, ring, descriptor and buffer
+  address, and reaches nothing outside its own memory through them. The device models read and
+  write guest memory only through the monitor's checked accessor, and a chain whose address or
+  total length overflows is refused. No guest input makes a model panic, allocate or loop without a
+  fixed bound. One call takes at most 256 ring entries and visits at most 35 descriptors for each.
+  A ring index, head, link or indirect table out of range, a loop, or a head that is still in
+  flight sets `DEVICE_NEEDS_RESET`, and the device yields no work until the guest resets it. The
+  monitor sees a block transfer only when it is a whole number of sectors inside the disk, and
+  never a write to a read-only one. The monitor finishes each token once, and a token from before
+  a device reset completes nothing. A guest can lose its own interrupts, data or progress; it
+  cannot name another box's.
 
 ## Storage
 

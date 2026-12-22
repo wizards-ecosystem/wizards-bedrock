@@ -1,0 +1,18 @@
+[package]
+name = "box-platform"
+description = "Port I/O device models, split virtqueues and ACPI tables for a Linux guest."
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pci-config.workspace = true
+virtio.workspace = true
+virtio-queue.workspace = true
+x86-pit.workspace = true
+
+[lints]
+workspace = true

@@ -1092,6 +1092,49 @@ invalidation retains the entire arena-backed owner graph. Native freeze and snap
 world with a virtual processor thread. The bounded smoke exercises guest interruption and native
 service, but does not establish sustained guest scheduling or boot Linux.
 
+### Devices of a box
+
+`libs/box-platform` models the machine a Linux guest sees. `Platform` is the whole of it: plain
+`Copy` data with no pointer, so a clone of the process that holds it carries the devices unchanged.
+Nothing in this repository runs it against a guest yet. The caller passes each port access with its
+width and the current monotonic nanoseconds. No model reads a clock. `next_deadline` names the next
+time `advance` has work to do.
+
+The guest has one processor and reaches every device by port I/O. It has no APIC, HPET or MMIO.
+
+| Ports | Device | Interrupt |
+|---|---|---|
+| `0x20`, `0x21`, `0xa0`, `0xa1`, `0x4d0`, `0x4d1` | 8259A pair with edge and level control | |
+| `0x40` to `0x43`, `0x61` | 8254 channels 0 and 2 | 0 |
+| `0x3f8` to `0x3ff` | 16550A | 4 |
+| `0x70`, `0x71` | CMOS clock, read-only and without alarms | |
+| `0x600` to `0x60f` | ACPI event, control, 24-bit timer and one GPE block | 9 |
+| `0xcf8` to `0xcff` | PCI configuration mechanism 1, and reset at `0xcf9` | |
+
+A read of any other port returns all ones and a write to one does nothing. Port `0x64` has no
+keyboard controller behind it and accepts only the reset command. `acknowledge_interrupt` samples
+the request line and takes the vector in one step. A request withdrawn before then yields no vector,
+so the pair never delivers a spurious interrupt 7 or 15.
+
+PCI bus 0 holds a host bridge at device 0 and up to four virtio devices at devices 1 to 4, on
+level-triggered lines 5, 10, 11 and 12. Each virtio device has one 256-byte I/O BAR that holds the
+common, notify, ISR and device configuration regions, and no MSI-X capability. A guest can move the
+BAR, but a fixed port keeps its own device. The device kinds are block, network and entropy.
+
+After a queue notification the monitor calls `next_request` until it returns nothing. A request
+carries its operation, its data segments and a token. The model consumes the block header and the
+frame header, and answers malformed sector ranges and unsupported commands itself. `finish` takes
+tokens in any order. A reset of the device ends every outstanding token, and `is_live` tells the
+monitor to drop such a request before it writes data. A chain holds at most 34 segments, and the
+block device advertises 32 for data.
+
+`write_acpi_tables` fills one page that belongs at guest physical `0xe0000`, inside the range the
+boot memory map reserves. Linux scans that range for the root pointer. The page holds the RSDP,
+XSDT, FADT, FACS and DSDT, and the 16-byte generation identifier at its end. The DSDT describes soft
+off, the PCI root with its interrupt routes, and the generation device. `change_generation` writes a
+new identifier and raises the general-purpose event whose method notifies that device, which makes
+Linux reseed its random generator.
+
 ### Entry block and time page
 
 A program starts at its ELF entry with `RSP` 16-byte aligned on a 64-byte entry block: version
