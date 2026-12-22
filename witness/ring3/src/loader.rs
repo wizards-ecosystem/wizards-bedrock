@@ -11,6 +11,9 @@ use boot_program::{BootProgram, Child, Failure, STACK_PAGES};
 
 witness_rt::entry!(start);
 
+// The manager of boxes keeps them all, and a message in hand, on its stack.
+const SUPERVISOR_STACK_PAGES: u32 = 4 * STACK_PAGES;
+
 fn start(entry: &Entry) -> u64 {
     match launch(entry) {
         Ok(()) => witness::LOADER_AGREED,
@@ -32,7 +35,7 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
     let supervisor = program.spawn(Child {
         world: 0,
         argument,
-        stack_pages: STACK_PAGES,
+        stack_pages: SUPERVISOR_STACK_PAGES,
         grants: Some(grants),
     })?;
     let (kind, code) = program.wait(supervisor)?;
