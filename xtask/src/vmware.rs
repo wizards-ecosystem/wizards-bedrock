@@ -227,6 +227,7 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
         | Kernel::E1000eTimings
         | Kernel::NetBench
         | Kernel::NvmeBench
+        | Kernel::ShippedOnKvm
         | Kernel::NetworkWitness => {
             bail!("special-purpose images are outside VMware release qualification")
         }
@@ -322,6 +323,7 @@ fn print_checklist(kernel: Kernel) {
             println!("[xtask] look for `ipc-bench: online=` samples in the fresh serial log");
         }
         Kernel::NvmeBench
+        | Kernel::ShippedOnKvm
         | Kernel::NetBench
         | Kernel::E1000eWitness
         | Kernel::E1000eTimings

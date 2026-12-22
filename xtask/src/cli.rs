@@ -61,6 +61,7 @@ OPTIONS:
     --shipped         vmware tasks: select the image users boot, not self-test
     --vmx-smoke       vmware tasks: select the nested VMX exit witness
     --four-cpus       test-boot: repeat the self-test boot with four processors
+    --kvm             world-check: measure on the host processor through /dev/kvm
     --per-cpu-pins    ipc-bench: use one world pin publication slot per processor
     --quiescent-pins  ipc-bench: reclaim after observing processor quiescence
     --timings         e1000e-check: report guest publication and wake timings
@@ -100,7 +101,9 @@ pub enum Task {
     NvmeBench,
     NetCheck,
     StoreCheck,
-    WorldCheck,
+    WorldCheck {
+        kvm: bool,
+    },
     WorldProbe,
     VmxSmoke,
     LinuxImagePlan {
@@ -155,6 +158,7 @@ struct Options {
     all: bool,
     shipped: bool,
     vmx_smoke: bool,
+    kvm: bool,
     four_cpus: bool,
     pins: Option<PinMode>,
     timings: bool,
@@ -207,6 +211,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
             "--shipped" => options.shipped = true,
             "--vmx-smoke" => options.vmx_smoke = true,
             "--four-cpus" => options.four_cpus = true,
+            "--kvm" => options.kvm = true,
             "--timings" => options.timings = true,
             "--per-cpu-pins" | "--quiescent-pins" => {
                 let pins = if flag == "--per-cpu-pins" {
@@ -259,6 +264,9 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     if options.four_cpus && name != "test-boot" {
         bail!("`--four-cpus` does not apply to `{name}`");
     }
+    if options.kvm && name != "world-check" {
+        bail!("`--kvm` does not apply to `{name}`");
+    }
     if options.pins.is_some() && name != "ipc-bench" {
         bail!("IPC benchmark pin options do not apply to `{name}`");
     }
@@ -304,7 +312,7 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "nvme-bench" => Task::NvmeBench,
         "net-check" => Task::NetCheck,
         "store-check" => Task::StoreCheck,
-        "world-check" => Task::WorldCheck,
+        "world-check" => Task::WorldCheck { kvm: options.kvm },
         "world-probe" => Task::WorldProbe,
         "vmx-smoke" => Task::VmxSmoke,
         "vmware" => Task::Vmware { kernel },

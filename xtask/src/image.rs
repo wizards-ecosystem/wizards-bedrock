@@ -43,6 +43,7 @@ pub enum Kernel {
     NvmeBench,
     NetworkWitness,
     VmxSmoke,
+    ShippedOnKvm,
 }
 
 impl Kernel {
@@ -60,6 +61,7 @@ impl Kernel {
             Self::NvmeBench => &["nvme-bench"],
             Self::NetworkWitness => &["network-witness"],
             Self::VmxSmoke => &["vmx-smoke"],
+            Self::ShippedOnKvm => &["qemu-kvm"],
         }
     }
 
@@ -79,6 +81,7 @@ impl Kernel {
             ("nvme-bench: image marker v1", Self::NvmeBench),
             (NETWORK_WITNESS_IMAGE_MARKER, Self::NetworkWitness),
             (VMX_SMOKE_IMAGE_MARKER, Self::VmxSmoke),
+            ("qemu-kvm: image marker v1", Self::ShippedOnKvm),
         ] {
             let marker = marker.as_bytes();
             if bytes.windows(marker.len()).any(|window| window == marker) {
@@ -102,6 +105,7 @@ impl Kernel {
             Self::NvmeBench => "nvme-bench",
             Self::NetworkWitness => "network-witness",
             Self::VmxSmoke => "vmx-smoke",
+            Self::ShippedOnKvm => "shipped on KVM",
         }
     }
 }

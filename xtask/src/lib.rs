@@ -69,7 +69,14 @@ pub fn run(task: Task) -> Result<()> {
             qemu::block_bench(&paths, &run.image())
         }
         Task::StoreCheck => tasks::store_check(&paths),
-        Task::WorldCheck => exercise(&paths, Kernel::Shipped, qemu::store::world::qualify),
+        Task::WorldCheck { kvm: false } => {
+            exercise(&paths, Kernel::Shipped, qemu::store::world::qualify)
+        }
+        Task::WorldCheck { kvm: true } => exercise(
+            &paths,
+            Kernel::ShippedOnKvm,
+            qemu::store::world::qualify_on_kvm,
+        ),
         Task::WorldProbe => exercise(&paths, Kernel::Shipped, qemu::store::world::probe),
         Task::LinuxImagePlan {
             image,

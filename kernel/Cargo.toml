@@ -14,7 +14,8 @@ workspace = true
 # Compiles the boot-time self-checks and the QEMU exit device into the kernel.
 # Enabled only by `cargo xtask test-boot`; never in a shipped image.
 selftest = ["wost/selftest"]
-vmx-smoke = ["wost/vmx-smoke", "wost/qemu-kvm"]
+qemu-kvm = ["wost/qemu-kvm"]
+vmx-smoke = ["wost/vmx-smoke", "qemu-kvm"]
 ipc-bench = []
 ipc-counted-pins = ["ipc-bench"]
 ipc-quiescent-pins = ["ipc-bench"]

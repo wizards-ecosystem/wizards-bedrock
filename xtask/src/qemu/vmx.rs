@@ -5,7 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 use boot_record::{Fact, Processors as BootProcessors, Record};
 
 use super::serial::{self, FULL_PROTECTIONS, SELFTEST_PASSED};
-use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Remapping};
+use super::{
+    BlockFixture, Control, Event, Installation, Machine, Processors, Remapping, require_kvm,
+};
 use crate::cargo::Profile;
 use crate::image::{self, Kernel};
 use crate::paths::{Paths, RunDirectory};
@@ -16,7 +18,7 @@ pub(crate) const VMX_SMOKE_PASSED: &str =
 
 pub(crate) fn vmx_smoke(paths: &Paths) -> Result<()> {
     require_kvm()?;
-    let installation = Installation::locate()?.nested();
+    let installation = Installation::locate()?.on_kvm();
     let run = RunDirectory::create(paths)?;
     image::build(
         paths,
@@ -87,18 +89,4 @@ pub(crate) fn vmx_smoke(paths: &Paths) -> Result<()> {
             }
         }
     }
-}
-
-fn require_kvm() -> Result<()> {
-    if !cfg!(target_os = "linux") {
-        bail!(
-            "vmx-smoke requires Linux with nested Intel VMX; on Workstation use `cargo xtask vmware --vmx-smoke`"
-        );
-    }
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/kvm")
-        .context("nested VMX requires read/write access to /dev/kvm on the host")?;
-    Ok(())
 }

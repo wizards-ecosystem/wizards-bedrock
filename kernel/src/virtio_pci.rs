@@ -36,7 +36,7 @@ pub(crate) fn discover(context: &mut ThreadContext, dma_ready: bool, rsdp: Optio
 }
 
 fn block_scratch(rsdp: u64) -> Option<Address> {
-    if cpu::dma_handoff_platform() != Some(cpu::DmaHandoffPlatform::QemuTcg) {
+    if !cpu::dma_handoff_platform()?.is_qemu() {
         return None;
     }
     let bytes = crate::acpi::find_unique_table(rsdp, Sdt::BLOCK_SCRATCH).ok()?;

@@ -96,7 +96,7 @@ pub(crate) fn secure_handoff(boot: &BootInfo) -> Result<EarlyDmaBoundary, EarlyD
     let platform = cpu::dma_handoff_platform().ok_or(EarlyDmaError::UnauthenticatedPlatform)?;
     let policy = match platform {
         cpu::DmaHandoffPlatform::QemuTcg => HandoffFencePolicy::strict(),
-        #[cfg(feature = "vmx-smoke")]
+        #[cfg(feature = "qemu-kvm")]
         cpu::DmaHandoffPlatform::QemuKvm => HandoffFencePolicy::strict(),
         cpu::DmaHandoffPlatform::Vmware => HandoffFencePolicy::vmware_440bx(),
     };

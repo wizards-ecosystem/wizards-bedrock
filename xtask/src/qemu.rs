@@ -29,6 +29,16 @@ pub(crate) use self::selftest::run_selftest;
 pub(crate) use self::serial::read_record;
 pub(crate) use self::vmx::{VMX_SMOKE_PASSED, vmx_smoke};
 
+fn require_kvm() -> Result<()> {
+    ensure!(cfg!(target_os = "linux"), "KVM needs a Linux host");
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .context("opening /dev/kvm for reading and writing")?;
+    Ok(())
+}
+
 const DEFAULT_INSTALLATION: Option<&str> = if cfg!(windows) {
     Some(r"C:\Program Files\qemu")
 } else {
@@ -119,7 +129,7 @@ impl Installation {
         })
     }
 
-    fn nested(mut self) -> Self {
+    fn on_kvm(mut self) -> Self {
         self.acceleration = Acceleration::Kvm;
         self
     }
@@ -199,7 +209,7 @@ impl Installation {
             Acceleration::Kvm => (
                 "kvm",
                 format!("{MACHINE_TYPE},kernel-irqchip=split"),
-                "host,hypervisor=on,vmx=on",
+                "host,hypervisor=on,migratable=off",
             ),
         };
         command

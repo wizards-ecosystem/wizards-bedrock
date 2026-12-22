@@ -20,9 +20,9 @@ impl StoreProvision {
 
     fn from_firmware(rsdp: u64) -> Option<Self> {
         use acpi_tables::Sdt;
-        use wost::arch::current::cpu::{self, DmaHandoffPlatform};
+        use wost::arch::current::cpu;
 
-        if cpu::dma_handoff_platform() != Some(DmaHandoffPlatform::QemuTcg) {
+        if !cpu::dma_handoff_platform()?.is_qemu() {
             return None;
         }
         let bytes = crate::acpi::find_unique_table(rsdp, Sdt::NVME_SCRATCH).ok()?;

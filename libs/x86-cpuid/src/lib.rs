@@ -97,6 +97,17 @@ pub enum DmaHandoffPlatform {
     Vmware,
 }
 
+impl DmaHandoffPlatform {
+    pub const fn is_qemu(self) -> bool {
+        match self {
+            Self::QemuTcg => true,
+            #[cfg(feature = "qemu-kvm")]
+            Self::QemuKvm => true,
+            Self::Vmware => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ExecutionEnvironmentKind {
     QemuTcg,

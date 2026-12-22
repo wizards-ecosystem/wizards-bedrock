@@ -10,7 +10,7 @@ use nvme::{StoreStep, WORLD_STORE_OWNER};
 
 use super::{EDGE, SIZE, Snapshot, damage_active_index, launch, require_guards, scratch};
 use crate::paths::{NVME_IMAGE_NAME, RunDirectory};
-use crate::qemu::{Event, Installation, Processors, serial};
+use crate::qemu::{Event, Installation, Processors, require_kvm, serial};
 
 const REQUIRED: &[Record] = &[
     Record::Fact(Fact::DmaFenceStrict),
@@ -48,7 +48,15 @@ impl Sample {
 }
 
 pub(crate) fn qualify(run: &RunDirectory) -> Result<()> {
-    let samples = measure(run)?;
+    judge(&measure(run, Installation::locate()?)?)
+}
+
+pub(crate) fn qualify_on_kvm(run: &RunDirectory) -> Result<()> {
+    require_kvm()?;
+    judge(&measure(run, Installation::locate()?.on_kvm())?)
+}
+
+fn judge(samples: &[Sample; 2]) -> Result<()> {
     ensure!(
         samples.iter().all(Sample::qualifies),
         "each world clone must take under 1 ms and each NVMe resume under 10 ms"
@@ -58,12 +66,11 @@ pub(crate) fn qualify(run: &RunDirectory) -> Result<()> {
 
 pub(crate) fn probe(run: &RunDirectory) -> Result<()> {
     println!("[xtask] functional world probe only, no latency qualification");
-    measure(run)?;
+    measure(run, Installation::locate()?)?;
     Ok(())
 }
 
-fn measure(run: &RunDirectory) -> Result<[Sample; 2]> {
-    let mut installation = Installation::locate()?;
+fn measure(run: &RunDirectory, mut installation: Installation) -> Result<[Sample; 2]> {
     let path = run.path().join(NVME_IMAGE_NAME);
     let mut sample = |bytes| -> Result<Sample> {
         installation.native_4k = bytes == 4096;

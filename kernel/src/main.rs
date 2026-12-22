@@ -354,6 +354,9 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     #[cfg(feature = "vmx-smoke")]
     vmx_smoke::run(context);
 
+    #[cfg(feature = "qemu-kvm")]
+    info!("qemu-kvm: image marker v1");
+
     match restored {
         Ok(Some(bytes)) => {
             info!("nvme-store: starting the verified loader from NVMe");
