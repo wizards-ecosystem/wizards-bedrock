@@ -151,9 +151,9 @@ in it.
 
 - **Memory.** The processor reaches guest memory only through nested tables that name frames of the
   guest's own arena, or frames of the image it was cloned from. An entry that names an image's frame
-  never admits a write, and no entry above it makes one below it writable. Two guest addresses take
-  the same entries only when they lie on the same page, so replacing one page's entry changes no
-  other page. A stale translation of a replaced entry is flushed before the guest runs again, on
+  never admits a write, and the processor asks for write permission at every level, so nothing
+  below it can be written. Two guest addresses take the same entries only when they lie on the same
+  page, so replacing one page's entry changes no other page. A stale translation of a replaced entry is flushed before the guest runs again, on
   every processor it runs on.
 - **Registers.** The guest reaches a model specific register without an exit only where the
   processor swaps its value: SYSENTER and the segment bases, and reads of the syscall registers and
@@ -166,6 +166,12 @@ in it.
 - **Interval.** A processor holds a guest only inside one interval with interrupts off. When the
   interval ends no control structure is current, VMX is off and the host's registers, extended state
   and descriptor tables hold what they held before.
+- **Orders.** The manager creates, copies, stops or kills a box only on an order whose tag the
+  control system's key made and whose sequence is above every order it admitted before. A refused
+  order changes no box. Nothing a guest or a monitor sends is an order.
+- **Trust groups.** A box belongs to one trust group from its creation to its end. It is copied from
+  a box of the same group or from the frozen image, which was taken before anything was typed into
+  it. Boxes of different groups share no running box and no writable memory.
 
 ## Arenas
 
@@ -325,6 +331,8 @@ in it.
   never a write to a read-only one. The monitor finishes each token once, and a token from before
   a device reset completes nothing. A guest can lose its own interrupts, data or progress; it
   cannot name another box's.
+- **Network of a box.** A box sends frames only under its own address, and receives only frames for
+  that address or for broadcast. No frame passes between boxes inside the machine.
 
 ## Storage
 

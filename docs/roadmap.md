@@ -188,12 +188,11 @@ cooperative leaf's continuations, drained rings and private memory handles.
 the store on both supported NVMe block sizes. The clone bar is processor time, and
 `--kvm` measures on the host's processor.
 
-Phase 12 has the guest engine and an opt-in witness, not a Linux box. The witness runs a small
-64-bit guest through port access, interrupts, a freeze and four clones. To qualify that path, run
-it under KVM and check a fresh Workstation transcript. Compiling the image does not exercise VMX.
-Linux boot, guest devices and cloning a booted box remain separate requirements. `cargo xtask linux-image` builds the reference kernel, initramfs and root image, and
-`cargo xtask linux-image-plan` plans a Linux image's load and entry state. No Bedrock guest is
-loaded from either.
+Phase 12 has the guest engine, the guest object, and a ring 3 monitor and world manager that boot
+and clone Linux boxes from the reference image that `cargo xtask linux-image` builds.
+`cargo xtask vmx-smoke` runs a small 64-bit guest through port access, interrupts, a freeze and
+four clones. Compiling the image does not exercise VMX. The phase qualifies when
+`cargo xtask box-check --kvm` passes and a fresh Workstation transcript shows a box.
 
 At `c4b0202d`, `cargo xtask ci`, the four-CPU release boot and all six driver checks
 passed on QEMU. The release and debug self-tests and the four-CPU boot each passed 46/46.

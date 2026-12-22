@@ -14,7 +14,7 @@ The repository is one Cargo workspace with five kinds of crate.
 | `kernel/` | `x86_64-unknown-none` | `#![deny(unsafe_code)]` | the kernel binary: policy, drivers, scheduler, ABI, filesystems |
 | `libs/*` | host and kernel | `#![forbid(unsafe_code)]` | hardware-free `no_std` encodings and arithmetic, tested on the host |
 | `xtask/` | host | `#![forbid(unsafe_code)]` | build, image, QEMU and VMware runners, the gate |
-| `witness/` | `x86_64-unknown-none`, ring 3 | allowed in `witness/rt` only | the ring 3 witness and its runtime |
+| `witness/` | `x86_64-unknown-none`, ring 3 | allowed in `witness/rt` only | the ring 3 witness, the box programs and their runtime |
 
 `wost` is the only kernel crate that writes `unsafe`. Its exports are safe functions and types, and
 each one must leave no way for any safe caller, including a wrong one, to reach undefined behaviour.
@@ -1126,9 +1126,8 @@ the same image, each with its own count.
 
 `libs/box-platform` models the machine a Linux guest sees. `Platform` is the whole of it: plain
 `Copy` data with no pointer, so a clone of the process that holds it carries the devices unchanged.
-Nothing in this repository runs it against a guest yet. The caller passes each port access with its
-width and the current monotonic nanoseconds. No model reads a clock. `next_deadline` names the next
-time `advance` has work to do.
+The caller passes each port access with its width and the current monotonic nanoseconds. No model
+reads a clock. `next_deadline` names the next time `advance` has work to do.
 
 The guest has one processor and reaches every device by port I/O. It has no APIC, HPET or MMIO.
 
@@ -1165,6 +1164,83 @@ XSDT, FADT, FACS and DSDT, and the 16-byte generation identifier at its end. The
 off, the PCI root with its interrupt routes, and the generation device. `change_generation` writes a
 new identifier and raises the general-purpose event whose method notifies that device, which makes
 Linux reseed its random generator.
+
+### The monitor of a box
+
+`witness/ring3` builds a second ring 3 program, `bedrock-boxes`, from `src/boxes.rs`. The image
+builder puts it on the boot partition under the name of the witness, so the kernel and the flat
+loader start it unchanged. Its entry argument picks one of five roles: the world manager in the root
+world, a box monitor, the media driver, the network driver, or a report.
+
+`box_monitor.rs` is the monitor, one thread in the box's own world. The manager maps three sealed
+views into it at spawn: the kernel, the initial file system and the root image. The first message on
+its one channel gives their sizes and the wall time. The monitor creates its guest with 128 MiB of
+RAM and stages Linux through `libs/linux-boot`, with the ACPI page from `libs/box-platform` and a
+seed and generation identifier from `Random`. It unmaps the kernel and the initial file system once
+they are copied. The command line is `console=ttyS0 nolapic tsc=reliable panic=-1` with an early
+console on the same port. `nolapic` holds because the platform has no APIC, and `tsc=reliable`
+because no second clock is fine enough to judge the counter by.
+
+The loop runs the guest until an exit or the earlier of the next device deadline and two
+milliseconds, and passes port exits to `Platform`. It looks at the channel whenever the world's
+clock has moved, which is once a millisecond. An interrupt goes in with the next run when the last
+exit allows it, and otherwise the run asks for a window. A halted guest with nothing pending puts
+the monitor to sleep on the ring, on a channel read beside a timer for the next device deadline.
+
+Every device request completes before the next run. A block read copies from the mapped root image
+and a write fails. Entropy comes from `Random`. A transmitted frame becomes one channel message, and
+a received one goes into the next receive buffer. A frame without room on either side is dropped.
+Console bytes that the channel does not take stay in the monitor, and then in the serial port.
+
+On the order to checkpoint the ring is already drained, and the monitor calls `Checkpoint`. The
+original goes on as it was. A clone rekeys its channel and guest handles, drops console bytes that
+belong to the original, draws a new generation identifier and calls `change_generation`, which makes
+its Linux reseed. Nothing else names the old channel, since no request spans a checkpoint. The
+monitor exits when the guest powers off. A reset, a shutdown, an access outside RAM, an exhausted
+world and an unsupported operation end it with an error.
+
+### The world manager
+
+`box_manager.rs` runs in the root world and alone creates boxes. It acts only on orders. An order is
+56 bytes (`libs/box-order`): a verb, a box number, a trust group, the box to copy and a sequence
+number, then an HMAC-SHA256 tag under the control system's key. `Verifier` checks the tag without a
+data-dependent branch before it reads any field, and then requires a sequence above the last one it
+admitted.
+
+| Order | Does | Refused when |
+|---|---|---|
+| start | boots a box from the images and, for the first, freezes it as the common image | the number is in use |
+| clone | copies the common image, or a running box between commands | the number is in use, or the running box is of another group |
+| stop | waits for the box's answers, powers its guest off and kills its world | the box is of another group |
+| kill | kills the box's world at once | the box is of another group |
+
+An order that names an absent box, or would make a thirteenth, is refused too. A refusal changes
+nothing but the sequence.
+
+A box belongs to one trust group for life. The common image is taken after the guest reports itself
+ready and before anything is typed into it, so it holds nothing of any group. The manager asks the
+monitor to checkpoint, freezes the world, takes the snapshot and resumes the world. A clone gets a
+fresh channel through `WorldClone`. The manager gives a box 90 seconds to answer and then kills it.
+
+The images, the key and the orders come from read-only boot media. A driver world on the fenced
+VirtIO block device reads them in batches of 32 sectors, and the manager copies each batch into an
+object of its own and seals it. The driver world ends once the media is read. Sector 0 holds the key,
+the wall time and the sizes, each following sector holds one signed order and the text to type into
+the box, and the images follow. The text carries no authority. An order listener on a network is
+Phase 13 work.
+
+A second driver world drives the fenced VirtIO network device with one queue pair. Its worker thread
+is pinned to the queue's processor and takes over the ring, so it serves both the channel and the
+queues. The manager passes frames between it and the boxes, and no box has a channel to another.
+Every guest has the same Ethernet address, because a clone keeps the one its image booted with. The
+manager gives each box its own address on the network and rewrites the Ethernet header and the ARP
+body in both directions. It passes only IPv4 and ARP, drops a frame that does not come from the
+guest's address, and gives a box only frames for its own address or for broadcast.
+
+The manager types text into a box as console bytes and reads whole lines back. It shows them on the
+framebuffer and turns each `box: ` answer into a report (`witness::boxes::Report`). A report is the
+exit status of a program that does nothing else, so it reaches the serial log as an `exit` record.
+A box can lie about itself in its reports, and no decision about authority reads them.
 
 ### Entry block and time page
 
@@ -1852,7 +1928,7 @@ not reach stays empty and its PDPT entry stays not-present. The entry state is R
 kernel's load address plus `0x200`, RSI at the zero page, CR3 at `0x4000` and RFLAGS `0x2`.
 `stage_boot` checks everything before its first write, so a refusal leaves every page unchanged.
 `cargo xtask linux-image-plan <bzImage> <RAM-MiB> [CMDLINE [INITRAMFS]]` stages an image on the
-host and prints this plan. Nothing in the kernel loads a guest from it.
+host and prints this plan. The box monitor stages the same way in ring 3.
 
 `cargo xtask linux-image` writes the reference image to `target/linux/`: `vmlinuz`, `initramfs` and
 `root.img`. `supply-chain/linux-image.txt` pins each input by URL and SHA-256. `curl` downloads an
@@ -1881,6 +1957,25 @@ answer, and the answer is one line that starts with `box: `.
 Any other line answers `box: unknown command`. Copies of a box frozen before its first
 `id` each draw their own value once a new VM generation has made the kernel reseed. `run` takes tar and gzip layers with whiteouts and
 the image's command, environment, directory and numeric user; it fails on a user given by name.
+
+`cargo xtask box-check --kvm` requires one Linux box and sixteen clones of it. It needs a Linux host
+with nested VMX and 2 GiB for the machine, and builds the reference image when `target/linux/` lacks
+it. It draws a key, signs the orders and writes them with the images to `boxes.img`, which QEMU
+offers as a read-only VirtIO disk. The network is QEMU's user network, whose gateway `10.0.2.2`
+answers pings. The first box boots, is frozen, and then answers `disk`, `net`, `run` and `id`. Its
+clones run eight at a time, each in its own trust group, and answer `reseed`, `net` and `id`. One
+more clone copies the running box and one is killed at work. The check compares the reports with
+the ones the orders call for and accepts no other:
+
+- one `box: ready`, from the first box, and none from a clone;
+- a frozen image that had answered no `id`;
+- the SHA-256 of the first MiB of `root.img` from inside the guest;
+- a reseed, a ping and an identity of its own from each clone;
+- a refusal of an order under another key, of a replayed one and of a clone across trust groups.
+
+It prints the time of each clone from its `world-clone` record. On a failure it writes the machine's
+screen, with the last lines the guests printed, to `target/box-check.ppm`. The check is outside the
+gate because hosted runners need not offer nested VMX.
 
 The `selftest` feature builds the in-kernel checks in `kernel/src/selftest.rs`. They write a
 serial verdict and signal QEMU through its `isa-debug-exit` port. The shipped kernel omits them.

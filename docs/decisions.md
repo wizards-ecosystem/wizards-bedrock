@@ -1606,6 +1606,34 @@ number and is added here, as one entry or as an amending id on the entry it chan
   because both the configuration byte and the identity reply lie on real machines; bytes are held
   until a decisive one arrives (D-239).
 
+- **D-933** The box manager, monitor and drivers are one ring 3 binary of their own, placed on the
+  image under the witness's file name, so neither the kernel nor the flat loader changes. More
+  behaviours in the witness would make every gate boot carry Linux staging, and a second module name
+  would add a boot contract for one check.
+- **D-934** The manager maps the sealed images into a box's space at spawn. A sealed object cannot
+  cross a channel into another world, and a shareable one would put a foreign mapping in the
+  snapshot, which refuses it. Reading the disk over the channel would copy every sector twice.
+- **D-935** What a box answered reaches the check as the exit status of a program that does nothing
+  else, in a witness world. The kernel already records exits, so no record kind and no way for ring 3 to write
+  the serial log is added. The status has room for only 32 bits of an identity, which is enough to
+  tell seventeen apart.
+- **D-936** Every guest keeps one Ethernet address and the manager rewrites it per box. Changing the
+  address inside each clone would need the guest's cooperation before its first frame. The manager
+  passes only IPv4 and ARP, the protocols whose addresses it rewrites.
+- **D-937** The manager and the monitors poll their channels once a millisecond while busy. A ring
+  holds eight pending requests, too few for a read on every box, and `GuestRun` does not end when a
+  message arrives. A halted monitor waits on its read instead. The cost is up to a millisecond on
+  each hop of a frame.
+- **D-938** A trust group holds any number of boxes and each box belongs to one group. The common
+  image is the only state groups share, and it is taken before the first command. Allowing one box
+  for each group would refuse the copy of a running box that its own group asks for.
+- **D-939** An order is a fixed 56 bytes under HMAC-SHA256 with one shared key and one rising
+  sequence. A signature scheme would let the machine hold no secret, at the cost of a public-key
+  implementation, and a nonce exchange needs a listener. Both can wait for Phase 13.
+- **D-940** The network driver's pinned thread takes over the process's ring, since only a pinned
+  thread may notify the device. Passing frames between two threads would add a second copy and a
+  queue between them.
+
 ## DMA isolation and PCI
 
 - **D-867** Earmark DMA segment descriptor blocks and any multiqueue control pages when

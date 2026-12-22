@@ -54,6 +54,7 @@ cargo xtask net-check          exchange Ethernet batches across a fenced driver 
 cargo xtask net-bench          compare four-processor VirtIO networking on Linux TAP
 cargo xtask vmware             generate vm/self-test/ (add --shipped for vm/shipped/)
 cargo xtask vmx-smoke          run a small 64-bit guest and four clones under QEMU with nested VMX
+cargo xtask box-check --kvm    boot a Linux box, clone it sixteen times and check every copy
 cargo xtask linux-image        write the reference Linux kernel, initramfs and root to target/linux/
 cargo xtask linux-image-plan   plan a bzImage's guest load and 64-bit entry for a RAM size
 cargo xtask ipc-bench          generate vm/ipc-bench/ for cross-world channel throughput
@@ -143,6 +144,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `address` | physical addresses below the page-table limit |
 | `bedrock-sha256` | SHA-256 over resident and streaming bytes |
 | `boot-record` | the versioned one-line records a boot is judged by |
+| `box-order` | orders to start, clone, stop and kill boxes, authenticated and never replayed |
 | `box-platform` | the devices a Linux guest sees: interrupt controller, timer, serial port, clock, power ports, PCI, virtio and ACPI tables |
 | `channel-state` | inbox rings, bounded reader queues and the call cell machine |
 | `checkpoint` | copy-on-write checkpoints for a fenced extent |
