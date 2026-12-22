@@ -46,7 +46,7 @@ jobs:
         if: steps.processor.outputs.usable
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl default-jre-headless gcc git libc6-dev ovmf python3 qemu-system-x86 util-linux
+          apt-get install -y --no-install-recommends ca-certificates curl default-jre-headless gcc git libc6-dev ovmf python3 qemu-system-x86 squashfs-tools util-linux
           qemu-system-x86_64 --version
       - if: steps.processor.outputs.usable
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

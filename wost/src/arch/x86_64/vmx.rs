@@ -9,6 +9,7 @@ use guest_cpu::nested::{self, PAGE_BYTES};
 use guest_cpu::{cpuid, msr};
 use native_abi::guest::{Event, Exit, MAX_RAM, Resume, Width};
 
+use super::paging::AdmittedDeviceRange;
 use super::{cpu, interrupt, percpu, xstate};
 use crate::mm::counted::Counted;
 use crate::mm::direct_pointer;
@@ -28,6 +29,8 @@ pub enum Refusal {
     Unsupported(&'static str),
     NoMemory,
     OutsideRam,
+    // A device writes the guest's memory behind the processor's back.
+    HasDevice,
 }
 
 impl fmt::Display for Refusal {
@@ -36,6 +39,7 @@ impl fmt::Display for Refusal {
             Self::Unsupported(what) => write!(formatter, "this processor has no {what}"),
             Self::NoMemory => formatter.write_str("the arena has no frame for the guest"),
             Self::OutsideRam => formatter.write_str("the address is outside guest RAM"),
+            Self::HasDevice => formatter.write_str("the guest owns a device"),
         }
     }
 }
@@ -410,13 +414,55 @@ impl Guest {
         Ok(())
     }
 
+    // Gives the guest every page from `from` on for `bytes`, so none is made while it runs.
+    pub fn populate(
+        &mut self,
+        context: &mut ThreadContext,
+        from: u64,
+        bytes: u64,
+    ) -> Result<(), Refusal> {
+        self.cached = None;
+        for at in (from..from.saturating_add(bytes)).step_by(PAGE_BYTES as usize) {
+            self.memory.own(context, at)?;
+        }
+        Ok(())
+    }
+
+    // Shows the guest the pages of `range` that `shown` admits by their offset, from `at`.
+    pub fn map_device(
+        &mut self,
+        context: &mut ThreadContext,
+        at: u64,
+        range: &AdmittedDeviceRange,
+        shown: impl Fn(u64) -> bool,
+    ) -> Result<(), Refusal> {
+        self.cached = None;
+        Ok(self.memory.map_device(context, at, range, shown)?)
+    }
+
+    pub fn unmap_devices(&mut self, from: u64, bytes: u64) {
+        self.cached = None;
+        self.memory.unmap_devices(from, bytes);
+    }
+
+    pub const fn has_device(&self) -> bool {
+        self.memory.is_lent()
+    }
+
+    pub(crate) const fn memory_mut(&mut self) -> &mut NestedSpace {
+        &mut self.memory
+    }
+
     // `proceed` runs with interrupts enabled after each host interrupt; `false` ends the run.
+    // `signalled` runs with interrupts off before each entry, so an interrupt after it ends the
+    // stay; `true` reports a message of the guest's device.
     pub fn run(
         &mut self,
         context: &mut ThreadContext,
         resume: Resume,
         clock: Clock<'_>,
         proceed: &mut dyn FnMut() -> bool,
+        signalled: &dyn Fn() -> bool,
     ) -> Result<Exit, RunRefusal> {
         self.processor.accept(resume)?;
         if let Some((port, width)) = self.processor.reading {
@@ -428,7 +474,11 @@ impl Guest {
                 exclusion.were_enabled(),
                 "a guest runs only where the host takes interrupts"
             );
-            let event = self.interval(context, &clock, resume.wants_window);
+            let event = if signalled() {
+                Some(Event::DeviceMessage)
+            } else {
+                self.interval(context, &clock, resume.wants_window)
+            };
             exclusion.restore();
             match event {
                 Some(event) => return Ok(self.exit(event)),
@@ -848,6 +898,9 @@ impl Guest {
         context: &mut ThreadContext,
         arena: ArenaId,
     ) -> Result<GuestImage, Refusal> {
+        if self.has_device() {
+            return Err(Refusal::HasDevice);
+        }
         let mut earmark = pool::earmark(context, arena, 2).map_err(|_| Refusal::NoMemory)?;
         let mut state = self
             .state

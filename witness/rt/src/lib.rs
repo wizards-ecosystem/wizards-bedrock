@@ -10,6 +10,7 @@ use core::panic::PanicInfo;
 use core::ptr;
 use core::sync::atomic::{Ordering, compiler_fence};
 
+use native_abi::guest::DeviceFacts;
 use native_abi::ring::{
     COMPLETION_BYTES, COMPLETIONS, COMPLETIONS_AT, Completion, DATA_BYTES, ENTRIES_AT,
     SUBMISSION_BYTES, SUBMISSIONS, Submission, header,
@@ -220,6 +221,11 @@ pub fn guest_read(guest: u64, address: u64, into: &mut [u8]) -> u64 {
         Call::GuestRead,
         [guest, address, target, into.len() as u64, 0],
     )
+}
+
+pub fn guest_attach(guest: u64, generation: u64, facts: &mut [u8; DeviceFacts::BYTES]) -> u64 {
+    let target = facts.as_mut_ptr().expose_provenance() as u64;
+    gate(Call::GuestAttach, [guest, generation, target, 0, 0])
 }
 
 pub fn guest_write(guest: u64, address: u64, bytes: &[u8]) -> u64 {

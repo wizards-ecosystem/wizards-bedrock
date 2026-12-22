@@ -905,6 +905,8 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 55 | `WorldLoad` | root restores a receipt with `SPAWN` into a fresh child. Returns the world handle and continuation identity, or `IO` once the volume's controller has stopped |
 | 56 | `WorldDiff` | root compares a page at aligned virtual address `offset` in process ordinal `argument` with `INSPECT` on both resident snapshots (`handle`, `second`). Returns the differing byte count and first differing offset, or 0 and 4096 for equality |
 | 57 | `GuestCreate` | makes the caller's world's one guest with `argument` bytes of RAM, whole pages up to 64 GiB. Returns a `READ WRITE EXECUTE` handle. Answers `LIMIT` past that size or for a second guest and `UNAVAILABLE` where the processor cannot run one |
+| 58 | `DeviceGrant` | the root gives the spare PCI device to the child world `handle`, which needs `KILL`. Returns the generation, and the vendor and device numbers in `extra`. Answers `BUSY` while another world has it and `UNAVAILABLE` without one |
+| 59 | `DeviceMessage` | completes once the device granted under generation `argument` has sent a message that no run of its guest has taken. Answers `DENIED` outside the grant |
 
 The receipt pins the digest, stored length and expanded length. The archive binds the native entry and ring versions,
 resource limits, clock policy and elapsed time to the saved process set. Each process carries its
@@ -977,6 +979,7 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 23 | `GuestRun` | runs guest `rdi` (`EXECUTE`) with the `Resume` word in `rsi` until it exits or the world clock reaches `rdx` (`u64::MAX` none), and returns the `Exit` word. Answers `DENIED` before a start, or for a `Resume` that answers no pending read or brings an interrupt the guest cannot take, and `DEAD` once the process is ending |
 | 24 | `GuestRead` | copies `r10` bytes, at most 4096, from guest physical `rsi` of guest `rdi` (`READ`) to user address `rdx`. A range outside guest RAM or an unusable address answers `BAD_BUFFER` |
 | 25 | `GuestWrite` | like `GuestRead` in the other direction, with `WRITE`. Answers `NO_MEMORY`, with no byte written, when the arena has no frame for a page |
+| 26 | `GuestAttach` | gives guest `rdi` (`EXECUTE`) the device granted under generation `rsi` and writes 112 bytes of facts about it to user address `rdx`. Answers `BUSY` once the guest has started or a guest has the device, `LIMIT` for a guest with more than 3 GiB of RAM, `NO_MEMORY` when the arena cannot hold all of that RAM, `DENIED` outside the grant and `IO` when the device or its isolation refuses |
 
 Device calls authorize the caller against the queue lease and its generation. A waiter
 rechecks that lease when it wakes. Device, event and guest calls return the negated ring status
@@ -1082,6 +1085,52 @@ never started. A clone's guest starts from that image, at a cost that does not d
 and its counter goes on from the clone's clock. A clone whose colours leave out any the image uses
 gets a copy of the image instead, and its arena pays for it. A guest is never saved to a volume.
 
+### A device owned by a guest
+
+At boot `kernel/src/passthrough.rs` takes one PCI function that the kernel does not drive and holds
+it for a guest. It is the first function, in enumeration order, that meets all of these:
+
+- it is not one of the NVMe controllers that storage tried, up to the one it chose, and no other
+  driver holds it;
+- it is an endpoint alone in its slot, on bus 0 or directly behind a bridge on bus 0, so its
+  requests reach the remapping unit under its own number;
+- it has a function level reset and MSI-X, and it is not a display;
+- all its BARs are memory, fill whole pages and fit together in a window of 256 MiB.
+
+`libs/pci-config` decides which functions stand alone, where the BARs go and how many messages may
+wait.
+
+The function is reset before its first use and after each use. A reset waits up to 100 ms for the
+function's own requests to end, waits 100 ms after it, and gives the function a second to answer.
+Memory decoding must have gone off by itself, which shows that the reset took place. The kernel then
+restores the BARs and leaves snoop bypass and phantom functions off. The function gets a new token
+for bus mastering only from a reset that succeeded.
+
+`DeviceGrant` gives the function to one child world under a new generation, and `GuestAttach` gives
+it to that world's guest before the guest starts. The attach first fills all of the guest's RAM
+from the world's arena, 2 MiB at a time. It then maps the BARs in the nested tables, uncacheable
+and never executable, from guest physical `0xe0000000` upwards. The requester's DMA domain shares
+the guest's nested tables below their top level, so a device address is a guest physical address,
+and the domain holds the guest's RAM and nothing else. The guest's memory is on loan to the domain
+from then on and no call changes its tables. The facts are the identity, class and subsystem words
+and, for each BAR, its guest address with type bits and its size. The pages that hold the MSI-X
+table or its pending bits are not mapped, and an access to one ends the run like an access past the
+end of RAM.
+
+The kernel alone writes configuration space and programs one MSI-X vector through its own
+interrupt-remapping entry. The handler masks the vector, marks the generation as waiting and wakes
+the processor that runs the guest and any `DeviceMessage` of the world. The next entry of the guest
+takes the message: it unmasks the vector and returns the `DeviceMessage` event to the monitor. A
+message the device sends meanwhile stays in its pending bit and arrives after the unmask. A guest
+can also aim its device's DMA writes at that entry, which the mask does not stop. After eight
+messages that no run took, the handler turns bus mastering off until the next reset.
+
+A guest with a device cannot be frozen, so a snapshot of its world answers `DENIED`. When the last
+reference to the guest goes, the kernel removes the BAR mappings, turns bus mastering off, resets
+the function, retires the domain with a drain and only then frees the memory. The function can then
+go to another guest. If the fence, the reset or the retirement is uncertain, the function is never
+used again. If the fence or the retirement is, the guest's frames and tables stay out of use too.
+
 ### Virtual processor entry
 
 `wost::arch::current::vmx::Guest` is guest RAM from physical address zero and one virtual processor
@@ -1152,10 +1201,18 @@ keyboard controller behind it and accepts only the reset command. `acknowledge_i
 the request line and takes the vector in one step. A request withdrawn before then yields no vector,
 so the pair never delivers a spurious interrupt 7 or 15.
 
-PCI bus 0 holds a host bridge at device 0 and up to four virtio devices at devices 1 to 4, on
-level-triggered lines 5, 10, 11 and 12. Each virtio device has one 256-byte I/O BAR that holds the
+PCI bus 0 holds a host bridge at device 0 and up to three virtio devices at devices 1 to 3, on
+level-triggered lines 5, 10 and 11. Each virtio device has one 256-byte I/O BAR that holds the
 common, notify, ISR and device configuration regions, and no MSI-X capability. A guest can move the
 BAR, but a fixed port keeps its own device. The device kinds are block, network and entropy.
+
+A device that the guest owns is device 4 on line 12. The model shows its identity, class,
+subsystem and BARs, an interrupt pin and no capabilities, so Linux drives it by its legacy
+interrupt. Writes to its BARs and command register change the model alone, and the registers stay at
+the address the kernel mapped them at. The ACPI tables list that window as uncached memory.
+`raise_message` latches the line and the acknowledgement of the interrupt drops it, so a message
+that comes while the guest serves the last one raises the line again. The interrupt disable bit
+holds the line down and keeps the latch.
 
 After a queue notification the monitor calls `next_request` until it returns nothing. A request
 carries its operation, its data segments and a token. The model consumes the block header and the
@@ -1203,6 +1260,11 @@ and a write fails. Entropy comes from `Random`. A transmitted frame becomes one 
 a received one goes into the next receive buffer. A frame without room on either side is dropped.
 Console bytes that the channel does not take stay in the monitor, and then in the serial port.
 
+A box that owns a device gets the generation of the grant in its first message. The monitor attaches
+the device before it stages Linux. A sleep of a halted guest then also waits on `DeviceMessage`, and
+the monitor runs the guest once after each sleep to take the message. The event becomes one
+`raise_message`.
+
 On the order to checkpoint the ring is already drained, and the monitor calls `Checkpoint`. The
 original goes on as it was. A clone rekeys its channel and guest handles, drops console bytes that
 belong to the original, draws a new generation identifier and calls `change_generation`, which makes
@@ -1222,7 +1284,8 @@ and that an order has one wire form, with the keyed hash taken as given.
 | Order | Does | Refused when |
 |---|---|---|
 | start | boots a box from the images and, for the first, freezes it as the common image | the number is in use |
-| clone | copies the common image, or a running box between commands | the number is in use, or the running box is of another group |
+| drive | boots a box that owns the spare device, and never freezes it | the number is in use, or no device is free |
+| clone | copies the common image, or a running box between commands | the number is in use, or the running box is of another group or owns a device |
 | stop | waits for the box's answers, powers its guest off and kills its world | the box is of another group |
 | kill | kills the box's world at once | the box is of another group |
 
@@ -1925,7 +1988,7 @@ With `--boxes` it generates `vm/boxes/`: the shipped kernel with the box program
 FAT32 volume that holds the boot media as `BOXES.IMG`. The kernel follows a file's cluster chain
 from its start for every 512 bytes it reads, so the volume has 64 KiB clusters, and FAT32's least
 cluster count makes it 4 GiB. The orders are those of `box-check` under a key drawn for the
-generation. The boxes ping the NAT gateway, which generation reads from Workstation's
+generation, without the ones for a box that owns a device, since this machine has none to spare. The boxes ping the NAT gateway, which generation reads from Workstation's
 `vmnetnat.conf` (`nat.conf` on Linux) and keeps in `network-peer.txt`, and take host numbers 21 to
 39, below the addresses VMware leases. `qualify-vmware --boxes` reads the media back from the
 namespace, requires that its orders are the ones this revision writes, and derives from them the
@@ -1974,12 +2037,13 @@ host and prints this plan. The box monitor stages the same way in ring 3.
 `root.img`. `supply-chain/linux-image.txt` pins each input by URL and SHA-256. `curl` downloads an
 input into `target/linux-inputs/` once, and every run refuses one whose digest differs. The same
 inputs give the same bytes on any host. `vmlinuz` is Alpine's stock virtual-machine kernel. The
+modules come from Alpine's module image for that kernel, which the host's `unsquashfs` reads. The
 initramfs is a newc cpio holding busybox, its C library, `/init` and the modules for virtio block,
-network and entropy devices, squashfs and overlayfs, in load order. The virtio PCI and generation
-identifier drivers are built into that kernel. `/init` mounts the first virtio block device
-read-only, puts a tmpfs overlay over it and starts `/usr/sbin/box` as process 1. `root.img` is an
-uncompressed squashfs holding the Alpine userland, `crun`, `jq`, that script and one small OCI image
-layout.
+network and entropy devices, NVMe, squashfs and overlayfs, in load order. The virtio PCI and
+generation identifier drivers are built into that kernel. `/init` mounts the first virtio block
+device read-only, puts a tmpfs overlay over it and starts `/usr/sbin/box` as process 1. `root.img`
+is an uncompressed squashfs holding the Alpine userland, `crun`, `jq`, that script and one small
+OCI image layout.
 
 The guest scripts are in `xtask/src/linux_image/guest/`. `box` turns off terminal echo, prints
 `box: ready` on `ttyS0` and then reads one command per line. The output of a tool may precede the
@@ -1990,6 +2054,8 @@ answer, and the answer is one line that starts with `box: `.
 | `id` | draws 16 bytes from `/dev/urandom` at its first use and keeps them until power off | `box: id HEX` |
 | `net ADDRESS PEER` | gives `eth0` the address with a route to the peer and pings the peer once | `box: net ok` or `failed` |
 | `disk` | hashes the block device's first MiB past the page cache, then writes 1 MiB to the overlay and reads it back | `box: disk SHA256 ok` or `failed` |
+| `drive write` | writes 1 MiB of random bytes to the NVMe disk, then hashes what it reads back past the page cache | `box: drive SHA256 ok` or `failed` |
+| `drive read` | hashes the first MiB of the NVMe disk | `box: drive SHA256 ok` or `failed` |
 | `run` | unpacks the stored OCI image into a bundle and runs it with `crun` | `box: run ok` or `failed` |
 | `reseed` | looks in the kernel log for a reseed after a virtual machine fork | `box: reseed yes` or `no` |
 | `off` | powers the machine off | `box: off` |
@@ -1998,25 +2064,31 @@ Any other line answers `box: unknown command`. Copies of a box frozen before its
 `id` each draw their own value once a new VM generation has made the kernel reseed. `run` takes tar and gzip layers with whiteouts and
 the image's command, environment, directory and numeric user; it fails on a user given by name.
 
-`cargo xtask box-check --kvm` requires one Linux box and sixteen clones of it. It needs a Linux host
-with nested VMX and 2 GiB for the machine, and builds the reference image when `target/linux/` lacks
-it. It draws a key, signs the orders and writes them with the images to `boxes.img`, which QEMU
-offers as a read-only VirtIO disk. The network is QEMU's user network, whose gateway `10.0.2.2`
-answers pings. The first box boots, is frozen, and then answers `disk`, `net`, `run` and `id`. Its
-clones run eight at a time, each in its own trust group, and answer `reseed`, `net` and `id`. One
-more clone copies the running box. Another is given more runs of the container than it can finish
-meanwhile and is killed at work. The check compares the reports with the ones the orders call for,
-wants fewer container runs from the killed box than it was given, and accepts no other report:
+`cargo xtask box-check --kvm` requires one Linux box and sixteen clones of it. It needs a Linux
+host with nested VMX, `unsquashfs` and 2 GiB for the machine, and builds the reference image when
+`target/linux/` lacks it. It draws a key, signs the orders and writes them with the images to
+`boxes.img`, which QEMU offers as a read-only VirtIO disk. The network is QEMU's user network,
+whose gateway `10.0.2.2` answers pings. The first box boots, is frozen, and then answers `disk`,
+`net`, `run` and `id`. Its clones run eight at a time, each in its own trust group, and answer
+`reseed`, `net` and `id`. One more clone copies the running box. Another is given more runs of the
+container than it can finish meanwhile and is killed at work. The machine has a second NVMe
+controller with a blank disk of 16 MiB. A box that owns it writes to it, is refused a copy of
+itself, and is killed. A second box then owns the controller and reads the disk. The check compares
+the reports with the ones the orders call for, wants fewer container runs from the killed box than
+it was given, and accepts no other report:
 
 - one `box: ready`, from the first box, and none from a clone;
 - a frozen image that had answered no `id`;
 - the SHA-256 of the first MiB of `root.img` from inside the guest;
 - a reseed, a ping and an identity of its own from each clone;
+- one digest of the second controller's disk from both boxes that owned it;
+- a refusal of an order for that controller while a box owns it;
 - a refusal of an order under another key, of a replayed one and of a clone across trust groups.
 
 With `--vmware-devices` the machine has no VirtIO device. An `e1000e` joins the same user network
-and the media is a file on the NVMe volume, laid out as in `vm/boxes/`. The required reports are the
-same.
+and the media is a file on the NVMe volume, laid out as in `vm/boxes/`. The controller that a box
+owns is still another one, since the kernel keeps the one with the volume. The required reports are
+the same.
 
 It prints how long each clone took and how much of that it ran, from its `world-clone` record. With `--microvm` it first boots a
 Firecracker microVM with 128 MiB, the same initramfs and one processor on the same machine, takes a
@@ -2164,6 +2236,8 @@ respectively.
   trusted.
 - A device that ignores Bus Master Enable is unconstrained until the entry fence, and a device sees
   the physical addresses of its buffers, because the domain is an identity map.
+- A device handed to a guest is reset by its own function level reset, and its MSI-X table and
+  configuration space have no second path through the pages of its BARs that the guest sees.
 - A hypervisor serves no backdoor to ring 3. Ring 3 runs at IOPL 0 with no I/O bitmap, but VMware
   answers its backdoor port from any privilege unless the machine sets
   `monitor_control.restrict_backdoor = "TRUE"`, which the generated `.vmx` does. A self-test

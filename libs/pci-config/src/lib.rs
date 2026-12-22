@@ -5,6 +5,7 @@
     deny(clippy::expect_used, clippy::panic, clippy::unwrap_used)
 )]
 
+mod assigned;
 mod bar;
 mod capability;
 mod claims;
@@ -12,6 +13,7 @@ mod command_state;
 mod fence;
 mod memory;
 mod probe;
+mod reset;
 mod topology;
 
 use core::fmt;
@@ -20,6 +22,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use claims::FunctionLease;
 use command_state::{CommandPhase, CommandProbe};
 
+pub use assigned::{Untaken, is_assignable, place_windows};
 pub use bar::Bar;
 use bar::{MemoryWidth, memory_window_size};
 pub use capability::{
@@ -46,6 +49,7 @@ pub use probe::{
     ProbeAccess, ProbeError, ProbeFailure, ProbeRetry, ProbedBars, StagedProbe, Window, probe_bars,
     retry_probe,
 };
+pub use reset::{FunctionLevelReset, ResetAccess, ResettingFunction, begin_reset, finish_reset};
 pub use topology::{BridgeRange, PciTopology, TopologyError};
 
 mod ecam;

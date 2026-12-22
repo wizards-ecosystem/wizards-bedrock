@@ -1,12 +1,9 @@
-use std::collections::BTreeMap;
-
 use anyhow::{Context, Result, bail, ensure};
 use miniz_oxide::inflate::decompress_to_vec;
 
 use super::tree::{Entry, Node, Tree};
 
 const TAR_BLOCK: usize = 512;
-const CPIO_HEADER: usize = 110;
 const CPIO_MAGIC: &str = "070701";
 const CPIO_TRAILER: &str = "TRAILER!!!";
 const CPIO_ALIGNMENT: usize = 4;
@@ -127,32 +124,6 @@ pub(crate) fn write_tar(tree: &Tree) -> Result<Vec<u8>> {
     }
     out.resize(out.len() + 2 * TAR_BLOCK, 0);
     Ok(out)
-}
-
-pub(crate) fn read_cpio_files(bytes: &[u8]) -> Result<BTreeMap<&str, &[u8]>> {
-    let mut files = BTreeMap::new();
-    let mut at = 0;
-    loop {
-        let header = slice(bytes, at, CPIO_HEADER)?;
-        ensure!(
-            header.starts_with(CPIO_MAGIC.as_bytes()),
-            "not a newc cpio header"
-        );
-        let field = |index: usize| -> Result<usize> {
-            let start = CPIO_MAGIC.len() + index * 8;
-            Ok(usize::try_from(number(&header[start..start + 8], 16)?)?)
-        };
-        let (mode, size, name_size) = (field(1)?, field(6)?, field(11)?);
-        let name = text(slice(bytes, at + CPIO_HEADER, name_size)?)?;
-        if name == CPIO_TRAILER {
-            return Ok(files);
-        }
-        let body = (at + CPIO_HEADER + name_size).next_multiple_of(CPIO_ALIGNMENT);
-        if mode & 0o170_000 == 0o100_000 {
-            files.insert(name, slice(bytes, body, size)?);
-        }
-        at = (body + size).next_multiple_of(CPIO_ALIGNMENT);
-    }
 }
 
 pub(crate) fn write_cpio(tree: &Tree) -> Result<Vec<u8>> {

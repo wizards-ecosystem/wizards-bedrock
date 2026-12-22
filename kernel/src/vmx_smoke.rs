@@ -246,6 +246,6 @@ fn step(context: &mut ThreadContext, guest: &mut Guest, resume: Resume) -> Resul
         deadline: u64::MAX,
     };
     guest
-        .run(context, resume, clock, &mut || true)
+        .run(context, resume, clock, &mut || true, &|| false)
         .map_err(Failure::Run)
 }

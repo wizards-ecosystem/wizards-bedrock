@@ -67,10 +67,12 @@ pub(crate) fn survey_the_bus(
     let dma_ready = dma_ready && topology_ready && iommu::seal_requesters();
     let mut selection = Selection::Seeking;
     let mut storage = 0;
+    let mut tried = 0;
     let surveyed = pci::enumerate(|function| {
         if function.class.is_nvme() {
             storage += 1;
             if matches!(selection, Selection::Seeking) {
+                tried = storage;
                 selection = try_controller(context, function.at, storage);
             }
         }
@@ -94,6 +96,7 @@ pub(crate) fn survey_the_bus(
     }
     if dma_ready && !matches!(selection, Selection::Halted) {
         crate::e1000e::discover(context);
+        crate::passthrough::discover(context, tried);
     }
     let interrupt_boundary = iommu::is_interrupt_boundary_active();
     if !interrupt_boundary {

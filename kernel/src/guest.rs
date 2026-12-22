@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use native_abi::Rights;
-use native_abi::guest::{COPY_BYTES, Exit, MAX_RAM, Resume};
+use native_abi::guest::{COPY_BYTES, Exit, MAX_DEVICE_RAM, MAX_RAM, Resume};
 use native_abi::ring::status;
 use wost::arch::current::cpu::CounterAccess;
 use wost::arch::current::usercopy::{self, UserCopyError};
@@ -16,7 +16,7 @@ use crate::object::{ObjectRef, ObjectType};
 use crate::process::{Process, ProcessRef};
 use crate::thread::ThreadContext;
 use crate::world::{World, registry};
-use crate::{rank, time};
+use crate::{passthrough, rank, time};
 
 pub(crate) const RIGHTS: Rights = ObjectType::Guest.per_type_rights();
 
@@ -50,6 +50,7 @@ const fn refused(refusal: vmx::Refusal) -> u32 {
         vmx::Refusal::Unsupported(_) => status::UNAVAILABLE,
         vmx::Refusal::NoMemory => status::NO_MEMORY,
         vmx::Refusal::OutsideRam => status::BAD_BUFFER,
+        vmx::Refusal::HasDevice => status::DENIED,
     }
 }
 
@@ -125,9 +126,13 @@ pub(crate) fn freeze(
 
 // The last reference frees the guest here, outside the pool's lock, before another may be made.
 pub(crate) fn release(world: &World, local: Local<Guest>) {
-    match world.guests.pool.destroy(local).map(|last| last.is_some()) {
-        Ok(true) => world.guests.claimed.store(false, Ordering::Release),
-        Ok(false) => {}
+    match world.guests.pool.destroy(local) {
+        Ok(Some(last)) => {
+            passthrough::detach(&mut last.0.lock());
+            drop(last);
+            world.guests.claimed.store(false, Ordering::Release);
+        }
+        Ok(None) => {}
         Err(reason) => panic!("a guest lost its counted reference: {reason}"),
     }
 }
@@ -208,16 +213,60 @@ pub(crate) fn run(
     };
     let local = resolve(context, &process, handle, Rights::EXECUTE)?;
     with_guest(&world, local, |guest| {
+        let owns_device = guest.has_device();
         guest
-            .run(context, Resume::decode(resume), clock, &mut || {
-                !here.is_dying()
-            })
+            .run(
+                context,
+                Resume::decode(resume),
+                clock,
+                &mut || !here.is_dying(),
+                &|| owns_device && passthrough::take_message(),
+            )
             .map(Exit::encode)
             .map_err(|refusal| match refusal {
                 RunRefusal::NotStarted | RunRefusal::BadResume => status::DENIED,
                 RunRefusal::Stopped => status::DEAD,
             })
     })
+}
+
+const POPULATE_CHUNK: u64 = 2 << 20;
+
+pub(crate) fn attach(
+    context: &mut ThreadContext,
+    here: ProcessRef,
+    handle: u64,
+    generation: u64,
+    into: u64,
+) -> Result<u64, u32> {
+    let (world, process) = here.hold().ok_or(status::DEAD)?;
+    let local = resolve(context, &process, handle, Rights::EXECUTE)?;
+    let facts = with_guest(&world, local, |guest| {
+        if guest.is_started() || guest.has_device() {
+            return Err(status::BUSY);
+        }
+        if guest.bytes() > MAX_DEVICE_RAM {
+            return Err(status::LIMIT);
+        }
+        if !passthrough::is_granted(here.world(), generation) {
+            return Err(status::DENIED);
+        }
+        for from in (0..guest.bytes()).step_by(POPULATE_CHUNK as usize) {
+            if here.is_dying() {
+                return Err(status::DEAD);
+            }
+            let bytes = POPULATE_CHUNK.min(guest.bytes() - from);
+            guest.populate(context, from, bytes).map_err(refused)?;
+        }
+        passthrough::attach(
+            context,
+            here.world(),
+            process.objects().ring,
+            generation,
+            guest,
+        )
+    })?;
+    copy_out(context, &process, into, &facts.encode())
 }
 
 fn transfer_length(length: u64) -> Result<usize, u32> {
@@ -241,6 +290,15 @@ pub(crate) fn read(
     with_guest(&world, local, |guest| {
         guest.read(at, bytes).map_err(refused)
     })?;
+    copy_out(context, &process, into, bytes)
+}
+
+fn copy_out(
+    context: &mut ThreadContext,
+    process: &Process,
+    into: u64,
+    bytes: &[u8],
+) -> Result<u64, u32> {
     loop {
         match usercopy::copy_to_user(into, bytes) {
             Ok(()) => return Ok(0),

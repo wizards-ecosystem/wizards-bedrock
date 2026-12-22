@@ -151,7 +151,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `address` | physical addresses below the page-table limit |
 | `bedrock-sha256` | SHA-256 over resident and streaming bytes |
 | `boot-record` | the versioned one-line records a boot is judged by |
-| `box-order` | orders to start, clone, stop and kill boxes, authenticated and never replayed |
+| `box-order` | orders to start, clone, stop and kill boxes, some with a device of their own, authenticated and never replayed |
 | `box-platform` | the devices a Linux guest sees: interrupt controller, timer, serial port, clock, power ports, PCI, virtio and ACPI tables |
 | `box-queue` | the rings, buffers, disk requests and network frames a Linux guest writes, decided before the devices use them |
 | `channel-state` | inbox rings, bounded reader queues and the call cell machine |
@@ -176,7 +176,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `order-tree` | an intrusive augmented AVL tree over records the caller stores, with a one-descent pick; it requires the keys in one tree to be strictly ordered, so wrapping deadlines must lie within half the ring |
 | `panic-record` | escaped, framed panic records |
 | `path-walk` | paths that cannot name an ancestor |
-| `pci-config` | configuration-space addresses, capability lists, BARs, claims and topology |
+| `pci-config` | configuration-space addresses, capability lists, BARs, claims, topology and which function a guest may own |
 | `pixel` | colour and framebuffer offset arithmetic |
 | `port-space` | I/O port reservations, including wide accesses |
 | `ps2-keys` | PS/2 scancode sets 1 and 2 and the US layout |

@@ -189,7 +189,8 @@ the store on both supported NVMe block sizes, on the host's processor under KVM.
 processor time, and each time is judged by its best of five boots.
 
 Phase 12 has the guest engine, the guest object, and a ring 3 monitor and world manager that boot
-and clone Linux boxes from the reference image that `cargo xtask linux-image` builds.
+and clone Linux boxes from the reference image that `cargo xtask linux-image` builds. A box can own
+a PCI device behind the IOMMU and run it with Linux's own driver, which no hosted run has shown yet.
 `cargo xtask box-check --kvm` passed on December 21, 2026 at `d40312a2`: a stock Linux booted with
 VirtIO network and block, and sixteen clones of it ran without booting. With `--microvm` on the same
 hosted Xeon 6975P-C, one level of virtualization deeper than the microVM, three clones made with no

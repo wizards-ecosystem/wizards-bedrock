@@ -130,8 +130,9 @@ impl Manager {
             return Ok(Err(Reason::Unfit));
         };
         match verb {
-            Verb::Start => {
-                if let Err(reason) = self.start(slot, subject, group)? {
+            Verb::Start | Verb::Drive => {
+                let drives = verb == Verb::Drive;
+                if let Err(reason) = self.start(slot, subject, group, drives)? {
                     self.discard(slot)?;
                     return Ok(Err(reason));
                 }
@@ -165,14 +166,20 @@ impl Manager {
         slot: usize,
         subject: u16,
         group: u32,
+        drives: bool,
     ) -> Result<Result<(), Reason>, Failure> {
-        if let Err(reason) = unfit(self.launch(slot, subject, group))? {
+        let launched = match self.launch(slot, subject, group, drives) {
+            // Another box has the device, or there is none.
+            Err(Failure::Refused(Opcode::DeviceGrant, _)) => return Ok(Err(Reason::Unfit)),
+            launched => unfit(launched)?,
+        };
+        if let Err(reason) = launched {
             return Ok(Err(reason));
         }
         if !self.has_room()? {
             return Ok(Err(Reason::Unfit));
         }
-        if self.settle(slot, |running| running.boots != 0)? && self.image.is_none() {
+        if self.settle(slot, |running| running.boots != 0)? && !drives && self.image.is_none() {
             self.image = match self.capture(slot)? {
                 Ok(image) => image,
                 Err(reason) => return Ok(Err(reason)),
@@ -185,18 +192,34 @@ impl Manager {
         Ok(Ok(()))
     }
 
-    fn launch(&mut self, slot: usize, subject: u16, group: u32) -> Result<(), Failure> {
+    fn launch(
+        &mut self,
+        slot: usize,
+        subject: u16,
+        group: u32,
+        drives: bool,
+    ) -> Result<(), Failure> {
         let header = &self.media.header;
-        let setup = Setup {
+        let mut setup = Setup {
             wall_seconds: header
                 .wall_seconds
                 .saturating_add(uptime() / (1_000 * MILLISECOND)),
             sizes: [header.kernel, header.initramfs, header.root],
+            device: 0,
         };
-        let setup: [u8; SETUP_BYTES] = setup.encode();
         let [_, _, (_, root_pages)] = self.media.images;
         let frames = (RAM_BYTES / PAGE_BYTES as u64) as u32 + root_pages + OVERHEAD_FRAMES;
         let world = create_world(&mut self.program, frames, 1)?;
+        if drives {
+            setup.device = match self.program.handle(Opcode::DeviceGrant, world) {
+                Ok(grant) => grant.value,
+                Err(failure) => {
+                    retire_world(&mut self.program, world)?;
+                    return Err(failure);
+                }
+            };
+        }
+        let setup: [u8; SETUP_BYTES] = setup.encode();
         let spawned = self.program.spawn_with_initializer(
             Child {
                 world,
@@ -327,6 +350,10 @@ impl Manager {
                                 return Ok(Err(Reason::Unfit));
                             }
                             Ok(Err(reason)) => return Ok(Err(reason)),
+                            // The box owns a device, whose state no copy can hold.
+                            Err(Failure::Refused(_, status::DENIED)) => {
+                                return Ok(Err(Reason::Unfit));
+                            }
                             Err(Failure::Refused(_, code)) => self.crash(slot, code)?,
                             Err(failure) => return Err(failure),
                         }
@@ -570,6 +597,10 @@ impl Manager {
             ("net", Some("ok")) => Report::Network { subject },
             ("run", Some("ok")) => Report::Ran { subject },
             ("reseed", Some("yes")) => Report::Reseeded { subject },
+            ("drive", Some(digest)) if words.next() == Some("ok") => match hex_word(digest, 0) {
+                Some(prefix) => Report::Drive { subject, prefix },
+                None => Report::Failed { subject },
+            },
             ("disk", Some(digest)) if words.next() == Some("ok") => {
                 for index in 0..8 {
                     let Some(word) = hex_word(digest, index) else {

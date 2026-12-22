@@ -1,11 +1,14 @@
 use core::fmt;
 
 use guest_cpu::nested::{ENTRIES, Entry, Level, PAGE_BYTES, State};
+use native_abi::guest::MAX_RAM;
 
 use super::PhysicalAddress;
 use super::counted::Counted;
 use super::direct::DirectSpan;
+use super::dma::{DmaMappingOwner, TableWalks};
 use super::pool::{self, ArenaFrame, ArenaId, ColourMask, Earmark, FrameKind, Refused};
+use crate::arch::current::paging::AdmittedDeviceRange;
 use crate::sync::ThreadContext;
 
 const PAGE: usize = PAGE_BYTES as usize;
@@ -37,6 +40,8 @@ pub(crate) struct NestedSpace {
     bytes: u64,
     // Keeps every frame a shared entry names.
     origin: Option<FrozenSpace>,
+    // The device domain that walks these tables. Until it retires, no frame below them is freed.
+    lent: Option<DmaMappingOwner>,
 }
 
 impl NestedSpace {
@@ -50,6 +55,7 @@ impl NestedSpace {
             root,
             bytes,
             origin: None,
+            lent: None,
         }
     }
 
@@ -83,7 +89,7 @@ impl NestedSpace {
         let mut level = Level::Root;
         loop {
             let address = match read_entry(table, level.index(at)).state() {
-                State::Absent => return None,
+                State::Absent | State::Device => return None,
                 State::Owned(address) | State::Shared(address) => address,
             };
             match level.below() {
@@ -200,6 +206,144 @@ impl NestedSpace {
         Ok(change)
     }
 
+    // The table of the guest's own that holds the entry for `at` at `level`.
+    fn table_at(&self, at: u64, level: Level) -> Option<u64> {
+        let mut table = self.root();
+        let mut found = Level::Root;
+        while found != level {
+            let State::Owned(address) = read_entry(table, found.index(at)).state() else {
+                return None;
+            };
+            table = address;
+            found = found.below()?;
+        }
+        Some(table)
+    }
+
+    // Lets a device walk the tables below the directory, which then stay as they are until
+    // `reclaim`. Refuses unless the guest owns every page of its RAM.
+    #[must_use = "a refused loan lets no device walk the tables"]
+    pub(crate) fn lend(&mut self, owner: DmaMappingOwner, walks: TableWalks) -> bool {
+        if self.origin.is_some() || self.lent.is_some() {
+            return false;
+        }
+        let published = |table| walks == TableWalks::Coherent || linked(table).flush_all();
+        let pages = (0..self.bytes)
+            .step_by(Level::Table.span() as usize)
+            .all(|at| {
+                self.table_at(at, Level::Page).is_some_and(|table| {
+                    let last = (self.bytes - at).min(Level::Table.span()) / PAGE_BYTES;
+                    (0..last as usize)
+                        .all(|index| matches!(read_entry(table, index).state(), State::Owned(_)))
+                        && published(table)
+                })
+            });
+        let ready = pages && self.gigabytes().all(|(_, table)| published(table));
+        if ready {
+            self.lent = Some(owner);
+        }
+        ready
+    }
+
+    // Where each gigabyte of RAM starts, and the table that maps it.
+    pub(crate) fn gigabytes(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        (0..self.bytes)
+            .step_by(Level::Directory.span() as usize)
+            .filter_map(|at| Some((at, self.table_at(at, Level::Table)?)))
+    }
+
+    pub(crate) fn is_lent_to(&self, owner: DmaMappingOwner) -> bool {
+        self.lent == Some(owner)
+    }
+
+    pub(crate) const fn is_lent(&self) -> bool {
+        self.lent.is_some()
+    }
+
+    // The caller drained the domain that walked the tables.
+    pub(crate) fn reclaim(&mut self, owner: DmaMappingOwner) {
+        assert!(
+            self.is_lent_to(owner),
+            "a guest's memory came back from a domain that never had it"
+        );
+        self.lent = None;
+    }
+
+    // Maps the pages of `range` that `shown` admits from `at`, in a gigabyte that holds no RAM.
+    pub(crate) fn map_device(
+        &mut self,
+        context: &mut ThreadContext,
+        at: u64,
+        range: &AdmittedDeviceRange,
+        shown: impl Fn(u64) -> bool,
+    ) -> Result<(), Fault> {
+        let bytes = range.page_end() - range.page_start();
+        let end = at.checked_add(bytes).ok_or(Fault::OutsideRam)?;
+        if !at.is_multiple_of(PAGE_BYTES)
+            || at < self.bytes.next_multiple_of(Level::Directory.span())
+            || end > MAX_RAM
+        {
+            return Err(Fault::OutsideRam);
+        }
+        for offset in (0..bytes).step_by(PAGE).filter(|offset| shown(*offset)) {
+            let page = at + offset;
+            let table = self.table_for(context, page)?;
+            let entry = Entry::device(range.page_start() + offset);
+            assert!(
+                linked(table).write_u64(Level::Page.index(page) * 8, entry.bits()),
+                "a nested entry lies outside its table"
+            );
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "tables change only while no processor or reader walks them"
+    )]
+    fn table_for(&mut self, context: &mut ThreadContext, at: u64) -> Result<u64, Fault> {
+        let mut table = self.root();
+        let mut level = Level::Root;
+        while let Some(below) = level.below() {
+            let index = level.index(at);
+            table = match read_entry(table, index).state() {
+                State::Owned(address) => address,
+                State::Absent => {
+                    let mut earmark = pool::earmark(context, self.root.arena(), 1)?;
+                    let made = take(&mut earmark, Some(below)).into_link().get();
+                    assert!(
+                        linked(table).write_u64(index * 8, Entry::table(made).bits()),
+                        "a nested entry lies outside its table"
+                    );
+                    made
+                }
+                State::Shared(_) | State::Device => return Err(Fault::OutsideRam),
+            };
+            level = below;
+        }
+        Ok(table)
+    }
+
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "tables change only while no processor or reader walks them"
+    )]
+    pub(crate) fn unmap_devices(&mut self, from: u64, bytes: u64) {
+        for at in (from..from + bytes).step_by(Level::Table.span() as usize) {
+            let Some(table) = self.table_at(at, Level::Page) else {
+                continue;
+            };
+            for index in 0..ENTRIES {
+                if read_entry(table, index).state() == State::Device {
+                    assert!(
+                        linked(table).write_u64(index * 8, Entry::ABSENT.bits()),
+                        "a nested entry lies outside its table"
+                    );
+                }
+            }
+        }
+    }
+
     fn contains(&self, at: u64, bytes: usize) -> Result<(), Fault> {
         at.checked_add(bytes as u64)
             .filter(|end| *end <= self.bytes)
@@ -214,7 +358,7 @@ impl NestedSpace {
         arena: ArenaId,
     ) -> Result<FrozenSpace, Fault> {
         let below = match read_entry(self.root(), 0).state() {
-            State::Absent => None,
+            State::Absent | State::Device => None,
             State::Owned(address) | State::Shared(address) => Some(address),
         };
         let frames = below.map_or(0, |table| count(table, Level::Directory));
@@ -255,7 +399,12 @@ impl Drop for NestedSpace {
     fn drop(&mut self) {
         let top = read_entry(self.root(), 0);
         if let State::Owned(table) = top.state() {
-            release(table, Some(Level::Directory), self.root.arena(), false);
+            let end = if self.is_lent() {
+                Ending::Quarantined
+            } else {
+                Ending::Owned
+            };
+            release(table, Some(Level::Directory), self.root.arena(), end);
         }
     }
 }
@@ -291,7 +440,7 @@ struct Frozen {
 impl Drop for Frozen {
     fn drop(&mut self) {
         if let State::Shared(table) = self.top.state() {
-            release(table, Some(Level::Directory), self.arena, true);
+            release(table, Some(Level::Directory), self.arena, Ending::Frozen);
         }
     }
 }
@@ -348,7 +497,7 @@ fn count(table: u64, level: Level) -> u64 {
     let below = level.below();
     (0..ENTRIES)
         .map(|index| match (read_entry(table, index).state(), below) {
-            (State::Absent, _) => 0,
+            (State::Absent | State::Device, _) => 0,
             (State::Owned(address) | State::Shared(address), Some(below)) => count(address, below),
             (_, None) => 1,
         })
@@ -376,7 +525,7 @@ impl<'earmark> Copying<'earmark> {
         let mut copy = take(self.earmark, Some(level));
         for index in 0..ENTRIES {
             let address = match read_entry(table, index).state() {
-                State::Absent => continue,
+                State::Absent | State::Device => continue,
                 State::Owned(address) | State::Shared(address) => address,
             };
             let entry = if let Some(below) = level.below() {
@@ -398,9 +547,17 @@ impl<'earmark> Copying<'earmark> {
     }
 }
 
-// Frees what `address` names and everything below it that the same owner holds: an image's
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ending {
+    Owned,
+    Frozen,
+    // A device may still reach the frames, so none is used again.
+    Quarantined,
+}
+
+// Ends what `address` names and everything below it that the same owner holds: an image's
 // entries are all shared, and a guest owns nothing below a shared entry.
-fn release(address: u64, level: Option<Level>, arena: ArenaId, frozen: bool) {
+fn release(address: u64, level: Option<Level>, arena: ArenaId, ending: Ending) {
     let Some(link) = PhysicalAddress::new(address) else {
         panic!("a nested entry names no physical frame");
     };
@@ -410,11 +567,19 @@ fn release(address: u64, level: Option<Level>, arena: ArenaId, frozen: bool) {
     if let Some(level) = level {
         for index in 0..ENTRIES {
             match read_entry(address, index).state() {
-                State::Owned(below) if !frozen => release(below, level.below(), arena, frozen),
-                State::Shared(below) if frozen => release(below, level.below(), arena, frozen),
+                State::Owned(below) if ending != Ending::Frozen => {
+                    release(below, level.below(), arena, ending);
+                }
+                State::Shared(below) if ending == Ending::Frozen => {
+                    release(below, level.below(), arena, ending);
+                }
                 _ => {}
             }
         }
     }
-    drop(frame);
+    if ending == Ending::Quarantined {
+        frame.quarantine();
+    } else {
+        drop(frame);
+    }
 }

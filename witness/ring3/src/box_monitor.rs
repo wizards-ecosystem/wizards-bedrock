@@ -1,5 +1,5 @@
 use box_platform::{
-    ACPI_TABLE_BYTES, ACPI_TABLES, BlockAccess, BlockOperation, Device, Effect, Fault,
+    ACPI_TABLE_BYTES, ACPI_TABLES, BlockAccess, BlockOperation, Device, Effect, Facts, Fault,
     GENERATION_ID_BYTES, GuestMemory, IDENTITY_BYTES, Outcome, Platform, RECEIVE_QUEUE, Request,
     TRANSMIT_QUEUE, Work, write_acpi_tables,
 };
@@ -7,7 +7,7 @@ use linux_boot::{
     AcpiTables, BOOT_PAGE_BYTES, BootPages, BootRequest, Entry64, IDENTITY_TABLE_PAGES,
     RNG_SEED_BYTES, STAGING_PREFIX_BYTES, StagedBoot, stage_boot,
 };
-use native_abi::guest::{COPY_BYTES, Event, Exit, Resume};
+use native_abi::guest::{COPY_BYTES, DeviceFacts, Event, Exit, Resume};
 use native_abi::ring::{Opcode, Submission};
 use native_abi::witness::boxes::{SECTOR_BYTES, TEXT_BYTES};
 use native_abi::{Call, PAGE_BYTES, witness};
@@ -25,7 +25,7 @@ pub(super) const STACK_PAGES: u32 = 16;
 pub(super) const ADDRESS: [u8; 6] = [0x02, 0x42, 0x4f, 0x58, 0, 0];
 // Where the manager maps the kernel, the initial file system and the root image.
 pub(super) const VIEWS: [u64; 3] = [KERNEL, INITRAMFS, ROOT];
-pub(super) const SETUP_BYTES: usize = 20;
+pub(super) const SETUP_BYTES: usize = 28;
 
 const KERNEL: u64 = 0x5000_0000;
 const INITRAMFS: u64 = 0x6000_0000;
@@ -43,13 +43,17 @@ const SLICE: u64 = 2 * MILLISECOND;
 pub(super) struct Setup {
     pub(super) wall_seconds: u64,
     pub(super) sizes: [u32; 3],
+    // The grant of the device its guest is to own, or zero.
+    pub(super) device: u64,
 }
 
 impl Setup {
     pub(super) fn encode(&self) -> [u8; SETUP_BYTES] {
         let mut bytes = [0; SETUP_BYTES];
-        let (wall, sizes) = bytes.split_at_mut(8);
+        let (words, sizes) = bytes.split_at_mut(16);
+        let (wall, device) = words.split_at_mut(8);
         wall.copy_from_slice(&self.wall_seconds.to_le_bytes());
+        device.copy_from_slice(&self.device.to_le_bytes());
         for (field, size) in sizes.chunks_exact_mut(4).zip(self.sizes) {
             field.copy_from_slice(&size.to_le_bytes());
         }
@@ -57,31 +61,14 @@ impl Setup {
     }
 
     fn decode(bytes: [u8; SETUP_BYTES]) -> Self {
-        let [
-            w0,
-            w1,
-            w2,
-            w3,
-            w4,
-            w5,
-            w6,
-            w7,
-            k0,
-            k1,
-            k2,
-            k3,
-            i0,
-            i1,
-            i2,
-            i3,
-            r0,
-            r1,
-            r2,
-            r3,
-        ] = bytes;
+        let (words, _) = bytes.as_chunks::<4>();
+        let [w0, w1, d0, d1, kernel, initramfs, root] =
+            core::array::from_fn(|index| u32::from_le_bytes(words[index]));
+        let wide = |low: u32, high: u32| u64::from(low) | u64::from(high) << 32;
         Self {
-            wall_seconds: u64::from_le_bytes([w0, w1, w2, w3, w4, w5, w6, w7]),
-            sizes: [[k0, k1, k2, k3], [i0, i1, i2, i3], [r0, r1, r2, r3]].map(u32::from_le_bytes),
+            wall_seconds: wide(w0, w1),
+            device: wide(d0, d1),
+            sizes: [kernel, initramfs, root],
         }
     }
 }
@@ -228,10 +215,16 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let Setup {
         wall_seconds,
         sizes,
+        device,
     } = Setup::decode(setup);
     let guest = session
         .submit(Submission::simple(Opcode::GuestCreate, 0, RAM_BYTES))?
         .value;
+    let owned = if device == 0 {
+        None
+    } else {
+        Some(attach(guest, device)?)
+    };
     let mut ram = Ram(guest);
     let staged = stage(&mut session, &data, &mut ram, sizes)?;
     write_tables(&mut ram, &staged).map_err(outside)?;
@@ -254,10 +247,10 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         }),
         Some(Device::Network { address: ADDRESS }),
         Some(Device::Entropy),
-        None,
     ];
     Monitor {
-        platform: Platform::new(devices, wall_seconds, uptime()),
+        platform: Platform::new(devices, owned, wall_seconds, uptime()),
+        device,
         session,
         data,
         channel,
@@ -270,8 +263,28 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     .run()
 }
 
+fn attach(guest: u64, generation: u64) -> Result<Facts, Failure> {
+    let mut facts = [0; DeviceFacts::BYTES];
+    let answer = witness_rt::guest_attach(guest, generation, &mut facts);
+    if answer != 0 {
+        return Err(Failure::Refused(
+            Opcode::DeviceGrant,
+            answer.wrapping_neg() as u32,
+        ));
+    }
+    let facts = DeviceFacts::decode(&facts);
+    Ok(Facts {
+        identity: facts.identity,
+        class: facts.class,
+        subsystem: facts.subsystem,
+        bars: facts.bars.map(|bar| (bar.register, bar.bytes)),
+    })
+}
+
 struct Monitor {
     platform: Platform,
+    // The grant of the device the guest owns, or zero.
+    device: u64,
     session: Session,
     data: Data,
     channel: u64,
@@ -303,6 +316,8 @@ impl Monitor {
             resume.wants_window = self.platform.interrupt_pending();
             if halted && resume.interrupt.is_none() && !resume.wants_window {
                 self.sleep(now)?;
+                // Only a run takes a message of the device that may have ended the sleep.
+                halted = self.device == 0;
                 continue;
             }
             let slice = now.saturating_add(SLICE);
@@ -331,6 +346,7 @@ impl Monitor {
                     }
                 }
                 Event::Halted | Event::Interruptible | Event::Deadline => {}
+                Event::DeviceMessage => self.platform.raise_message(),
                 Event::Shutdown
                 | Event::OutsideRam { .. }
                 | Event::NoMemory
@@ -353,12 +369,15 @@ impl Monitor {
         if !self.waiting.is_empty() {
             return self.pause();
         }
-        let patience = if self.printed != 0 {
-            Patience::For(MILLISECOND)
-        } else if let Some(next) = self.deadline() {
-            Patience::For(next.saturating_sub(now).max(1))
+        let limit = if self.printed != 0 {
+            Some(MILLISECOND)
         } else {
-            Patience::Endless
+            self.deadline().map(|next| next.saturating_sub(now).max(1))
+        };
+        let patience = match limit {
+            _ if self.device != 0 => Patience::Device(self.device, limit),
+            Some(nanoseconds) => Patience::For(nanoseconds),
+            None => Patience::Endless,
         };
         self.exchange(patience)
     }

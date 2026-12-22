@@ -1,7 +1,9 @@
 use super::*;
 use crate::probe::probe_bars_unleased;
 
+mod assigned;
 mod probe;
+mod reset;
 
 #[derive(Clone, Debug)]
 struct FakeConfig {

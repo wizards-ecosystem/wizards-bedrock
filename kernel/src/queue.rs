@@ -77,6 +77,10 @@ enum PendingKind {
     },
     FileWork(WorkPhase),
     ReadInput,
+    // Ready while the device under this grant has a message no run has taken.
+    DeviceMessage {
+        generation: u64,
+    },
     VirtioBlockInterrupt {
         generation: u64,
         shard: usize,
@@ -115,6 +119,7 @@ impl PendingKind {
                 | Self::ChannelCall { .. }
                 | Self::Wait { .. }
                 | Self::ReadInput
+                | Self::DeviceMessage { .. }
                 | Self::VirtioBlockInterrupt { .. }
         ) || self.is_queued_work()
     }
@@ -133,6 +138,7 @@ impl PendingKind {
             }
             Self::FileWork(_)
             | Self::ReadInput
+            | Self::DeviceMessage { .. }
             | Self::Kill
             | Self::ChannelRead { .. }
             | Self::ChannelCall { .. }
@@ -537,6 +543,8 @@ impl Queue {
             }),
             Opcode::E1000eQueue => e1000e::queue(process, submission),
             Opcode::GuestCreate => Self::create_guest(process, submission),
+            Opcode::DeviceGrant => device::grant(process, submission),
+            Opcode::DeviceMessage => return device::message(self, process, submission),
             Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
         })
     }
@@ -894,6 +902,9 @@ impl Queue {
                     ready
                 }
                 PendingKind::ReadInput => input_ready,
+                PendingKind::DeviceMessage { generation } => {
+                    crate::passthrough::message_waits(generation)
+                }
                 PendingKind::VirtioBlockInterrupt { cpu, after, .. } => {
                     crate::virtio_pci::driver::BLOCK.interrupt_sequence(cpu) != after
                 }
@@ -918,6 +929,7 @@ impl Queue {
                     generation,
                     shard,
                 )),
+                PendingKind::DeviceMessage { .. } => Some(answer(entry.token, 0)),
                 PendingKind::ReadInput => {
                     let outcome = terminal::consume(here, entry.token);
                     if outcome.is_none() {
@@ -986,7 +998,11 @@ impl Fields {
             flags: 0,
         };
         Some(match opcode {
-            Opcode::Echo | Opcode::Timer | Opcode::Cancel | Opcode::GuestCreate => Self {
+            Opcode::Echo
+            | Opcode::Timer
+            | Opcode::Cancel
+            | Opcode::GuestCreate
+            | Opcode::DeviceMessage => Self {
                 argument: true,
                 ..none
             },
@@ -1057,6 +1073,7 @@ impl Fields {
             | Opcode::WorldSave
             | Opcode::WorldLoad
             | Opcode::Wait
+            | Opcode::DeviceGrant
             | Opcode::ReadInput => Self {
                 handle: true,
                 ..none

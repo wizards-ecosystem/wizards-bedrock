@@ -5,11 +5,12 @@ mod ecam;
 pub(crate) use ecam::activate_ecam;
 
 use pci_config::{
-    Address, Bar, BarEnableError, Class, CommandState, EnableError, FunctionObservation,
-    HeaderType, Msix, MsixControl, PciTopology, ProbeError, ProbeRetry, ProbedBars,
-    QualifiedNonRequester, QuiescedIsaRequester, QuiescedRequester, TopologyError, Window, header,
+    Address, Bar, BarEnableError, Class, CommandState, EnableError, FunctionLevelReset,
+    FunctionObservation, HeaderType, Msix, MsixControl, PciTopology, ProbeError, ProbeRetry,
+    ProbedBars, QualifiedNonRequester, QuiescedIsaRequester, QuiescedRequester, ResettingFunction,
+    TopologyError, Window, header,
 };
-use wost::arch::current::vtd::{DmaDomain, InterruptIsolation};
+use wost::arch::current::vtd::{DmaDomain, InterruptIsolation, RemappedMsi};
 use wost::arch::current::{paging, pci};
 use wost::sync::{Leaf, SpinLock};
 
@@ -570,6 +571,57 @@ pub(crate) fn open_memory_bar(
     MemoryBarAdmission::Admitted(mapped)
 }
 
+// Every vector but those `messages` names stays masked.
+pub(crate) fn program_messages(
+    table: &mut pci::MappedBar,
+    msix: Msix,
+    messages: impl Iterator<Item = RemappedMsi>,
+) -> Option<()> {
+    for index in 0..msix.vectors() {
+        mask_message(table, msix, index, true)?;
+    }
+    for (index, message) in (0..).zip(messages) {
+        let entry = message_at(msix, index)?;
+        for (at, word) in [(0, message.address), (4, 0), (8, message.data)] {
+            table.write_u32(entry + at, word).ok()?;
+            if table.read_u32(entry + at) != Ok(word) {
+                return None;
+            }
+        }
+        mask_message(table, msix, index, false)?;
+    }
+    Some(())
+}
+
+pub(crate) fn mask_message(
+    table: &mut pci::MappedBar,
+    msix: Msix,
+    index: u16,
+    masked: bool,
+) -> Option<()> {
+    let control = message_at(msix, index)? + 12;
+    table.write_u32(control, u32::from(masked)).ok()?;
+    (table.read_u32(control).ok()? & 1 == u32::from(masked)).then_some(())
+}
+
+fn message_at(msix: Msix, index: u16) -> Option<usize> {
+    msix.table()
+        .offset_for(u32::from(index) * Msix::ENTRY_BYTES, Msix::ENTRY_BYTES)
+}
+
+pub(crate) fn retire_bar(context: &mut ThreadContext, mapping: pci::MappedBar) -> bool {
+    match mem::unmap_mapped_pci_bar_exact(context, mapping) {
+        mem::MappedPciBarRetirement::Retired => true,
+        mem::MappedPciBarRetirement::Quarantined => false,
+        mem::MappedPciBarRetirement::Retained(mapping) => {
+            retain_mapping(MappingQuarantine::Bar {
+                _bar: mapping.into_releasable(),
+            });
+            false
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct BarDecodeFailure {
     reason: BarEnableError,
@@ -742,6 +794,37 @@ impl Device {
         result
     }
 
+    pub(crate) fn admit_reset_bus_master(
+        &mut self,
+        reset: pci::FunctionReset,
+        mapping: &pci::MappedBar,
+        domain: DmaDomain<'_>,
+        interrupts: InterruptIsolation<'_>,
+    ) -> Result<(), EnableError> {
+        let state = self.command_state.as_mut().ok_or(EnableError::Stale)?;
+        let result = pci::admit_reset_bus_master(reset, mapping, domain, interrupts, state);
+        if let Err(error) = result {
+            self.uncertain |= matches!(error, EnableError::Restore);
+        }
+        result
+    }
+
+    pub(crate) fn begin_reset(
+        &self,
+        at: FunctionLevelReset,
+    ) -> Result<Option<ResettingFunction>, EnableError> {
+        let state = self.command_state.as_ref().ok_or(EnableError::Stale)?;
+        pci::begin_reset(&self.function, state, at)
+    }
+
+    pub(crate) fn finish_reset(
+        &self,
+        resetting: &ResettingFunction,
+    ) -> Result<Option<pci::FunctionReset>, EnableError> {
+        let state = self.command_state.as_ref().ok_or(EnableError::Stale)?;
+        pci::finish_reset(&self.function, state, resetting)
+    }
+
     // Keep the device until the VT-d transition ends: it excludes every other writer.
     pub(crate) fn settle_bus_master_fence_for_retirement(&mut self) -> Result<(), EnableError> {
         let Some(state) = self.command_state.take() else {
@@ -837,6 +920,14 @@ pub(crate) fn retain_failed_release(device: Device) {
         panic!("retained device leases exceed FUNCTION_AUTHORITY_LIMIT");
     };
     *slot = Some(device);
+}
+
+pub(crate) fn return_lease(lease: Device, reusable: bool) {
+    if !reusable {
+        retain_failed_release(lease);
+    } else if let Some((_, retained)) = lease.release().into_retained() {
+        retain_failed_release(retained);
+    }
 }
 
 fn retain_failed_function(function: pci::FunctionClaim) {

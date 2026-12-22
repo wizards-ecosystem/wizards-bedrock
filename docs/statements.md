@@ -105,7 +105,8 @@ against them. A statement changes only together with the code it governs.
   capture answers `BUSY` and changes nothing. A run ends once its process is dying.
   A snapshot holds only a started guest that no thread is using. No clone sees a write
   another clone or the captured guest makes, no guest is saved to a volume, and a
-  clone's guest counter never reads below the captured one.
+  clone's guest counter never reads below the captured one. A guest that owns a device is
+  never captured.
 - **Reconnect.** Each process image has at most one endpoint slot, and neither the
   endpoint's queue nor its peer enters the snapshot. In a clone the slot is dead or,
   in the first process alone, holds the endpoint the cloning caller gave up, under the
@@ -151,10 +152,21 @@ in it.
 
 - **Memory.** The processor reaches guest memory only through nested tables that name frames of the
   guest's own arena, or frames of the image it was cloned from. An entry that names an image's frame
-  never admits a write, and the processor asks for write permission at every level, so nothing
+  never admits a write. A guest that owns a device also reaches that device's registers, uncacheable
+  and never executable. The processor asks for write permission at every level, so nothing
   below it can be written. Two guest addresses take the same entries only when they lie on the same
   page, so replacing one page's entry changes no other page. A stale translation of a replaced entry is flushed before the guest runs again, on
   every processor it runs on.
+- **Owned device.** One world at a time holds the grant of a device and one guest at a time owns the
+  device. The device reaches the RAM of its guest and nothing else, all of which is present before
+  the device may send a request. No frame it could reach is used again until bus mastering is off
+  and the drain of its domain has completed. When either is uncertain the frames are withheld for
+  good.
+  The device serves another guest only after a reset that is seen to have worked.
+- **Messages of an owned device.** A device's interrupt raises the one vector the kernel gave it and
+  no other. The guest reaches neither the message table nor configuration space. A message is held
+  until a run of the guest takes it, and messages that come before then can arrive as one. A device
+  that sends more than eight before a run takes them loses bus mastering until its next reset.
 - **Registers.** The guest reaches a model specific register without an exit only where the
   processor swaps its value: SYSENTER and the segment bases, and reads of the syscall registers and
   the processor number. Every other access exits, and one the engine does not name faults. What a

@@ -35,7 +35,15 @@ impl Inputs {
         Ok(Self { rows, cache })
     }
 
+    pub(crate) fn path(&self, name: &str) -> Result<PathBuf> {
+        self.fetch(name).map(|(path, _)| path)
+    }
+
     pub(crate) fn read(&self, name: &str) -> Result<Vec<u8>> {
+        self.fetch(name).map(|(_, bytes)| bytes)
+    }
+
+    fn fetch(&self, name: &str) -> Result<(PathBuf, Vec<u8>)> {
         let input = self
             .rows
             .iter()
@@ -43,20 +51,19 @@ impl Inputs {
             .with_context(|| format!("{MANIFEST} has no row named {name}"))?;
         let cached = self.cache.join(&input.digest);
         if cached.is_file() {
-            return input.verified(&cached);
+            let bytes = input.verified(&cached)?;
+            return Ok((cached, bytes));
         }
         let partial = self
             .cache
             .join(format!("{}.{}", input.digest, std::process::id()));
         download(&input.url, &partial)?;
-        let checked = input.verified(&partial);
-        if checked.is_err() {
+        let bytes = input.verified(&partial).inspect_err(|_| {
             let _ = std::fs::remove_file(&partial);
-            return checked;
-        }
+        })?;
         std::fs::rename(&partial, &cached)
             .with_context(|| format!("caching {}", cached.display()))?;
-        checked
+        Ok((cached, bytes))
     }
 }
 

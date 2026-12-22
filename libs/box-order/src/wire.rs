@@ -9,6 +9,8 @@ pub const ORDER_BYTES: usize = 24;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verb {
     Start,
+    // Starts a box that owns the spare device.
+    Drive,
     // The box to copy, or none for the frozen image no order has touched.
     Clone { from: Option<u16> },
     Stop,
@@ -55,6 +57,7 @@ impl Verb {
             Verb::Clone { .. } => 2,
             Verb::Stop => 3,
             Verb::Kill => 4,
+            Verb::Drive => 5,
         }
     }
 
@@ -90,7 +93,7 @@ impl Order {
     // Every box the order reaches is of the order's own trust group.
     pub open spec fn allowed(self, subject: Option<u32>, source: Option<u32>) -> bool {
         match self.verb {
-            Verb::Start => subject is None,
+            Verb::Start | Verb::Drive => subject is None,
             Verb::Clone { from: None } => subject is None,
             Verb::Clone { from: Some(_) } => subject is None && source == Some(self.group),
             Verb::Stop | Verb::Kill => subject == Some(self.group),
@@ -134,6 +137,7 @@ impl Order {
             Verb::Clone { from: None } => (2, 0),
             Verb::Stop => (3, 0),
             Verb::Kill => (4, 0),
+            Verb::Drive => (5, 0),
         };
         let (subject, group, sequence) = (self.subject, self.group, self.sequence);
         let bytes = [
@@ -233,6 +237,7 @@ impl Order {
             (2, from) => Verb::Clone { from: Some(from) },
             (3, 0) => Verb::Stop,
             (4, 0) => Verb::Kill,
+            (5, 0) => Verb::Drive,
             _ => return None,
         };
         let order = Self {
@@ -249,7 +254,7 @@ impl Order {
     #[verus_spec(r => ensures r is Ok <==> self.allowed(subject, source))]
     pub fn check(&self, subject: Option<u32>, source: Option<u32>) -> Result<(), Denial> {
         let named = match self.verb {
-            Verb::Start | Verb::Clone { from: None } => {
+            Verb::Start | Verb::Drive | Verb::Clone { from: None } => {
                 return match subject {
                     None => Ok(()),
                     Some(_) => Err(Denial::Unfit),

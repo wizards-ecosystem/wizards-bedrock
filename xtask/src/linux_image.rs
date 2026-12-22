@@ -7,6 +7,7 @@ pub(crate) mod tree;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 use linux_boot::{
@@ -21,6 +22,7 @@ use crate::paths::Paths;
 // virtio_pci and vmgenid are built into the kernel.
 const MODULES: &[&str] = &[
     "kernel/drivers/block/virtio_blk.ko",
+    "kernel/drivers/nvme/host/nvme.ko",
     "kernel/drivers/net/virtio_net.ko",
     "kernel/drivers/char/hw_random/virtio-rng.ko",
     "kernel/fs/squashfs/squashfs.ko",
@@ -32,11 +34,10 @@ pub(crate) const ARTIFACTS: [&str; 3] = ["vmlinuz", "initramfs", "root.img"];
 pub(crate) fn build(paths: &Paths) -> Result<()> {
     let inputs = Inputs::open(paths)?;
     let kernel = inputs.read("kernel")?;
-    let modules = archive::gunzip(&inputs.read("modules")?).context("unpacking the modules")?;
     let mut root = archive::gunzip(&inputs.read("userland")?)
         .and_then(|tar| archive::read_tar(&tar))
         .context("unpacking the userland")?;
-    let initramfs = initramfs(&root, &modules)?;
+    let initramfs = initramfs(&root, &inputs.path("modules")?)?;
 
     root.file("usr/bin/crun", 0o755, inputs.read("crun")?);
     root.file("usr/bin/jq", 0o755, inputs.read("jq")?);
@@ -64,13 +65,25 @@ pub(crate) fn build(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn initramfs(userland: &Tree, modules: &[u8]) -> Result<Vec<u8>> {
-    let files = archive::read_cpio_files(modules).context("reading the modules")?;
-    let (base, dependencies) = files
-        .iter()
-        .find_map(|(path, bytes)| Some((path.strip_suffix("modules.dep")?, bytes)))
-        .context("the modules have no modules.dep")?;
-    let dependencies = core::str::from_utf8(dependencies)?;
+// The modules directory holds one release beside the firmware.
+fn module_file(modules: &Path, name: &str) -> Result<Vec<u8>> {
+    let output = Command::new("unsquashfs")
+        .args(["-no-progress", "-cat"])
+        .arg(modules)
+        .arg(format!("modules/[0-9]*/{name}"))
+        .output()
+        .context("running unsquashfs, which squashfs-tools provides")?;
+    ensure!(
+        output.status.success() && !output.stdout.is_empty(),
+        "unsquashfs could not read {name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output.stdout)
+}
+
+fn initramfs(userland: &Tree, modules: &Path) -> Result<Vec<u8>> {
+    let dependencies = module_file(modules, "modules.dep")?;
+    let dependencies = core::str::from_utf8(&dependencies)?;
 
     let mut tree = Tree::new();
     for directory in ["dev", "image", "overlay", "root"] {
@@ -90,10 +103,8 @@ fn initramfs(userland: &Tree, modules: &[u8]) -> Result<Vec<u8>> {
             if order.contains(&name) {
                 continue;
             }
-            let bytes = files
-                .get(format!("{base}{path}").as_str())
-                .with_context(|| format!("the modules have no {path}"))?;
-            tree.file(&format!("modules/{name}"), 0o644, *bytes);
+            let bytes = module_file(modules, path)?;
+            tree.file(&format!("modules/{name}"), 0o644, bytes);
             order.push(name);
         }
     }

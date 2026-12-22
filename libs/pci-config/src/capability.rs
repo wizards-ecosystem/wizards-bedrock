@@ -52,6 +52,10 @@ impl Capability {
         self.word
     }
 
+    pub(crate) const fn offset(self) -> u16 {
+        self.offset
+    }
+
     pub const fn fits(self, bytes: u16) -> bool {
         bytes <= HEADER_BYTES - self.offset
     }

@@ -228,6 +228,18 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
             });
             registers.set_return(status_or_value(answer));
         }
+        Call::GuestAttach => {
+            let answer = caller_process().and_then(|process| {
+                guest::attach(
+                    context,
+                    process,
+                    registers.rdi(),
+                    registers.rsi(),
+                    registers.rdx(),
+                )
+            });
+            registers.set_return(status_or_value(answer));
+        }
         Call::GuestRead | Call::GuestWrite => {
             let copy = if call == Call::GuestRead {
                 guest::read

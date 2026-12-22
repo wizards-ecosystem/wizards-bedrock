@@ -8,6 +8,7 @@
 mod acpi;
 mod aml;
 mod cmos;
+mod passthrough;
 mod pci;
 mod pic;
 mod pit;
@@ -19,6 +20,7 @@ mod virtio_device;
 pub use box_queue::buffers::{Buffers, MAX_SEGMENTS, Segment};
 pub use box_queue::request::{BlockAccess, BlockOperation, IDENTITY_BYTES};
 pub use box_queue::{Fault, GuestMemory, frame};
+pub use passthrough::Facts;
 pub use pci::SLOTS;
 pub use tables::{
     ACPI_TABLE_BYTES, ACPI_TABLES, GENERATION_ID, GENERATION_ID_BYTES, write_acpi_tables,
@@ -27,6 +29,7 @@ pub use virtio_device::{Device, Outcome, RECEIVE_QUEUE, Request, TRANSMIT_QUEUE,
 
 use acpi::PowerRegisters;
 use cmos::Clock;
+use passthrough::Passthrough;
 use pci::INTERRUPT_LINES;
 use pic::{Chip, InterruptController};
 use pit::Timer;
@@ -133,10 +136,16 @@ pub struct Platform {
     power: PowerRegisters,
     configuration_address: u32,
     devices: [Option<VirtioDevice>; SLOTS],
+    owned: Option<Passthrough>,
 }
 
 impl Platform {
-    pub fn new(devices: [Option<Device>; SLOTS], wall_seconds: u64, now_ns: u64) -> Self {
+    pub fn new(
+        devices: [Option<Device>; SLOTS],
+        owned: Option<Facts>,
+        wall_seconds: u64,
+        now_ns: u64,
+    ) -> Self {
         let level_lines = INTERRUPT_LINES
             .iter()
             .fold(1 << SYSTEM_CONTROL_INTERRUPT, |lines, line| {
@@ -156,6 +165,7 @@ impl Platform {
             power: PowerRegisters::new(),
             configuration_address: 0,
             devices: slots,
+            owned: owned.map(Passthrough::new),
         }
     }
 
@@ -183,7 +193,22 @@ impl Platform {
     }
 
     pub fn acknowledge_interrupt(&mut self) -> Option<u8> {
-        self.interrupts.acknowledge()
+        let (line, vector) = self.interrupts.acknowledge()?;
+        if line == passthrough::LINE
+            && let Some(owned) = &mut self.owned
+        {
+            owned.take();
+            self.route_interrupts();
+        }
+        Some(vector)
+    }
+
+    // The guest's own device sent a message.
+    pub fn raise_message(&mut self) {
+        if let Some(owned) = &mut self.owned {
+            owned.latch();
+        }
+        self.route_interrupts();
     }
 
     pub fn read_port(&mut self, port: u16, width: Width, now_ns: u64) -> u32 {
@@ -303,6 +328,10 @@ impl Platform {
                 self.interrupts.set_line(line, device.interrupt());
             }
         }
+        if let Some(owned) = &self.owned {
+            self.interrupts
+                .set_line(passthrough::LINE, owned.interrupt());
+        }
     }
 
     // A guest may move a window over a fixed port; the fixed port then answers.
@@ -370,8 +399,9 @@ impl Platform {
         let Some(slot) = device.checked_sub(1) else {
             return pci::host_bridge(register);
         };
-        match self.devices.get(usize::from(slot)) {
-            Some(Some(device)) => device.read_configuration(register),
+        match (self.devices.get(usize::from(slot)), &self.owned) {
+            (Some(Some(device)), _) => device.read_configuration(register),
+            (None, Some(owned)) if usize::from(slot) == passthrough::SLOT => owned.read(register),
             _ => u32::MAX,
         }
     }
@@ -383,6 +413,10 @@ impl Platform {
         let slot = usize::from(device).wrapping_sub(1);
         if let Some(Some(device)) = self.devices.get_mut(slot) {
             device.configuration.write(register, value);
+        } else if slot == passthrough::SLOT
+            && let Some(owned) = &mut self.owned
+        {
+            owned.write(register, value);
         }
     }
 }

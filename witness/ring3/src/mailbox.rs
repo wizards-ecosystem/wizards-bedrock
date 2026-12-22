@@ -19,6 +19,8 @@ pub(super) enum Patience {
     Poll,
     For(u64),
     Endless,
+    // Until the device under this grant sends a message, or some nanoseconds pass.
+    Device(u64, Option<u64>),
 }
 
 // Answers false when the channel is full.
@@ -41,6 +43,23 @@ pub(super) fn send(
     }
 }
 
+fn cancel(token: u32) -> Submission {
+    Submission::simple(Opcode::Cancel, 0, token.into())
+}
+
+// Cancels the rest once one is done. Answers the first token and how many answers follow it.
+fn wait_for_any<const N: usize>(
+    session: &mut Session,
+    requests: &[Submission; N],
+) -> Result<(u32, usize), Failure> {
+    let first = session.publish(requests)?;
+    session.enter_and_wait(first);
+    let rest: [_; N] = core::array::from_fn(|index| cancel(first.wrapping_add(index as u32)));
+    session.publish(&rest)?;
+    session.enter_and_wait(first);
+    Ok((first, 2 * N))
+}
+
 // The next message's kind and bytes, kind 0 being an empty one. Nothing stays pending on the ring afterwards.
 pub(super) fn receive<'mail>(
     session: &mut Session,
@@ -57,13 +76,12 @@ pub(super) fn receive<'mail>(
         handle: from,
         ..Submission::simple(Opcode::ChannelRead, 0, 0)
     };
-    let cancel = |token: u32| Submission::simple(Opcode::Cancel, 0, token.into());
     let mut answers = [Completion {
         token: 0,
         status: 0,
         value: 0,
         extra: 0,
-    }; 4];
+    }; 6];
     let (first, count) = match patience {
         Patience::Poll => {
             // Entered together, so the kernel cancels what it could not serve at once.
@@ -72,18 +90,24 @@ pub(super) fn receive<'mail>(
             session.enter_and_wait(first);
             (first, 2)
         }
-        Patience::For(nanoseconds) => {
-            let timer = Submission::simple(Opcode::Timer, 0, nanoseconds);
-            let first = session.publish(&[read, timer])?;
-            session.enter_and_wait(first);
-            session.publish(&[cancel(first), cancel(first.wrapping_add(1))])?;
-            session.enter_and_wait(first);
-            (first, 4)
-        }
         Patience::Endless => {
             let first = session.publish(&[read])?;
             session.enter_and_wait(first);
             (first, 1)
+        }
+        Patience::For(nanoseconds) => {
+            let timer = Submission::simple(Opcode::Timer, 0, nanoseconds);
+            wait_for_any(session, &[read, timer])?
+        }
+        Patience::Device(generation, limit) => {
+            let message = Submission::simple(Opcode::DeviceMessage, 0, generation);
+            match limit {
+                Some(nanoseconds) => {
+                    let timer = Submission::simple(Opcode::Timer, 0, nanoseconds);
+                    wait_for_any(session, &[read, message, timer])?
+                }
+                None => wait_for_any(session, &[read, message])?,
+            }
         }
     };
     session.collect(first, &mut answers[..count])?;

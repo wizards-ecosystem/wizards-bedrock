@@ -142,6 +142,8 @@ pub enum Opcode {
     WorldLoad,
     WorldDiff,
     GuestCreate,
+    DeviceGrant,
+    DeviceMessage,
     WorldInspect,
     ProcessSpawn,
     Wait,
@@ -222,6 +224,8 @@ impl Opcode {
             55 => Self::WorldLoad,
             56 => Self::WorldDiff,
             57 => Self::GuestCreate,
+            58 => Self::DeviceGrant,
+            59 => Self::DeviceMessage,
             other => Self::Unknown(other),
         }
     }
@@ -279,6 +283,8 @@ impl Opcode {
             Self::WorldLoad => 55,
             Self::WorldDiff => 56,
             Self::GuestCreate => 57,
+            Self::DeviceGrant => 58,
+            Self::DeviceMessage => 59,
             Self::Unknown(other) => other,
         }
     }

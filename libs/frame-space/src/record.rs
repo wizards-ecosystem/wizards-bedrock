@@ -220,14 +220,15 @@ impl Record {
 
     #[verus_spec(r =>
         ensures
-            r.is_some() == (self.spec_owner() == Owner::Arena(arena, FrameKind::ArenaData)
+            r.is_some() == ((self.spec_owner() == Owner::Arena(arena, FrameKind::ArenaData)
+                || self.spec_owner() == Owner::Arena(arena, FrameKind::Table))
                 && self.spec_access() == Access::Writable),
             r matches Some(record) ==> record.spec_owner() == Owner::Device
                 && record.spec_access() == Access::Writable,
     )]
     pub fn quarantined(self, arena: ArenaIndex) -> Option<Self> {
         match self.owner {
-            Owner::Arena(index, FrameKind::ArenaData)
+            Owner::Arena(index, FrameKind::ArenaData | FrameKind::Table)
                 if index.0 == arena.0 && matches!(self.access, Access::Writable) =>
             {
                 Some(Self {

@@ -21,6 +21,8 @@ use crate::paths::{BOXES_BINARY, NVME_IMAGE_NAME, Paths, RunDirectory};
 
 pub(super) const MEDIA_NAME: &str = "boxes.img";
 pub(crate) const MEMORY_MIB: u32 = 2048;
+const SPARE_NAME: &str = "spare.img";
+const SPARE_BYTES: u64 = 16 << 20;
 const DEADLINE: Duration = Duration::from_secs(420);
 const CLONES: u16 = 16;
 // Clones that run at once. Each holds a whole box's reservation, so all sixteen would not fit.
@@ -29,6 +31,8 @@ const ORIGINAL: u16 = 1;
 // The clone killed at work, and more runs than it can finish while another box is copied.
 const KILLED: u16 = ORIGINAL + CLONES + 1;
 const KILLED_RUNS: usize = 100;
+// The two boxes that own the spare controller, one after the other.
+const DRIVERS: [u16; 2] = [KILLED + 2, KILLED + 3];
 const PEER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 // Every box takes this host number plus its own, clear of what a hypervisor's network hands out.
 const FIRST_HOST: u8 = 20;
@@ -47,9 +51,17 @@ const REQUIRED: &[Record] = &[
     }),
 ];
 
+// Whether the machine has a second controller for a box to own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spare {
+    Present,
+    Absent,
+}
+
 struct Script {
     key: Key,
     peer: Ipv4Addr,
+    spare: Spare,
     sequence: u64,
     steps: Vec<[u8; SECTOR_BYTES]>,
     // What the manager must report, in any order. Identities are judged on their own.
@@ -59,7 +71,7 @@ struct Script {
 }
 
 impl Script {
-    fn new(key: [u8; KEY_BYTES], root: &[u8], peer: Ipv4Addr) -> Result<Self> {
+    fn new(key: [u8; KEY_BYTES], root: &[u8], peer: Ipv4Addr, spare: Spare) -> Result<Self> {
         ensure!(
             !(FIRST_HOST..=LAST_HOST).contains(&peer.octets()[3]),
             "the boxes would take the address of their peer {peer}"
@@ -67,6 +79,7 @@ impl Script {
         let mut script = Self {
             key: Key::new(key),
             peer,
+            spare,
             sequence: 0,
             steps: Vec::new(),
             expected: Vec::new(),
@@ -128,7 +141,31 @@ impl Script {
         self.stop(subject, group, 0)?;
         self.order(Verb::Kill, KILLED, KILLED.into(), "")?;
         self.expected.push(Report::Killed { subject: KILLED });
-        self.stop(ORIGINAL, group, 1)
+        self.stop(ORIGINAL, group, 1)?;
+        if self.spare == Spare::Present {
+            self.drive()?;
+        }
+        Ok(())
+    }
+
+    // The refused copy also makes the manager wait until the first box has answered.
+    fn drive(&mut self) -> Result<()> {
+        let [first, second] = DRIVERS;
+        self.order(Verb::Drive, first, first.into(), "drive write\n")?;
+        let from = Some(first);
+        let key = self.key.clone();
+        let copy = self.sign(&key, Verb::Clone { from }, 99, first.into(), "")?;
+        self.refused(copy, Reason::Unfit);
+        let taken = self.sign(&key, Verb::Drive, second, second.into(), "")?;
+        self.refused(taken, Reason::Unfit);
+        self.order(Verb::Kill, first, first.into(), "")?;
+        self.order(Verb::Drive, second, second.into(), "drive read\n")?;
+        self.expected.extend([
+            Report::Ready { subject: first },
+            Report::Killed { subject: first },
+            Report::Ready { subject: second },
+        ]);
+        self.stop(second, second.into(), 1)
     }
 
     fn clone_box(&mut self, subject: u16, from: Option<u16>, group: u32) -> Result<()> {
@@ -205,7 +242,7 @@ pub(crate) fn check(paths: &Paths, microvm: bool, devices: Devices) -> Result<()
         &run.image(),
         None,
     )?;
-    let (script, media) = provision(&images, PEER)?;
+    let (script, media) = provision(&images, PEER, Spare::Present)?;
     let (block, nic) = match devices {
         Devices::Virtio => {
             fs::write(run.path().join(MEDIA_NAME), media).context("writing the boot media")?;
@@ -217,7 +254,11 @@ pub(crate) fn check(paths: &Paths, microvm: bool, devices: Devices) -> Result<()
         }
     };
 
-    let command = installation.command_with_nic(
+    fs::File::create(run.path().join(SPARE_NAME))
+        .and_then(|file| file.set_len(SPARE_BYTES))
+        .context("making the spare controller's disk")?;
+
+    let mut command = installation.command_with_nic(
         &run,
         Remapping::Present,
         Processors::Four,
@@ -225,6 +266,13 @@ pub(crate) fn check(paths: &Paths, microvm: bool, devices: Devices) -> Result<()
         "user,id=wizardnet,ipv6=off",
         nic,
     )?;
+    // After the kernel's own controller, which it takes as the first one that works.
+    command.args([
+        "-drive",
+        &format!("if=none,id=spare,format=raw,file={SPARE_NAME}"),
+        "-device",
+        "nvme,serial=spare,drive=spare",
+    ]);
     let mut machine = Machine::launch(command, Control::Qmp)?;
     observe(&mut machine, &script).inspect_err(|_| {
         // The screen is where the manager shows what the guests printed.
@@ -237,7 +285,7 @@ pub(crate) fn check(paths: &Paths, microvm: bool, devices: Devices) -> Result<()
 }
 
 pub(crate) fn boot_media(paths: &Paths, peer: Ipv4Addr) -> Result<Vec<u8>> {
-    let (_, media) = provision(&artifacts(paths)?, peer)?;
+    let (_, media) = provision(&artifacts(paths)?, peer, Spare::Absent)?;
     Ok(media)
 }
 
@@ -255,7 +303,7 @@ pub(crate) fn judge_records(media: &[u8], peer: Ipv4Addr, records: &[Record]) ->
     };
     let steps = part(SECTOR_BYTES as u64, header.control_bytes())?;
     let root = part(root, root + u64::from(header.root))?;
-    let script = Script::new(header.key, root, peer)?;
+    let script = Script::new(header.key, root, peer, Spare::Absent)?;
     ensure!(
         steps == script.steps.as_flattened(),
         "the boot media holds other orders than this revision writes"
@@ -267,10 +315,10 @@ pub(crate) fn judge_records(media: &[u8], peer: Ipv4Addr, records: &[Record]) ->
     judge(&script, seen)
 }
 
-fn provision(images: &[Vec<u8>; 3], peer: Ipv4Addr) -> Result<(Script, Vec<u8>)> {
+fn provision(images: &[Vec<u8>; 3], peer: Ipv4Addr, spare: Spare) -> Result<(Script, Vec<u8>)> {
     let mut key = [0; KEY_BYTES];
     getrandom::fill(&mut key).context("drawing the control system's key")?;
-    let script = Script::new(key, &images[2], peer)?;
+    let script = Script::new(key, &images[2], peer, spare)?;
     let media = media(key, &script.steps, images)?;
     Ok((script, media))
 }
@@ -383,6 +431,21 @@ fn judge(script: &Script, seen: Seen) -> Result<()> {
         let found = found.with_context(|| format!("the manager never reported {expected:?}"))?;
         reports.swap_remove(found);
     }
+    let mut drives = Vec::new();
+    reports.retain(|report| match report {
+        Report::Drive { subject, prefix } => {
+            drives.push((*subject, *prefix));
+            false
+        }
+        _ => true,
+    });
+    let [first, second] = DRIVERS;
+    ensure!(
+        script.spare == Spare::Absent && drives.is_empty()
+            || matches!(drives[..], [(one, wrote), (two, read)]
+            if (one, two) == (first, second) && wrote == read),
+        "box {second} did not read what box {first} left on their device: {drives:08x?}"
+    );
     let sent = reports.len();
     reports.retain(|report| *report != Report::Ran { subject: KILLED });
     ensure!(
@@ -417,5 +480,10 @@ fn judge(script: &Script, seen: Seen) -> Result<()> {
         );
     }
     println!("[xtask] one Linux box booted, {CLONES} clones of it ran");
+    if script.spare == Spare::Present {
+        println!(
+            "[xtask] two Linux boxes drove one controller, the second after the first was killed"
+        );
+    }
     Ok(())
 }

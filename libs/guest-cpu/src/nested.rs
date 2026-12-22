@@ -21,9 +21,11 @@ const EXECUTE: u64 = 1 << 2;
 const WRITE_BACK: u64 = 6 << 3;
 #[verus_verify]
 const IGNORE_GUEST_TYPE: u64 = 1 << 6;
-// The processor ignores this bit.
+// The processor ignores the next two bits.
 #[verus_verify]
 const SHARED: u64 = 1 << 52;
+#[verus_verify]
+const DEVICE: u64 = 1 << 53;
 #[verus_verify]
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
@@ -34,7 +36,8 @@ const _: () = assert!(
 );
 
 // One entry of a nested table at any level. An owned entry's frame belongs to the guest alone; a
-// shared one belongs to the image the guest started from and admits no write anywhere below it.
+// shared one belongs to the image the guest started from and admits no write anywhere below it. A
+// device entry names registers, not memory.
 #[verus_verify]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Entry(u64);
@@ -45,6 +48,7 @@ pub enum State {
     Absent,
     Owned(u64),
     Shared(u64),
+    Device,
 }
 
 verus! {
@@ -62,6 +66,8 @@ impl Entry {
         let address = self.0 & ADDRESS;
         if self.0 & READ == 0 {
             State::Absent
+        } else if self.0 & DEVICE != 0 {
+            State::Device
         } else if self.0 & SHARED != 0 {
             State::Shared(address)
         } else {
@@ -79,9 +85,11 @@ proof fn lemma_bits()
         IGNORE_GUEST_TYPE == 0x40,
         READ | WRITE | EXECUTE == 7,
         SHARED == 0x0010_0000_0000_0000,
+        DEVICE == 0x0020_0000_0000_0000,
 {
     assert(1u64 << 0 == 1 && 1u64 << 1 == 2 && 1u64 << 2 == 4 && 6u64 << 3 == 0x30
-        && 1u64 << 6 == 0x40 && 1u64 | 2 | 4 == 7 && 1u64 << 52 == 0x0010_0000_0000_0000) by (bit_vector);
+        && 1u64 << 6 == 0x40 && 1u64 | 2 | 4 == 7 && 1u64 << 52 == 0x0010_0000_0000_0000
+        && 1u64 << 53 == 0x0020_0000_0000_0000) by (bit_vector);
 }
 
 proof fn lemma_entry(address: u64)
@@ -101,10 +109,31 @@ proof fn lemma_entry(address: u64)
         &&& kept | 1 | 2 | 4 | 0x30 | 0x40 == kept | 0x77
         &&& (kept | 1 | 2 | 4) & 1 == 1
         &&& (kept | 1 | 2 | 4) & 0x0010_0000_0000_0000 == 0
+        &&& (kept | 1 | 2 | 4) & 0x0020_0000_0000_0000 == 0
         &&& (kept | 1 | 2 | 4) & 0x000f_ffff_ffff_f000 == kept
         &&& (kept | 1 | 2 | 4 | 0x30 | 0x40) & 1 == 1
         &&& (kept | 1 | 2 | 4 | 0x30 | 0x40) & 0x0010_0000_0000_0000 == 0
+        &&& (kept | 1 | 2 | 4 | 0x30 | 0x40) & 0x0020_0000_0000_0000 == 0
         &&& (kept | 1 | 2 | 4 | 0x30 | 0x40) & 0x000f_ffff_ffff_f000 == kept
+    }) by (bit_vector);
+}
+
+proof fn lemma_device(address: u64)
+    ensures
+        ({
+            let entry = Entry((address & ADDRESS) | READ | WRITE | IGNORE_GUEST_TYPE | DEVICE);
+            &&& entry.spec_state() == State::Device
+            &&& entry.0 == proof::frame(address) | 0x0020_0000_0000_0043
+            &&& entry.0 & EXECUTE == 0
+        }),
+{
+    lemma_bits();
+    let kept = address & 0x000f_ffff_ffff_f000;
+    assert(kept == address & 0x000f_ffff_ffff_f000 ==> {
+        &&& kept | 1 | 2 | 0x40 | 0x0020_0000_0000_0000 == kept | 0x0020_0000_0000_0043
+        &&& (kept | 1 | 2 | 0x40 | 0x0020_0000_0000_0000) & 1 == 1
+        &&& (kept | 1 | 2 | 0x40 | 0x0020_0000_0000_0000) & 0x0020_0000_0000_0000 != 0
+        &&& (kept | 1 | 2 | 0x40 | 0x0020_0000_0000_0000) & 4 == 0
     }) by (bit_vector);
 }
 
@@ -129,6 +158,7 @@ proof fn lemma_shared(bits: u64)
         &&& shared & 2 == 0
         &&& shared & 1 == bits & 1
         &&& shared & 0x0010_0000_0000_0000 != 0
+        &&& shared & 0x0020_0000_0000_0000 == bits & 0x0020_0000_0000_0000
         &&& shared & 0x000f_ffff_ffff_f000 == bits & 0x000f_ffff_ffff_f000
     }) by (bit_vector);
 }
@@ -164,6 +194,19 @@ impl Entry {
         Self(address & ADDRESS | READ | WRITE | EXECUTE | WRITE_BACK | IGNORE_GUEST_TYPE)
     }
 
+    // Uncacheable whatever the guest's own tables say, and never executable.
+    #[verus_spec(r => ensures
+        r.spec_state() == State::Device,
+        r.spec_bits() == proof::frame(address) | 0x0020_0000_0000_0043,
+        r.spec_bits() & 4 == 0,
+    )]
+    pub const fn device(address: u64) -> Self {
+        proof! {
+            lemma_device(address);
+        }
+        Self(address & ADDRESS | READ | WRITE | IGNORE_GUEST_TYPE | DEVICE)
+    }
+
     #[verus_spec(r => ensures
         !r.writable(),
         self.spec_state() matches State::Owned(address) ==> r.spec_state() == State::Shared(address),
@@ -197,6 +240,8 @@ impl Entry {
         let address = self.0 & ADDRESS;
         if self.0 & READ == 0 {
             State::Absent
+        } else if self.0 & DEVICE != 0 {
+            State::Device
         } else if self.0 & SHARED != 0 {
             State::Shared(address)
         } else {

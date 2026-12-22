@@ -5,9 +5,10 @@ use core::sync::atomic::{Ordering, fence};
 
 use pci_config::Address;
 use register_bits::{u32_halves, usize_from_u64};
+pub use vtd::RemappedMsi;
 use vtd::{
     AddressWidth, Capability, ContextEntry, ExtendedCapability, FaultRecording, FaultStatus,
-    InterruptEntry, InvalidationDescriptor, InvalidationQueueSlot, RemappedMsi, RootEntry, Version,
+    InterruptEntry, InvalidationDescriptor, InvalidationQueueSlot, RootEntry, Version,
     compatibility_interrupts_enabled, enable_interrupt_remapping, enable_translation,
     fault_event_control, global_command, global_status, interrupt_remapping_enabled,
     interrupt_table_address, interrupt_table_pointer_set, invalidation_queue_address,
@@ -17,6 +18,7 @@ use vtd::{
 use x86_apic::vector::InterruptVector;
 
 use crate::arch::x86_64::paging::ReleasableDevice;
+use crate::arch::x86_64::vmx::Guest;
 use crate::mm::{DmaMappingOwner, DmaSegment, IommuTable, PublishedIommuTable, TableWalks};
 
 const DOMAINS: usize = 8;
@@ -30,6 +32,9 @@ const POLL_LIMIT: u32 = 1_000_000;
 
 const PAGE: u64 = 4096;
 
+// The level whose entries each cover a gigabyte.
+const GIGABYTE: u8 = 2;
+
 const ENTRIES: usize = (PAGE / 8) as usize;
 
 const ENTRY_BYTES: u64 = 16;
@@ -39,6 +44,9 @@ const INVALIDATION_COMPLETE: u32 = 1;
 // Allocated whole, so mapping never allocates; each 2 MiB region costs a leaf.
 const TABLE_LIMIT: usize = 24;
 const TABLE_MASK: u32 = (1 << TABLE_LIMIT) - 1;
+
+// A device's write from here up is a message, whatever its domain maps.
+const MESSAGE_START: u64 = 0xfee0_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -225,6 +233,8 @@ struct ActiveDomain {
     owner: DmaMappingOwner,
     tables: u32,
     mappings: usize,
+    // The domain walks a guest's own nested tables.
+    guest: bool,
     interrupts: Option<InterruptRoutes>,
 }
 
@@ -460,6 +470,9 @@ impl Vtd {
     ) -> Result<(), SegmentChangeError> {
         self.verify_idle_queue()
             .map_err(SegmentChangeError::Refused)?;
+        if self.active_mut(slot).guest {
+            return Err(SegmentChangeError::Refused(Error::MappingOverlap));
+        }
         let staged = blocks
             .iter_mut()
             .flat_map(|block| block.iter_mut())
@@ -484,6 +497,46 @@ impl Vtd {
             return Err(SegmentChangeError::Retained(reason));
         }
         Ok(())
+    }
+
+    // The unit ignores the memory type bits a nested entry carries, so it walks the guest's tables
+    // from the gigabyte down. A failure after the loan leaves the domain to `park`.
+    fn map_guest(&mut self, slot: usize, guest: &mut Guest) -> Result<(), SegmentChangeError> {
+        self.verify_idle_queue()
+            .map_err(SegmentChangeError::Refused)?;
+        let memory = guest.memory_mut();
+        let (capability, width) = (self.capability, self.width);
+        let walks = if self.extended.page_walk_coherent() {
+            TableWalks::Coherent
+        } else {
+            TableWalks::Uncached
+        };
+        let domain = self.active_mut(slot);
+        if domain.mappings != 0 || domain.guest {
+            return Err(SegmentChangeError::Refused(Error::MappingOverlap));
+        }
+        if memory.bytes() > MESSAGE_START || !width.covers_on(capability, memory.bytes() - 1) {
+            return Err(SegmentChangeError::Refused(Error::OutsideAddressWidth));
+        }
+        if !memory.lend(domain.owner, walks) {
+            return Err(SegmentChangeError::Refused(Error::InvalidRange));
+        }
+        domain.guest = true;
+        for (at, table) in memory.gigabytes() {
+            let parent = self
+                .table_for(slot, at, GIGABYTE + 1)
+                .map_err(SegmentChangeError::Retained)?;
+            let index = (slot * TABLE_LIMIT + parent) * ENTRIES
+                + usize::from(self.width.index(at, GIGABYTE));
+            if !self
+                .tables
+                .write_u64(index, second_level::table_pointer(table))
+            {
+                return Err(SegmentChangeError::Retained(Error::OutOfTables));
+            }
+        }
+        self.invalidate([IOTLB])
+            .map_err(SegmentChangeError::Retained)
     }
 
     fn stage_segment<const DEVICE_READS: bool, const DEVICE_WRITES: bool>(
@@ -845,6 +898,7 @@ impl Vtd {
         &mut self,
         function: Address,
         blocks: &mut [&mut [DmaSegment]],
+        guest: Option<&mut Guest>,
     ) -> Result<(), Error> {
         if !self.is_boundary_active() {
             return Err(Error::InterruptBoundaryLost);
@@ -862,7 +916,10 @@ impl Vtd {
             }
             mapped += 1;
         }
-        if mapped != domain.mappings {
+        let lent = guest
+            .map(Guest::memory_mut)
+            .filter(|memory| memory.is_lent_to(domain.owner));
+        if mapped != domain.mappings || lent.is_some() != domain.guest {
             return Err(Error::MappingSetMismatch);
         }
         if let Some(routes) = domain.interrupts {
@@ -899,6 +956,9 @@ impl Vtd {
                 segment.release_mapping(domain.owner),
                 "a retiring domain lost a checked mapping"
             );
+        }
+        if let Some(memory) = lent {
+            memory.reclaim(domain.owner);
         }
         self.domains[slot] = None;
         if !shared {
@@ -942,6 +1002,7 @@ impl Vtd {
             owner,
             tables: 1,
             mappings: 0,
+            guest: false,
             interrupts: None,
         });
         self.buses[context] = Some(bus);
@@ -972,10 +1033,28 @@ impl Vtd {
         domain: usize,
         page: u64,
     ) -> Result<(), Error> {
+        let table = self.table_for(domain, page, 1)?;
+        let slot =
+            (domain * TABLE_LIMIT + table) * ENTRIES + usize::from(self.width.index(page, 0));
+        if second_level::is_present(self.tables.read_u64(slot).ok_or(Error::OutOfTables)?) {
+            return Err(Error::MappingOverlap);
+        }
+        if self
+            .tables
+            .write_u64(slot, second_level::pte(page, DEVICE_READS, DEVICE_WRITES))
+        {
+            Ok(())
+        } else {
+            Err(Error::OutOfTables)
+        }
+    }
+
+    // The table below the entry for `page` at level `lowest`, with every missing one made.
+    fn table_for(&mut self, domain: usize, page: u64, lowest: u8) -> Result<usize, Error> {
         let mut table = 0usize;
         let first = domain * TABLE_LIMIT;
         let top = self.width.levels() - 1;
-        for level in (1..=top).rev() {
+        for level in (lowest..=top).rev() {
             let slot = (first + table) * ENTRIES + usize::from(self.width.index(page, level));
             let entry = self.tables.read_u64(slot).ok_or(Error::OutOfTables)?;
             table = if second_level::is_present(entry) {
@@ -997,18 +1076,7 @@ impl Vtd {
                 child
             };
         }
-        let slot = (first + table) * ENTRIES + usize::from(self.width.index(page, 0));
-        if second_level::is_present(self.tables.read_u64(slot).ok_or(Error::OutOfTables)?) {
-            return Err(Error::MappingOverlap);
-        }
-        if self
-            .tables
-            .write_u64(slot, second_level::pte(page, DEVICE_READS, DEVICE_WRITES))
-        {
-            Ok(())
-        } else {
-            Err(Error::OutOfTables)
-        }
+        Ok(table)
     }
 
     fn unmap_page(&mut self, domain: usize, page: u64) -> Result<(), Error> {
@@ -1309,6 +1377,12 @@ impl DmaSpace<'_> {
         access: impl Fn(usize) -> DmaAccess,
     ) -> Result<(), SegmentChangeError> {
         self.unit.map_segments(self.slot, &mut [segments], access)
+    }
+
+    // Every page of the guest's RAM, each at its guest physical address.
+    #[must_use = "the device reaches the guest only once every page is mapped"]
+    pub fn map_guest(&mut self, guest: &mut Guest) -> Result<(), SegmentChangeError> {
+        self.unit.map_guest(self.slot, guest)
     }
 
     #[must_use = "a still-mapped segment is still reachable by the device"]

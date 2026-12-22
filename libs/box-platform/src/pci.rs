@@ -7,9 +7,10 @@ use crate::virtio_device::{
     REGISTER_BYTES,
 };
 
-pub const SLOTS: usize = 4;
+// A device the guest owns takes the slot after these.
+pub const SLOTS: usize = 3;
 
-pub(crate) const INTERRUPT_LINES: [u8; SLOTS] = [5, 10, 11, 12];
+pub(crate) const INTERRUPT_LINES: [u8; SLOTS + 1] = [5, 10, 11, 12];
 
 const HOST_BRIDGE: u32 = 0x0008_1b36;
 const HOST_BRIDGE_CLASS: u32 = 0x0600_0000;
@@ -19,20 +20,21 @@ const FIRST_WINDOW: u32 = 0xc000;
 const WINDOW_STRIDE: u32 = 0x400;
 const PORT_WINDOW: u32 = 1;
 const CAPABILITY_LIST: u32 = 1 << 20;
-const INTERRUPT_STATUS: u32 = 1 << 19;
-const INTERRUPT_PIN_A: u32 = 1 << 8;
+pub(crate) const INTERRUPT_STATUS: u32 = 1 << 19;
+pub(crate) const INTERRUPT_PIN_A: u32 = 1 << 8;
 
-const SUBSYSTEM: u16 = 0x2c;
+pub(crate) const SUBSYSTEM: u16 = 0x2c;
 const CAPABILITIES: u16 = 0x34;
-const INTERRUPT: u16 = 0x3c;
+pub(crate) const INTERRUPT: u16 = 0x3c;
 const FIRST_CAPABILITY: u16 = 0x40;
 const CAPABILITY_STRIDE: u16 = 20;
 const VENDOR_CAPABILITY: u32 = 0x09;
 
-mod command {
+pub(crate) mod command {
     pub(super) const PORT_SPACE: u16 = 1;
-    pub(super) const BUS_MASTER: u16 = 1 << 2;
-    pub(super) const INTERRUPT_DISABLE: u16 = 1 << 10;
+    pub(crate) const MEMORY_SPACE: u16 = 1 << 1;
+    pub(crate) const BUS_MASTER: u16 = 1 << 2;
+    pub(crate) const INTERRUPT_DISABLE: u16 = 1 << 10;
     pub(super) const WRITABLE: u16 = PORT_SPACE | BUS_MASTER | INTERRUPT_DISABLE;
 }
 

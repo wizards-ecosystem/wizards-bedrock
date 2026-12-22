@@ -70,7 +70,9 @@ pub(super) fn surrender(frame: usize, arena: ArenaIndex, next: Link) {
 
 pub(super) fn quarantine(frame: usize, arena: ArenaIndex) {
     let Some(record) = read(frame).quarantined(arena) else {
-        panic!("frame {frame} was quarantined while it is no writable data frame of its arena");
+        panic!(
+            "frame {frame} was quarantined while it is no writable data or table frame of its arena"
+        );
     };
     write(frame, record);
 }

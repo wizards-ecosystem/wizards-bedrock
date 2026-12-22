@@ -10,6 +10,7 @@ use wost::arch::current::cpu;
 use wost::arch::current::paging::{DeviceMapping, ReleasableDevice};
 use wost::arch::current::pci as platform_pci;
 use wost::arch::current::pci::DmaHandoffFenceError;
+use wost::arch::current::vmx::Guest;
 use wost::arch::current::vtd::{
     DmaDomain, DmaSpace, Establishment, InterruptIsolation, Retargeting, Vtd,
 };
@@ -573,6 +574,18 @@ pub(crate) fn release_candidate_blocks(
     device: &pci::Device,
     blocks: &mut [&mut [DmaSegment]],
 ) -> bool {
+    retire(device, blocks, None)
+}
+
+pub(crate) fn release_guest(device: &pci::Device, guest: &mut Guest) -> bool {
+    retire(device, &mut [], Some(guest))
+}
+
+fn retire(
+    device: &pci::Device,
+    blocks: &mut [&mut [DmaSegment]],
+    guest: Option<&mut Guest>,
+) -> bool {
     let mut fabric = INSTALLED.lock();
     let at = device.at().function_base();
     let Some((slot, unit)) = fabric
@@ -583,7 +596,8 @@ pub(crate) fn release_candidate_blocks(
         return blocks
             .iter()
             .flat_map(|block| block.iter())
-            .all(|segment| !segment.has_mapping());
+            .all(|segment| !segment.has_mapping())
+            && guest.is_none_or(|guest| !guest.has_device());
     };
     if unit.state != InstalledState::Ready {
         return false;
@@ -592,7 +606,7 @@ pub(crate) fn release_candidate_blocks(
         warn!("iommu: requester {at} could not prove retirement fencing: {reason}");
         return false;
     }
-    if let Err(reason) = unit.isolation.park(at, blocks) {
+    if let Err(reason) = unit.isolation.park(at, blocks, guest) {
         warn!("iommu: requester {at} could not retire its domain: {reason}");
         unit.state = InstalledState::Quarantined;
         return false;

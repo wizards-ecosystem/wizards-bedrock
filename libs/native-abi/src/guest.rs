@@ -3,6 +3,64 @@ pub const MAX_RAM: u64 = 64 << 30;
 // The largest `GuestRead` or `GuestWrite`.
 pub const COPY_BYTES: usize = 4096;
 
+// Where the memory of a guest's own device shows. Such a guest has less RAM, because a device's
+// write from 0xfee0_0000 up is a message and never reaches memory.
+pub const DEVICE_WINDOW: u64 = 0xe000_0000;
+pub const DEVICE_WINDOW_BYTES: u64 = 0x1000_0000;
+pub const MAX_DEVICE_RAM: u64 = 3 << 30;
+
+pub const DEVICE_BARS: usize = 6;
+
+// What `GuestAttach` writes. The three words are as configuration space holds them.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct DeviceFacts {
+    pub identity: u32,
+    pub class: u32,
+    pub subsystem: u32,
+    pub bars: [DeviceBar; DEVICE_BARS],
+}
+
+// `register` holds the guest physical address and the type bits below it. A bar that is absent, or
+// the upper half of the one before it, has no bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct DeviceBar {
+    pub register: u64,
+    pub bytes: u64,
+}
+
+impl DeviceFacts {
+    pub const WORDS: usize = 2 + 2 * DEVICE_BARS;
+    pub const BYTES: usize = 8 * Self::WORDS;
+
+    pub fn encode(&self) -> [u8; Self::BYTES] {
+        let mut words = [0; Self::WORDS];
+        words[0] = u64::from(self.identity) | u64::from(self.class) << 32;
+        words[1] = u64::from(self.subsystem);
+        for (pair, bar) in words[2..].chunks_exact_mut(2).zip(self.bars) {
+            pair.copy_from_slice(&[bar.register, bar.bytes]);
+        }
+        let mut bytes = [0; Self::BYTES];
+        for (into, word) in bytes.chunks_exact_mut(8).zip(words) {
+            into.copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; Self::BYTES]) -> Self {
+        let (words, _) = bytes.as_chunks::<8>();
+        let word = |index: usize| u64::from_le_bytes(words[index]);
+        Self {
+            identity: word(0) as u32,
+            class: (word(0) >> 32) as u32,
+            subsystem: word(1) as u32,
+            bars: core::array::from_fn(|index| DeviceBar {
+                register: word(2 + 2 * index),
+                bytes: word(3 + 2 * index),
+            }),
+        }
+    }
+}
+
 // The code segment selector at `GuestStart`; the data selector follows it in the same table.
 pub const START_CODE: u16 = 0x10;
 pub const START_DATA: u16 = 0x18;
@@ -92,6 +150,8 @@ pub enum Event {
     NoMemory,
     // An operation this machine does not carry, such as string port access.
     Unsupported { reason: u16 },
+    // The guest's device sent a message; several since the last run count as one.
+    DeviceMessage,
 }
 
 // What `GuestRun` answers when it is not a negative status.
@@ -126,6 +186,7 @@ impl Exit {
             Event::OutsideRam { page } => 7 | page << PAYLOAD_SHIFT,
             Event::NoMemory => 8,
             Event::Unsupported { reason } => 9 | (reason as u64) << PAYLOAD_SHIFT,
+            Event::DeviceMessage => 10,
         };
         if self.interruptible {
             body | INTERRUPTIBLE
@@ -160,6 +221,7 @@ impl Exit {
             },
             (8, _) => Event::NoMemory,
             (9, _) => Event::Unsupported { reason: port },
+            (10, _) => Event::DeviceMessage,
             _ => return Err(crate::ring::status::UNAVAILABLE),
         };
         Ok(Self {

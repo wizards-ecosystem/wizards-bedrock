@@ -8,7 +8,7 @@ use pci_config::{Address, Capabilities, Msix, MsixControl};
 use timebase::PollLimit;
 use wost::arch::current::{
     pci::{MappedBar, read},
-    vtd::DmaAccess,
+    vtd::{DmaAccess, RemappedMsi},
 };
 use wost::mm::DmaSegment;
 use wost::mmio::MmioError;
@@ -16,7 +16,7 @@ use wost::mmio::MmioError;
 use crate::arch::current::vector;
 use crate::pci::{self, Function, MemoryBarAdmission};
 use crate::thread::ThreadContext;
-use crate::{iommu, mem, time, warn};
+use crate::{iommu, time, warn};
 
 pub(super) struct Device {
     lease: pci::Device,
@@ -60,18 +60,18 @@ impl Device {
     pub(super) fn claim(context: &mut ThreadContext, function: &Function) -> Option<Self> {
         let mut lease = pci::lease(function.at).ok()?;
         let Some(msix) = discover_msix(&lease, function) else {
-            release(lease, true);
+            pci::return_lease(lease, true);
             return None;
         };
         let table_bar = usize::from(msix.table().bar());
         if table_bar == 0 || lease.verify_bus_master_fence().is_err() {
-            release(lease, table_bar == 0);
+            pci::return_lease(lease, table_bar == 0);
             return None;
         }
         let registers = match pci::open_memory_bar(&mut lease, context, 0) {
             MemoryBarAdmission::Admitted(mapping) => mapping,
             other => {
-                release(lease, matches!(other, MemoryBarAdmission::Refused));
+                pci::return_lease(lease, matches!(other, MemoryBarAdmission::Refused));
                 return None;
             }
         };
@@ -83,8 +83,8 @@ impl Device {
                 msix,
             },
             other => {
-                let released = retire_bar(context, registers);
-                release(
+                let released = pci::retire_bar(context, registers);
+                pci::return_lease(
                     lease,
                     released && matches!(other, MemoryBarAdmission::Refused),
                 );
@@ -142,7 +142,7 @@ impl Device {
             message
         };
 
-        self.program_interrupt(message.address, message.data)?;
+        self.program_interrupt(message)?;
         self.configure(pages)?;
         Ok(())
     }
@@ -173,37 +173,12 @@ impl Device {
         Err(Error::Reset)
     }
 
-    fn program_interrupt(&mut self, address: u32, data: u32) -> Result<(), Error> {
+    fn program_interrupt(&mut self, message: RemappedMsi) -> Result<(), Error> {
         self.lease
             .set_msix(self.msix, MsixControl::Masked)
             .ok_or(Error::Interrupt)?;
-        let range = self.msix.table();
-        let entry = |index: u16| {
-            range
-                .offset_for(u32::from(index) * Msix::ENTRY_BYTES, Msix::ENTRY_BYTES)
-                .ok_or(Error::Interrupt)
-        };
-        for index in 0..self.msix.vectors() {
-            let control = entry(index)? + 12;
-            self.table.write_u32(control, 1)?;
-            if self.table.read_u32(control)? & 1 != 1 {
-                return Err(Error::Interrupt);
-            }
-        }
-        let base = entry(0)?;
-        self.table.write_u32(base, address)?;
-        self.table.write_u32(base + 4, 0)?;
-        self.table.write_u32(base + 8, data)?;
-        if self.table.read_u32(base)? != address
-            || self.table.read_u32(base + 4)? != 0
-            || self.table.read_u32(base + 8)? != data
-        {
-            return Err(Error::Interrupt);
-        }
-        self.table.write_u32(base + 12, 0)?;
-        if self.table.read_u32(base + 12)? & 1 != 0 {
-            return Err(Error::Interrupt);
-        }
+        pci::program_messages(&mut self.table, self.msix, core::iter::once(message))
+            .ok_or(Error::Interrupt)?;
         self.registers.write_u32(r::IVAR, r::IVAR_PAIR)?;
         self.registers.write_u32(r::EIAC, r::INTERRUPT_QUEUES)?;
         self.registers.write_u32(r::IAM, 0)?;
@@ -344,27 +319,4 @@ fn discover_msix(lease: &pci::Device, function: &Function) -> Option<Msix> {
         }
     }
     msix
-}
-
-fn retire_bar(context: &mut ThreadContext, mapping: MappedBar) -> bool {
-    match mem::unmap_mapped_pci_bar_exact(context, mapping) {
-        mem::MappedPciBarRetirement::Retired => true,
-        mem::MappedPciBarRetirement::Quarantined => false,
-        mem::MappedPciBarRetirement::Retained(mapping) => {
-            pci::retain_mapping(pci::MappingQuarantine::Bar {
-                _bar: mapping.into_releasable(),
-            });
-            false
-        }
-    }
-}
-
-fn release(lease: pci::Device, reusable: bool) {
-    if reusable {
-        if let Some((_, retained)) = lease.release().into_retained() {
-            pci::retain_failed_release(retained);
-        }
-    } else {
-        pci::retain_failed_release(lease);
-    }
 }

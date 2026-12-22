@@ -232,14 +232,15 @@ impl InterruptController {
         self.master.pending(self.cascaded()).is_some()
     }
 
-    pub(crate) fn acknowledge(&mut self) -> Option<u8> {
+    // The line the processor takes, and its vector.
+    pub(crate) fn acknowledge(&mut self) -> Option<(u8, u8)> {
         let line = self.master.pending(self.cascaded())?;
         if line != CASCADE {
-            return Some(self.master.accept(line));
+            return Some((line, self.master.accept(line)));
         }
         let inner = self.slave.pending(0)?;
         self.master.accept(line);
-        Some(self.slave.accept(inner))
+        Some((LINES + inner, self.slave.accept(inner)))
     }
 
     pub(crate) fn read_command(&self, chip: Chip) -> u8 {

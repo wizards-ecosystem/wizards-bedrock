@@ -701,6 +701,7 @@ pub enum Call {
     GuestRun,
     GuestRead,
     GuestWrite,
+    GuestAttach,
     Unknown(u64),
 }
 
@@ -731,6 +732,7 @@ impl Call {
             23 => Self::GuestRun,
             24 => Self::GuestRead,
             25 => Self::GuestWrite,
+            26 => Self::GuestAttach,
             other => Self::Unknown(other),
         }
     }
@@ -761,6 +763,7 @@ impl Call {
             Self::GuestRun => 23,
             Self::GuestRead => 24,
             Self::GuestWrite => 25,
+            Self::GuestAttach => 26,
             Self::Unknown(other) => other,
         }
     }

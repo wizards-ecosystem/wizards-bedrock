@@ -1,5 +1,5 @@
 use crate::{
-    ACPI_TABLE_BYTES, ACPI_TABLES, BlockAccess, BlockOperation, Device, Effect, Fault,
+    ACPI_TABLE_BYTES, ACPI_TABLES, BlockAccess, BlockOperation, Device, Effect, Facts, Fault,
     GENERATION_ID, GuestMemory, Outcome, Platform, Request, Width, Work, write_acpi_tables,
 };
 
@@ -75,7 +75,7 @@ struct Guest {
 impl Guest {
     fn new(device: Device) -> Self {
         let mut guest = Self {
-            platform: Platform::new([None, Some(device), None, None], 0, 0),
+            platform: Platform::new([None, Some(device), None], None, 0, 0),
             ram: Ram::new(),
         };
         guest.start_interrupts();
@@ -342,6 +342,49 @@ fn interrupts_nest_by_priority_and_level_lines_repeat() {
         guest.output(port, Width::Byte, 0x20);
     }
     assert_eq!(guest.platform.acknowledge_interrupt(), None);
+}
+
+#[test]
+fn each_message_of_an_owned_device_interrupts_once() {
+    const LINE: u8 = 12;
+    let mut guest = Guest::new(disk());
+    let mut bars = [(0, 0); 6];
+    bars[0] = (0xe000_0004, 0x4000);
+    let facts = Facts {
+        identity: 0x0010_1b36,
+        class: 0x0108_0202,
+        subsystem: 0x1100_1af4,
+        bars,
+    };
+    guest.platform = Platform::new([None; 3], Some(facts), 0, 0);
+    guest.start_interrupts();
+    let select = |register: u32| 1 << 31 | 4 << 11 | register;
+    for (register, sized) in [(0x10, 0xffff_c004), (0x14, u32::MAX), (0x18, 0)] {
+        guest.output(0xcf8, Width::Long, select(register));
+        guest.output(0xcfc, Width::Long, u32::MAX);
+        assert_eq!(guest.input(0xcfc, Width::Long), sized, "{register:#x}");
+    }
+
+    let vector = Some(VECTOR_BASE + LINE);
+    guest.platform.raise_message();
+    assert_eq!(guest.platform.acknowledge_interrupt(), vector);
+    guest.platform.raise_message();
+    assert_eq!(guest.platform.acknowledge_interrupt(), None, "in service");
+    for port in [0xa0, 0x20] {
+        guest.output(port, Width::Byte, 0x20);
+    }
+    assert_eq!(guest.platform.acknowledge_interrupt(), vector, "lost");
+    for port in [0xa0, 0x20] {
+        guest.output(port, Width::Byte, 0x20);
+    }
+    assert!(!guest.platform.interrupt_pending(), "repeated");
+
+    guest.output(0xcf8, Width::Long, select(4));
+    guest.output(0xcfc, Width::Long, 1 << 10);
+    guest.platform.raise_message();
+    assert!(!guest.platform.interrupt_pending(), "disabled");
+    guest.output(0xcfc, Width::Long, 0);
+    assert_eq!(guest.platform.acknowledge_interrupt(), vector, "enabled");
 }
 
 #[test]

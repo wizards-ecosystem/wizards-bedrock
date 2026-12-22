@@ -116,6 +116,8 @@ pub enum Report {
     Killed { subject: u16 },
     // The monitor ended without the guest powering off.
     Crashed { subject: u16, detail: u32 },
+    // What the guest read back from the device it owns, by the start of its digest.
+    Drive { subject: u16, prefix: u32 },
 }
 
 const TAG: u64 = 0xb0;
@@ -135,6 +137,7 @@ impl Report {
             Self::Ended { subject, boots } => (10, subject, boots),
             Self::Killed { subject } => (11, subject, 0),
             Self::Crashed { subject, detail } => (12, subject, detail),
+            Self::Drive { subject, prefix } => (13, subject, prefix),
         };
         TAG << 56 | kind << 48 | (subject as u64) << 32 | value as u64
     }
@@ -178,6 +181,10 @@ impl Report {
             12 => Self::Crashed {
                 subject,
                 detail: value,
+            },
+            13 => Self::Drive {
+                subject,
+                prefix: value,
             },
             _ => return None,
         })

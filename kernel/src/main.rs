@@ -33,6 +33,7 @@ mod nvme;
 mod nvme_driver;
 mod object;
 mod panic;
+mod passthrough;
 mod pci;
 mod process;
 mod processors;

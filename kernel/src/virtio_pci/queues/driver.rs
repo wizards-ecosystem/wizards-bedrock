@@ -810,38 +810,9 @@ impl Device {
                 destinations,
             )
             .map_err(Error::Route)?;
-        let table = self.msix.table();
-        let vectors = self.msix.vectors();
-        let registers = self.bar(table.bar()).ok_or(Error::Interrupt)?;
-        for index in 0..vectors {
-            let relative = u32::from(index) * Msix::ENTRY_BYTES;
-            let entry = table
-                .offset_for(relative, Msix::ENTRY_BYTES)
-                .ok_or(Error::Interrupt)?;
-            registers.write_u32(entry + 12, 1)?;
-            if registers.read_u32(entry + 12)? & 1 == 0 {
-                return Err(Error::Interrupt);
-            }
-        }
-        for (index, message) in messages.enumerate() {
-            let entry = table
-                .offset_for(index as u32 * Msix::ENTRY_BYTES, Msix::ENTRY_BYTES)
-                .ok_or(Error::Interrupt)?;
-            registers.write_u32(entry, message.address)?;
-            registers.write_u32(entry + 4, 0)?;
-            registers.write_u32(entry + 8, message.data)?;
-            if registers.read_u32(entry)? != message.address
-                || registers.read_u32(entry + 4)? != 0
-                || registers.read_u32(entry + 8)? != message.data
-            {
-                return Err(Error::Interrupt);
-            }
-            registers.write_u32(entry + 12, 0)?;
-            if registers.read_u32(entry + 12)? & 1 != 0 {
-                return Err(Error::Interrupt);
-            }
-        }
-        Ok(())
+        let msix = self.msix;
+        let registers = self.bar(msix.table().bar()).ok_or(Error::Interrupt)?;
+        pci::program_messages(registers, msix, messages).ok_or(Error::Interrupt)
     }
 
     fn stop(

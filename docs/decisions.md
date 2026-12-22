@@ -1656,6 +1656,35 @@ number and is added here, as one entry or as an amending id on the entry it chan
   counted until it unmasks the line. Linux ends the interrupt first and unmasks the line last, so a
   period counted from the end can pass inside the handler. The rule holds for one-shot ticks too,
   which are never dropped. A box boots with `loglevel=5`, since each printed character costs exits.
+- **D-950** The kernel holds one spare device for guests, the first function in enumeration order
+  that passes a fixed rule. An NVMe controller counts as spare only when it comes after the one
+  storage chose. A device is granted to a world under a generation by a ring operation, as the NVMe
+  and 82574L functions are, so no new object type exists. A list of devices waits for a machine
+  that has two to hand over.
+- **D-951** A device that a guest owns must have MSI-X, whose table the kernel keeps on pages that
+  the guest cannot reach. The vector mask and pending bit hold a second message without loss. Not
+  every device can mask MSI, so a function with MSI alone is refused.
+- **D-952** A device's DMA domain links the guest's nested tables below the top level instead of
+  building a second set. The processor and the device then cannot disagree about a page, and the
+  attach costs no table memory. The tables are on loan while the domain lives, so nothing changes
+  them, and an uncertain retirement keeps them with the frames.
+- **D-953** The device's registers sit at a guest address that the ABI fixes, `0xe0000000`, and
+  such a guest has at most 3 GiB of RAM. The monitor then passes no address that the kernel must
+  check. The window ends below `0xfee00000`, where the remapping unit takes a DMA write for an
+  interrupt.
+- **D-954** The guest sees no capabilities and takes the device's messages as a legacy interrupt
+  that is latched once for each message and drops at the acknowledgement. The platform has no APIC,
+  so Linux could not program a message anyway. A driver that needs one vector for each queue, as
+  virtio does, cannot use a device this way.
+- **D-955** A guest can make its device write to the interrupt route that the kernel gave it, and
+  no mask stops that. The handler takes bus mastering away after eight messages without a run of
+  the guest between them. A correct device sends at most two, one before the mask and one already
+  on its way, so the bound costs it nothing.
+- **D-956** The spare NVMe controller in `box-check` proves the mechanism, because QEMU gives it a
+  function level reset and Linux drives it by a legacy interrupt. Alpine's initial file system
+  lacks the NVMe module, so the module input is its module image. The host's `unsquashfs` reads it,
+  which costs a build tool but no decompressor in `xtask`. The Workstation machine has no spare
+  controller, so its orders leave these boxes out.
 - **D-960** Without a VirtIO block device the box media is a file on the NVMe volume, read through
   `OpenAt` and `Read`. A fenced NVMe driver world would need a second queue owner for one sequential
   read. The kernel returns 512 bytes a call and follows the cluster chain from its start each time,

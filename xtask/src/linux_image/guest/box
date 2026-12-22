@@ -84,6 +84,22 @@ while read -r command address peer; do
 		answer "disk ${sum%% *}" $?
 		rm -f /var/box.disk
 		;;
+	drive)
+		drive=/dev/nvme0n1
+		for _ in 1 2 3 4 5 6 7 8 9 10; do
+			[ -b "$drive" ] || sleep 1
+		done
+		wrote=
+		if [ "$address" = write ]; then
+			dd if=/dev/urandom of=/run/box.drive bs=1M count=1 2>/dev/null &&
+				dd if=/run/box.drive of="$drive" bs=1M oflag=direct conv=fsync 2>/dev/null
+			wrote=$(sha256sum </run/box.drive)
+			rm -f /run/box.drive
+		fi
+		sum=$(dd if="$drive" bs=1M count=1 iflag=direct 2>/dev/null | sha256sum) &&
+			[ "$sum" = "${wrote:-$sum}" ]
+		answer "drive ${sum%% *}" $?
+		;;
 	run)
 		prepare && crun --cgroup-manager=cgroupfs run --bundle "$bundle" box </dev/null
 		answer run $?

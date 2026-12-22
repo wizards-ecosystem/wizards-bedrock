@@ -4,10 +4,10 @@ use nvme::{ControllerStateError, DisabledRegisters, register};
 use pci_config::{
     Address, Bar, BarAuthority, BarAuthorityError, BarAuthorityFailure, BarEnableAccess,
     BarEnableError as ConfigBarEnableError, CommandAccess, CommandState, EnableError,
-    EnableFailure, FunctionAuthority, FunctionClaimError, FunctionClaims, FunctionReleaseError,
-    HandoffAccess, HandoffFenceError, HandoffFencePolicy, HandoffFenceReport, HeaderType, Msix,
-    MsixControl, ProbeAccess, ProbeError, ProbeFailure, ProbeRetry, ProbedBars, RestoreFailure,
-    StagedProbe, Window, header,
+    EnableFailure, FunctionAuthority, FunctionClaimError, FunctionClaims, FunctionLevelReset,
+    FunctionReleaseError, HandoffAccess, HandoffFenceError, HandoffFencePolicy, HandoffFenceReport,
+    HeaderType, Msix, MsixControl, ProbeAccess, ProbeError, ProbeFailure, ProbeRetry, ProbedBars,
+    ResetAccess, ResettingFunction, RestoreFailure, StagedProbe, Window, header,
 };
 use register_bits::u16_halves;
 
@@ -24,6 +24,8 @@ pub use doorbell::{Doorbell, DoorbellBank, DoorbellLoan, DoorbellRefusal};
 
 use self::config::{Access, LegacyPorts};
 use super::port::{self, Port, PortBlock};
+
+const BUS_MASTER: u16 = 1 << 2;
 
 const FUNCTION_CLAIMS: usize = pci_config::FUNCTION_AUTHORITY_LIMIT;
 
@@ -251,6 +253,11 @@ pub struct VirtioReset<'bar>(&'bar MappedBar);
 #[derive(Debug)]
 #[must_use = "82574L reset authority is consumed by DMA admission"]
 pub struct E1000eReset<'bar>(&'bar MappedBar);
+
+// A function that lost all its state while it could not master the bus.
+#[derive(Debug)]
+#[must_use = "function reset authority is consumed by DMA admission"]
+pub struct FunctionReset(Address);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NvmeObservationError {
@@ -566,6 +573,20 @@ pub fn admit_e1000e_bus_master(
     admit_reset_device(authority.0, domain, interrupts, state)
 }
 
+pub fn admit_reset_bus_master(
+    reset: FunctionReset,
+    bar: &MappedBar,
+    domain: DmaDomain<'_>,
+    interrupts: InterruptIsolation<'_>,
+    state: &mut CommandState,
+) -> Result<(), EnableError> {
+    let FunctionReset(function) = reset;
+    if function != domain.function() {
+        return Err(EnableError::Stale);
+    }
+    admit_reset_device(bar, domain, interrupts, state)
+}
+
 fn admit_reset_device(
     bar: &MappedBar,
     domain: DmaDomain<'_>,
@@ -657,6 +678,62 @@ pub fn verify_bus_master_fence(
     pci_config::verify_bus_master_fence(functions, &function.authority, state, |at, operation| {
         access.command(at, operation)
     })
+}
+
+// `None` while an earlier request of the function is still in flight.
+pub fn begin_reset(
+    function: &FunctionClaim,
+    state: &CommandState,
+    at: FunctionLevelReset,
+) -> Result<Option<ResettingFunction>, EnableError> {
+    let mut configuration = CONFIGURATION.lock_leaf();
+    let Configuration { access, functions } = &mut *configuration;
+    if !functions.holds(&function.authority) {
+        return Err(EnableError::Stale);
+    }
+    pci_config::begin_reset(
+        functions,
+        &function.authority,
+        state,
+        at,
+        |at, operation| match operation {
+            ResetAccess::Read => access.read(at),
+            ResetAccess::Write(value) => access.write(at, value),
+        },
+    )
+}
+
+// `None` while the function does not answer.
+pub fn finish_reset(
+    function: &FunctionClaim,
+    state: &CommandState,
+    resetting: &ResettingFunction,
+) -> Result<Option<FunctionReset>, EnableError> {
+    let mut configuration = CONFIGURATION.lock_leaf();
+    let Configuration { access, functions } = &mut *configuration;
+    let finished = pci_config::finish_reset(
+        functions,
+        &function.authority,
+        state,
+        resetting,
+        |at, operation| match operation {
+            ResetAccess::Read => access.read(at),
+            ResetAccess::Write(value) => access.write(at, value),
+        },
+    )?;
+    Ok(finished.map(|()| FunctionReset(function.address())))
+}
+
+// For a trap handler, which cannot reach the owner of the function's command lease. The next
+// retirement takes a command word without this bit as its own.
+pub fn revoke_bus_master(function: Address) {
+    let mut configuration = CONFIGURATION.lock_leaf();
+    let access = &mut configuration.access;
+    if let Some(at) = function.at(header::COMMAND)
+        && let Some(command) = access.command(at, CommandAccess::Read)
+    {
+        let _written = access.command(at, CommandAccess::Write(command as u16 & !BUS_MASTER));
+    }
 }
 
 pub fn set_msix(function: &FunctionClaim, capability: Msix, control: MsixControl) -> Option<()> {
