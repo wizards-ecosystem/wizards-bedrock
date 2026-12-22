@@ -77,6 +77,8 @@ impl Service {
 struct CompletionSignal {
     sequence: AtomicU64,
     producer: AtomicU64,
+    // The ring an interrupt wakes: for a block shard its bound process's, for a network pair one
+    // that waits for the next interrupt alone.
     target: SpinLock<Leaf, Option<QueueRef>>,
     waiters: WaitQueue,
     #[cfg(feature = "block-bench")]
@@ -424,9 +426,12 @@ impl Service {
             return;
         };
         let target = {
-            let target = signal.target.lock_leaf();
+            let mut target = signal.target.lock_leaf();
             signal.sequence.fetch_add(1, Ordering::Release);
-            *target
+            match self.kind {
+                virtio::Device::Block => *target,
+                virtio::Device::Network => target.take(),
+            }
         };
         signal.waiters.wake_one();
         if let Some(target) = target {
@@ -436,6 +441,30 @@ impl Service {
 
     pub(crate) fn interrupt_sequence(&self, cpu: usize) -> u64 {
         self.interrupts[cpu].sequence.load(Ordering::Acquire)
+    }
+
+    // Under the driver's lock, so a loan that ended cannot leave its ring for the next one. An
+    // interrupt either advanced the sequence read last here or finds the ring.
+    pub(crate) fn arm(
+        &self,
+        process: ProcessRef,
+        ring: QueueRef,
+        generation: u64,
+        shard: usize,
+        after: u64,
+    ) -> Result<(usize, u64), u32> {
+        let driver = self.state.lock();
+        let active = driver.active.as_ref().ok_or(status::DEAD)?;
+        active.connection.check_bound(process, generation)?;
+        if shard >= active.count {
+            return Err(status::BAD_HANDLE);
+        }
+        let cpu = active.connection.processors[shard];
+        let sequence = || self.interrupt_sequence(cpu) & SEQUENCE_MASK;
+        if sequence() == after {
+            *self.interrupts[cpu].target.lock_leaf() = Some(ring);
+        }
+        Ok((cpu, sequence()))
     }
 
     pub(crate) fn authorized_sequence(

@@ -5,7 +5,7 @@ use native_abi::witness::behaviour::NETWORK;
 use native_abi::witness::network::{self, BATCH, LANES, ROUNDS};
 use native_abi::{Call, PAGE_BYTES, Rights, wait, witness};
 use virtio::net::{CompletionSignal, Direction, ExchangeError, PAGES, PAIRS, Pair};
-use witness_rt::{Data, Entry};
+use witness_rt::{Data, Entry, Ring};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
@@ -27,6 +27,7 @@ static WORKERS: [Worker; LANES] = [const {
         finished: AtomicU64::new(0),
     }
 }; LANES];
+static RING: AtomicU64 = AtomicU64::new(0);
 static FIRST: AtomicUsize = AtomicUsize::new(0);
 static READY: AtomicUsize = AtomicUsize::new(0);
 static START: AtomicBool = AtomicBool::new(false);
@@ -186,6 +187,10 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     crate::event::until(CONTROL_TIMEOUT_NS, || {
         READY.load(Ordering::Acquire) == lanes
     })?;
+    // The second connection's worker takes the ring over, and waits on it.
+    if first == 1 {
+        RING.store(entry.ring(), Ordering::Relaxed);
+    }
     let start = uptime();
     START.store(true, Ordering::Release);
     crate::event::signal();
@@ -229,6 +234,7 @@ pub(super) fn thread(shard: usize) -> u64 {
         queue: lane.queue.load(Ordering::Relaxed),
         shard,
         deadline: 0,
+        ring: None,
     };
     let (warmup, samples) = if first == network::FENCED_START {
         (network::WARMUP, network::SAMPLES)
@@ -240,6 +246,8 @@ pub(super) fn thread(shard: usize) -> u64 {
     crate::event::signal();
     let result = warmed.and_then(|_| {
         crate::event::until(CONTROL_TIMEOUT_NS, || START.load(Ordering::Acquire))?;
+        let ring = RING.load(Ordering::Relaxed);
+        signal.ring = (ring != 0).then(|| Session::over(Ring::mapped(ring)));
         let first_sample = first + warmup;
         let finished = batches(
             &mut pair,
@@ -308,6 +316,7 @@ struct Signal {
     queue: u64,
     shard: usize,
     deadline: u64,
+    ring: Option<Session>,
 }
 
 impl CompletionSignal for Signal {
@@ -318,11 +327,27 @@ impl CompletionSignal for Signal {
     }
 
     fn wait(&mut self, _: Direction, sequence: u64) -> Result<u64, Failure> {
+        if let Some(session) = &mut self.ring {
+            return next_interrupt(session, self.queue, sequence);
+        }
         call(
             Call::NetworkWait,
             [self.queue, sequence, self.deadline, 0, 0],
         )
     }
+}
+
+pub(super) fn next_interrupt(
+    session: &mut Session,
+    queue: u64,
+    after: u64,
+) -> Result<u64, Failure> {
+    Ok(session
+        .submit(Submission {
+            second: after,
+            ..Submission::about(Opcode::NetworkInterrupt, 0, queue, 0)
+        })?
+        .value)
 }
 
 fn uptime() -> u64 {

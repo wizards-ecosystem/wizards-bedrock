@@ -5,11 +5,12 @@ use native_abi::ring::status;
 use world_tree::{NodeRef, WorldState};
 use wost::arch::current::percpu;
 use wost::mm::slab::Hold;
-use wost::sync::ThreadLock;
+use wost::sync::{Leaf, SpinLock, ThreadLock};
 
 use crate::arena::Local;
 use crate::memory::{DmaLoan, MemoryObject};
 use crate::process::{Process, ProcessRef};
+use crate::queue::QueueRef;
 use crate::thread::ThreadContext;
 use crate::wait::WaitQueue;
 use crate::world::registry;
@@ -31,6 +32,8 @@ static DRIVER: ThreadLock<rank::Storage, Driver> = ThreadLock::new(Driver {
 });
 static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 static WAITERS: WaitQueue = WaitQueue::new();
+// The ring that waits for the next interrupt.
+static RING: SpinLock<Leaf, Option<QueueRef>> = SpinLock::new(None);
 const SEQUENCE_MASK: u64 = i64::MAX as u64;
 const MAX_BATCH_TIMEOUT_NS: u64 = 5_000_000_000;
 const COMPLETION_POLL_NS: u64 = 20_000;
@@ -341,15 +344,50 @@ pub(crate) fn exchange(
     }
 }
 
-fn interrupt_sequence() -> u64 {
+// Under the driver's lock, so a loan that ended cannot leave its ring for the next one. An interrupt
+// either advanced the sequence read last here or finds the ring.
+pub(crate) fn arm(
+    process: ProcessRef,
+    ring: QueueRef,
+    generation: u64,
+    after: u64,
+) -> Result<(usize, u64), u32> {
+    let driver = DRIVER.lock();
+    let cpu = authorize(&driver, process, generation)?;
+    if interrupt_sequence() == after {
+        *RING.lock_leaf() = Some(ring);
+    }
+    Ok((cpu, interrupt_sequence()))
+}
+
+pub(crate) fn authorized_sequence(process: ProcessRef, generation: u64) -> Result<u64, u32> {
+    let driver = DRIVER.lock();
+    authorize(&driver, process, generation)?;
+    Ok(interrupt_sequence())
+}
+
+// The threads that wait on the sequence, and the ring if one waits. Returns how many threads woke.
+fn advance() -> usize {
+    let ring = {
+        let mut ring = RING.lock_leaf();
+        INTERRUPTS.fetch_add(1, Ordering::Release);
+        ring.take()
+    };
+    let woken = WAITERS.wake_all();
+    if let Some(ring) = ring {
+        ring.signal_device_completion();
+    }
+    woken
+}
+
+pub(crate) fn interrupt_sequence() -> u64 {
     INTERRUPTS.load(Ordering::Acquire) & SEQUENCE_MASK
 }
 
 pub(crate) fn on_interrupt() {
     #[cfg(feature = "e1000e-timings")]
     let entered = time::now_ns();
-    INTERRUPTS.fetch_add(1, Ordering::Release);
-    let _woken = WAITERS.wake_all();
+    let _woken = advance();
     #[cfg(feature = "e1000e-timings")]
     timings::interrupt(entered, _woken);
 }
@@ -375,8 +413,7 @@ fn stop(matches: impl FnOnce(&Connection) -> bool) {
     let Some(device) = driver.device.as_mut() else {
         panic!("an active e1000e connection lost its PCI device");
     };
-    INTERRUPTS.fetch_add(1, Ordering::Release);
-    let _woken = WAITERS.wake_all();
+    let _woken = advance();
     if device.stop(active.loan.segments()) {
         info!(
             "e1000e: {} generation {} retired",

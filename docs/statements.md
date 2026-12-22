@@ -355,6 +355,10 @@ in it.
   handle, with the right for that side. A pair has at most one handle per loan generation. The handle
   works only in the process its loan is bound to, keeps nothing of the loan alive, and names no later
   loan.
+- **Network interrupt.** A pending `NetworkInterrupt` whose last sequence is no longer the current one
+  completes at the next ring wait, and a thread already in that wait is woken. The end of the loan
+  counts as an interrupt. The handler does constant work for it, whatever number of threads wait on
+  the ring, and it never wakes the ring of a process the live loan is not bound to.
 - **VirtIO completion.** The used index advances at most through the submitted
   batch, including across wrap. Each accepted head belongs to a still-pending
   member and reports a length valid for its direction. Rejection leaves the

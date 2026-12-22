@@ -3,7 +3,9 @@ use native_abi::ring::{Completion, Submission, flags, status};
 use virtio::net::Direction;
 use world_tree::NodeRef;
 
-use super::{Process, QueueRef, answer, device, refuse, unresolved, virtio as block};
+use super::{
+    PendingKind, Process, Queue, QueueRef, answer, device, refuse, unresolved, virtio as block,
+};
 use crate::e1000e;
 use crate::handle::Table;
 use crate::object::ObjectRef;
@@ -85,19 +87,95 @@ impl NetworkQueue {
             Nic::E1000e => e1000e::processor(process, self.generation),
         }
     }
+
+    // The next interrupt after `after` wakes `ring`; the sequence returned was read after that held.
+    fn arm(self, process: ProcessRef, ring: QueueRef, after: u64) -> Result<(usize, u64), u32> {
+        match self.nic {
+            Nic::Virtio => NETWORK.arm(process, ring, self.generation, self.shard.into(), after),
+            Nic::E1000e => e1000e::arm(process, ring, self.generation, after),
+        }
+    }
+
+    pub(super) fn sequence(self, cpu: usize) -> u64 {
+        match self.nic {
+            Nic::Virtio => NETWORK.interrupt_sequence(cpu) & SEQUENCE_MASK,
+            Nic::E1000e => e1000e::interrupt_sequence(),
+        }
+    }
+
+    fn authorized_sequence(self, process: ProcessRef) -> Result<u64, u32> {
+        let index = 2 * usize::from(self.shard);
+        match self.nic {
+            Nic::Virtio => NETWORK
+                .authorized_sequence(process, self.generation, index)
+                .map(|(_, sequence)| sequence & SEQUENCE_MASK),
+            Nic::E1000e => e1000e::authorized_sequence(process, self.generation),
+        }
+    }
 }
 
-// The pair a handle names, once it is one of `nic` and carries `wanted`.
+// Lets a thread in `RingWait` learn of the pair's next interrupt, or of the end of its loan.
+pub(super) fn interrupt(
+    queue: &Queue,
+    process: Process<'_, '_>,
+    submission: Submission,
+) -> Option<Completion> {
+    let token = submission.token;
+    let after = submission.second;
+    let Some(caller) = block::caller(&process) else {
+        return Some(refuse(token, status::DENIED));
+    };
+    let armed = resolve(
+        process.context,
+        process.table,
+        submission.handle,
+        None,
+        Rights::READ,
+    )
+    .and_then(|pair| Ok((pair, pair.arm(caller, process.here, after)?)));
+    let (pair, (cpu, seen)) = match armed {
+        Ok(armed) => armed,
+        Err(code) => return Some(refuse(token, code)),
+    };
+    if seen != after {
+        return Some(answer(token, seen));
+    }
+    let pending = PendingKind::NetworkInterrupt {
+        queue: pair,
+        cpu,
+        after,
+    };
+    if queue.pending.lock_leaf().insert(token, pending).is_none() {
+        return Some(refuse(token, status::NO_ROOM));
+    }
+    None
+}
+
+pub(super) fn complete_interrupt(
+    process: Process<'_, '_>,
+    token: u32,
+    queue: NetworkQueue,
+) -> Completion {
+    let Some(caller) = block::caller(&process) else {
+        return refuse(token, status::DENIED);
+    };
+    match queue.authorized_sequence(caller) {
+        Ok(sequence) => answer(token, sequence),
+        Err(code) => refuse(token, code),
+    }
+}
+
+// The pair a handle names, once it is one of `nic`, if given, and carries `wanted`.
 pub(super) fn resolve(
     context: &mut ThreadContext,
     table: &Table,
     handle: u64,
-    nic: Nic,
+    nic: Option<Nic>,
     wanted: Rights,
 ) -> Result<NetworkQueue, u32> {
     match table.resolve(context, handle) {
         Ok((ObjectRef::NetworkQueue(queue), rights))
-            if queue.nic == nic && rights.contains(wanted) =>
+            if nic.is_none_or(|nic| queue.nic == nic) && rights.contains(wanted) =>
         {
             Ok(queue)
         }
@@ -137,7 +215,7 @@ pub(super) fn addresses(nic: Nic, process: Process<'_, '_>, submission: Submissi
         process.context,
         process.table,
         submission.handle,
-        nic,
+        Some(nic),
         Rights::READ,
     )
     .and_then(|queue| queue.addresses(caller, process.here, submission.offset));
@@ -160,7 +238,7 @@ fn held(
     let caller = thread::current_process().ok_or(status::DENIED)?;
     let (_, process) = caller.hold().ok_or(status::DEAD)?;
     let (_, table) = process.objects().table.hold().ok_or(status::DEAD)?;
-    Ok((caller, resolve(context, &table, handle, nic, wanted)?))
+    Ok((caller, resolve(context, &table, handle, Some(nic), wanted)?))
 }
 
 pub(crate) fn notify(context: &mut ThreadContext, handle: u64, side: u64) -> Result<u64, u32> {

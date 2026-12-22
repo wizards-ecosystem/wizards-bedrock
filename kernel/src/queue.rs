@@ -95,6 +95,12 @@ enum PendingKind {
         after: u64,
         deadline_ns: u64,
     },
+    // Ready once the interrupt sequence of the pair, counted for `cpu`, differs.
+    NetworkInterrupt {
+        queue: NetworkQueue,
+        cpu: usize,
+        after: u64,
+    },
     // Ready once the process's own event count differs.
     EventRead {
         after: u64,
@@ -132,6 +138,7 @@ impl PendingKind {
                 | Self::ReadInput
                 | Self::DeviceMessage { .. }
                 | Self::VirtioBlockInterrupt { .. }
+                | Self::NetworkInterrupt { .. }
                 | Self::EventRead { .. }
         ) || self.is_queued_work()
     }
@@ -151,6 +158,7 @@ impl PendingKind {
             Self::FileWork(_)
             | Self::ReadInput
             | Self::DeviceMessage { .. }
+            | Self::NetworkInterrupt { .. }
             | Self::EventRead { .. }
             | Self::Kill
             | Self::ChannelRead { .. }
@@ -555,6 +563,7 @@ impl Queue {
             Opcode::DeviceGrant => device::grant(process, submission),
             Opcode::DeviceMessage => return device::message(self, process, submission),
             Opcode::NetworkQueueOpen => network::open(process, submission),
+            Opcode::NetworkInterrupt => return network::interrupt(self, process, submission),
             Opcode::EventOpen => event::open(process, submission),
             Opcode::EventRead => return event::read(self, submission),
             Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
@@ -608,7 +617,7 @@ impl Queue {
                 process.context,
                 process.table,
                 submission.handle,
-                nic,
+                Some(nic),
                 Rights::READ,
             );
             match queue.and_then(|queue| queue.processor(owner)) {
@@ -914,6 +923,7 @@ impl Queue {
                 PendingKind::VirtioBlockInterrupt { cpu, after, .. } => {
                     crate::virtio_pci::driver::BLOCK.interrupt_sequence(cpu) != after
                 }
+                PendingKind::NetworkInterrupt { queue, cpu, after } => queue.sequence(cpu) != after,
                 PendingKind::EventRead { after } => {
                     event_count().is_some_and(|count| count != after)
                 }
@@ -938,6 +948,9 @@ impl Queue {
                     generation,
                     shard,
                 )),
+                PendingKind::NetworkInterrupt { queue, .. } => {
+                    Some(network::complete_interrupt(process, entry.token, queue))
+                }
                 PendingKind::DeviceMessage { .. } => Some(answer(entry.token, 0)),
                 PendingKind::EventRead { .. } => {
                     event_count().map(|count| answer(entry.token, count))
@@ -1065,7 +1078,7 @@ impl Fields {
                 length: true,
                 ..none
             },
-            Opcode::VirtioNetworkAttach | Opcode::WorldClone => Self {
+            Opcode::VirtioNetworkAttach | Opcode::WorldClone | Opcode::NetworkInterrupt => Self {
                 handle: true,
                 second: true,
                 ..none

@@ -918,6 +918,7 @@ inserted or has an earlier deadline than the ones before it.
 | 58 | `DeviceGrant` | the root gives the spare PCI device to the child world `handle`, which needs `KILL`. Returns the generation, and the vendor and device numbers in `extra`. Answers `BUSY` while another world has it and `UNAVAILABLE` without one |
 | 59 | `DeviceMessage` | completes once the device granted under generation `argument` has sent a message that no run of its guest has taken. Answers `DENIED` outside the grant |
 | 60 | `NetworkQueueOpen` | the root opens pair `length` of the loan its child world `handle`, which needs `KILL`, has under generation `argument`. Flag `NETWORK_SHARD` (1) names the VirtIO card and `E1000E_SHARD` (4) the 82574L, exactly one. Completes with a network queue handle `TRANSFER READ WRITE`. Answers `DEAD` for a generation that is not live, `DENIED` for a world without that loan, `BAD_HANDLE` past its pairs and `BUSY` once the pair was opened |
+| 61 | `NetworkInterrupt` | completes with the interrupt sequence of the network queue `handle`, of either card, once it differs from `second`, at once when it already does. Needs `READ` and the bound process. It has no deadline and accepts cancellation. Answers `DEAD` once the loan has ended and `NO_ROOM` without a free pending slot |
 | 62 | `EventOpen` | completes with a handle `DUPLICATE TRANSFER WRITE` to the calling process's own event |
 | 63 | `EventRead` | completes with the calling process's event count once it differs from `argument`, at once when it already does. It has no deadline and accepts cancellation. Answers `LIMIT` at the last count and `NO_ROOM` without a free pending slot |
 
@@ -1905,6 +1906,14 @@ A handle can move through any channel, but a loan stays with one world and one p
 process of that world to ask for an address is bound to every pair of the loan. A use from another
 process or world answers `DENIED`, so two pairs of one loan cannot serve two worlds. A process with
 such a handle in its table cannot be captured in a snapshot.
+
+A driver can wait for its card on the ring beside its channels, its event and a timer.
+`NetworkInterrupt` (61) takes the last sequence a doorbell, tail or wait returned. Any thread of the
+bound process may submit it and any may take its completion in `RingWait`; the doorbells and the
+synchronous waits stay with the pinned producer. The operation leaves its ring where the card's next
+interrupt finds it. The interrupt handler advances the sequence, takes that ring and wakes one of
+its waiters, so an interrupt that no operation waits for wakes no ring. The end of the loan does the
+same, and the operation then answers `DEAD`, unless the end of its process cancels it first.
 
 Verus checks the 82574L cursor and descriptor results in `e1000e-queue`.
 The driver supplies the status and result bytes, orders DMA access and

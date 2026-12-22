@@ -8,11 +8,11 @@ use native_abi::witness::e1000e::{
 };
 use native_abi::witness::network::{self, BATCH};
 use native_abi::{Call, PAGE_BYTES, Rights, wait};
-use witness_rt::{Data, Entry};
+use witness_rt::{Data, Entry, Ring};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::network::open_once;
+use crate::network::{next_interrupt, open_once};
 use crate::packet::read_packet;
 use crate::queue_pages::{Loan, QueuePages, send_pair};
 use crate::supervisor::with_world_threads;
@@ -26,6 +26,7 @@ const CONTROL_TIMEOUT_NS: u64 = 30_000_000_000;
 static TX_PAGES: [AtomicU64; BUFFER_PAGES] = [const { AtomicU64::new(0) }; BUFFER_PAGES];
 static RX_PAGES: [AtomicU64; BUFFER_PAGES] = [const { AtomicU64::new(0) }; BUFFER_PAGES];
 static QUEUE: AtomicU64 = AtomicU64::new(0);
+static RING: AtomicU64 = AtomicU64::new(0);
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn exercise(program: &mut BootProgram) -> Result<u64, Failure> {
@@ -124,7 +125,11 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         flags: flags::E1000E_SHARD,
         ..Submission::simple(Opcode::ThreadCreate, 0, crate::thread_entry())
     })?;
+    // The worker has the ring until it finishes.
+    RING.store(entry.ring(), Ordering::Release);
+    crate::event::signal();
     crate::event::until(CONTROL_TIMEOUT_NS, || FINISHED.load(Ordering::Acquire) != 0)?;
+    let mut session = Session::over(Ring::mapped(entry.ring()));
     let sample = FINISHED.load(Ordering::Acquire);
     if decode_sample(sample).is_none() {
         return Err(Failure::Child);
@@ -156,14 +161,19 @@ fn measure(cpu: usize) -> Result<u64, Failure> {
     let rx = core::array::from_fn(|index| RX_PAGES[index].load(Ordering::Relaxed));
     let mut pair = Pair::new(tx, rx).map_err(|_| Failure::Child)?;
     let mut pages = QueuePages(MAPPED);
-    let mut signal = Signal { queue };
+    crate::event::until(CONTROL_TIMEOUT_NS, || RING.load(Ordering::Acquire) != 0)?;
+    let ring = Ring::mapped(RING.load(Ordering::Relaxed));
+    let mut signal = Signal {
+        queue,
+        ring: Some(Session::over(ring)),
+    };
     let first = FENCED_START + cpu * BATCHES_PER_CPU;
-    let mut exchange = |batch| {
+    let mut exchange = |batch, signal: &mut Signal| {
         let frames: [_; BATCH] = core::array::from_fn(|index| frame(batch, index, false));
         let frames = frames
             .each_ref()
             .map(<[u8; network::FRAME_BYTES]>::as_slice);
-        pair.exchange(&mut pages, &frames, &mut signal, |index, received| {
+        pair.exchange(&mut pages, &frames, signal, |index, received| {
             received == frame(batch, index, true)
         })
         .map_err(|error| match error {
@@ -171,12 +181,15 @@ fn measure(cpu: usize) -> Result<u64, Failure> {
             ExchangeError::Signal(error) => error,
         })
     };
-    for batch in first..first + WARMUP {
-        exchange(batch)?;
+    // The first batch waits on the ring, the rest in the kernel's combined exchange.
+    exchange(first, &mut signal)?;
+    signal.ring = None;
+    for batch in first + 1..first + WARMUP {
+        exchange(batch, &mut signal)?;
     }
     let start = uptime();
     for batch in first + WARMUP..first + BATCHES_PER_CPU {
-        exchange(batch)?;
+        exchange(batch, &mut signal)?;
     }
     let sample = encode_sample(cpu, uptime().saturating_sub(start)).ok_or(Failure::Child)?;
     if cpu == 0 {
@@ -194,12 +207,16 @@ fn uptime() -> u64 {
 
 struct Signal {
     queue: u64,
+    ring: Option<Session>,
 }
 
 impl CompletionSignal for Signal {
     type Error = Failure;
 
     fn publish(&mut self, receive: u32, transmit: u32) -> Result<u64, Failure> {
+        if self.ring.is_some() {
+            return answer(raw_notify(self.queue, receive.into(), transmit.into()));
+        }
         answer(
             witness_rt::call_with(
                 Call::E1000eExchange,
@@ -216,6 +233,9 @@ impl CompletionSignal for Signal {
     }
 
     fn wait(&mut self, sequence: u64) -> Result<u64, Failure> {
+        if let Some(session) = &mut self.ring {
+            return next_interrupt(session, self.queue, sequence);
+        }
         answer(
             witness_rt::call_with(
                 Call::E1000eWait,
