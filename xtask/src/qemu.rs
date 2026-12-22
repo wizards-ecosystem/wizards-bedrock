@@ -209,7 +209,7 @@ impl Installation {
             Acceleration::Kvm => (
                 "kvm",
                 format!("{MACHINE_TYPE},kernel-irqchip=split"),
-                "host,hypervisor=on,migratable=off",
+                "host,hypervisor=on,migratable=off,vmware-cpuid-freq=off",
             ),
         };
         command
