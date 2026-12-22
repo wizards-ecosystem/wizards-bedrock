@@ -46,9 +46,9 @@ of it on one kernel object, the world, with proofs of the rules that make it saf
 
 | Part | What Bedrock adds | So far |
 |---|---|---|
-| One object | A world is frozen, cloned, recorded, replayed and taken over as one kernel object, under one set of rules for what enters and leaves it | Works on one machine |
+| One object | A world is frozen, cloned, recorded, replayed and taken over as one kernel object, under one set of rules for what enters and leaves it | Works, also between two machines |
 | Copy | A world of four processes is cloned with its kernel records and drained rings in under a millisecond of processor time | Measured by `cargo xtask world-check` |
-| Takeover | A world goes on when its machine is lost, at the exact point its log reached, as long as the arbiter can be reached. A reply waits only until the standby holds the inputs before it | Works on one machine; two machines are the rest of Phase 16 |
+| Takeover | A world goes on when its machine is lost, at the exact point its log reached, as long as the arbiter can be reached. A reply waits only until the standby holds the inputs before it | Works between two machines that keep one server alive |
 | Proof | Machine-checked proofs of the commit rule, the takeover, the fence and the derivation of handles, in the crates the kernel calls | Milestone 4 |
 | Extensions | One small checker admits programs into the kernel, and its proof takes the place of a symbolic verifier. eBPF enters through the same form | The checker runs; its proof is in milestone 4 |
 | Rights | A world's own policy program decides every derivation of a handle in it | Works; the logic around it is proven in milestone 4 |
@@ -373,8 +373,7 @@ Phase 10:
   Explicit bandwidth reservations remain open.
 
 Phases 13 to 18:
-Phases 13, 14 and 15 and parts of Phases 16 and 18 are built and run. None of these phases is
-complete.
+Phases 13 to 16 and a part of Phase 18 are built and run. None of these phases is complete.
 
 On December 22, 2026 at `0b0b5451` every step of `cargo xtask ci`, the four-CPU boot, all six driver
 checks and the crash log, replay, durable, echo and recovery checks passed on hosted QEMU machines.
@@ -383,6 +382,10 @@ also with `--vmware-devices`. Fresh Workstation boots of the self-test, 47/47, a
 machine passed `qualify-vmware`. Verus checked every proven crate with nothing assumed. TLC
 classified every model configuration as expected, the widest search at `033db696` with the same
 model files.
+
+On the same day at `842434af`, with two machines and a fix to how a thread finds itself (D-1133),
+all of these checks, the proofs and both Workstation machines passed again, and `takeover-check`
+passed with eleven seeds. No model file had changed.
 
 The witnesses of Phases 13, 15 and 16 are machines of their own and have run on QEMU only. A
 Workstation boot covers their kernel code only as far as the self-test does. Each list below ends
@@ -426,22 +429,37 @@ Phase 15:
   `LogAdvance` hands the log over in parts, as a standby would take it. A recorded world has one
   process and one thread, and none of the operations a log cannot cover.
 - `WorldDigest` hashes a snapshot. `cargo xtask replay-check` records two programs, replays each a
-  hundred times and requires equal digests and endings and the exact record of each altered byte.
-- Open in the phase: a log that wraps or is handed over in parts has no witness, and a log replays
-  only while the machine still holds the snapshot it began from.
+  hundred times and requires equal digests and endings and the exact record of each altered byte. It
+  also replays a program that calls out of its world while its log wraps and is handed over in parts.
+- A recorded world's log names each later snapshot of it, and a replay can begin at any of them.
+  `WorldExport` and `WorldImport` carry a snapshot to another machine, whole or as an increment over
+  one that is there (`libs/native-abi/src/snapshot.rs`), so a log replays where its world never ran.
+  A machine whose processor differs in what a world can see refuses the snapshot.
+- Open in the phase: a recorded world with more than one process or thread, and an import between
+  two processors that really differ.
 
-Phase 16, the kernel's half on one machine:
+Phase 16:
 - A recorded world hands over every input it read before anything that depends on one leaves it, and
   `LogTakeOver` lets a replay go on live where the handed log ends, with a new peer behind its
-  outside endpoint and the same log (`kernel/src/world/recording/replay.rs`). The loader's program
-  kills a world in the middle of a conversation, takes over and replays the joined log.
-- `cargo xtask durable-check` is its witness on one machine: a server with its TCP stack in its own
-  memory is killed in the middle of a stream, a hot or a warm standby takes over from the copied
-  log, and the client's connection goes on. Under emulation a frame waited 87 to 90 us on average
-  for the copy of a hot standby and 23 to 48 us for that of a warm one, over two runs.
-- Open in the phase: the witness across two hosts, a transport for snapshots and logs between them,
-  snapshots in increments, the fence for a dead primary, placement and a measured cost of the commit
-  mark.
+  outside endpoint and the same log (`kernel/src/world/recording/replay.rs`).
+- `libs/takeover` decides which machine answers. A frame leaves only once the standby holds the log
+  it depends on, and an arbiter outside both machines grants each term once, so a machine that lost
+  its term answers nothing new.
+- `bedrock-takeover` runs on both machines and keeps one TCP server alive. It sends the log as it is
+  written and later snapshots as increments, and a machine that comes back joins as the standby.
+- `cargo xtask takeover-check` is the witness: two QEMU machines on one host with the arbiter and a
+  TCP client. It kills, stops and cuts off machines and cuts the link at drawn moments and judges
+  the frames themselves. At `842434af` eleven seeds passed. In each, one connection outlived every
+  loss, no byte was wrong, no acknowledged input was missing and the state digests agreed.
+- On hosted machines with nested KVM the median answer took 0.5 to 1.4 ms from a machine alone, 1.4
+  to 2.9 ms with a standby that keeps the log and 1.8 to 3.8 ms with one that replays it, and at p99
+  1.9 to 4.7, 3.6 to 7.0 and 4.8 to 8.6 ms. After a loss the service answered again in about 3
+  seconds, nearly all of it the time a machine waits before it asks for the term.
+- `cargo xtask durable-check` keeps the witness on one machine, where the memory of a dead server is
+  copied and not sent.
+- Open in the phase: two hosts in place of one, a Workstation boot of the pair, placement and
+  rerouting. A machine that dies between asking for a term and learning that it has it leaves the
+  world without a successor.
 
 Phase 18:
 - A panic, with the newest trace records of each processor, goes to a reserved region that the next
