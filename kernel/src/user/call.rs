@@ -171,6 +171,10 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
                 caller_process().and_then(ProcessRef::event_signal),
             ));
         }
+        Call::EventRaise => registers.set_return(status_or_value(crate::queue::raise_event(
+            context,
+            registers.rdi(),
+        ))),
         Call::E1000eExchange => {
             let answer = caller_process().and_then(|process| {
                 crate::e1000e::exchange(

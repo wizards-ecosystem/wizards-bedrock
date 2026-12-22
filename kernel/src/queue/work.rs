@@ -443,7 +443,7 @@ impl WorkKey {
         });
         queue.settle_pending(self.pending, entry, status, value);
         queue.served.fetch_add(1, Ordering::Release);
-        queue.wake_from_outside();
+        queue.waiters.wake_from_outside();
     }
 }
 

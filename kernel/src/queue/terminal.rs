@@ -11,7 +11,7 @@ impl QueueRef {
     pub(crate) fn input_ready(self) {
         if let Some(queue) = self.hold() {
             queue.readied.fetch_add(1, Ordering::Release);
-            queue.wake_from_outside();
+            queue.waiters.wake_from_outside();
         }
     }
 }

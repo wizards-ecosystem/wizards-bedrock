@@ -5,7 +5,7 @@ use crate::arena::Local;
 use crate::channel::{self, Endpoint};
 use crate::guest::{self, Guest};
 use crate::memory::{self, Foreign, MemoryObject};
-use crate::process::{self, Observation};
+use crate::process::{self, Observation, ProcessRef};
 use crate::queue::{self, Caller};
 use crate::space::{self, Staged};
 use crate::world::World;
@@ -27,6 +27,7 @@ pub(crate) enum ObjectType {
     StoredImage,
     Snapshot,
     Guest,
+    Event = 16,
 }
 
 impl ObjectType {
@@ -40,7 +41,7 @@ impl ObjectType {
                 .union(Rights::EXECUTE)
                 .union(Rights::MAP),
             Self::World => Rights::SPAWN.union(Rights::KILL).union(Rights::FREEZE),
-            Self::Reply | Self::Console => Rights::WRITE,
+            Self::Reply | Self::Console | Self::Event => Rights::WRITE,
             Self::Space => Rights::MAP,
             Self::Process => Rights::NONE,
             Self::Snapshot => Rights::SPAWN.union(Rights::INSPECT),
@@ -66,6 +67,7 @@ impl ObjectType {
             12 => Self::StoredImage,
             13 => Self::Snapshot,
             14 => Self::Guest,
+            16 => Self::Event,
             _ => return None,
         })
     }
@@ -108,6 +110,8 @@ pub(crate) enum ObjectRef {
     Snapshot(Local<crate::world::snapshot::Snapshot>),
     // It never leaves its world, and has one handle.
     Guest(Local<Guest>),
+    // Weak: one process's event count, which any world may be given to raise.
+    Event(ProcessRef),
     // An object whose world died in transit, or that may not enter its holder's world: every use
     // answers `DEAD`.
     Dead(ObjectType),
@@ -131,6 +135,7 @@ impl ObjectRef {
             Self::StoredImage(_) => ObjectType::StoredImage,
             Self::Snapshot(_) => ObjectType::Snapshot,
             Self::Guest(_) => ObjectType::Guest,
+            Self::Event(_) => ObjectType::Event,
             Self::Dead(kind) => *kind,
         }
     }
@@ -153,6 +158,7 @@ impl ObjectRef {
             | Self::StoredImage(_)
             | Self::Snapshot(_)
             | Self::Guest(_)
+            | Self::Event(_)
             | Self::Dead(_) => None,
         }
     }
@@ -175,6 +181,7 @@ impl ObjectRef {
             | Self::StoredImage(_)
             | Self::Snapshot(_)
             | Self::Guest(_)
+            | Self::Event(_)
             | Self::Dead(_) => None,
         }
     }
@@ -213,6 +220,10 @@ impl ObjectRef {
             Self::ImageStore => (17, [0; 3]),
             Self::Snapshot(image) => (19, [image.to_bits(), 0, 0]),
             Self::Guest(guest) => (20, [guest.to_bits(), 0, 0]),
+            Self::Event(process) => {
+                let [world, place] = process.to_words();
+                (22, [world, place, 0])
+            }
             Self::StoredImage(digest) => {
                 // An immutable image has no world-local reference to release.
                 bytes[0] = 18;
@@ -282,6 +293,7 @@ impl ObjectRef {
             18 => Self::StoredImage(bytes[8..].try_into().ok()?),
             19 => Self::Snapshot(Local::from_bits(first)),
             20 => Self::Guest(Local::from_bits(first)),
+            22 => Self::Event(ProcessRef::from_words([first, second])),
             _ => return None,
         };
         let origin = if matches!(object, Self::StoredImage(_)) {
@@ -314,6 +326,7 @@ impl ObjectRef {
             | Self::Console
             | Self::ImageStore
             | Self::StoredImage(_)
+            | Self::Event(_)
             | Self::Dead(_) => true,
             Self::Reply(_) | Self::Input | Self::Snapshot(_) | Self::Guest(_) => false,
         }
@@ -338,6 +351,7 @@ impl ObjectRef {
             | Self::Console
             | Self::ImageStore
             | Self::StoredImage(_)
+            | Self::Event(_)
             | Self::Dead(_) => {}
         }
     }

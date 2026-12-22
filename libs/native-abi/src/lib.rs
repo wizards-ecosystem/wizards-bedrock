@@ -640,6 +640,7 @@ pub mod witness {
         pub const STORED_IMAGE: u64 = 50;
         pub const PRIVATE_PAGE: u64 = 51;
         pub const CHECKPOINT: u64 = 52;
+        pub const EVENT_RAISER: u64 = 53;
     }
 
     pub mod image_store {
@@ -702,6 +703,7 @@ pub enum Call {
     GuestRead,
     GuestWrite,
     GuestAttach,
+    EventRaise,
     Unknown(u64),
 }
 
@@ -733,6 +735,7 @@ impl Call {
             24 => Self::GuestRead,
             25 => Self::GuestWrite,
             26 => Self::GuestAttach,
+            27 => Self::EventRaise,
             other => Self::Unknown(other),
         }
     }
@@ -764,6 +767,7 @@ impl Call {
             Self::GuestRead => 24,
             Self::GuestWrite => 25,
             Self::GuestAttach => 26,
+            Self::EventRaise => 27,
             Self::Unknown(other) => other,
         }
     }

@@ -306,6 +306,22 @@ impl Process {
     pub(crate) fn is_ending(&self) -> bool {
         self.ending.load(Ordering::Acquire)
     }
+
+    pub(crate) fn event_count(&self) -> u64 {
+        self.event.load(Ordering::Acquire)
+    }
+
+    // The caller wakes the threads in `EventWait`; the ring's reads are woken here.
+    fn advance_event(&self) -> Result<u64, u32> {
+        let previous = self
+            .event
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value < ProcessRef::LAST_EVENT).then_some(value + 1)
+            })
+            .map_err(|_| status::LIMIT)?;
+        self.objects.ring.event_advanced();
+        Ok(previous + 1)
+    }
 }
 
 // Names a process by its world and its place in that world's arena.
@@ -316,6 +332,26 @@ pub(crate) struct ProcessRef {
 }
 
 impl ProcessRef {
+    // The count stays positive as the signed word a call returns.
+    pub(crate) const LAST_EVENT: u64 = i64::MAX as u64;
+
+    pub(crate) fn to_words(self) -> [u64; 2] {
+        [
+            u64::from(self.world.node) << u32::BITS | u64::from(self.world.generation),
+            self.process.to_bits(),
+        ]
+    }
+
+    pub(crate) fn from_words([world, process]: [u64; 2]) -> Self {
+        Self {
+            world: NodeRef {
+                node: (world >> u32::BITS) as u32,
+                generation: world as u32,
+            },
+            process: Local::from_bits(process),
+        }
+    }
+
     pub(crate) fn create(
         earmark: &mut Earmark,
         world_ref: NodeRef,
@@ -351,14 +387,25 @@ impl ProcessRef {
 
     pub(crate) fn event_signal(self) -> Result<u64, u32> {
         let (_world, process) = self.hold().ok_or(status::DEAD)?;
-        let previous = process
-            .event
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                (value < i64::MAX as u64).then_some(value + 1)
-            })
-            .map_err(|_| status::LIMIT)?;
+        let count = process.advance_event()?;
         process.waiters.wake_all();
-        Ok(previous + 1)
+        Ok(count)
+    }
+
+    // As `event_signal`, for a caller that must not pay for however many threads wait here.
+    pub(crate) fn event_raise(self) -> Result<(), u32> {
+        let world = registry::hold(self.world).ok_or(status::DEAD)?;
+        // Refused once the record is condemned, so a loop of raises cannot keep it borrowed.
+        let process = world
+            .processes
+            .hold_referenced(self.process)
+            .ok_or(status::DEAD)?;
+        if process.is_ending() || registry::state(self.world) != Some(WorldState::Live) {
+            return Err(status::DEAD);
+        }
+        process.advance_event()?;
+        process.waiters.wake_from_outside();
+        Ok(())
     }
 
     pub(crate) fn event_wait(
@@ -374,11 +421,11 @@ impl ProcessRef {
             if process.is_ending() || registry::state(self.world) != Some(WorldState::Live) {
                 return Err(status::DEAD);
             }
-            let seen = process.event.load(Ordering::Acquire);
+            let seen = process.event_count();
             if seen != after {
                 return Ok(seen);
             }
-            if seen == i64::MAX as u64 {
+            if seen == Self::LAST_EVENT {
                 return Err(status::LIMIT);
             }
             if !crate::time::is_calibrated() {
@@ -388,9 +435,10 @@ impl ProcessRef {
                 return Err(status::TIMED_OUT);
             }
             // Recheck before linking under the wait-list lock, closing the observation-to-park race.
-            process.waiters.wait_until(context, Some(deadline), || {
-                process.event.load(Ordering::Acquire) != after
-            });
+            process
+                .waiters
+                .wait_until(context, Some(deadline), || process.event_count() != after);
+            process.waiters.pass_on();
         }
     }
 

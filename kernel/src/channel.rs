@@ -611,6 +611,7 @@ fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
             | ObjectRef::StoredImage(_)
             | ObjectRef::Directory(_)
             | ObjectRef::Reply(_)
+            | ObjectRef::Event(_)
             | ObjectRef::Dead(_) => true,
         }
 }

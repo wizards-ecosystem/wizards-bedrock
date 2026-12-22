@@ -622,7 +622,7 @@ impl Queue {
             *ready = true;
         }
         self.readied.fetch_add(1, Ordering::Release);
-        self.wake_from_outside();
+        self.waiters.wake_from_outside();
     }
 
     pub(super) fn unclaim(&self, index: usize, entry: Pending) {

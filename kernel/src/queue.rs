@@ -1,7 +1,7 @@
 // Every entry is copied out once and only the copy is validated; the page is never re-read.
 
 use core::num::NonZeroU64;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use channel_state::CallEvent;
 use native_abi::Rights;
@@ -22,7 +22,7 @@ use crate::guest;
 use crate::handle::{HandleError, Table, TableRef};
 use crate::memory::MemoryObject;
 use crate::object::ObjectRef;
-use crate::process::{Observation, ThreadRefusal};
+use crate::process::{Observation, ProcessRef, ThreadRefusal};
 use crate::thread::{self, Start, ThreadContext};
 use crate::timepage::WorldClock;
 use crate::wait::WaitQueue;
@@ -32,6 +32,7 @@ mod call;
 mod channel;
 mod device;
 mod e1000e;
+mod event;
 mod memory;
 mod process;
 mod ring;
@@ -46,6 +47,7 @@ mod world;
 pub(crate) use selftest::TestQueue;
 
 pub(crate) use call::{CallCell, CallSlot, Caller, abandon, close_call};
+pub(crate) use event::raise as raise_event;
 pub(crate) use ring::RingImage;
 use ring::write_u32;
 pub(crate) use work::{FileQueue, charge_read, request_reports, start_worker, worker_is_ready};
@@ -88,6 +90,10 @@ enum PendingKind {
         after: u64,
         deadline_ns: u64,
     },
+    // Ready once the process's own event count differs.
+    EventRead {
+        after: u64,
+    },
     // Ends when the world's teardown credits its frames; a cancel ends only the wait.
     Kill,
     // Armed on its endpoint until a write readies it; served at the next ring wait.
@@ -121,6 +127,7 @@ impl PendingKind {
                 | Self::ReadInput
                 | Self::DeviceMessage { .. }
                 | Self::VirtioBlockInterrupt { .. }
+                | Self::EventRead { .. }
         ) || self.is_queued_work()
     }
 
@@ -139,6 +146,7 @@ impl PendingKind {
             Self::FileWork(_)
             | Self::ReadInput
             | Self::DeviceMessage { .. }
+            | Self::EventRead { .. }
             | Self::Kill
             | Self::ChannelRead { .. }
             | Self::ChannelCall { .. }
@@ -198,9 +206,6 @@ pub(crate) struct Queue {
     served: AtomicUsize,
     // Bumped by each write that readies a read here, so a sleeping waiter sees it.
     readied: AtomicUsize,
-    // Set by a waker outside the process before it wakes one waiter; the first thread to leave its
-    // wait after that wakes the rest.
-    passed_on: AtomicBool,
     // Its own world, whose clock is resolved by generation at each use.
     world: NodeRef,
     // One call cell and its prepaid staging per pending slot.
@@ -278,7 +283,7 @@ impl QueueRef {
     pub(crate) fn signal_device_completion(self) {
         if let Some(queue) = self.hold() {
             queue.readied.fetch_add(1, Ordering::Release);
-            queue.wake_from_outside();
+            queue.waiters.wake_from_outside();
         }
     }
 
@@ -295,7 +300,7 @@ impl QueueRef {
         assert!(index == pending, "a kill's pending entry moved");
         queue.settle_pending(index, entry, status::OK, 0);
         queue.served.fetch_add(1, Ordering::Release);
-        queue.wake_from_outside();
+        queue.waiters.wake_from_outside();
     }
 
     // The process's reference goes; `false` while a hold still borrows the queue.
@@ -357,7 +362,6 @@ impl Queue {
             pending: SpinLock::new(PendingTable::new()),
             served: AtomicUsize::new(0),
             readied: AtomicUsize::new(0),
-            passed_on: AtomicBool::new(false),
             world,
             calls: core::array::from_fn(|_| CallSlot::new()),
             buffers: SpinLock::new([None; REGISTERED]),
@@ -545,6 +549,8 @@ impl Queue {
             Opcode::GuestCreate => Self::create_guest(process, submission),
             Opcode::DeviceGrant => device::grant(process, submission),
             Opcode::DeviceMessage => return device::message(self, process, submission),
+            Opcode::EventOpen => event::open(process, submission),
+            Opcode::EventRead => return event::read(self, submission),
             Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
         })
     }
@@ -869,9 +875,7 @@ impl Queue {
             let readied = self.readied.load(Ordering::Acquire);
             self.expire(crate::time::now_ns());
             self.serve_ready(context, here, table);
-            if self.passed_on.swap(false, Ordering::AcqRel) {
-                self.waiters.wake_all();
-            }
+            self.waiters.pass_on();
             if self.served_count() != before || self.is_quiet() || crate::world::current_is_dying()
             {
                 return self.served_since(before);
@@ -883,17 +887,13 @@ impl Queue {
         }
     }
 
-    // A waker outside the process wakes one waiter, which wakes the rest in its own context.
-    pub(super) fn wake_from_outside(&self) {
-        self.passed_on.store(true, Ordering::Release);
-        self.waiters.wake_one();
-    }
-
     // Each ready read is performed here, in the reader's context, and pays for what it installs.
     fn serve_ready(&self, context: &mut ThreadContext, here: QueueRef, table: TableRef) -> usize {
         let Some((world, held)) = table.hold() else {
             return 0;
         };
+        let caller = thread::current_process().and_then(ProcessRef::hold);
+        let event_count = || caller.as_ref().map(|(_, process)| process.event_count());
         let mut served = 0;
         loop {
             let input_ready = crate::input::ready(here);
@@ -907,6 +907,9 @@ impl Queue {
                 }
                 PendingKind::VirtioBlockInterrupt { cpu, after, .. } => {
                     crate::virtio_pci::driver::BLOCK.interrupt_sequence(cpu) != after
+                }
+                PendingKind::EventRead { after } => {
+                    event_count().is_some_and(|count| count != after)
                 }
                 _ => false,
             }) else {
@@ -930,6 +933,9 @@ impl Queue {
                     shard,
                 )),
                 PendingKind::DeviceMessage { .. } => Some(answer(entry.token, 0)),
+                PendingKind::EventRead { .. } => {
+                    event_count().map(|count| answer(entry.token, count))
+                }
                 PendingKind::ReadInput => {
                     let outcome = terminal::consume(here, entry.token);
                     if outcome.is_none() {
@@ -1002,7 +1008,8 @@ impl Fields {
             | Opcode::Timer
             | Opcode::Cancel
             | Opcode::GuestCreate
-            | Opcode::DeviceMessage => Self {
+            | Opcode::DeviceMessage
+            | Opcode::EventRead => Self {
                 argument: true,
                 ..none
             },
@@ -1022,7 +1029,9 @@ impl Fields {
                 length: true,
                 ..none
             },
-            Opcode::Uptime | Opcode::ChannelCreate | Opcode::SpaceCreate => none,
+            Opcode::Uptime | Opcode::ChannelCreate | Opcode::SpaceCreate | Opcode::EventOpen => {
+                none
+            }
             Opcode::VirtioBlockAttach => Self {
                 handle: true,
                 second: true,

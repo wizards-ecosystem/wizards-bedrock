@@ -286,6 +286,21 @@ in it.
   loan names the root and immediate call generations. An expired loan cannot be renewed
   by reusing a thread slot.
 
+## Events
+
+- **Count.** Each process has one event count. It starts at one, or at the captured count in a clone.
+  It only rises and never wraps: an advance past the last count is refused and changes nothing. Only
+  the process and holders of a handle to its event can advance it, and only the process reads it.
+- **Wake.** A thread in `EventWait` or a pending `EventRead` whose last count differs from the
+  current one is not left asleep: it ran, or a wake that will reach it is on its way. An `EventRead`
+  needs a thread in `RingWait`, now or later, to complete.
+- **Raise.** A raise from another process does constant work, whatever number of threads the target
+  parked. It returns no count, allocates nothing and records nothing in the target but the count
+  and the wake marks.
+- **Weak name.** An event handle keeps no part of its process alive, and repeated raises cannot delay
+  the release of an ending process's record without bound. A raise answers `DEAD` once the process
+  is ending or gone.
+
 ## Processors
 
 - **Sharing.** On one processor, local work and each runnable child subtree have equal

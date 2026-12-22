@@ -689,7 +689,7 @@ per-type rights are `READ` (8), `WRITE` (9), `EXECUTE` (10), `MAP` (11), `TRAVER
 `ENUMERATE` (13) and `MODIFY` (14). An undefined bit is refused, never masked. The object types are
 an `Endpoint`, a `File`, a `Directory`, a memory object, a world, a reply right, a staged space, a
 process observation, a code quota, the console, its input, the image store, a stored image, a
-snapshot and a guest (`kernel/src/object.rs`).
+snapshot, a guest and a process event (`kernel/src/object.rs`).
 
 Each process's table is an object in its world's table pool (`kernel/src/handle.rs`). Its capacity
 is the world's handles limit (64 for the root world), and its entry pages, 32 entries each, are
@@ -698,9 +698,9 @@ sit behind one object lock (`rank::Object`, taken with a thread context). Held a
 share one atomic word; a retired slot stays counted, so the quota never promises a slot that no
 longer exists. An entry names its object by `ObjectRef`: a `Local` endpoint or memory object in
 the same world, a shareable memory object of another world by its world and place, a world by its
-node, a reply right by its caller, or a `File` or `Directory` value. The foreign memory object
-and the world are weak names. A local object is counted: a
-handle holds one strong reference, a `Duplicate` takes another, and `Close` or the table's teardown
+node, a reply right by its caller, a process event by its process, or a `File` or `Directory`
+value. The foreign memory object, the world and the event are weak names. A local object is counted:
+a handle holds one strong reference, a `Duplicate` takes another, and `Close` or the table's teardown
 releases it, so the object goes with its last reference. An entry is free, live, retired, or moving
 while a channel write holds it (`libs/handle-space`): a moving entry resolves for nothing, and the
 write either restores it with its value and rights or erases it.
@@ -910,6 +910,8 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 57 | `GuestCreate` | makes the caller's world's one guest with `argument` bytes of RAM, whole pages up to 64 GiB. Returns a `READ WRITE EXECUTE` handle. Answers `LIMIT` past that size or for a second guest and `UNAVAILABLE` where the processor cannot run one |
 | 58 | `DeviceGrant` | the root gives the spare PCI device to the child world `handle`, which needs `KILL`. Returns the generation, and the vendor and device numbers in `extra`. Answers `BUSY` while another world has it and `UNAVAILABLE` without one |
 | 59 | `DeviceMessage` | completes once the device granted under generation `argument` has sent a message that no run of its guest has taken. Answers `DENIED` outside the grant |
+| 62 | `EventOpen` | completes with a handle `DUPLICATE TRANSFER WRITE` to the calling process's own event |
+| 63 | `EventRead` | completes with the calling process's event count once it differs from `argument`, at once when it already does. It has no deadline and accepts cancellation. Answers `LIMIT` at the last count and `NO_ROOM` without a free pending slot |
 
 The receipt pins the digest, stored length and expanded length. The archive binds the native entry and ring versions,
 resource limits, clock policy and elapsed time to the saved process set. Each process carries its
@@ -981,13 +983,14 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 17 | `E1000eWait` | waits on generation `rdi` after sequence `rsi` until deadline `rdx` |
 | 18 | `E1000eExchange` | publishes both tails in `rsi` and `rdx` for generation `rdi`, waits for both last descriptors and returns the interrupt sequence. The relative timeout in `r10` must be positive and at most five seconds |
 | 19 | `EventWait` | returns the process event count if different from `rdi`, otherwise waits until the absolute world deadline in `rsi`. Zero in `rdi` always observes without waiting |
-| 20 | `EventSignal` | advances the count, wakes all process event waiters and returns the new count. Exhaustion returns `LIMIT` without wrapping |
+| 20 | `EventSignal` | advances the count, wakes all process event waiters and pending `EventRead` operations and returns the new count. Exhaustion returns `LIMIT` without wrapping |
 | 21 | `Checkpoint` | a non-root process parks its sole thread until resumed. Requires a drained ring and no registered buffers. Returns zero on resume, the new identity in a clone or a negative ring status |
 | 22 | `GuestStart` | gives guest `rdi` (`EXECUTE`) its first state: RIP `rsi`, RSI `rdx`, CR3 `r10` and GDT base `r8`. Answers `BUSY` once started |
 | 23 | `GuestRun` | runs guest `rdi` (`EXECUTE`) with the `Resume` word in `rsi` until it exits or the world clock reaches `rdx` (`u64::MAX` none), and returns the `Exit` word. Answers `DENIED` before a start, or for a `Resume` that answers no pending read or brings an interrupt the guest cannot take, and `DEAD` once the process is ending |
 | 24 | `GuestRead` | copies `r10` bytes, at most 4096, from guest physical `rsi` of guest `rdi` (`READ`) to user address `rdx`. A range outside guest RAM or an unusable address answers `BAD_BUFFER` |
 | 25 | `GuestWrite` | like `GuestRead` in the other direction, with `WRITE`. Answers `NO_MEMORY`, with no byte written, when the arena has no frame for a page |
 | 26 | `GuestAttach` | gives guest `rdi` (`EXECUTE`) the device granted under generation `rsi` and writes 112 bytes of facts about it to user address `rdx`. Answers `BUSY` once the guest has started or a guest has the device, `LIMIT` for a guest with more than 3 GiB of RAM, `NO_MEMORY` when the arena cannot hold all of that RAM, `DENIED` outside the grant and `IO` when the device or its isolation refuses |
+| 27 | `EventRaise` | advances the count of the process event `rdi` (`WRITE`) names and wakes its waiters as `EventSignal` does. Returns 0, never the count. Answers `DEAD` once that process is ending or gone and `LIMIT` at the last count |
 
 Device calls authorize the caller against the queue lease and its generation. A waiter
 rechecks that lease when it wakes. Device, event and guest calls return the negated ring status
@@ -998,7 +1001,27 @@ before testing its own shared predicate. If the predicate is false it can sleep 
 the count changes. Publishers store their results before advancing the count. A
 notification can cover several results, so waiters test the predicate again. The
 wait-list lock covers the final count check and registration. No pointer from ring 3
-is used as a wait key, and another process cannot name the event.
+is used as a wait key.
+
+A process waits on its count in two ways: a thread sleeps in `EventWait`, or an `EventRead` stays
+pending on the ring and completes in `RingWait` beside the ring's other operations
+(`kernel/src/queue/event.rs`). `EventRead` checks the count and takes its pending slot under one
+hold of the pending table's lock. An advance changes the count first and then takes that lock to
+look for a pending read, so the read sees the new count or the advance sees the read. It wakes the
+ring only when it finds one.
+
+`EventOpen` gives the process a handle to its event, and only such a handle lets another process
+raise it. The handle may enter any world through a channel. It is a weak name: it keeps nothing of
+the process alive, and a raise answers `DEAD` once the process is ending or gone. A raise returns no
+count, so the holder learns only whether the process still lives. A process with an event handle in
+its table cannot be captured in a snapshot.
+
+A raise costs the same however many threads the process parked. It wakes at most one thread in
+`EventWait` and one in `RingWait`, marking each wait queue, and the first thread to leave its wait
+there wakes the others in its own context. Raises are not limited in rate and a handle cannot be
+taken back while the process lives. A holder that raises without pause can keep the count moving, so
+the process wakes each time it waits, and can contend for the locks its waits take. The raises run
+on the holder's own processor time, and the woken threads on the process's.
 
 An unknown number answers `-ENOSYS` (`-38`) and is counted for the service worker to report. Calls
 run in the calling thread's context with interrupts on.
@@ -1028,8 +1051,8 @@ the descriptor's counts. `ReplyReceive` is `Reply` followed by `Receive` in one 
 until a completion is posted or the earliest deadline passes, and file work goes to the service
 worker (section 9). Every thread waiting on a ring returns once a completion is posted, since any of
 them may be the one to reap it. A waker outside the process (a write or a peer's close that readies
-a read, a call's outcome, a kill's answer, finished file work) wakes only the oldest linked waiter
-and marks the ring; the first thread to leave its wait after that serves every ready read and wakes
+a read, a call's outcome, a kill's answer, finished file work, an advanced event) wakes only
+the oldest linked waiter and marks the ring; the first thread to leave its wait after that serves every ready read and wakes
 the other waiters in its own context. A linked thread always reaches that step, woken, timed out or
 stopped, so the one wake is not lost. The waker's own work is the same however many threads wait;
 it still contends for the ring's wait-list lock with them.

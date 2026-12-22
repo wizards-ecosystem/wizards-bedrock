@@ -167,6 +167,8 @@ pub enum Opcode {
     E1000eQueue,
     ImageOpen,
     ImageRead,
+    EventOpen,
+    EventRead,
     Unknown(u32),
 }
 
@@ -226,6 +228,8 @@ impl Opcode {
             57 => Self::GuestCreate,
             58 => Self::DeviceGrant,
             59 => Self::DeviceMessage,
+            62 => Self::EventOpen,
+            63 => Self::EventRead,
             other => Self::Unknown(other),
         }
     }
@@ -285,6 +289,8 @@ impl Opcode {
             Self::GuestCreate => 57,
             Self::DeviceGrant => 58,
             Self::DeviceMessage => 59,
+            Self::EventOpen => 62,
+            Self::EventRead => 63,
             Self::Unknown(other) => other,
         }
     }
