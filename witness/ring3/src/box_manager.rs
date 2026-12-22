@@ -1,4 +1,5 @@
-use box_order::{Key, Order, Refusal, Verb, Verifier};
+use box_order::wire::{Denial, Order, Verb};
+use box_order::{Key, Refusal, Verifier};
 use native_abi::ring::{Opcode, Submission, status};
 use native_abi::witness::boxes::{Reason, Report, read_step};
 use native_abi::{PAGE_BYTES, wait, witness};
@@ -120,21 +121,19 @@ impl Manager {
             verb,
             ..
         } = order;
-        let found = self.find(subject);
-        let slot = match (verb, found) {
-            (Verb::Start | Verb::Clone { .. }, None) => {
-                let Some(free) = self.boxes.iter().position(Option::is_none) else {
-                    return Ok(Err(Reason::Unfit));
-                };
-                free
-            }
-            (Verb::Stop | Verb::Kill, Some(slot)) => {
-                if !self.belongs(slot, group) {
-                    return Ok(Err(Reason::ForeignGroup));
-                }
-                slot
-            }
-            _ => return Ok(Err(Reason::Unfit)),
+        let named = self.find(subject);
+        let source = match verb {
+            Verb::Clone { from } => from.and_then(|from| self.find(from)),
+            _ => None,
+        };
+        let group_of = |slot: Option<usize>| Some(self.boxes[slot?].as_ref()?.group);
+        match order.check(group_of(named), group_of(source)) {
+            Ok(()) => {}
+            Err(Denial::Foreign) => return Ok(Err(Reason::ForeignGroup)),
+            Err(Denial::Unfit) => return Ok(Err(Reason::Unfit)),
+        }
+        let Some(slot) = named.or_else(|| self.boxes.iter().position(Option::is_none)) else {
+            return Ok(Err(Reason::Unfit));
         };
         match verb {
             Verb::Start => {
@@ -144,13 +143,7 @@ impl Manager {
                 }
                 self.enter(slot, text)?;
             }
-            Verb::Clone { from } => {
-                let source = match from.map(|from| self.find(from)) {
-                    None => None,
-                    Some(Some(source)) if self.belongs(source, group) => Some(source),
-                    Some(Some(_)) => return Ok(Err(Reason::ForeignGroup)),
-                    Some(None) => return Ok(Err(Reason::Unfit)),
-                };
+            Verb::Clone { .. } => {
                 if let Err(reason) = self.clone_box(slot, source, subject, group)? {
                     self.discard(slot)?;
                     return Ok(Err(reason));
@@ -171,12 +164,6 @@ impl Manager {
         self.boxes
             .iter()
             .position(|slot| slot.as_ref().is_some_and(|it| it.subject == subject))
-    }
-
-    fn belongs(&self, slot: usize, group: u32) -> bool {
-        self.boxes[slot]
-            .as_ref()
-            .is_some_and(|running| running.group == group)
     }
 
     fn start(

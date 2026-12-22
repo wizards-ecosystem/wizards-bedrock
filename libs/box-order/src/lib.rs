@@ -5,37 +5,48 @@
     deny(clippy::expect_used, clippy::panic, clippy::unwrap_used)
 )]
 
+pub mod wire;
+
 use core::fmt;
 use core::hint::black_box;
 
 use bedrock_sha256::{Hasher, InputTooLarge};
+#[cfg(verus_only)]
+use vstd::prelude::*;
+use vstd::prelude::{verus, verus_spec, verus_verify};
+use wire::{ORDER_BYTES, Order};
 
+#[verus_verify]
 pub const KEY_BYTES: usize = 32;
+#[verus_verify]
 pub const SIGNED_BYTES: usize = ORDER_BYTES + TAG_BYTES;
 
-const ORDER_BYTES: usize = 24;
-const TAG_BYTES: usize = 32;
+#[verus_verify]
+pub const TAG_BYTES: usize = 32;
 const BLOCK_BYTES: usize = 64;
-const MAGIC: [u8; 4] = *b"BOX1";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Verb {
-    Start,
-    // The box to copy, or none for the frozen image no order has touched.
-    Clone { from: Option<u16> },
-    Stop,
-    Kill,
+verus! {
+
+// The keyed hash, which the proof takes as given.
+pub uninterp spec fn tag(key: Key, message: Seq<u8>) -> Seq<u8>;
+
+#[verifier::external_body]
+fn opaque(value: u8) -> (r: u8)
+    ensures
+        r == value,
+{
+    black_box(value)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Order {
-    pub verb: Verb,
-    // Never zero.
-    pub subject: u16,
-    pub group: u32,
-    pub sequence: u64,
-}
+#[cfg(verus_only)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[allow(missing_debug_implementations)]
+pub struct ExInputTooLarge(InputTooLarge);
 
+} // verus!
+
+#[verus_verify]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refusal {
     Unproven,
@@ -43,6 +54,7 @@ pub enum Refusal {
     Replayed,
 }
 
+#[cfg_attr(verus_only, verifier::external)]
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -53,22 +65,30 @@ impl fmt::Display for Refusal {
     }
 }
 
+#[cfg_attr(verus_only, verifier::external)]
 impl core::error::Error for Refusal {}
 
+#[verus_verify]
+#[cfg_attr(verus_only, verifier::allow(autoderive_clone_without_spec))]
 #[derive(Clone)]
 pub struct Key([u8; KEY_BYTES]);
 
+#[cfg_attr(verus_only, verifier::external)]
 impl fmt::Debug for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Key(..)")
     }
 }
 
+#[verus_verify]
 impl Key {
+    #[verus_spec]
     pub const fn new(bytes: [u8; KEY_BYTES]) -> Self {
         Self(bytes)
     }
 
+    #[verus_verify(external_body)]
+    #[verus_spec(r => ensures r matches Ok(made) ==> made@ == tag(*self, message@))]
     fn tag(&self, message: &[u8]) -> Result<[u8; TAG_BYTES], InputTooLarge> {
         let pad = |fill: u8| {
             let mut block = [fill; BLOCK_BYTES];
@@ -87,82 +107,93 @@ impl Key {
     }
 }
 
+#[cfg_attr(verus_only, verifier::external)]
 impl Order {
     pub fn sign(self, key: &Key) -> Result<[u8; SIGNED_BYTES], InputTooLarge> {
         let mut signed = [0; SIGNED_BYTES];
         let (order, tag) = signed.split_at_mut(ORDER_BYTES);
-        let (verb, from) = match self.verb {
-            Verb::Start => (1u16, 0),
-            Verb::Clone { from } => (2, from.unwrap_or(0)),
-            Verb::Stop => (3, 0),
-            Verb::Kill => (4, 0),
-        };
-        order[..4].copy_from_slice(&MAGIC);
-        order[4..6].copy_from_slice(&verb.to_le_bytes());
-        order[6..8].copy_from_slice(&self.subject.to_le_bytes());
-        order[8..12].copy_from_slice(&self.group.to_le_bytes());
-        order[12..14].copy_from_slice(&from.to_le_bytes());
-        order[16..].copy_from_slice(&self.sequence.to_le_bytes());
+        order.copy_from_slice(&self.encode());
         tag.copy_from_slice(&key.tag(order)?);
         Ok(signed)
     }
-
-    fn decode(bytes: &[u8]) -> Option<Self> {
-        let half = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
-        let from = half(12)?;
-        let verb = match (half(4)?, from) {
-            (1, 0) => Verb::Start,
-            (2, 0) => Verb::Clone { from: None },
-            (2, from) => Verb::Clone { from: Some(from) },
-            (3, 0) => Verb::Stop,
-            (4, 0) => Verb::Kill,
-            _ => return None,
-        };
-        let subject = half(6)?;
-        (bytes.starts_with(&MAGIC) && half(14)? == 0 && subject != 0).then_some(Self {
-            verb,
-            subject,
-            group: u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?),
-            sequence: u64::from_le_bytes(bytes.get(16..24)?.try_into().ok()?),
-        })
-    }
 }
 
+#[verus_verify]
 #[derive(Debug)]
 pub struct Verifier {
     key: Key,
     last: u64,
 }
 
+verus! {
+
 impl Verifier {
-    pub const fn new(key: Key) -> Self {
+    pub closed spec fn key(self) -> Key {
+        self.key
+    }
+
+    pub closed spec fn last(self) -> u64 {
+        self.last
+    }
+
+    pub const fn new(key: Key) -> (r: Self)
+        ensures
+            r.key() == key,
+            r.last() == 0,
+    {
         Self { key, last: 0 }
     }
 
-    pub fn admit(&mut self, signed: &[u8; SIGNED_BYTES]) -> Result<Order, Refusal> {
-        let (bytes, claimed) = signed.split_at(ORDER_BYTES);
-        let tag = self.key.tag(bytes).map_err(|_| Refusal::Unproven)?;
-        let difference = tag
-            .iter()
-            .zip(claimed)
-            .fold(0, |difference, (ours, theirs)| {
-                black_box(difference | (ours ^ theirs))
-            });
+    pub fn admit(&mut self, signed: &[u8; SIGNED_BYTES]) -> (r: Result<Order, Refusal>)
+        ensures
+            final(self).key() == old(self).key(),
+            r is Err ==> *final(self) == *old(self),
+            r matches Ok(order) ==> {
+                &&& order.formed()
+                &&& signed@ == order.wire() + tag(old(self).key(), order.wire())
+                &&& order.sequence > old(self).last()
+                &&& final(self).last() == order.sequence
+            },
+    {
+        let mut bytes = [0u8; ORDER_BYTES];
+        bytes.copy_from_slice(&signed[..ORDER_BYTES]);
+        let Ok(tag) = self.key.tag(&bytes) else {
+            return Err(Refusal::Unproven);
+        };
+        let mut difference = 0u8;
+        for index in 0..TAG_BYTES
+            invariant
+                difference == 0 ==> forall|at: int|
+                    0 <= at < index ==> tag@[at] == signed@[ORDER_BYTES + at],
+        {
+            let (ours, theirs) = (tag[index], signed[ORDER_BYTES + index]);
+            proof {
+                assert(difference | (ours ^ theirs) == 0 ==> difference == 0 && ours == theirs)
+                    by (bit_vector);
+            }
+            difference = opaque(difference | (ours ^ theirs));
+        }
         if difference != 0 {
             return Err(Refusal::Unproven);
         }
-        let order = Order::decode(bytes).ok_or(Refusal::Malformed)?;
+        let Some(order) = Order::decode(&bytes) else {
+            return Err(Refusal::Malformed);
+        };
         if order.sequence <= self.last {
             return Err(Refusal::Replayed);
         }
         self.last = order.sequence;
+        assert(signed@ =~= bytes@ + tag@);
         Ok(order)
     }
 }
 
+} // verus!
+
 #[cfg(test)]
 mod tests {
-    use super::{Key, Order, Refusal, Verb, Verifier};
+    use super::wire::{Order, Verb};
+    use super::{Key, Refusal, Verifier};
 
     #[test]
     fn only_a_fresh_order_under_the_key_is_admitted() {

@@ -10,6 +10,10 @@ repository.workspace = true
 
 [dependencies]
 bedrock-sha256.workspace = true
+vstd.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.verus]
+verify = true

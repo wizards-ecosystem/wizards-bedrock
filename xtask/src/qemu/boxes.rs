@@ -5,7 +5,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use boot_record::{Exit, Fact, Record, WorldClone};
-use box_order::{Key, Order, Verb};
+use box_order::Key;
+use box_order::wire::{Order, Verb};
 use native_abi::witness;
 use native_abi::witness::boxes::{Header, KEY_BYTES, Reason, Report, SECTOR_BYTES, step};
 

@@ -1092,7 +1092,8 @@ predictor before the first return. The
 rules that need no hardware are in `libs/guest-cpu`: the CPUID answers, which control register bits
 and model-specific registers the guest may have, how events are delivered again, and the form of a
 nested entry.
-Verus checks the nested entries, the control registers and the interception bitmap in `guest-cpu`.
+Verus checks the nested entries, the control registers, the model-specific registers and the events
+given to a guest in `guest-cpu`.
 
 `run` keeps the guest on a processor for one interval at a time. An interval disables interrupts,
 enters VMX root operation, loads the control structure, swaps extended state and enters the guest.
@@ -1213,7 +1214,8 @@ world and an unsupported operation end it with an error.
 56 bytes (`libs/box-order`): a verb, a box number, a trust group, the box to copy and a sequence
 number, then an HMAC-SHA256 tag under the control system's key. `Verifier` checks the tag without a
 data-dependent branch before it reads any field, and then requires a sequence above the last one it
-admitted.
+admitted. `Order::check` decides whether an order may reach the boxes it names. Verus checks both,
+and that an order has one wire form, with the keyed hash taken as given.
 
 | Order | Does | Refused when |
 |---|---|---|
