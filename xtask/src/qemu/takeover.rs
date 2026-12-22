@@ -111,6 +111,11 @@ pub(crate) fn within_namespace(paths: &Paths, image: &Path, seed: u64) -> Result
         .follows()
         .context("machine 2 followed no longer once the delay was measured")?;
 
+    ensure!(
+        check.hub.term_of(0)? == check.hub.newest_term()?,
+        "the pair split and nothing was taken away"
+    );
+
     check.order(Order::Finish)?;
     let Word::Finished(state) = check.hear("the client's connection to end")? else {
         bail!("the client did not say what state it ended in");

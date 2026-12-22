@@ -92,6 +92,10 @@ impl Judge {
         self.identities.get(&identity.0).copied()
     }
 
+    pub(super) fn newest_term(&self) -> Option<u64> {
+        self.grants.last_key_value().map(|(&term, _)| term)
+    }
+
     // The newest term the machine was granted.
     pub(super) fn term_of(&self, machine: usize) -> Option<u64> {
         self.grants

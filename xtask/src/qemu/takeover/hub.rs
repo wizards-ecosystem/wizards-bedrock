@@ -105,6 +105,10 @@ impl Hub {
         Ok(self.state()?.judge.holder())
     }
 
+    pub(super) fn newest_term(&self) -> Result<Option<u64>> {
+        Ok(self.state()?.judge.newest_term())
+    }
+
     pub(super) fn term_of(&self, machine: usize) -> Result<Option<u64>> {
         Ok(self.state()?.judge.term_of(machine))
     }
