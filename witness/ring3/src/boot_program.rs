@@ -387,10 +387,10 @@ impl BootGrants {
     }
 
     fn send(self, session: &mut Session, data: &mut Data, endpoint: u64) -> Result<(), Failure> {
-        let transfer = if self.image.is_some() {
-            Rights::TRANSFER
+        let (transfer, traverse) = if self.image.is_some() {
+            (Rights::TRANSFER, Rights::TRAVERSE)
         } else {
-            Rights::NONE
+            (Rights::NONE, Rights::NONE)
         };
         let offered = [
             (
@@ -406,7 +406,7 @@ impl BootGrants {
             (
                 role::ROOT_DIRECTORY,
                 self.directory,
-                Rights::ENUMERATE.union(transfer),
+                Rights::ENUMERATE.union(traverse).union(transfer),
             ),
             (role::CONSOLE, self.console, Rights::WRITE.union(transfer)),
             (role::INPUT, self.input, Rights::READ.union(transfer)),

@@ -33,6 +33,7 @@ pub const CTRL_SET_LINK_UP: u32 = 1 << 6;
 pub const STATUS_LINK_UP: u32 = 1 << 1;
 pub const EEPROM_AUTO_READ: u32 = 1 << 9;
 pub const ENABLE: u32 = 1 << 1;
+pub const RCTL_UNICAST_PROMISCUOUS: u32 = 1 << 3;
 pub const RCTL_BROADCAST: u32 = 1 << 15;
 pub const RCTL_STRIP_CRC: u32 = 1 << 26;
 pub const TCTL_PAD: u32 = 1 << 3;

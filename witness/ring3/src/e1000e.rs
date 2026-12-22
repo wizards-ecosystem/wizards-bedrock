@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use e1000e::{BUFFER_PAGES, CompletionSignal, ExchangeError, Memory, PAGES, Pair};
+use e1000e::{BUFFER_PAGES, CompletionSignal, ExchangeError, PAGES, Pair};
 use native_abi::ring::{Opcode, Submission, flags, status};
 use native_abi::witness::behaviour::E1000E;
 use native_abi::witness::e1000e::{
@@ -12,6 +12,7 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
+use crate::queue_pages::QueuePages;
 use crate::supervisor::with_world_threads;
 use crate::worlds::CHILD_FRAMES;
 
@@ -156,7 +157,7 @@ fn measure(cpu: usize) -> Result<u64, Failure> {
     let tx = core::array::from_fn(|index| TX_PAGES[index].load(Ordering::Relaxed));
     let rx = core::array::from_fn(|index| RX_PAGES[index].load(Ordering::Relaxed));
     let mut pair = Pair::new(tx, rx).map_err(|_| Failure::Child)?;
-    let mut pages = Pages;
+    let mut pages = QueuePages(MAPPED);
     let mut signal = Signal { generation };
     let first = FENCED_START + cpu * BATCHES_PER_CPU;
     let mut exchange = |batch| {
@@ -245,25 +246,5 @@ fn answer(result: i64) -> Result<u64, Failure> {
             Opcode::E1000eQueue,
             result.unsigned_abs() as u32,
         ))
-    }
-}
-
-struct Pages;
-
-impl Pages {
-    fn page(index: usize) -> Data {
-        Data::mapped(MAPPED + (index * PAGE_BYTES) as u64)
-    }
-}
-
-impl Memory for Pages {
-    fn write(&mut self, page: usize, offset: usize, bytes: &[u8]) -> bool {
-        Self::page(page).write(offset, bytes);
-        true
-    }
-
-    fn read(&self, page: usize, offset: usize, bytes: &mut [u8]) -> bool {
-        Self::page(page).read(offset, bytes);
-        true
     }
 }

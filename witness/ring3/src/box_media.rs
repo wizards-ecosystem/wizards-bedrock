@@ -1,5 +1,6 @@
+use native_abi::limits::READ_BYTES;
 use native_abi::ring::{Opcode, Submission, flags, status};
-use native_abi::witness::boxes::{BATCH_BYTES, Header, SECTOR_BYTES};
+use native_abi::witness::boxes::{BATCH_BYTES, Header, MEDIA_FILE, SECTOR_BYTES};
 use native_abi::{Call, PAGE_BYTES, Rights, witness};
 use virtio::block::queue::{Operation, PAGES, PAIRS, Queue, REQUESTS};
 use witness_rt::{Data, Entry};
@@ -11,8 +12,10 @@ use crate::worlds::{CHILD_FRAMES, create_world, retire_world};
 use crate::{MEDIA, MILLISECOND, call, uptime};
 
 const QUEUE: u64 = 0x4000_0000;
+const STAGING: u64 = 0x4400_0000;
 const CONTROL: u64 = 0x4800_0000;
 const PAGE: u64 = PAGE_BYTES as u64;
+const BATCH_PAGES: u32 = (BATCH_BYTES / PAGE) as u32;
 const TIMEOUT_NS: u64 = 5_000 * MILLISECOND;
 
 const _: () = assert!(
@@ -47,13 +50,114 @@ fn read_sector(index: u64) -> [u8; SECTOR_BYTES] {
     sector
 }
 
-struct Reader {
-    channel: u64,
-    queue: u64,
+// Where a batch of the media lands before the manager copies it into an object of its own.
+enum Source {
+    Driver {
+        world: u64,
+        process: u64,
+        channel: u64,
+        queue: u64,
+    },
+    File {
+        file: u64,
+        staging: u64,
+    },
 }
 
-impl Reader {
-    // Copies what the device wrote, then seals the copy, so nothing can change it again.
+impl Source {
+    fn open(program: &mut BootProgram) -> Result<Self, Failure> {
+        let queue = program.session.submit(Submission {
+            second: 1,
+            flags: flags::BLOCK_QUEUE,
+            ..Submission::simple(Opcode::MemoryCreate, 0, PAGES as u64)
+        });
+        match queue {
+            Ok(queue) => Self::start_driver(program, queue.value),
+            Err(Failure::Refused(_, status::UNAVAILABLE)) => Self::open_file(program),
+            Err(failure) => Err(failure),
+        }
+    }
+
+    fn start_driver(program: &mut BootProgram, queue: u64) -> Result<Self, Failure> {
+        let world = create_world(program, CHILD_FRAMES, 1)?;
+        let (process, channel) = program.spawn_connected(Child {
+            world,
+            argument: MEDIA,
+            stack_pages: STACK_PAGES,
+            grants: None,
+        })?;
+        let attached = program.session.submit(Submission {
+            second: queue,
+            ..Submission::about(Opcode::VirtioBlockAttach, 0, world, 0)
+        })?;
+        let rights = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
+        offer_packet(
+            program,
+            channel,
+            &attached.value.to_le_bytes(),
+            [(queue, rights)],
+        )?;
+        Ok(Self::Driver {
+            world,
+            process,
+            channel,
+            queue,
+        })
+    }
+
+    fn open_file(program: &mut BootProgram) -> Result<Self, Failure> {
+        let directory = program.grants.directory.ok_or(Failure::Bootstrap)?;
+        program.data.write(0, MEDIA_FILE.as_bytes());
+        let path = Submission::about(Opcode::OpenAt, 0, directory, 0);
+        let file = program
+            .session
+            .submit(path.bytes(0, 0, MEDIA_FILE.len() as u32))?
+            .value;
+        let staging = program.session.memory(BATCH_PAGES)?;
+        program
+            .session
+            .map(0, staging, STAGING, BATCH_PAGES, flags::MAP_WRITE)?;
+        Ok(Self::File { file, staging })
+    }
+
+    fn fill(&self, program: &mut BootProgram, start: u64) -> Result<(), Failure> {
+        let (session, data) = (&mut program.session, &mut program.data);
+        match *self {
+            Self::Driver { channel, .. } => {
+                let sector = (start / SECTOR_BYTES as u64).to_le_bytes();
+                send_packet(session, data, channel, &sector, &[])?;
+                let (served, []) = read_packet::<8, 0>(session, data, channel)?;
+                if served != sector {
+                    return Err(Failure::Child);
+                }
+            }
+            Self::File { file, .. } => {
+                let mut bytes = [0; READ_BYTES];
+                for at in (0..BATCH_BYTES).step_by(READ_BYTES) {
+                    let read = Submission::about(Opcode::Read, 0, file, 0)
+                        .offset(start + at)
+                        .bytes(0, 0, READ_BYTES as u32);
+                    if session.submit(read)?.value != READ_BYTES as u64 {
+                        return Err(Failure::Image);
+                    }
+                    data.read(0, &mut bytes);
+                    Data::mapped(STAGING + at / PAGE * PAGE).write((at % PAGE) as usize, &bytes);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // The object that holds a page of the batch, and where.
+    const fn page(&self, index: u64) -> (u64, u64) {
+        match *self {
+            // The device's pages follow the driver's in each pair, and pair 0 holds the rings.
+            Self::Driver { queue, .. } => (queue, ((1 + index) * 2 + 1) * PAGE),
+            Self::File { staging, .. } => (staging, index * PAGE),
+        }
+    }
+
+    // Copies what the source holds, then seals the copy, so nothing can change it again.
     fn read(
         &self,
         program: &mut BootProgram,
@@ -63,21 +167,15 @@ impl Reader {
         let pages = u32::try_from(bytes.div_ceil(PAGE)).map_err(|_| Failure::Image)?;
         let object = program.session.memory(pages)?;
         for page in 0..u64::from(pages) {
-            let batch_page = page % (BATCH_BYTES / PAGE);
+            let batch_page = page % u64::from(BATCH_PAGES);
             if batch_page == 0 {
-                let sector = (start + page * PAGE) / SECTOR_BYTES as u64;
-                let (session, data) = (&mut program.session, &mut program.data);
-                send_packet(session, data, self.channel, &sector.to_le_bytes(), &[])?;
-                let (served, []) = read_packet::<8, 0>(session, data, self.channel)?;
-                if served != sector.to_le_bytes() {
-                    return Err(Failure::Child);
-                }
+                self.fill(program, start + page * PAGE)?;
             }
-            // The device's pages follow the driver's in each pair, and pair 0 holds the rings.
+            let (second, argument) = self.page(batch_page);
             program.session.submit(Submission {
                 handle: object,
-                second: self.queue,
-                argument: ((1 + batch_page) * 2 + 1) * PAGE,
+                second,
+                argument,
                 offset: page * PAGE,
                 length: PAGE_BYTES as u32,
                 ..Submission::simple(Opcode::MemoryCopy, 0, 0)
@@ -90,46 +188,50 @@ impl Reader {
         })?;
         Ok((sealed.value, pages))
     }
+
+    fn close(self, program: &mut BootProgram) -> Result<(), Failure> {
+        let handles = match self {
+            Self::Driver {
+                world,
+                process,
+                channel,
+                queue,
+            } => {
+                retire_world(program, world)?;
+                program.wait(process)?;
+                [channel, queue]
+            }
+            Self::File { file, staging } => {
+                unmap(program, STAGING, BATCH_PAGES)?;
+                [file, staging]
+            }
+        };
+        for handle in handles {
+            program.handle(Opcode::Close, handle)?;
+        }
+        Ok(())
+    }
+}
+
+fn unmap(program: &mut BootProgram, address: u64, pages: u32) -> Result<(), Failure> {
+    program
+        .session
+        .submit(Submission {
+            length: pages,
+            ..Submission::simple(Opcode::Unmap, 0, address)
+        })
+        .map(|_| ())
 }
 
 pub(super) fn load(program: &mut BootProgram) -> Result<Media, Failure> {
-    let queue = program
-        .session
-        .submit(Submission {
-            second: 1,
-            flags: flags::BLOCK_QUEUE,
-            ..Submission::simple(Opcode::MemoryCreate, 0, PAGES as u64)
-        })?
-        .value;
-    let world = create_world(program, CHILD_FRAMES, 1)?;
-    let (process, channel) = program.spawn_connected(Child {
-        world,
-        argument: MEDIA,
-        stack_pages: STACK_PAGES,
-        grants: None,
-    })?;
-    let attached = program.session.submit(Submission {
-        second: queue,
-        ..Submission::about(Opcode::VirtioBlockAttach, 0, world, 0)
-    })?;
-    let rights = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
-    offer_packet(
-        program,
-        channel,
-        &attached.value.to_le_bytes(),
-        [(queue, rights)],
-    )?;
-    let reader = Reader { channel, queue };
-    let (first, pages) = reader.read(program, 0, BATCH_BYTES)?;
+    let source = Source::open(program)?;
+    let (first, pages) = source.read(program, 0, BATCH_BYTES)?;
     program.session.map(0, first, CONTROL, pages, 0)?;
     let header = Header::decode(&read_sector(0)).ok_or(Failure::Image)?;
-    program.session.submit(Submission {
-        length: pages,
-        ..Submission::simple(Opcode::Unmap, 0, CONTROL)
-    })?;
+    unmap(program, CONTROL, pages)?;
     program.handle(Opcode::Close, first)?;
 
-    let (control, pages) = reader.read(program, 0, header.control_bytes())?;
+    let (control, pages) = source.read(program, 0, header.control_bytes())?;
     program.session.map(0, control, CONTROL, pages, 0)?;
     program.handle(Opcode::Close, control)?;
     if Header::decode(&read_sector(0)) != Some(header) {
@@ -137,15 +239,11 @@ pub(super) fn load(program: &mut BootProgram) -> Result<Media, Failure> {
     }
     let [kernel, initramfs, root, _] = header.bounds();
     let images = [
-        reader.read(program, kernel, header.kernel.into())?,
-        reader.read(program, initramfs, header.initramfs.into())?,
-        reader.read(program, root, header.root.into())?,
+        source.read(program, kernel, header.kernel.into())?,
+        source.read(program, initramfs, header.initramfs.into())?,
+        source.read(program, root, header.root.into())?,
     ];
-    retire_world(program, world)?;
-    program.wait(process)?;
-    for handle in [channel, queue] {
-        program.handle(Opcode::Close, handle)?;
-    }
+    source.close(program)?;
     Ok(Media { header, images })
 }
 

@@ -234,7 +234,8 @@ impl Device {
         self.registers.write_u32(r::CTRL, control)?;
         let transmit =
             r::ENABLE | r::TCTL_PAD | r::TCTL_COLLISION_THRESHOLD | r::TCTL_COLLISION_DISTANCE;
-        let receive = r::ENABLE | r::RCTL_BROADCAST | r::RCTL_STRIP_CRC;
+        let receive =
+            r::ENABLE | r::RCTL_UNICAST_PROMISCUOUS | r::RCTL_BROADCAST | r::RCTL_STRIP_CRC;
         self.registers.write_u32(r::TCTL, transmit)?;
         self.registers.write_u32(r::RCTL, receive)?;
         let _pending = self.registers.read_u32(r::ICR)?;

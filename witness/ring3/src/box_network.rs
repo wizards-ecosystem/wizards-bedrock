@@ -1,20 +1,49 @@
+mod e1000e;
+mod virtio;
+
+use core::convert::Infallible;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use native_abi::ring::{Opcode, Submission, flags, status};
-use native_abi::{Call, PAGE_BYTES, Rights, witness};
-use virtio::net::{Direction, Error, MAX_FRAME, PAGES, PAIRS, Queue};
+use native_abi::{PAGE_BYTES, Rights, witness};
 use witness_rt::{Data, Entry, Ring};
 
+use self::e1000e::E1000e;
+use self::virtio::Virtio;
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::mailbox::{self, FRAME, MAIL_BYTES, Patience};
 use crate::packet::{offer_packet, read_packet};
-use crate::queue_pages::QueuePages;
 use crate::worlds::{CHILD_FRAMES, create_world};
-use crate::{MILLISECOND, NETWORK, call, uptime};
+use crate::{MILLISECOND, uptime};
 
 const QUEUE: u64 = 0x4000_0000;
 const STACK_BASE: u64 = 0x4010_0000;
 const RUNNING: u64 = u64::MAX;
+const MOST_PAIRS: usize = if Virtio::PAIRS > E1000e::PAIRS {
+    Virtio::PAIRS
+} else {
+    E1000e::PAIRS
+};
+
+trait Nic: Sized {
+    const ROLE: u64;
+    const MEMORY: u64;
+    const PAGES: usize;
+    const PAIRS: usize;
+    const ATTACH: Opcode;
+    const ADDRESSES: Opcode;
+    const SHARD: u64;
+
+    fn open(generation: u64, pair: impl Fn(usize) -> [u64; 2]) -> Result<Self, Failure>;
+    // Delivers the frames that have arrived; answers whether there were any.
+    fn receive(
+        &mut self,
+        deliver: impl FnMut(&[u8]) -> Result<(), Failure>,
+    ) -> Result<bool, Failure>;
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), Failure>;
+    fn transmitted(&mut self) -> Result<bool, Failure>;
+    fn wait(&mut self, deadline: u64) -> Result<(), Failure>;
+}
 
 // What the entry thread leaves for the thread the kernel pins to the queue's processor.
 struct Handover {
@@ -22,7 +51,7 @@ struct Handover {
     buffer: AtomicU64,
     channel: AtomicU64,
     generation: AtomicU64,
-    addresses: [[AtomicU64; 2]; PAIRS],
+    addresses: [[AtomicU64; 2]; MOST_PAIRS],
     ended: AtomicU64,
 }
 
@@ -31,28 +60,37 @@ static HANDOVER: Handover = Handover {
     buffer: AtomicU64::new(0),
     channel: AtomicU64::new(0),
     generation: AtomicU64::new(0),
-    addresses: [const { [const { AtomicU64::new(0) }; 2] }; PAIRS],
+    addresses: [const { [const { AtomicU64::new(0) }; 2] }; MOST_PAIRS],
     ended: AtomicU64::new(RUNNING),
 };
 
-// The channel that carries frames to and from the network, one per message.
-pub(super) fn connect(program: &mut BootProgram) -> Result<u64, Failure> {
-    let memory = program
-        .session
-        .submit(Submission {
-            second: 1,
-            flags: flags::NETWORK_QUEUE,
-            ..Submission::simple(Opcode::MemoryCreate, 0, PAGES as u64)
-        })?
-        .value;
+// The channel that carries frames to and from the network, one per message, if there is a NIC.
+pub(super) fn connect(program: &mut BootProgram) -> Result<Option<u64>, Failure> {
+    match start::<Virtio>(program)? {
+        None => start::<E1000e>(program),
+        channel => Ok(channel),
+    }
+}
+
+fn start<N: Nic>(program: &mut BootProgram) -> Result<Option<u64>, Failure> {
+    let memory = program.session.submit(Submission {
+        second: 1,
+        flags: N::MEMORY,
+        ..Submission::simple(Opcode::MemoryCreate, 0, N::PAGES as u64)
+    });
+    let memory = match memory {
+        Ok(memory) => memory.value,
+        Err(Failure::Refused(_, status::UNAVAILABLE)) => return Ok(None),
+        Err(failure) => return Err(failure),
+    };
     let world = create_world(program, CHILD_FRAMES, 2)?;
     let attached = program.session.submit(Submission {
         second: memory,
-        ..Submission::about(Opcode::VirtioNetworkAttach, 0, world, 0)
+        ..Submission::about(N::ATTACH, 0, world, 0)
     })?;
     let (process, channel) = program.spawn_connected(Child {
         world,
-        argument: NETWORK,
+        argument: N::ROLE,
         stack_pages: STACK_PAGES,
         grants: None,
     })?;
@@ -64,25 +102,29 @@ pub(super) fn connect(program: &mut BootProgram) -> Result<u64, Failure> {
         &attached.value.to_le_bytes(),
         [(memory, rights)],
     )?;
-    Ok(channel)
+    Ok(Some(channel))
 }
 
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
+    match entry.argument() {
+        Virtio::ROLE => hand_over::<Virtio>(entry),
+        E1000e::ROLE => hand_over::<E1000e>(entry),
+        _ => Err(Failure::Entry),
+    }
+}
+
+fn hand_over<N: Nic>(entry: &Entry) -> Result<u64, Failure> {
     let mut session = Session::open(entry)?;
     let mut data = Data::take(entry).ok_or(Failure::Entry)?;
     let channel = entry.bootstrap_handle();
     let (generation, [memory]) = read_packet(&mut session, &mut data, channel)?;
     let generation = u64::from_le_bytes(generation);
-    session.map(0, memory, QUEUE, PAGES as u32, flags::MAP_WRITE)?;
-    let requests: [Submission; PAIRS] = core::array::from_fn(|pair| Submission {
-        offset: pair as u64,
-        ..Submission::simple(Opcode::VirtioNetworkQueue, 0, generation)
-    });
-    for (slots, answer) in HANDOVER
-        .addresses
-        .iter()
-        .zip(session.submit_batch(requests)?)
-    {
+    session.map(0, memory, QUEUE, N::PAGES as u32, flags::MAP_WRITE)?;
+    for (pair, slots) in HANDOVER.addresses[..N::PAIRS].iter().enumerate() {
+        let answer = session.submit(Submission {
+            offset: pair as u64,
+            ..Submission::simple(N::ADDRESSES, 0, generation)
+        })?;
         slots[0].store(answer.value, Ordering::Relaxed);
         slots[1].store(answer.extra, Ordering::Relaxed);
     }
@@ -95,7 +137,8 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     session.submit(Submission {
         handle: generation,
         offset: STACK_BASE + u64::from(STACK_PAGES) * PAGE_BYTES as u64,
-        flags: flags::NETWORK_SHARD,
+        second: N::ROLE,
+        flags: N::SHARD,
         ..Submission::simple(Opcode::ThreadCreate, 0, crate::thread_entry())
     })?;
     // The last store, since the other thread takes the ring over as soon as it sees it.
@@ -107,10 +150,13 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     Ok(HANDOVER.ended.load(Ordering::Acquire))
 }
 
-pub(super) fn thread() -> u64 {
+pub(super) fn thread(role: u64) -> u64 {
     let ended = match crate::event::until(u64::MAX, || HANDOVER.ring.load(Ordering::Acquire) != 0)
-        .and_then(|()| serve())
-    {
+        .and_then(|()| match role {
+            Virtio::ROLE => serve::<Virtio>(),
+            E1000e::ROLE => serve::<E1000e>(),
+            _ => Err(Failure::Entry),
+        }) {
         Err(Failure::Refused(_, status::PEER_CLOSED)) => witness::AGREED,
         Err(failure) => failure.exit_status(),
         Ok(never) => match never {},
@@ -120,74 +166,36 @@ pub(super) fn thread() -> u64 {
     ended
 }
 
-fn serve() -> Result<core::convert::Infallible, Failure> {
+fn serve<N: Nic>() -> Result<Infallible, Failure> {
     let mut session = Session::over(Ring::mapped(HANDOVER.ring.load(Ordering::Acquire)));
     let mut data = Data::mapped(HANDOVER.buffer.load(Ordering::Relaxed));
     let channel = HANDOVER.channel.load(Ordering::Relaxed);
-    let generation = HANDOVER.generation.load(Ordering::Relaxed);
-    let addresses = core::array::from_fn(|pair| {
+    let mut nic = N::open(HANDOVER.generation.load(Ordering::Relaxed), |pair| {
         let [outbound, inbound]: &[AtomicU64; 2] = &HANDOVER.addresses[pair];
         [
             outbound.load(Ordering::Relaxed),
             inbound.load(Ordering::Relaxed),
         ]
-    });
-    let mut incoming = Queue::new(Direction::Receive, addresses);
-    let mut outgoing = Queue::new(Direction::Transmit, addresses);
-    let mut pages = QueuePages(QUEUE);
+    })?;
     let mut mail = [0; MAIL_BYTES];
-    let mut frame = [0; MAX_FRAME];
-    let notify = |direction: Direction| {
-        let queue = direction as u64;
-        call(
-            Call::NetworkNotify,
-            Opcode::VirtioNetworkQueue,
-            [generation, queue, 0, 0, 0],
-        )
-    };
     let mut transmitting = false;
-    incoming.receive(&mut pages, 1).map_err(broken)?;
-    let mut sequence = notify(Direction::Receive)?;
     loop {
-        let mut idle = true;
-        if let Some(received) = incoming.poll(&pages).map_err(broken)? {
-            for &packet in received.packets() {
-                let frame = incoming
-                    .read_frame(&pages, packet, &mut frame)
-                    .map_err(broken)?;
-                // A full channel loses the frame, as a full switch port does.
-                mailbox::send(&mut session, &mut data, channel, FRAME, frame)?;
-            }
-            incoming.receive(&mut pages, 1).map_err(broken)?;
-            sequence = notify(Direction::Receive)?;
-            idle = false;
-        }
-        transmitting = transmitting && outgoing.poll(&pages).map_err(broken)?.is_none();
+        // A full channel loses the frame, as a full switch port does.
+        let received = nic.receive(|frame| {
+            mailbox::send(&mut session, &mut data, channel, FRAME, frame).map(|_| ())
+        })?;
+        transmitting = transmitting && !nic.transmitted()?;
         if !transmitting
             && let Some((FRAME, frame)) =
                 mailbox::receive(&mut session, &mut data, channel, Patience::Poll, &mut mail)?
         {
-            outgoing.transmit(&mut pages, &[frame]).map_err(broken)?;
-            notify(Direction::Transmit)?;
+            nic.transmit(frame)?;
             transmitting = true;
-            idle = false;
-        }
-        if idle {
-            let deadline = uptime().saturating_add(MILLISECOND);
-            let queue = Direction::Receive as u64;
-            match call(
-                Call::NetworkWait,
-                Opcode::VirtioNetworkQueue,
-                [generation, queue, sequence, deadline, 0],
-            ) {
-                Ok(next) => sequence = next,
-                Err(Failure::Refused(_, status::TIMED_OUT)) => {}
+        } else if !received {
+            match nic.wait(uptime().saturating_add(MILLISECOND)) {
+                Ok(()) | Err(Failure::Refused(_, status::TIMED_OUT)) => {}
                 Err(failure) => return Err(failure),
             }
         }
     }
-}
-
-fn broken(_: Error) -> Failure {
-    Failure::Child
 }

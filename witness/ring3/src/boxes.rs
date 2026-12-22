@@ -28,7 +28,8 @@ witness_rt::thread_entry!(serve_network);
 
 const MEDIA: u64 = 0x424f_5801;
 const MONITOR: u64 = 0x424f_5802;
-const NETWORK: u64 = 0x424f_5803;
+const VIRTIO_NETWORK: u64 = 0x424f_5803;
+const E1000E_NETWORK: u64 = 0x424f_5804;
 
 const MILLISECOND: u64 = 1_000_000;
 
@@ -41,14 +42,14 @@ fn start(entry: &Entry) -> u64 {
         SUPERVISOR => box_manager::run(entry),
         MEDIA => box_media::run(entry),
         MONITOR => box_monitor::run(entry),
-        NETWORK => box_network::run(entry),
+        VIRTIO_NETWORK | E1000E_NETWORK => box_network::run(entry),
         _ => Err(Failure::Entry),
     };
     result.unwrap_or_else(Failure::exit_status)
 }
 
-fn serve_network(_: u64) -> u64 {
-    box_network::thread()
+fn serve_network(role: u64) -> u64 {
+    box_network::thread(role)
 }
 
 fn uptime() -> u64 {

@@ -1656,6 +1656,17 @@ number and is added here, as one entry or as an amending id on the entry it chan
   counted until it unmasks the line. Linux ends the interrupt first and unmasks the line last, so a
   period counted from the end can pass inside the handler. The rule holds for one-shot ticks too,
   which are never dropped. A box boots with `loglevel=5`, since each printed character costs exits.
+- **D-960** Without a VirtIO block device the box media is a file on the NVMe volume, read through
+  `OpenAt` and `Read`. A fenced NVMe driver world would need a second queue owner for one sequential
+  read. The kernel returns 512 bytes a call and follows the cluster chain from its start each time,
+  so the volume has 64 KiB clusters, at the cost of a 4 GiB namespace. Larger reads would change the
+  native ABI for one check.
+- **D-961** The loader passes the supervisor traversal of the boot directory, and the supervisor
+  passes the terminal enumeration alone. The manager opens its media through that handle, and the
+  terminal only lists names.
+- **D-962** The 82574L accepts every unicast frame. Each box has its own Ethernet address.
+  Filling the device's address registers as boxes come and go would add a native call for one
+  caller, and the manager already drops frames for addresses no box has.
 
 ## DMA isolation and PCI
 

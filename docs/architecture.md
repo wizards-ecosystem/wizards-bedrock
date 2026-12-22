@@ -1177,8 +1177,8 @@ Linux reseed its random generator.
 
 `witness/ring3` builds a second ring 3 program, `bedrock-boxes`, from `src/boxes.rs`. The image
 builder puts it on the boot partition under the name of the witness, so the kernel and the flat
-loader start it unchanged. Its entry argument picks one of five roles: the world manager in the root
-world, a box monitor, the media driver, the network driver, or a report.
+loader start it unchanged. Its entry argument picks one of six roles: the world manager in the root
+world, a box monitor, the media driver, a network driver for each of two devices, or a report.
 
 `box_monitor.rs` is the monitor, one thread in the box's own world. The manager maps three sealed
 views into it at spawn: the kernel, the initial file system and the root image. The first message on
@@ -1240,18 +1240,22 @@ long to answer, and then kills it.
 
 The images, the key and the orders come from read-only boot media. A driver world on the fenced
 VirtIO block device reads them in batches of 32 sectors, and the manager copies each batch into an
-object of its own and seals it. The driver world ends once the media is read. Sector 0 holds the key,
-the wall time and the sizes, each following sector holds one signed order and the text to type into
-the box, and the images follow. The text carries no authority. An order listener on a network is
-Phase 13 work.
+object of its own and seals it. The driver world ends once the media is read. Where the kernel
+answers `UNAVAILABLE` for the block queue's memory, the manager reads the same bytes from
+`BOXES.IMG` in the boot directory instead. Sector 0 holds the key, the wall time and the sizes, each
+following sector holds one signed order and the text to type into the box, and the images follow.
+The text carries no authority. An order listener on a network is Phase 13 work.
 
-A second driver world drives the fenced VirtIO network device with one queue pair. Its worker thread
-is pinned to the queue's processor and takes over the ring, so it serves both the channel and the
-queues. The manager passes frames between it and the boxes, and no box has a channel to another.
-Every guest has the same Ethernet address, because a clone keeps the one its image booted with. The
-manager gives each box its own address on the network and rewrites the Ethernet header and the ARP
-body in both directions. It passes only IPv4 and ARP, drops a frame that does not come from the
-guest's address, and gives a box only frames for its own address or for broadcast.
+A second driver world drives the fenced VirtIO network device with one queue pair, or the 82574L
+where the machine has no VirtIO one. Its worker thread is pinned to the queue's processor and takes
+over the ring, so it serves both the channel and the queues. The two drivers share that loop and
+differ in how they post, collect and send a frame. The 82574L's pads a frame to 60 bytes. On a
+machine with neither device the boxes run without a network. The manager passes frames between it
+and the boxes, and no box has a channel to another. Every guest has the same Ethernet address,
+because a clone keeps the one its image booted with. The manager gives each box its own address on
+the network and rewrites the Ethernet header and the ARP body in both directions. It passes only
+IPv4 and ARP, drops a frame that does not come from the guest's address, and gives a box only frames
+for its own address or for broadcast.
 
 The manager types text into a box as console bytes and reads whole lines back. It shows them on the
 framebuffer and turns each `box: ` answer into a report (`witness::boxes::Report`). A report is the
@@ -1487,7 +1491,8 @@ passes the live endpoints to a successor, which reads the queued traffic in orde
 message over the same pair. Every child world is killed and its handle closed before the
 supervisor reports agreement.
 
-The supervisor enumerates the boot directory when it is mounted. It starts a ring 3 terminal with
+The loader hands the supervisor the boot directory with rights to enumerate it and to open what it
+holds. The supervisor enumerates the directory when it is mounted. It starts a ring 3 terminal with
 console and keyboard handles and passes along the directory with enumeration rights. The terminal
 edits a line of text and accepts `help` and `ls`. It lists the mounted FAT root on demand through
 the directory handle.
@@ -1719,7 +1724,9 @@ tails through `E1000eNotify` or wait for completion through `E1000eWait`. The co
 It drops the driver lock before watching the interrupt sequence. After at most 20 us or
 256 pauses it sleeps on the same sequence until the original deadline. Every retry checks
 the process, generation and processor again before reading either final descriptor.
-The driver still verifies every descriptor and frame in ring 3. Teardown
+The driver still verifies every descriptor and frame in ring 3. The receive filter
+accepts broadcast and every unicast address, because the boxes behind the device have
+addresses of their own. Teardown
 fences the requester, disables its engines and interrupts, then drains and retires
 its DMA mappings before the client can lend the pages again.
 

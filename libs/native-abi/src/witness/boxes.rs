@@ -1,6 +1,8 @@
 pub const SECTOR_BYTES: usize = 512;
 // The driver reads the media in batches of this many bytes, and every part of it starts on one.
 pub const BATCH_BYTES: u64 = 16384;
+// The media in the root of the boot volume, on a machine without a VirtIO block device.
+pub const MEDIA_FILE: &str = "BOXES.IMG";
 pub const KEY_BYTES: usize = 32;
 pub const ORDER_BYTES: usize = 56;
 pub const TEXT_BYTES: usize = SECTOR_BYTES - TEXT_AT;

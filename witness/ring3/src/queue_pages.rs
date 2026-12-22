@@ -31,3 +31,15 @@ impl Memory for QueuePages {
         true
     }
 }
+
+impl e1000e::Memory for QueuePages {
+    fn write(&mut self, page: usize, offset: usize, bytes: &[u8]) -> bool {
+        self.page(page).write(offset, bytes);
+        true
+    }
+
+    fn read(&self, page: usize, offset: usize, bytes: &mut [u8]) -> bool {
+        self.page(page).read(offset, bytes);
+        true
+    }
+}

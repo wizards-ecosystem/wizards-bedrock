@@ -73,7 +73,7 @@ impl Running {
 struct Manager {
     program: BootProgram,
     media: Media,
-    network: u64,
+    network: Option<u64>,
     witness: u64,
     boxes: [Option<Running>; BOXES],
     // The first box as it was before any order reached it, and so nobody's.
@@ -430,9 +430,9 @@ impl Manager {
         let mut busy = false;
         let mut mail = [0; MAIL_BYTES];
         for _ in 0..TURN {
+            let Some(network) = self.network else { break };
             let (session, data) = (&mut self.program.session, &mut self.program.data);
-            let received =
-                mailbox::receive(session, data, self.network, Patience::Poll, &mut mail)?;
+            let received = mailbox::receive(session, data, network, Patience::Poll, &mut mail)?;
             let Some((FRAME, _)) = received else { break };
             let length = received.map_or(0, |(_, frame)| frame.len());
             self.route(&mut mail[1..=length])?;
@@ -478,15 +478,16 @@ impl Manager {
 
     // A box sends only as itself, and only the protocols whose addresses are rewritten here.
     fn send_out(&mut self, slot: usize, frame: &mut [u8]) -> Result<(), Failure> {
-        let Some(address) = self.boxes[slot].as_ref().map(Running::address) else {
+        let (Some(network), Some(running)) = (self.network, &self.boxes[slot]) else {
             return Ok(());
         };
+        let address = running.address();
         if frame.get(6..12) != Some(ADDRESS.as_slice()) || !translate(frame, 6, ARP_SENDER, address)
         {
             return Ok(());
         }
         let (session, data) = (&mut self.program.session, &mut self.program.data);
-        mailbox::send(session, data, self.network, FRAME, frame).map(|_| ())
+        mailbox::send(session, data, network, FRAME, frame).map(|_| ())
     }
 
     // A full box loses the frame, as a full switch port does.
