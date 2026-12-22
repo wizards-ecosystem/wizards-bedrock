@@ -82,6 +82,7 @@ fn recorded(
     }
     // Neither returns, and the process's teardown writes the ending.
     if matches!(call, Call::Exit | Call::ThreadExit) {
+        recording.await_ending(context);
         return dispatch(context, registers, call);
     }
     let Some(clock) =

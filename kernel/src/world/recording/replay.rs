@@ -1,0 +1,496 @@
+use core::fmt;
+use core::sync::atomic::Ordering;
+
+use native_abi::message::{BYTES, FLAGS_AT, HANDLES, REPLY};
+use native_abi::replay::{
+    self, Event, HEADER_BYTES, INBOUND_HEADER, Kind, LOG_BYTES, RECORD_BYTES, Record, Start, check,
+};
+use native_abi::ring::status;
+use native_abi::{Call, wait};
+use wost::mm;
+use wost::sync::{Leaf, SpinLock};
+
+use super::{COPY_CHUNK, Direction, Held, Inbound, Recording, hold};
+use crate::arena::Local;
+use crate::channel::Endpoint;
+use crate::thread::ThreadContext;
+use crate::timepage::WorldClock;
+use crate::world::{World, current_is_dying};
+
+// The next record, copied out of the root's memory once: the root can still write that memory, so
+// every check and every use is of this copy.
+pub(super) struct Next {
+    bytes: [u8; RECORD_BYTES],
+    // 0 while no record is held.
+    length: usize,
+    // The one endpoint whose peer the log stands for.
+    outside: Option<Local<Endpoint>>,
+}
+
+impl Next {
+    pub(super) const EMPTY: Self = Self {
+        bytes: [0; RECORD_BYTES],
+        length: 0,
+        outside: None,
+    };
+}
+
+// Records hold the world key and random bytes, which never print.
+impl fmt::Debug for Next {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Next")
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
+// What the log says came from outside at this point, or how the world was refused it.
+#[derive(Clone, Copy)]
+pub(crate) struct Supplied {
+    pub(crate) status: u32,
+    pub(crate) value: u64,
+    pub(crate) extra: u64,
+    pub(crate) flags: u32,
+    pub(crate) bytes: usize,
+    pub(crate) is_call: bool,
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    bytes
+        .get(at..)
+        .and_then(|bytes| bytes.first_chunk())
+        .map_or(0, |word| u32::from_le_bytes(*word))
+}
+
+// A recording whose log is read instead of written.
+#[derive(Clone, Copy)]
+pub(crate) struct Replaying(Recording);
+
+impl Recording {
+    pub(crate) fn replaying(self) -> Option<Replaying> {
+        (self.direction == Direction::Replay).then_some(Replaying(self))
+    }
+
+    // The clone a replay starts from, read before its world exists; `None` for a recording.
+    pub(in crate::world) fn begin(self) -> Result<Option<Start>, u32> {
+        let Some(replay) = self.replaying() else {
+            return Ok(None);
+        };
+        let log = replay.log().ok_or(status::DEAD)?;
+        let start = log
+            .look(|event| match event {
+                Event::Start(start) => Some(start),
+                _ => None,
+            })
+            .filter(|start| {
+                start.ring == native_abi::ring::VERSION
+                    && u64::from(start.entry) == native_abi::entry::VERSION
+                    && start.time_page == native_abi::timepage::VERSION
+            })
+            .ok_or(status::DENIED)?;
+        log.pass();
+        self.publish(&log);
+        Ok(Some(start))
+    }
+
+    // A replay ends where its log does, so its thread waits here for the ending it will be held to.
+    pub(crate) fn await_ending(self, context: &mut ThreadContext) {
+        if let Some(log) = self.replaying().and_then(Replaying::log) {
+            log.await_turn(context);
+        }
+    }
+}
+
+impl Replaying {
+    fn log(self) -> Option<Held> {
+        hold(self.0.owner, self.0.log)
+    }
+
+    fn look<R>(self, read: impl FnOnce(Event<'_>) -> Option<R>) -> Option<R> {
+        self.log()?.look(read)
+    }
+
+    pub(in crate::world) fn attach(self, world: &World) -> Option<()> {
+        self.log()?.writer.lock_leaf().world = Some(world.node());
+        Some(())
+    }
+
+    pub(in crate::world) fn stand_for(self, endpoint: Local<Endpoint>) -> Option<()> {
+        self.log()?.next.as_ref()?.lock_leaf().outside = Some(endpoint);
+        Some(())
+    }
+
+    pub(crate) fn supplies(self, endpoint: Local<Endpoint>) -> bool {
+        self.log().is_some_and(|log| {
+            log.next
+                .as_ref()
+                .is_some_and(|next| next.lock_leaf().outside == Some(endpoint))
+        })
+    }
+
+    // As `Recording::turn`: the log says what time it is, and a thread that had to wait does not.
+    pub(super) fn turn(self, context: &mut ThreadContext, clock: &WorldClock) -> bool {
+        let Some(log) = self.log() else {
+            return false;
+        };
+        self.0.publish(&log);
+        if !log.await_turn(context) {
+            return false;
+        }
+        let served = log.look(|event| match event {
+            Event::Time(now_ns) => Some(now_ns),
+            _ => None,
+        });
+        match served {
+            Some(now_ns) if clock.serve(now_ns) => {
+                log.pass();
+                true
+            }
+            Some(_) => {
+                log.refuse(check::TIME);
+                false
+            }
+            None => {
+                log.refuse(check::KIND);
+                false
+            }
+        }
+    }
+
+    // What the kernel is about to tell the world must be what the log says it was told.
+    pub(super) fn agree(self, kind: Kind, payload: &[u8], inbound: Option<Inbound<'_>>) {
+        if current_is_dying() {
+            return;
+        }
+        let Some(log) = self.log() else {
+            return;
+        };
+        if log.load() {
+            match log.compare(kind, payload, inbound) {
+                Ok(()) => log.pass(),
+                Err(reason) => log.refuse(reason),
+            }
+        }
+    }
+
+    // The log holds a message this world had no room for.
+    pub(crate) fn reject(self) {
+        if let Some(log) = self.log() {
+            log.stop(check::FORMAT);
+        }
+    }
+
+    // `None` where the log tells the world nothing yet.
+    pub(crate) fn supplied(self) -> Option<Supplied> {
+        self.look(|event| {
+            let (status, inbound, sizes) = match event {
+                Event::Completion { entry, inbound, .. } => {
+                    (entry.status, inbound, (entry.value, entry.extra))
+                }
+                Event::Return { value, inbound, .. } => {
+                    let sizes = (word(inbound, BYTES).into(), word(inbound, HANDLES).into());
+                    (u32::try_from(value).ok()?, inbound, sizes)
+                }
+                _ => return None,
+            };
+            Some(Supplied {
+                status,
+                value: sizes.0,
+                extra: sizes.1,
+                flags: word(inbound, FLAGS_AT),
+                bytes: inbound.len().saturating_sub(INBOUND_HEADER),
+                is_call: word(inbound, REPLY) != 0 || word(inbound, REPLY + 4) != 0,
+            })
+        })
+    }
+
+    // The bytes of the supplied message from `at` on.
+    pub(crate) fn message(self, at: usize, into: &mut [u8]) -> bool {
+        self.look(|event| {
+            let (Event::Completion { inbound, .. } | Event::Return { inbound, .. }) = event else {
+                return None;
+            };
+            let bytes = inbound.get(INBOUND_HEADER + at..)?.get(..into.len())?;
+            into.copy_from_slice(bytes);
+            Some(())
+        })
+        .is_some()
+    }
+
+    pub(crate) fn random(self, into: &mut [u8]) -> bool {
+        self.look(|event| match event {
+            Event::Random(bytes) if bytes.len() == into.len() => {
+                into.copy_from_slice(bytes);
+                Some(())
+            }
+            _ => None,
+        })
+        .is_some()
+    }
+
+    pub(crate) fn replied(self) -> Option<u32> {
+        self.look(|event| match event {
+            Event::Reply(status) => Some(status),
+            _ => None,
+        })
+    }
+
+    // The pending slot whose completion comes next.
+    pub(crate) fn completed_slot(self) -> Option<usize> {
+        self.look(|event| match event {
+            Event::Completion { slot, .. } => usize::try_from(slot).ok()?.checked_sub(1),
+            _ => None,
+        })
+    }
+
+    // A refusal that free frames, another holder or a caller's own chain of calls decided. It changed
+    // nothing then, so the replay repeats it and executes nothing.
+    pub(crate) fn withheld(self) -> Option<u32> {
+        self.look(|event| match event {
+            Event::Completion { entry, slot: 0, .. } => Some(entry.status)
+                .filter(|status| matches!(*status, status::NO_MEMORY | status::BUSY)),
+            Event::Return {
+                call: Call::Call,
+                value,
+                ..
+            } => u32::try_from(value)
+                .ok()
+                .filter(|status| matches!(*status, status::NO_MEMORY | status::LIMIT)),
+            _ => None,
+        })
+    }
+}
+
+impl Held {
+    fn read(&self, at: u64, into: &mut [u8]) {
+        let Some(memory) = self.owner.memories.hold(self.memory) else {
+            panic!("a log outlived its memory");
+        };
+        let offset = at % self.capacity;
+        let first =
+            usize::try_from(self.capacity - offset).map_or(into.len(), |n| n.min(into.len()));
+        let (first, wrapped) = into.split_at_mut(first);
+        assert!(
+            memory.read(offset, first) && memory.read(0, wrapped),
+            "a log's memory refused a read inside it"
+        );
+    }
+
+    // Whether the root handed over everything up to the record that closes this turn: its next
+    // `Time`, `Return` or `End`. Only a guess of when to go on, since the root can still change what
+    // it reads. More bytes than any turn takes, or a header no kernel wrote, are left to `load`.
+    fn has_turn(&self, end: u64) -> bool {
+        let from = self.writer().position;
+        let is_ample = end.saturating_sub(from) >= LOG_BYTES as u64;
+        let mut at = from;
+        while at - from < LOG_BYTES as u64 {
+            let mut header = [0; HEADER_BYTES];
+            let left = end.saturating_sub(at);
+            if left < HEADER_BYTES as u64 {
+                return is_ample;
+            }
+            self.read(at, &mut header);
+            let Some((kind, length)) = Record::head(&header) else {
+                return true;
+            };
+            if length > RECORD_BYTES {
+                return true;
+            }
+            if left < length as u64 {
+                return is_ample;
+            }
+            if matches!(kind, Kind::Return | Kind::End) || (kind == Kind::Time && at != from) {
+                return true;
+            }
+            at += length as u64;
+        }
+        true
+    }
+
+    // `false` in a dying world, or once the root closed the log.
+    fn await_turn(&self, context: &mut ThreadContext) -> bool {
+        let is_closed = || self.closed.load(Ordering::Acquire);
+        loop {
+            if is_closed() || current_is_dying() {
+                return false;
+            }
+            let seen = self.acknowledged.load(Ordering::Acquire);
+            if self.has_turn(seen) {
+                return true;
+            }
+            self.room.wait_unless(context, || {
+                self.acknowledged.load(Ordering::Acquire) != seen || is_closed()
+            });
+        }
+    }
+
+    // `false` once the replay stopped, or for a next record that stops it.
+    fn load(&self) -> bool {
+        let Some(next) = &self.next else {
+            return false;
+        };
+        if self.check.load(Ordering::Acquire) != 0 || self.ended.load(Ordering::Acquire) {
+            return false;
+        }
+        if next.lock_leaf().length != 0 {
+            return true;
+        }
+        match self.fetch(next) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.stop(reason);
+                false
+            }
+        }
+    }
+
+    fn fetch(&self, next: &SpinLock<Leaf, Next>) -> Result<(), u64> {
+        let writer = self.writer();
+        let handed = self.acknowledged.load(Ordering::Acquire);
+        let left = handed.saturating_sub(writer.position);
+        if left < HEADER_BYTES as u64 {
+            return Err(check::FORMAT);
+        }
+        let mut header = [0; HEADER_BYTES];
+        self.read(writer.position, &mut header);
+        let length = Record::head(&header)
+            .map(|(_, length)| length)
+            .filter(|&length| length <= RECORD_BYTES && length as u64 <= left)
+            .ok_or(check::FORMAT)?;
+        next.lock_leaf().bytes[..HEADER_BYTES].copy_from_slice(&header);
+        let mut chunk = [0; COPY_CHUNK];
+        let mut done = HEADER_BYTES;
+        while done < length {
+            let run = &mut chunk[..COPY_CHUNK.min(length - done)];
+            self.read(writer.position + done as u64, run);
+            next.lock_leaf().bytes[done..done + run.len()].copy_from_slice(run);
+            done += run.len();
+        }
+        let mut next = next.lock_leaf();
+        let record = Record::read(&next.bytes[..length]).ok_or(check::FORMAT)?;
+        if Event::decode(record).is_none() {
+            return Err(check::FORMAT);
+        }
+        if record.sequence != writer.sequence {
+            return Err(check::SEQUENCE);
+        }
+        next.length = length;
+        Ok(())
+    }
+
+    // `read` runs under a leaf lock, so it only copies out.
+    fn look<R>(&self, read: impl FnOnce(Event<'_>) -> Option<R>) -> Option<R> {
+        if !self.load() {
+            return None;
+        }
+        let next = self.next.as_ref()?.lock_leaf();
+        read(Event::decode(Record::read(&next.bytes[..next.length])?)?)
+    }
+
+    fn pass(&self) {
+        let Some(next) = &self.next else {
+            return;
+        };
+        let length = {
+            let mut next = next.lock_leaf();
+            let length = core::mem::take(&mut next.length);
+            mm::wipe(&mut next.bytes[..length]);
+            length
+        };
+        let mut writer = self.writer.lock_leaf();
+        writer.position += length as u64;
+        writer.sequence = writer.sequence.saturating_add(1);
+    }
+
+    fn compare(&self, kind: Kind, payload: &[u8], inbound: Option<Inbound<'_>>) -> Result<(), u64> {
+        let next = self.next.as_ref().ok_or(check::KIND)?;
+        let differs = match kind {
+            Kind::Return => check::RETURN,
+            Kind::Reply => check::REPLY,
+            _ => check::COMPLETION,
+        };
+        let spans = inbound.map_or([0..0, 0..0], |inbound| inbound.spans());
+        let mut at = HEADER_BYTES + payload.len();
+        {
+            let next = next.lock_leaf();
+            let record = Record::read(&next.bytes[..next.length]).ok_or(check::FORMAT)?;
+            if record.kind != kind {
+                return Err(check::KIND);
+            }
+            if next.length != at + spans[0].len() + spans[1].len()
+                || !record.payload.starts_with(payload)
+            {
+                return Err(differs);
+            }
+        }
+        let Some(Inbound { queue, .. }) = inbound else {
+            return Ok(());
+        };
+        let mut chunk = [0; COPY_CHUNK];
+        for mut span in spans {
+            while !span.is_empty() {
+                let bytes = &mut chunk[..COPY_CHUNK.min(span.len())];
+                assert!(
+                    queue.read_buffer(span.start, bytes),
+                    "a delivered message lay outside buffer 0"
+                );
+                if next.lock_leaf().bytes[at..at + bytes.len()] != *bytes {
+                    return Err(differs);
+                }
+                at += bytes.len();
+                span.start += bytes.len();
+            }
+        }
+        Ok(())
+    }
+
+    // A killed recording may end anywhere, so there the replay is killed too. Anything else that the
+    // world did not expect stops it.
+    fn refuse(&self, reason: u64) {
+        let killed = self.look(|event| match event {
+            Event::End {
+                kind: wait::KILLED, ..
+            } => Some(()),
+            _ => None,
+        });
+        match killed {
+            Some(()) => self.kill(),
+            None => self.stop(reason),
+        }
+    }
+
+    // The first failure stands, and a stopped world never enters ring 3 again.
+    fn stop(&self, reason: u64) {
+        let _ = self
+            .check
+            .compare_exchange(0, reason, Ordering::AcqRel, Ordering::Acquire);
+        self.kill();
+    }
+
+    fn kill(&self) {
+        let world = self.writer().world;
+        if let Some(world) = world {
+            crate::world::kill(world);
+        }
+    }
+
+    // A replay the root killed first ends early and agrees with what it read.
+    pub(super) fn conclude(&self, kind: u64, detail: u64) {
+        if self.check.load(Ordering::Acquire) != 0
+            || !self.has_turn(self.acknowledged.load(Ordering::Acquire))
+        {
+            return;
+        }
+        match self.look(|event| Some(event == Event::End { kind, detail })) {
+            Some(true) => self.pass(),
+            Some(false) if kind != wait::KILLED => self.stop(check::ENDING),
+            Some(false) | None => {}
+        }
+    }
+}
+
+const _: () = assert!(
+    replay::TURN_BYTES + replay::TIME_BYTES <= LOG_BYTES,
+    "a log holds any turn and the record that closes it"
+);

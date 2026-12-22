@@ -13,12 +13,15 @@ use wost::sync::{Leaf, SpinLock};
 use super::channel::{
     Message, Room, attempt, describe, endpoint, header, install, read_message, room, send,
 };
-use super::{Exchange, Pending, PendingKind, Process, Queue, QueueRef, answer, refuse, unresolved};
+use super::{
+    Exchange, Pending, PendingKind, Process, Queue, QueueRef, answer, refuse, replay, unresolved,
+};
 use crate::arena::Local;
 use crate::channel::{self, ArmRefusal, Endpoint, Moved, NONE_MOVED, NONE_RECEIVED, Reader};
 use crate::handle::{Reservations, TableRef};
 use crate::object::ObjectRef;
 use crate::thread::{self, Thread, ThreadContext, ThreadRef};
+use crate::world::recording::Replaying;
 use crate::world::{self, World, tally};
 
 pub(crate) const RIGHTS: Rights = Rights::TRANSFER.union(Rights::WRITE);
@@ -54,6 +57,18 @@ pub(crate) struct Caller {
 }
 
 impl Caller {
+    // A caller a replay only has the log of. No call of its world takes a pending slot, so no cell
+    // ever reaches this generation and nothing can answer.
+    pub(super) fn outside(here: QueueRef) -> Self {
+        Self {
+            home: Home::Ring {
+                queue: here,
+                slot: 0,
+            },
+            generation: u64::MAX >> TAG_BITS,
+        }
+    }
+
     fn world(self) -> NodeRef {
         match self.home {
             Home::Ring { queue, .. } => queue.world,
@@ -345,13 +360,17 @@ pub(super) fn reply(queue: &Queue, process: Process<'_, '_>, submission: Submiss
     {
         return refuse(token, status::BAD_HANDLE);
     }
-    let claimed = claim(
-        process.world,
-        caller,
-        message.bytes(),
-        &mut moved,
-        named.len(),
-    );
+    // Every reply right a recorded world holds answers a caller outside it.
+    let claimed = match queue.replay() {
+        Some(replay) => replay::replied(replay),
+        None => claim(
+            process.world,
+            caller,
+            message.bytes(),
+            &mut moved,
+            named.len(),
+        ),
+    };
     if claimed.is_ok() {
         process.table.erase(process.context, named);
     } else {
@@ -374,7 +393,7 @@ pub(super) fn reply(queue: &Queue, process: Process<'_, '_>, submission: Submiss
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Unanswered {
+pub(super) enum Unanswered {
     // The call ended or its caller is gone.
     Gone,
     // A moved handle may not enter the caller's world.
@@ -665,6 +684,9 @@ impl Queue {
         (here, table): (QueueRef, TableRef),
         exchange: Exchange,
     ) -> u32 {
+        if let Some(code) = self.replay().and_then(Replaying::withheld) {
+            return code;
+        }
         if !thread::may_nest_call() {
             return status::LIMIT;
         }
@@ -697,6 +719,12 @@ impl Queue {
             Ok(admitted) => admitted,
             Err(code) => return code,
         };
+        if let Some(replay) = self.outside(to) {
+            let room = stage.room;
+            drop(stage);
+            drop(held);
+            return self.call_outside(context, replay, exchange, (buffer, room));
+        }
         let cell = call.cell.load();
         assert!(
             cell.state() == CallState::Idle,
@@ -728,7 +756,9 @@ impl Queue {
             (exchange.deadline != NEVER).then(|| self.clock().to_host_ns(exchange.deadline));
         let decided = || call.cell.load().state().is_outcome();
         loop {
-            record.wait_call(context, until, decided, handed.take());
+            if self.replay().is_none() {
+                record.wait_call(context, until, decided, handed.take());
+            }
             self.turn(context);
             if decided() {
                 break;
@@ -762,6 +792,34 @@ impl Queue {
             here,
         };
         outcome(self, &mut process, call).0
+    }
+
+    // A call whose peer is the log: nothing is sent, and the outcome is the one the log holds next.
+    fn call_outside(
+        &self,
+        context: &mut ThreadContext,
+        replay: Replaying,
+        exchange: Exchange,
+        (buffer, room): (u32, Room),
+    ) -> u32 {
+        let until =
+            (exchange.deadline != NEVER).then(|| self.clock().to_host_ns(exchange.deadline));
+        loop {
+            let is_due = until.is_some_and(|deadline| self.decision_ns() >= deadline);
+            if let Some(supplied) = replay
+                .supplied()
+                .filter(|supplied| supplied.status != status::TIMED_OUT || is_due)
+            {
+                let Some(named) = self.buffer(buffer) else {
+                    return status::BAD_BUFFER;
+                };
+                return replay::answer_call(replay, supplied, room, (&named, exchange.at));
+            }
+            if world::current_is_dying() {
+                return status::CANCELLED;
+            }
+            self.turn(context);
+        }
     }
 
     // Reads the endpoint's head message into the descriptor, or waits for one until the deadline,
@@ -831,6 +889,25 @@ impl Queue {
                 Err(code) => return code,
             };
             drop(held);
+            if let Some(replay) = self.replay() {
+                // Armed for its refusal alone, since a replay does not sleep.
+                let reader = Reader::Ring {
+                    queue: here,
+                    slot: 0,
+                    id: 0,
+                };
+                if !replay.supplies(endpoint) {
+                    match channel::arm(&world, endpoint, reader) {
+                        Ok(()) => {
+                            channel::unarm(&world, endpoint, reader);
+                        }
+                        Err(ArmRefusal::Readable) => {}
+                        Err(ArmRefusal::Full) => return status::NO_ROOM,
+                    }
+                }
+                self.turn(context);
+                continue;
+            }
             let mut full = false;
             let sleeper = thread::wait_armed(context, until, |sleeper| {
                 match channel::arm(&world, endpoint, Reader::Thread(sleeper)) {

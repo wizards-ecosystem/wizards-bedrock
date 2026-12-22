@@ -1,6 +1,7 @@
 use boot_record::{Fact, Record, WorldClone};
 use native_abi::Rights;
 use native_abi::metrics::BYTES as METRICS_BYTES;
+use native_abi::ring::flags::REPLAY;
 use native_abi::ring::{Completion, Opcode, Submission, status};
 use native_abi::world::{BYTES, VERSION, flags, offset};
 use world_tree::{Limits, NodeRef};
@@ -11,7 +12,7 @@ use crate::arena::Local;
 use crate::handle::HandleError;
 use crate::memory::Kind;
 use crate::object::ObjectRef;
-use crate::world::recording::{self, Log};
+use crate::world::recording::{self, Direction, Log};
 use crate::world::snapshot::{self, Snapshot};
 use crate::world::{KillRefusal, Killer, Recording, Refusal, Request, Time};
 
@@ -113,8 +114,9 @@ fn spawnable(process: &mut Process<'_, '_>, handle: u64) -> Result<Local<Snapsho
     }
 }
 
-// A clone recorded from its first instruction into the memory object `argument` names. Completes
-// with the world's handle and the log's, whose close ends the world.
+// A clone recorded from its first instruction into the memory object `argument` names, or replayed
+// from the log that object starts with. Completes with the world's handle and the log's, whose close
+// ends the world.
 pub(super) fn record(mut process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
     if crate::world::root() != Some(process.here.world) {
@@ -129,11 +131,16 @@ pub(super) fn record(mut process: Process<'_, '_>, submission: Submission) -> Co
     ) else {
         return refuse(token, status::NO_HANDLE_SLOT);
     };
-    let log = match open_log(&mut process, submission.argument) {
+    let direction = if submission.flags & REPLAY == 0 {
+        Direction::Record
+    } else {
+        Direction::Replay
+    };
+    let log = match open_log(&mut process, submission.argument, direction) {
         Ok(log) => log,
         Err(code) => return refuse(token, code),
     };
-    let recording = Some(Recording::new(process.here.world, log));
+    let recording = Some(Recording::new(process.here.world, log, direction));
     let cloned = spawnable(&mut process, submission.handle)
         .and_then(|snapshot| clone(&mut process, snapshot, submission.second, recording));
     let node = match cloned {
@@ -166,10 +173,20 @@ pub(super) fn record(mut process: Process<'_, '_>, submission: Submission) -> Co
     }
 }
 
-fn open_log(process: &mut Process<'_, '_>, handle: u64) -> Result<Local<Log>, u32> {
+fn open_log(
+    process: &mut Process<'_, '_>,
+    handle: u64,
+    direction: Direction,
+) -> Result<Local<Log>, u32> {
     let memory = memory::resolve(process, handle, Rights::READ.union(Rights::WRITE))?;
     memory::pin(process.world, memory, Kind::Sealable)?;
-    recording::create(process.context, process.world, memory, process.here)
+    recording::create(
+        process.context,
+        process.world,
+        memory,
+        process.here,
+        direction,
+    )
 }
 
 // `second` is 0 or an endpoint handle that leaves the caller's table only with the new world.

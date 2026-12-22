@@ -21,7 +21,7 @@ use crate::queue::QueueRef;
 use crate::space::Space;
 use crate::thread::{self, SpawnError, Start, ThreadContext, ThreadRef};
 use crate::user::Launch;
-use crate::world::{MappingPermit, World, registry};
+use crate::world::{MappingPermit, Recording, World, registry};
 
 pub(crate) use loader::{Image, spawn_loader};
 #[cfg(feature = "selftest")]
@@ -434,11 +434,14 @@ impl ProcessRef {
             if clock.decision_ns() >= deadline {
                 return Err(status::TIMED_OUT);
             }
-            // Recheck before linking under the wait-list lock, closing the observation-to-park race.
-            process
-                .waiters
-                .wait_until(context, Some(deadline), || process.event_count() != after);
-            process.waiters.pass_on();
+            // A replay never sleeps here: its log says what the wait ended with. Otherwise recheck
+            // before linking under the wait-list lock, closing the observation-to-park race.
+            if world.recording().and_then(Recording::replaying).is_none() {
+                process
+                    .waiters
+                    .wait_until(context, Some(deadline), || process.event_count() != after);
+                process.waiters.pass_on();
+            }
             if let Some(recording) = world.recording() {
                 recording.turn(context, clock);
             }

@@ -21,6 +21,7 @@ pub enum Kind {
     Random = 6,
     End = 8,
     Reply = 9,
+    Pending = 10,
 }
 
 impl Kind {
@@ -34,6 +35,7 @@ impl Kind {
             6 => Self::Random,
             8 => Self::End,
             9 => Self::Reply,
+            10 => Self::Pending,
             _ => return None,
         })
     }
@@ -64,6 +66,16 @@ pub enum Fault {
 }
 
 impl<'a> Record<'a> {
+    // The kind a header names and the length of its whole record.
+    pub fn head(header: &[u8; HEADER_BYTES]) -> Option<(Kind, usize)> {
+        let [m0, m1, m2, m3, version, code, l0, l1, ..] = *header;
+        if [m0, m1, m2, m3] != MAGIC || version != VERSION {
+            return None;
+        }
+        let payload = usize::from(u16::from_le_bytes([l0, l1]));
+        Some((Kind::from_code(code)?, HEADER_BYTES + payload))
+    }
+
     pub fn write(self, bytes: &mut [u8]) -> Option<()> {
         let (header, payload) = bytes.split_at_mut_checked(HEADER_BYTES)?;
         if payload.len() != self.payload.len() {
@@ -86,14 +98,11 @@ impl<'a> Record<'a> {
         let (header, rest) = bytes
             .split_first_chunk::<HEADER_BYTES>()
             .ok_or(Fault::Short)?;
-        let [m0, m1, m2, m3, version, code, l0, l1, sequence @ ..] = *header;
-        if [m0, m1, m2, m3] != MAGIC || version != VERSION {
-            return Err(Fault::Malformed);
-        }
-        let kind = Kind::from_code(code).ok_or(Fault::Malformed)?;
+        let (kind, length) = Self::head(header).ok_or(Fault::Malformed)?;
+        let [_, _, _, _, _, _, _, _, sequence @ ..] = *header;
         let sequence = NonZeroU64::new(u64::from_le_bytes(sequence)).ok_or(Fault::Malformed)?;
         let (payload, rest) = rest
-            .split_at_checked(usize::from(u16::from_le_bytes([l0, l1])))
+            .split_at_checked(length - HEADER_BYTES)
             .ok_or(Fault::Short)?;
         Ok((
             Self {
@@ -112,9 +121,12 @@ pub struct Start {
     pub ring: u32,
     pub entry: u32,
     pub time_page: u32,
+    // Whether the clone was given an endpoint whose peer is outside it.
+    pub is_connected: bool,
     pub identity: NonZeroU64,
     pub origin_ns: u64,
     pub key: [u8; 32],
+    pub snapshot: [u8; 16],
 }
 
 // The world key never prints.
@@ -129,34 +141,43 @@ impl fmt::Debug for Start {
 }
 
 impl Start {
-    pub const BYTES: usize = 64;
+    pub const BYTES: usize = 80;
 
     pub fn encode(&self) -> [u8; Self::BYTES] {
         let mut bytes = [0; Self::BYTES];
         bytes[..4].copy_from_slice(&self.ring.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.entry.to_le_bytes());
         bytes[8..12].copy_from_slice(&self.time_page.to_le_bytes());
+        bytes[12..16].copy_from_slice(&u32::from(self.is_connected).to_le_bytes());
         bytes[16..24].copy_from_slice(&self.identity.get().to_le_bytes());
         bytes[24..32].copy_from_slice(&self.origin_ns.to_le_bytes());
-        bytes[32..].copy_from_slice(&self.key);
+        bytes[32..64].copy_from_slice(&self.key);
+        bytes[64..].copy_from_slice(&self.snapshot);
         bytes
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let (versions, rest) = bytes.split_first_chunk::<16>()?;
-        let (words, key) = rest.split_first_chunk::<16>()?;
+        let (words, rest) = rest.split_first_chunk::<16>()?;
+        let (key, snapshot) = rest.split_first_chunk::<32>()?;
         let versions = u128::from_le_bytes(*versions);
         let words = u128::from_le_bytes(*words);
-        if versions >> 96 != 0 {
-            return None;
-        }
+        let is_connected = match versions >> 96 {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        // The world gets its identity as the answer of a call, where a set sign bit is a refusal.
+        let identity = NonZeroU64::new(words as u64).filter(|id| id.leading_zeros() != 0)?;
         Some(Self {
             ring: versions as u32,
             entry: (versions >> 32) as u32,
             time_page: (versions >> 64) as u32,
-            identity: NonZeroU64::new(words as u64)?,
+            is_connected,
+            identity,
             origin_ns: (words >> 64) as u64,
-            key: key.try_into().ok()?,
+            key: *key,
+            snapshot: snapshot.try_into().ok()?,
         })
     }
 }
@@ -182,12 +203,28 @@ const fn is_inbound(bytes: &[u8]) -> bool {
     bytes.is_empty() || bytes.len() >= INBOUND_HEADER && bytes.len() <= INBOUND_BYTES
 }
 
+// The ring leaves a completion's last word zero. A log holds there the pending slot the completion
+// came from, counted from 1, or 0 when its submission was answered at once.
+const SLOT_AT: usize = 24;
+
+pub fn completion(entry: ring::Completion, slot: u32) -> [u8; COMPLETION_BYTES] {
+    let mut bytes = entry.encode();
+    bytes[SLOT_AT..].copy_from_slice(&u64::from(slot).to_le_bytes());
+    bytes
+}
+
 // A record of a recorded world, its payload checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event<'a> {
     Start(Start),
     Time(u64),
-    Completion(ring::Completion, &'a [u8]),
+    Completion {
+        entry: ring::Completion,
+        slot: u32,
+        inbound: &'a [u8],
+    },
+    // The submission waits, and a later record completes it.
+    Pending,
     Return {
         call: Call,
         value: u64,
@@ -212,10 +249,22 @@ impl<'a> Event<'a> {
             Kind::Reply => Self::Reply(u32::from_le_bytes(payload.try_into().ok()?)),
             Kind::Completion => {
                 let (entry, inbound) = payload.split_first_chunk::<COMPLETION_BYTES>()?;
-                if !is_inbound(inbound) {
+                let (_, slot) = entry.split_last_chunk::<8>()?;
+                let slot = u32::try_from(u64::from_le_bytes(*slot)).ok()?;
+                if slot > SUBMISSIONS || !is_inbound(inbound) {
                     return None;
                 }
-                Self::Completion(ring::Completion::decode(entry), inbound)
+                Self::Completion {
+                    entry: ring::Completion::decode(entry),
+                    slot,
+                    inbound,
+                }
+            }
+            Kind::Pending => {
+                if !payload.is_empty() {
+                    return None;
+                }
+                Self::Pending
             }
             Kind::Return => {
                 let (number, value, inbound) = split_pair(payload)?;
@@ -250,6 +299,9 @@ pub const START_BYTES: usize = HEADER_BYTES + Start::BYTES;
 pub const TIME_BYTES: usize = HEADER_BYTES + size_of::<u64>();
 pub const END_BYTES: usize = HEADER_BYTES + PAIR_BYTES;
 
+// The longest record of a log.
+pub const RECORD_BYTES: usize = HEADER_BYTES + COMPLETION_BYTES + INBOUND_BYTES;
+
 // The most one gate call appends between two waits. Each completion took one of the ring's
 // completion slots, and only the submissions of this call draw random bytes.
 pub const TURN_BYTES: usize = {
@@ -260,6 +312,21 @@ pub const TURN_BYTES: usize = {
     let returned = HEADER_BYTES + PAIR_BYTES + INBOUND_BYTES;
     TIME_BYTES + submissions * draw + (COMPLETIONS as usize - submissions) * read + returned
 };
+
+// What a replay found wrong with the first record it could not follow. The last `LogAdvance` of its
+// log answers with it, or with 0 when nothing was wrong.
+pub mod check {
+    // Not a whole, valid record.
+    pub const FORMAT: u64 = 1;
+    pub const SEQUENCE: u64 = 2;
+    // The world reached a point that writes another kind of record.
+    pub const KIND: u64 = 3;
+    pub const TIME: u64 = 4;
+    pub const COMPLETION: u64 = 5;
+    pub const RETURN: u64 = 6;
+    pub const REPLY: u64 = 7;
+    pub const ENDING: u64 = 8;
+}
 
 // The least memory a log works in.
 pub const LOG_BYTES: usize = START_BYTES + TURN_BYTES + END_BYTES;
@@ -274,9 +341,11 @@ mod tests {
             ring: 8,
             entry: 4,
             time_page: 3,
+            is_connected: true,
             identity: NonZeroU64::MIN,
             origin_ns: 7_000_000,
             key: [0xA5; 32],
+            snapshot: [0x5A; 16],
         };
         let started = start.encode();
         let bad_kind = pair(wait::KILLED + 1, 0);
@@ -301,12 +370,14 @@ mod tests {
         }
         stream[5] = 0;
         assert_eq!(Record::prefix(&stream), Err(Fault::Malformed));
-        for payload in [&[0; 63][..], &[0; 64], &[0xFF; 64], &[0; 65]] {
+        for payload in [&[0; 79][..], &[0; 80], &[0xFF; 80], &[0; 81]] {
             assert!(Event::decode(record(Kind::Start, 1, payload)).is_none());
         }
         for (kind, payload) in [
             (Kind::Time, &[0; 7][..]),
             (Kind::Completion, &[0; COMPLETION_BYTES + 1]),
+            (Kind::Completion, &[0xFF; COMPLETION_BYTES]),
+            (Kind::Pending, &[0]),
             (Kind::Return, &[0xFF; PAIR_BYTES]),
             (Kind::Random, &[]),
         ] {

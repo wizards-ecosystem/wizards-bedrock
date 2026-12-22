@@ -60,6 +60,9 @@ fn on_user_entry(context: &mut ThreadContext, registers: &mut UserRegisters<'_>,
             }
             #[cfg(feature = "selftest")]
             LAST_USER_FAULT.record(registers);
+            if let Some(recording) = crate::world::Recording::current() {
+                recording.await_ending(context);
+            }
             crate::user::record_ending(boot_record::Record::Fault(Fault {
                 vector: u64::from(registers.vector()),
                 error: registers.error_code(),

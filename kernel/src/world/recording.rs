@@ -3,7 +3,7 @@ use core::ops::{Deref, Range};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use native_abi::Call;
-use native_abi::replay::{self, Kind, Start};
+use native_abi::replay::{self as format, Kind, Start};
 use native_abi::ring::{Opcode, Submission, status};
 use world_tree::{Limits, NodeRef};
 use wost::arch::current::cpu::CounterAccess;
@@ -19,6 +19,11 @@ use crate::queue::{Queue, QueueRef};
 use crate::thread::{self, ThreadContext};
 use crate::timepage::WorldClock;
 use crate::wait::WaitQueue;
+
+mod replay;
+
+use replay::Next;
+pub(crate) use replay::{Replaying, Supplied};
 
 const COPY_CHUNK: usize = 256;
 
@@ -84,15 +89,23 @@ pub(crate) fn admits_authority(world: &World) -> bool {
     world.recording().is_none()
 }
 
-// The log a world is recorded into. Weak: the root's handle is what keeps the log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Direction {
+    Record,
+    Replay,
+}
+
+// The log a world is recorded into or replayed from. Weak: the root's handle keeps the log.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Recording {
     owner: NodeRef,
     log: Local<Log>,
+    direction: Direction,
 }
 
 // A byte ring over a sealable object of the root, which no other world can be given or map.
-// Positions count bytes from the start of the stream and never wrap.
+// Positions count bytes from the start of the stream and never wrap. In a replay the root writes and
+// the kernel reads, and each position keeps its owner.
 #[derive(Debug)]
 pub(crate) struct Log {
     memory: Local<MemoryObject>,
@@ -100,13 +113,19 @@ pub(crate) struct Log {
     // The queue of the process that holds the log's one handle.
     reader: QueueRef,
     writer: SpinLock<Leaf, Writer>,
-    // Whole records up to here are the reader's.
+    // The kernel's: whole records up to here are the root's to read, or room it may fill again.
     published: AtomicU64,
-    // Bytes up to here are the writer's again.
+    // The root's: bytes up to here are the kernel's to write again, or to replay.
     acknowledged: AtomicU64,
     ended: AtomicBool,
     closed: AtomicBool,
     room: WaitQueue,
+    // Only a replay's.
+    next: Option<SpinLock<Leaf, Next>>,
+    // Why a replay stopped, a `format::check`.
+    check: AtomicU64,
+    // Set as the log ends.
+    last: AtomicU64,
 }
 
 // Only the world's one thread appends, then the reaper once that thread is gone. The lock covers
@@ -120,7 +139,7 @@ struct Writer {
     open: bool,
 }
 
-pub(crate) type LogPool = Pool<Log, 4>;
+pub(crate) type LogPool = Pool<Log, 1>;
 
 // A counted hold, so whichever of the reader's handle and the world's thread lets go last ends the
 // log.
@@ -162,13 +181,14 @@ pub(crate) fn create(
     owner: &World,
     memory: Local<MemoryObject>,
     reader: QueueRef,
+    direction: Direction,
 ) -> Result<Local<Log>, u32> {
     let admitted = owner
         .memories
         .hold(memory)
         .ok_or(status::BAD_HANDLE)
         .and_then(|object| {
-            if object.bytes() < replay::LOG_BYTES as u64 {
+            if object.bytes() < format::LOG_BYTES as u64 {
                 return Err(status::TOO_SMALL);
             }
             let earmark = LogPool::earmark(context, owner.arena(), 1)
@@ -182,6 +202,11 @@ pub(crate) fn create(
             return Err(code);
         }
     };
+    // The root wrote the first record before it asked, and hands over the rest as it goes.
+    let handed = match direction {
+        Direction::Record => 0,
+        Direction::Replay => format::START_BYTES as u64,
+    };
     Ok(owner.logs.insert(&mut earmark, || Log {
         memory,
         capacity,
@@ -193,10 +218,13 @@ pub(crate) fn create(
             open: false,
         }),
         published: AtomicU64::new(0),
-        acknowledged: AtomicU64::new(0),
+        acknowledged: AtomicU64::new(handed),
         ended: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         room: WaitQueue::new(),
+        next: (direction == Direction::Replay).then(|| SpinLock::new(Next::EMPTY)),
+        check: AtomicU64::new(0),
+        last: AtomicU64::new(0),
     }))
 }
 
@@ -225,13 +253,17 @@ impl Log {
         *self.writer.lock_leaf()
     }
 
-    // `false`, with nothing changed, for a position the reader could not have reached.
+    // `false`, with nothing changed, for a position the root could not have reached.
     pub(crate) fn acknowledge(&self, position: u64) -> bool {
         let published = self.published.load(Ordering::Acquire);
+        let furthest = match self.next {
+            None => published,
+            Some(_) => published.saturating_add(self.capacity),
+        };
         let moved =
             self.acknowledged
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
-                    (previous..=published)
+                    (previous..=furthest)
                         .contains(&position)
                         .then_some(position)
                 });
@@ -252,6 +284,14 @@ impl Log {
             ended.then_some(Err(status::DEAD))
         }
     }
+
+    // Of an ended log: the number of its last record, or of the one that stopped a replay, and why.
+    pub(crate) fn verdict(&self) -> (u64, u64) {
+        (
+            self.last.load(Ordering::Acquire),
+            self.check.load(Ordering::Acquire),
+        )
+    }
 }
 
 // Bytes a kernel answer left in the world's buffer 0: the descriptor's header and the message.
@@ -264,15 +304,19 @@ pub(crate) struct Inbound<'queue> {
 
 impl Inbound<'_> {
     fn spans(&self) -> [Range<usize>; 2] {
-        let header = self.header..self.header + replay::INBOUND_HEADER;
+        let header = self.header..self.header + format::INBOUND_HEADER;
         let message = self.header + native_abi::message::BYTES_AT;
         [header, message..message + self.message]
     }
 }
 
 impl Recording {
-    pub(crate) const fn new(owner: NodeRef, log: Local<Log>) -> Self {
-        Self { owner, log }
+    pub(crate) const fn new(owner: NodeRef, log: Local<Log>, direction: Direction) -> Self {
+        Self {
+            owner,
+            log,
+            direction,
+        }
     }
 
     // The caller's, when its world is recorded. The clock answers first, from words no lock guards.
@@ -285,16 +329,24 @@ impl Recording {
     }
 
     // The first record, before any thread of the world runs.
-    pub(super) fn start(self, world: &World, identity: u64, clock: &WorldClock) -> Option<()> {
+    pub(super) fn start(
+        self,
+        world: &World,
+        identity: u64,
+        clock: &WorldClock,
+        (snapshot, is_connected): ([u8; 16], bool),
+    ) -> Option<()> {
         let log = hold(self.owner, self.log)?;
         log.writer.lock_leaf().world = Some(world.node());
         let mut payload = Start {
             ring: native_abi::ring::VERSION,
             entry: u32::try_from(native_abi::entry::VERSION).ok()?,
             time_page: native_abi::timepage::VERSION,
+            is_connected,
             identity: NonZeroU64::new(identity)?,
             origin_ns: clock.now_ns(),
             key: world.key.0,
+            snapshot,
         };
         let mut bytes = payload.encode();
         log.append(Kind::Start, &bytes, None);
@@ -308,6 +360,9 @@ impl Recording {
     // room for all the world can be told before it next waits, and moves its clock. `false` in a
     // dying world, which reaches ring 3 no more.
     pub(crate) fn turn(self, context: &mut ThreadContext, clock: &WorldClock) -> bool {
+        if let Some(replay) = self.replaying() {
+            return replay.turn(context, clock);
+        }
         let Some(log) = hold(self.owner, self.log) else {
             return false;
         };
@@ -315,7 +370,7 @@ impl Recording {
         let end = {
             let mut writer = log.writer.lock_leaf();
             writer.open = false;
-            writer.position + (replay::TURN_BYTES + replay::END_BYTES) as u64
+            writer.position + (format::TURN_BYTES + format::END_BYTES) as u64
         };
         let has_room = || end - log.acknowledged.load(Ordering::Acquire) <= log.capacity;
         let is_closed = || log.closed.load(Ordering::Acquire);
@@ -325,13 +380,23 @@ impl Recording {
             }
             log.room.wait_unless(context, || has_room() || is_closed());
         }
+        if current_is_dying() {
+            return false;
+        }
         log.writer.lock_leaf().open = true;
         log.append(Kind::Time, &clock.advance().to_le_bytes(), None);
         true
     }
 
-    // Before the caller lets ring 3 see what the record holds.
+    // Before the caller lets ring 3 see what the record holds. A dying world sees nothing more, and
+    // its answers may already be those of its end, so the log stops at the last record it lived by.
     pub(crate) fn record(self, kind: Kind, payload: &[u8], inbound: Option<Inbound<'_>>) {
+        if let Some(replay) = self.replaying() {
+            return replay.agree(kind, payload, inbound);
+        }
+        if current_is_dying() {
+            return;
+        }
         if let Some(log) = hold(self.owner, self.log).filter(|log| log.writer().open) {
             log.append(kind, payload, inbound);
         }
@@ -348,10 +413,18 @@ impl Recording {
         let Some(log) = hold(self.owner, self.log) else {
             return;
         };
-        log.append(Kind::End, &replay::pair(kind, detail), None);
+        match self.direction {
+            Direction::Record => log.append(Kind::End, &format::pair(kind, detail), None),
+            Direction::Replay => log.conclude(kind, detail),
+        }
         log.writer.lock_leaf().open = false;
-        log.published
-            .store(log.writer().position, Ordering::Release);
+        let Writer {
+            position, sequence, ..
+        } = log.writer();
+        let is_stopped = log.check.load(Ordering::Acquire) != 0;
+        log.last
+            .store(sequence.get() - u64::from(!is_stopped), Ordering::Release);
+        log.published.store(position, Ordering::Release);
         log.ended.store(true, Ordering::Release);
         log.reader.log_advanced(self.log, &log);
     }
@@ -371,7 +444,7 @@ impl Held {
         let Writer {
             position, sequence, ..
         } = self.writer();
-        let end = position + (replay::HEADER_BYTES + length) as u64;
+        let end = position + (format::HEADER_BYTES + length) as u64;
         let (Some(header), Some(next)) = (kind.header(sequence, length), sequence.checked_add(1))
         else {
             panic!("a log record outgrew its header");

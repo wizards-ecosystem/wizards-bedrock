@@ -1,4 +1,5 @@
 use native_abi::Rights;
+use native_abi::replay::Start;
 use native_abi::ring::status;
 use world_tree::archive::{self, Format, Header};
 use world_tree::{Installation, Limits, NodeRef, WorldState};
@@ -97,6 +98,14 @@ struct Image {
     request: Request,
     elapsed: u64,
     processes: Set<Frozen>,
+    // Drawn at capture, so a log names the one image its replays start from.
+    identity: [u8; 16],
+}
+
+fn draw_identity() -> Result<[u8; 16], u32> {
+    let mut identity = [0; 16];
+    crate::random::fill(&mut identity).map_err(|_| status::UNAVAILABLE)?;
+    Ok(identity)
 }
 
 struct Capture<'a>(&'a World);
@@ -178,6 +187,7 @@ pub(crate) fn capture(
         request,
         elapsed: clock.captured_ns(),
         processes,
+        identity: draw_identity()?,
     };
     let mut earmark =
         Pool::<Snapshot, 8>::earmark(context, owner.arena(), 1).map_err(|_| status::NO_MEMORY)?;
@@ -365,6 +375,7 @@ impl Image {
             request,
             elapsed,
             processes,
+            identity: draw_identity()?,
         })
     }
 
@@ -387,19 +398,33 @@ impl Image {
         {
             return Err(status::DENIED);
         }
+        let mut start = recording.map_or(Ok(None), Recording::begin)?;
+        if let Some(start) = &start
+            && (start.snapshot != self.identity
+                || start.origin_ns < self.elapsed
+                || !start.origin_ns.is_multiple_of(time.precision_ns)
+                || endpoint.is_some()
+                || (start.is_connected && self.processes.get(0)?.reconnect_slot().is_none()))
+        {
+            return Err(status::DENIED);
+        }
         let request = Request {
             time: Time { recording, ..time },
             ..self.request
         };
-        let node =
-            super::create(context, owner.node(), request).map_err(|reason| match reason {
-                super::Refusal::NoMemory => status::NO_MEMORY,
-                super::Refusal::Limit => status::LIMIT,
-                super::Refusal::Denied => status::DENIED,
-                super::Refusal::Dead => status::DEAD,
-            })?;
+        let key = start.as_ref().map(|start| &start.key);
+        let created = super::create::create_keyed(context, owner.node(), request, key);
+        if let Some(start) = &mut start {
+            wost::mm::wipe(&mut start.key);
+        }
+        let node = created.map_err(|reason| match reason {
+            super::Refusal::NoMemory => status::NO_MEMORY,
+            super::Refusal::Limit => status::LIMIT,
+            super::Refusal::Denied => status::DENIED,
+            super::Refusal::Dead => status::DEAD,
+        })?;
         let identity = self
-            .restore(context, owner, node, endpoint)
+            .restore(context, owner, node, endpoint, start)
             .inspect_err(|_| {
                 super::kill(node);
             })?;
@@ -412,14 +437,26 @@ impl Image {
         owner: &World,
         node: NodeRef,
         endpoint: Option<Local<Endpoint>>,
+        start: Option<Start>,
     ) -> Result<u64, u32> {
-        let identity = node.clone_identity().ok_or(status::LIMIT)?;
+        let identity = match &start {
+            Some(start) => start.identity.get(),
+            None => node.clone_identity().ok_or(status::LIMIT)?,
+        };
         let world = super::restoring(node).map_err(|_| status::DEAD)?;
         let clock = registry::clock(node).ok_or(status::DEAD)?;
-        clock.inherit(self.elapsed, identity);
-        if let Some(recording) = world.recording() {
+        clock.inherit(
+            self.elapsed,
+            identity,
+            start.as_ref().map(|start| start.origin_ns),
+        );
+        let replay = world.recording().and_then(Recording::replaying);
+        if let Some(replay) = replay {
+            replay.attach(&world).ok_or(status::DEAD)?;
+        } else if let Some(recording) = world.recording() {
+            let origin = (self.identity, endpoint.is_some());
             recording
-                .start(&world, identity, clock)
+                .start(&world, identity, clock, origin)
                 .ok_or(status::DEAD)?;
         }
         let count = self.processes.installation.installed();
@@ -436,7 +473,8 @@ impl Image {
                     pending: Some(thread),
                 })
             })?;
-        if let Some(endpoint) = endpoint {
+        let is_connected = start.is_some_and(|start| start.is_connected);
+        if endpoint.is_some() || is_connected {
             let table = first.ok_or(status::DENIED)?;
             let (index, _) = self
                 .processes
@@ -446,12 +484,21 @@ impl Image {
             let mut earmark = Endpoint::frames_for(1)
                 .and_then(|frames| pool::earmark(context, world.arena(), frames).ok())
                 .ok_or(status::NO_MEMORY)?;
-            let from = Peer {
-                world: owner.node(),
-                endpoint,
-            };
             // The last step that can refuse, so a refusal leaves the endpoint where it was.
-            let moved = channel::rehome(&mut earmark, &world, from).ok_or(status::DEAD)?;
+            let moved = match (endpoint, replay) {
+                (Some(endpoint), _) => {
+                    let from = Peer {
+                        world: owner.node(),
+                        endpoint,
+                    };
+                    channel::rehome(&mut earmark, &world, from)
+                }
+                // Nothing is at its other end: the log answers for the peer the recording had.
+                (None, Some(replay)) => channel::alone(&mut earmark, &world)
+                    .filter(|&endpoint| replay.stand_for(endpoint).is_some()),
+                (None, None) => None,
+            }
+            .ok_or(status::DEAD)?;
             table.reconnect(context, index, moved);
         }
         *world.restored.lock_leaf() = Some(observations);

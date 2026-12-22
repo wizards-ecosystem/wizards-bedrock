@@ -37,12 +37,13 @@ impl From<CreationRefusal> for Refusal {
     }
 }
 
-struct Child {
+struct Child<'key> {
     parent: NodeRef,
     path: Path,
     mask: ColourMask,
     time: Time,
     request: Request,
+    key: Option<&'key [u8; 32]>,
     arena: Option<ArenaId>,
     node: Option<NodeRef>,
 }
@@ -52,6 +53,17 @@ pub(crate) fn create(
     context: &mut ThreadContext,
     parent: NodeRef,
     request: Request,
+) -> Result<NodeRef, Refusal> {
+    create_keyed(context, parent, request, None)
+}
+
+// Every world draws its own key but a replay, which takes the one its log names. No one can meet
+// that key twice: a replay holds no live endpoint, device or shared memory.
+pub(super) fn create_keyed(
+    context: &mut ThreadContext,
+    parent: NodeRef,
+    request: Request,
+    key: Option<&[u8; 32]>,
 ) -> Result<NodeRef, Refusal> {
     let (path, mask, time) = {
         let world = registry::pin(parent, Admission::Live).ok_or(Refusal::Dead)?;
@@ -87,6 +99,7 @@ pub(crate) fn create(
         mask,
         time,
         request,
+        key,
         arena: None,
         node: None,
     };
@@ -117,7 +130,7 @@ pub(crate) fn create(
     }
 }
 
-impl Child {
+impl Child<'_> {
     fn node(&self) -> NodeRef {
         self.node
             .unwrap_or_else(|| panic!("a world creation used its node before building it"))
@@ -164,8 +177,10 @@ impl Child {
         let Some(arena) = self.arena else {
             panic!("a world was built before its arena was donated");
         };
-        let mut key = WorldKey([0; 32]);
-        if let Err(reason) = random::fill(&mut key.0) {
+        let mut key = WorldKey(self.key.copied().unwrap_or([0; 32]));
+        if self.key.is_none()
+            && let Err(reason) = random::fill(&mut key.0)
+        {
             panic!("a world was created before the generator was ready: {reason}");
         }
         match registry::prepare(

@@ -108,6 +108,8 @@ pub mod flags {
     pub const WORLD_SERVICE: u64 = 1;
     // `ThreadCreate` takes the bound NVMe generation in `handle` and its shard in `length`.
     pub const NVME_SHARD: u64 = 2;
+    // `WorldRecord`: run the log in `argument` again instead of writing one.
+    pub const REPLAY: u64 = 1;
     // The card of a network queue: for `ThreadCreate`, whose `handle` is the queue, and
     // `NetworkQueueOpen`.
     pub const NETWORK_SHARD: u64 = 1;

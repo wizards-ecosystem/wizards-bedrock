@@ -183,16 +183,17 @@ impl Seen {
                 }
                 self.time = Some(now);
             }
-            Event::Completion(completion, inbound) => {
+            Event::Completion { entry, inbound, .. } => {
                 if let Some((header, message)) = inbound.split_at_checked(INBOUND_HEADER)
                     && !message.is_empty()
                 {
-                    self.greeted |= completion.value == message.len() as u64
+                    self.greeted |= entry.value == message.len() as u64
                         && header[BYTES..][..4] == (message.len() as u32).to_le_bytes()
                         && message == GREETING.to_le_bytes();
                 }
             }
             Event::Return { call, .. } => self.returned |= call == Call::RingEnter,
+            Event::Pending => {}
             Event::Reply(_) => return Err(Failure::Child),
             Event::Random(bytes) => {
                 self.draw = Some(bytes.try_into().map_err(|_| Failure::Child)?);

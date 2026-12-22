@@ -118,11 +118,25 @@ impl WorldClock {
         if rounded <= served {
             return served;
         }
+        self.raise(rounded)
+    }
+
+    // A replay's clock takes the values of its log; `false` for one no recorded clock served here.
+    pub(crate) fn serve(&self, now_ns: u64) -> bool {
+        let is_next = now_ns >= self.served_ns.load(Ordering::Acquire)
+            && now_ns.is_multiple_of(self.precision_ns());
+        if is_next {
+            self.raise(now_ns);
+        }
+        is_next
+    }
+
+    fn raise(&self, now_ns: u64) -> u64 {
         let page = self.page.lock_leaf();
         let Some(page) = page.as_ref() else {
             return self.served_ns.load(Ordering::Acquire);
         };
-        let Some(served) = page.raise_u64(NOW_NS, rounded) else {
+        let Some(served) = page.raise_u64(NOW_NS, now_ns) else {
             panic!("the time page lost its now word");
         };
         self.served_ns.store(served, Ordering::Release);
@@ -145,7 +159,8 @@ impl WorldClock {
         self.epoch().read(host_ns, self.precision_ns())
     }
 
-    pub(crate) fn inherit(&self, elapsed: u64, identity: u64) {
+    // `served` is the first value a replay's log gives; any other world reads the host clock.
+    pub(crate) fn inherit(&self, elapsed: u64, identity: u64, served: Option<u64>) {
         {
             let mut page = self.page.lock_leaf();
             let page = page
@@ -154,7 +169,10 @@ impl WorldClock {
             write(page, constants::GENERATION, &identity.to_le_bytes());
         }
         self.resume_at(elapsed);
-        self.advance();
+        match served {
+            Some(now_ns) => self.raise(now_ns),
+            None => self.advance(),
+        };
     }
 
     fn resume_at(&self, elapsed: u64) {

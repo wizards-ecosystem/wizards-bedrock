@@ -7,7 +7,8 @@ use super::{Local, PendingKind, Process, Queue, QueueRef, answer, refuse, unreso
 use crate::object::ObjectRef;
 use crate::world::recording::{self, Log};
 
-// The reader's position in `argument` and the last writer's position it saw in `second`.
+// The root's position in `argument` and the last position of the kernel it saw in `second`. The root
+// reads a recording and writes what a replay reads.
 pub(super) fn advance(
     queue: &Queue,
     process: Process<'_, '_>,
@@ -30,7 +31,7 @@ pub(super) fn advance(
     let mut pending = queue.pending.lock_leaf();
     match log.advanced(after) {
         Some(Ok(position)) => return Some(answer(token, position)),
-        Some(Err(code)) => return Some(refuse(token, code)),
+        Some(Err(_)) => return Some(ended(token, &log)),
         None => {}
     }
     let kind = PendingKind::LogAdvance {
@@ -50,9 +51,21 @@ pub(super) fn serve(
     local: Local<Log>,
     after: u64,
 ) -> Completion {
-    match recording::hold(process.here.world, local).and_then(|log| log.advanced(after)) {
+    let Some(log) = recording::hold(process.here.world, local) else {
+        return refuse(token, status::DEAD);
+    };
+    match log.advanced(after) {
         Some(Ok(position)) => answer(token, position),
-        Some(Err(_)) | None => refuse(token, status::DEAD),
+        Some(Err(_)) | None => ended(token, &log),
+    }
+}
+
+fn ended(token: u32, log: &Log) -> Completion {
+    let (value, extra) = log.verdict();
+    Completion {
+        value,
+        extra,
+        ..refuse(token, status::DEAD)
     }
 }
 

@@ -8,7 +8,9 @@ use native_abi::ring::{Completion, Submission, status};
 use wost::mm::pool;
 
 use super::call::{self, CallCell, Caller};
-use super::{Buffer, Pending, PendingKind, Process, Queue, QueueRef, answer, refuse, unresolved};
+use super::{
+    Buffer, Pending, PendingKind, Process, Queue, QueueRef, answer, refuse, replay, unresolved,
+};
 use crate::arena::Local;
 use crate::channel::{
     self, ArmRefusal, Endpoint, Head, NONE_MOVED, NONE_RECEIVED, RIGHTS, Reader, Received,
@@ -16,6 +18,7 @@ use crate::channel::{
 };
 use crate::handle::Reservations;
 use crate::object::ObjectRef;
+use crate::world::recording::Replaying;
 use crate::world::{World, recording, tally};
 
 const HEADER: usize = ENTRIES_AT;
@@ -180,6 +183,12 @@ pub(super) fn write(
         Ok(endpoint) => endpoint,
         Err(code) => return refuse(token, code),
     };
+    if let Some(replay) = queue.outside(from) {
+        return match replay.supplied().map(|supplied| supplied.status) {
+            None | Some(status::OK) => answer(token, 0),
+            Some(code) => refuse(token, code),
+        };
+    }
     match send(&mut process, from, &message, None) {
         Ok(reader) => {
             if let Some(reader) = reader {
@@ -339,6 +348,9 @@ fn settle(queue: &Queue, mut process: Process<'_, '_>, index: usize, entry: Pend
         };
         // Unclaimed before arming, so a write that readies it is never overwritten.
         queue.rearm(index, entry);
+        if queue.outside(endpoint).is_some() {
+            return Outcome::Armed;
+        }
         let armed = channel::arm(process.world, endpoint, reader);
         if armed.is_ok() || !queue.reclaim(index, entry) {
             return Outcome::Armed;
@@ -374,6 +386,9 @@ pub(super) fn attempt(
         Ok(endpoint) => endpoint,
         Err(code) => return Some(refuse(token, code)),
     };
+    if let Some(replay) = queue.outside(endpoint) {
+        return supply(process, replay, token, room, (&buffer, at));
+    }
     loop {
         let (bytes, handles, foreign, call) = match channel::head(process.world, endpoint) {
             Head::Gone => return Some(refuse(token, status::BAD_HANDLE)),
@@ -450,6 +465,43 @@ pub(super) fn attempt(
             extra: u64::from(handles),
         });
     }
+}
+
+// As `attempt`, for an endpoint whose peer is the log: `None` while the log holds no answer.
+fn supply(
+    process: &mut Process<'_, '_>,
+    replay: Replaying,
+    token: u32,
+    room: Room,
+    (buffer, at): (&Buffer<'_>, u64),
+) -> Option<Completion> {
+    let supplied = replay
+        .supplied()
+        .filter(|supplied| supplied.status != status::TIMED_OUT)?;
+    if supplied.status != status::OK {
+        return Some(Completion {
+            token,
+            status: supplied.status,
+            value: supplied.value,
+            extra: supplied.extra,
+        });
+    }
+    let Ok(mut slots) = process.table_ref.reserve_slots(u16::from(supplied.is_call)) else {
+        return Some(refuse(token, status::NO_HANDLE_SLOT));
+    };
+    if !replay::copy_in(replay, supplied, room, (buffer, at)) {
+        return Some(refuse(token, status::BAD_BUFFER));
+    }
+    let reply = if supplied.is_call {
+        let caller = Caller::outside(process.here);
+        mint(process, &mut slots, caller)
+    } else {
+        0
+    };
+    if !describe(buffer, at, supplied.bytes, &[], reply) {
+        return Some(refuse(token, status::BAD_BUFFER));
+    }
+    Some(answer(token, supplied.bytes as u64))
 }
 
 // The right to answer a received call, in the slot its read reserved; a right no slot takes is
@@ -578,6 +630,18 @@ impl Queue {
             "a parked read lost its pending entry"
         );
         pending.slots[index] = None;
+    }
+
+    // The read of an outside endpoint that a replay's log completes next.
+    pub(super) fn supplied_read(&self) -> Option<u64> {
+        let index = self.replay()?.completed_slot()?;
+        let entry = (*self.pending.lock_leaf().slots.get(index)?)?;
+        match entry.kind {
+            PendingKind::ChannelRead { endpoint, .. } => {
+                self.outside(endpoint).is_some().then_some(entry.id)
+            }
+            _ => None,
+        }
     }
 
     fn rearm(&self, index: usize, entry: Pending) {
