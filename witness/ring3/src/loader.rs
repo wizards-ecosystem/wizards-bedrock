@@ -26,12 +26,7 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
     let mut program = BootProgram::open(entry)?;
     let grants = program.grants;
     let argument = match entry.operand() {
-        selected @ (witness::behaviour::SUPERVISOR_BLOCK_BENCH
-        | witness::behaviour::SUPERVISOR_E1000E
-        | witness::behaviour::SUPERVISOR_NVME
-        | witness::behaviour::SUPERVISOR_NETWORK
-        | witness::behaviour::SUPERVISOR_NET_BENCH
-        | witness::behaviour::SUPERVISOR_CRASH_LOG) => selected,
+        selected if witness::behaviour::is_supervisor(selected) => selected,
         _ => witness::behaviour::SUPERVISOR,
     };
     let supervisor = program.spawn(Child {

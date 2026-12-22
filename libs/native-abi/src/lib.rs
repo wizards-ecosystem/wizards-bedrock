@@ -664,6 +664,19 @@ pub mod witness {
         pub const FLAKY: u64 = 92;
         pub const METERED: u64 = 100;
         pub const TRACE_EXPORTER: u64 = 101;
+
+        pub const fn is_supervisor(behaviour: u64) -> bool {
+            matches!(
+                behaviour,
+                SUPERVISOR
+                    | SUPERVISOR_BLOCK_BENCH
+                    | SUPERVISOR_E1000E
+                    | SUPERVISOR_NVME
+                    | SUPERVISOR_NETWORK
+                    | SUPERVISOR_NET_BENCH
+                    | SUPERVISOR_CRASH_LOG
+            )
+        }
     }
 
     // The supervisor's status after it read a crash log: a tag over the start of the text's SHA-256.
