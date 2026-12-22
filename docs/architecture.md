@@ -21,6 +21,8 @@ each one must leave no way for any safe caller, including a wrong one, to reach 
 Where a safety argument needs arithmetic, the arithmetic lives in a `libs/` crate and `wost` keeps
 only the lock and the instruction: `libs/port-space` decides which ports a claim covers, and
 `wost/src/arch/x86_64/port.rs` holds the registry and executes `in` and `out`.
+`libs/net-core` holds the Ethernet, ARP, IPv4, ICMP, UDP and TCP wire formats, and no program or
+kernel crate depends on it.
 
 The kernel uses `deny` rather than `forbid` because `wost::entry!` expands
 `#[allow(unsafe_code)]` boot glue into the binary crate. That glue, `kernel/linker.ld` and

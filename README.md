@@ -170,6 +170,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `memory-object` | memory object state words, code quotas, mapping records, mapper slots, placement and the packed form of a saved world |
 | `mmio-range` | checked offsets for repeated MMIO accesses |
 | `native-abi` | every value that crosses ring 3: calls, errors, the entry block, ring layout, rights, the time page and fixed addresses |
+| `net-core` | Ethernet, ARP, IPv4, ICMP, UDP and TCP wire formats, read as hostile input |
 | `nvme` | NVMe registers, partitions and commands |
 | `nvme-queue` | queue geometry, completion decoding and batch retirement |
 | `object-pool` | object slot indices, generations that retire, strong counts and page arithmetic |

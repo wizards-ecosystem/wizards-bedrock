@@ -30,6 +30,7 @@ members = [
     "libs/memory-object",
     "libs/mmio-range",
     "libs/native-abi",
+    "libs/net-core",
     "libs/nvme",
     "libs/nvme-queue",
     "libs/object-pool",
@@ -95,6 +96,7 @@ default-members = [
     "libs/memory-object",
     "libs/mmio-range",
     "libs/native-abi",
+    "libs/net-core",
     "libs/nvme",
     "libs/nvme-queue",
     "libs/object-pool",
@@ -163,6 +165,7 @@ memory-map = { path = "libs/memory-map" }
 memory-object = { path = "libs/memory-object" }
 mmio-range = { path = "libs/mmio-range" }
 native-abi = { path = "libs/native-abi" }
+net-core = { path = "libs/net-core" }
 nvme = { path = "libs/nvme" }
 nvme-queue = { path = "libs/nvme-queue" }
 object-pool = { path = "libs/object-pool" }
