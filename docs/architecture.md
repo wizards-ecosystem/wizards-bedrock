@@ -22,8 +22,11 @@ Where a safety argument needs arithmetic, the arithmetic lives in a `libs/` crat
 only the lock and the instruction: `libs/port-space` decides which ports a claim covers, and
 `wost/src/arch/x86_64/port.rs` holds the registry and executes `in` and `out`.
 `libs/net-core` holds the Ethernet, ARP, IPv4, ICMP, UDP and TCP wire formats and, for TCP,
-sequence numbers, a byte ring, out of order ranges and keyed initial sequence numbers. No program
-or kernel crate depends on it.
+sequence numbers, a byte ring, out of order ranges, keyed initial sequence numbers and the
+connection. A connection is a value with no reference in it: each call takes the time and the bytes
+of one ring. `receive` returns the ACK or reset to send at once, `transmit` decides everything else
+that is sent, and `next_deadline` asks the same function that `transmit` obeys. No program or kernel
+crate depends on it.
 
 The kernel uses `deny` rather than `forbid` because `wost::entry!` expands
 `#[allow(unsafe_code)]` boot glue into the binary crate. That glue, `kernel/linker.ld` and

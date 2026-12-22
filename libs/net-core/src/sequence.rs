@@ -12,6 +12,10 @@ impl SequenceNumber {
         self.0.wrapping_sub(earlier.0).cast_signed()
     }
 
+    pub const fn count_since(self, earlier: Self) -> u32 {
+        self.0.wrapping_sub(earlier.0)
+    }
+
     pub const fn is_before(self, other: Self) -> bool {
         self.distance_from(other) < 0
     }

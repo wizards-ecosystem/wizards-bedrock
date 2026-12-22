@@ -33,6 +33,10 @@ impl ByteRing {
         }
     }
 
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub const fn length(&self) -> usize {
         self.length
     }

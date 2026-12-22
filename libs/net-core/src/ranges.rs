@@ -11,6 +11,10 @@ struct Span {
 pub struct Ranges([Option<Span>; CAPACITY]);
 
 impl Ranges {
+    pub const fn is_empty(&self) -> bool {
+        self.0[0].is_none()
+    }
+
     pub fn insert(&mut self, offset: usize, length: usize) {
         if length == 0 {
             return;
