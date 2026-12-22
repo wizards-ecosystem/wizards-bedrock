@@ -2156,6 +2156,24 @@ number and is added here, as one entry or as an amending id on the entry it chan
   so the meaning and cost of an instruction never depend on its neighbours. A read outside the frame
   and a verdict outside the hook's set both give the hook's closed verdict, because a filter that
   fails must refuse.
+- **D-995** The machine code of an extension keeps the form's registers in `r8` to `r15` and each
+  repeat's counter in a stack word of its nesting depth. No instruction of the form can name a
+  counter, the context, the frame or its length, so a program cannot change its own bounds. Both
+  exits come before the body, so only the ends of blocks are patched, each once.
+- **D-996** The emitter counts the machine instructions it writes for each instruction of the form
+  and refuses the program when a count exceeds the cost in the form. A mistake in the table or the
+  emitter then refuses a program and never lets one run longer than its type says.
+- **D-997** A frame load compares the start and the end of the read with the frame's length and
+  masks the offset with the carry of each comparison. It never subtracts from the length, because a
+  wrapped difference after a mispredicted branch would give a mask that admits any offset. A frame
+  shorter than the read can still be read for up to 8 bytes at its start past a mispredicted branch,
+  so the caller supplies a pointer where that is harmless.
+- **D-998** The emitter hides every 32-bit value of a program behind a random word given for that
+  load, and writes a trap after each exit and return, after the last instruction and in the rest of
+  the array. Without these an author could place chosen bytes at a known distance in ring 0 code, or
+  an older program's tail could follow a new one, and a processor that is steered or runs on
+  speculatively could decode them. It costs one instruction for each value, so the form charges one
+  more for a constant and a load and two for the high half.
 
 ## Operability
 
