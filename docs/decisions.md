@@ -1708,6 +1708,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
   if time stalls. No lock is held while polling. A late completion uses the existing wait
   queue and deadline. An interrupt only prompts another checked read of the final descriptors
   (D-851). Polling until completion would occupy a processor for a stalled peer.
+- **D-946** Amend D-842. `e1000e-check` boots three times and takes the median of all twelve
+  ratios. One boot's four samples vary by more than the band on a shared host, and the VirtIO
+  comparisons already use three boots. The band stays at ten percent either way.
 - **D-842** The 82574L comparison uses the same controller and exchange code for both paths.
   It serializes one active queue pair across four pinned workers per mode. Each worker
   exchanges eight warmup batches and 256 timed batches of 32 frames with one isolated peer.

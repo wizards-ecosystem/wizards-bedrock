@@ -14,16 +14,32 @@ use crate::paths::RunDirectory;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 const BATCHES: usize = e1000e::TOTAL_BATCHES;
+const BOOTS: usize = 3;
 
 pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
-    measure(run, false)
+    let mut ratios = [[0.0; e1000e::GENERATIONS]; BOOTS];
+    for boot in &mut ratios {
+        *boot = measure(run, false)?;
+    }
+    let ratios = ratios.as_flattened_mut();
+    ratios.sort_by(f64::total_cmp);
+    let middle = ratios.len() / 2;
+    let median = f64::midpoint(ratios[middle - 1], ratios[middle]);
+    println!(
+        "[xtask] e1000e median fenced/kernel throughput {median:.3} at batch 32, one queue pair active"
+    );
+    ensure!(
+        (0.9..=1.1).contains(&median),
+        "e1000e throughput was outside the ten-percent target"
+    );
+    Ok(())
 }
 
 pub(crate) fn timings(run: &RunDirectory) -> Result<()> {
-    measure(run, true)
+    measure(run, true).map(drop)
 }
 
-fn measure(run: &RunDirectory, timings: bool) -> Result<()> {
+fn measure(run: &RunDirectory, timings: bool) -> Result<[f64; e1000e::GENERATIONS]> {
     let listener = TcpListener::bind("127.0.0.1:0").context("binding the e1000e frame peer")?;
     let backend = format!("socket,id=wizardnet,connect={}", listener.local_addr()?);
     let command = Installation::locate()?.command_with_nic(
@@ -147,7 +163,7 @@ fn parse_sample(sample: &str) -> Result<(usize, usize, u64)> {
 fn compare(
     kernel: [Option<(usize, u64)>; e1000e::GENERATIONS],
     fenced: [u64; e1000e::GENERATIONS],
-) -> Result<()> {
+) -> Result<[f64; e1000e::GENERATIONS]> {
     let mut ratios = [0.0; e1000e::GENERATIONS];
     for (index, (kernel, fenced)) in kernel.into_iter().zip(fenced).enumerate() {
         let (cpu, kernel) = kernel.context("missing e1000e kernel sample")?;
@@ -157,16 +173,7 @@ fn compare(
             "[xtask] e1000e CPU {cpu}: kernel {kernel} ns, fenced {fenced} ns, throughput ratio {ratio:.3}"
         );
     }
-    ratios.sort_by(f64::total_cmp);
-    let median = (ratios[1] + ratios[2]) / 2.0;
-    println!(
-        "[xtask] e1000e median fenced/kernel throughput {median:.3} at batch 32, one queue pair active"
-    );
-    ensure!(
-        (0.9..=1.1).contains(&median),
-        "e1000e throughput was outside the ten-percent target"
-    );
-    Ok(())
+    Ok(ratios)
 }
 
 fn exchange(mut peer: TcpStream) -> Result<()> {

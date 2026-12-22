@@ -310,7 +310,7 @@ Phase 9:
   and Python 3 to provision the isolated Ethernet peers.
 - `cargo xtask e1000e-check` uses an Intel 82574L with one fenced receive/transmit pair
   (D-836, D-841). It compares batches of 32 frames in the kernel and fenced modes using
-  each of four CPUs in turn. The check wraps both rings, kills a driver with an armed
+  each of four CPUs in turn, over three boots (D-946). Each boot wraps both rings, kills a driver with an armed
   receive descriptor and reconnects with the same client loan (D-842).
 - `cargo xtask block-bench` compares the kernel and fenced VirtIO block paths in three
   four-processor QEMU boots. Each mode runs four producers using the same batch code. The
