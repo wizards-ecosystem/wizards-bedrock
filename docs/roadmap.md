@@ -185,8 +185,8 @@ chosen later.
 Bedrock qualified through Phase 10 on December 14, 2026. Phase 11 captures a
 cooperative leaf's continuations, drained rings and private memory handles.
 `cargo xtask world-check` measures sixteen concurrent clones and resume from
-the store on both supported NVMe block sizes. The clone bar is processor time, and
-`--kvm` measures on the host's processor.
+the store on both supported NVMe block sizes, on the host's processor under KVM. The clone bar is
+processor time, and each time is judged by its best of five boots.
 
 Phase 12 has the guest engine, the guest object, and a ring 3 monitor and world manager that boot
 and clone Linux boxes from the reference image that `cargo xtask linux-image` builds.

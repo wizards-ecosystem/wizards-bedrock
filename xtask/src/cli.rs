@@ -34,7 +34,7 @@ CHECK TASKS:
                       test-boot --release, test-boot --debug, boot-check, degraded-check, store-check
 
 NOT IN CI:
-    world-check       qualify sixteen world clones and an NVMe resume on both block sizes
+    world-check --kvm time sixteen world clones and an NVMe resume on both block sizes
     world-probe       run the same functional checks and report times without qualification
     box-check --kvm   boot one Linux box, clone it sixteen times and require every answer;
                       needs nested VMX and 2 GiB
@@ -65,7 +65,7 @@ OPTIONS:
     --shipped         vmware tasks: select the image users boot, not self-test
     --vmx-smoke       vmware tasks: select the nested VMX exit witness
     --four-cpus       test-boot: repeat the self-test boot with four processors
-    --kvm             world-check: measure on the host processor through /dev/kvm
+    --kvm             world-check: required, since the bars are for a real processor
                       box-check: required, since a guest needs the host's VMX
     --per-cpu-pins    ipc-bench: use one world pin publication slot per processor
     --quiescent-pins  ipc-bench: reclaim after observing processor quiescence
@@ -107,9 +107,7 @@ pub enum Task {
     NvmeBench,
     NetCheck,
     StoreCheck,
-    WorldCheck {
-        kvm: bool,
-    },
+    WorldCheck,
     BoxCheck,
     WorldProbe,
     VmxSmoke,
@@ -334,7 +332,8 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "nvme-bench" => Task::NvmeBench,
         "net-check" => Task::NetCheck,
         "store-check" => Task::StoreCheck,
-        "world-check" => Task::WorldCheck { kvm: options.kvm },
+        "world-check" if options.kvm => Task::WorldCheck,
+        "world-check" => bail!("`world-check` times the host's processor; pass `--kvm`"),
         "box-check" if options.kvm => Task::BoxCheck,
         "box-check" => bail!("`box-check` runs guests on the host's VMX; pass `--kvm`"),
         "world-probe" => Task::WorldProbe,

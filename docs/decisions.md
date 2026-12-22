@@ -1641,6 +1641,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   steering the host's branches. The kernel is built without retpolines, and a barrier on every exit
   would cost more than the exit. Branch history is cleared on each exit, and switched off for ring 0
   at boot where the processor offers it.
+- **D-943** Amend D-931 and D-932. `world-check` needs `--kvm`, and boots each block size up to five
+  times, judging each of the sixteen clones and the resume by its best boot. A hosted machine's
+  hypervisor takes the processor away without telling the guest, which counts as time the clone
+  used and can only lengthen it. A clone that is slow every time still fails. `world-probe` runs the
+  same worlds under TCG and judges no time.
 
 ## DMA isolation and PCI
 
