@@ -1,3 +1,5 @@
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use native_abi::Rights;
 use native_abi::ring::status;
 use world_tree::NodeRef;
@@ -11,7 +13,42 @@ use crate::{mem, random};
 
 pub(crate) const RIGHTS: Rights = Rights::TRANSFER.union(Rights::WRITE);
 
-pub(crate) type ExtensionPool = Pool<Extension, 8>;
+type ExtensionPool = Pool<Extension, 8>;
+
+#[derive(Debug)]
+pub(crate) struct Extensions {
+    pub(crate) pool: ExtensionPool,
+    // A draft lies in the kernel's own heap, so a world makes one at a time.
+    loading: AtomicBool,
+}
+
+impl Extensions {
+    pub(crate) const fn new() -> Self {
+        Self {
+            pool: Pool::new(),
+            loading: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.pool.close();
+    }
+}
+
+struct Loading<'world>(&'world AtomicBool);
+
+impl<'world> Loading<'world> {
+    fn claim(extensions: &'world Extensions) -> Option<Self> {
+        let loading = &extensions.loading;
+        (!loading.swap(true, Ordering::AcqRel)).then_some(Self(loading))
+    }
+}
+
+impl Drop for Loading<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 // Checked code that ring 0 may run, in frames of the world that loaded it.
 #[derive(Debug)]
@@ -63,6 +100,7 @@ pub(crate) fn load(
     quota: NodeRef,
     program: &[u8],
 ) -> Result<Local<Extension>, u32> {
+    let _loading = Loading::claim(&world.extensions).ok_or(status::BUSY)?;
     let mut blind = [0; 4];
     random::fill(&mut blind).map_err(|_| status::UNAVAILABLE)?;
     let draft = Draft::rights(program, u32::from_le_bytes(blind)).map_err(refused)?;
@@ -75,12 +113,13 @@ pub(crate) fn load(
     let code = mem::map_code(context, sealed).map_err(|_| status::NO_MEMORY)?;
     Ok(world
         .extensions
+        .pool
         .insert(&mut earmark, || Extension { code, charge }))
 }
 
 // The last reference unmaps the code outside the pool's lock, and credits its pages after that.
 pub(crate) fn release(world: &World, local: Local<Extension>) {
-    match world.extensions.destroy(local) {
+    match world.extensions.pool.destroy(local) {
         Ok(Some(Extension { code, charge })) => {
             drop(code);
             drop(charge);

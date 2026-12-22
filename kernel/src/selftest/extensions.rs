@@ -73,7 +73,7 @@ fn runs_and_goes(context: &mut ThreadContext, world: &World, program: &[u8]) -> 
     let Ok(local) = extension::load(context, world, world.node(), program) else {
         return false;
     };
-    let ran = world.extensions.hold(local).and_then(|extension| {
+    let ran = world.extensions.pool.hold(local).and_then(|extension| {
         let code = extension.code();
         let asks = |asked: Rights| {
             let mut words = [0; RIGHTS_WORDS];

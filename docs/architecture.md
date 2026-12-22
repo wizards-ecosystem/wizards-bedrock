@@ -1079,7 +1079,7 @@ that read and the call ends the wait at once.
 | 61 | `NetworkInterrupt` | completes with the interrupt sequence of the network queue `handle`, of either card, once it differs from `second`, at once when it already does. Needs `READ` and the bound process. It has no deadline and accepts cancellation. Answers `DEAD` once the loan has ended and `NO_ROOM` without a free pending slot |
 | 62 | `EventOpen` | completes with a handle `DUPLICATE TRANSFER WRITE` to the calling process's own event |
 | 63 | `EventRead` | completes with the calling process's event count once it differs from `argument`, at once when it already does. It has no deadline and accepts cancellation. Answers `LIMIT` at the last count and `NO_ROOM` without a free pending slot |
-| 64 | `ExtensionLoad` | checks and emits the rights program of `length` bytes at `at` in buffer 0, and charges its pages to the code quota `handle` (`MODIFY`). Completes with an extension handle `TRANSFER WRITE`. Answers `DENIED` for a program the checker refuses, `NO_QUOTA`, `LIMIT` past 8 live extensions of the world, and `UNAVAILABLE` before the random generator is seeded |
+| 64 | `ExtensionLoad` | checks and emits the rights program of `length` bytes at `at` in buffer 0, and charges its pages to the code quota `handle` (`MODIFY`). Completes with an extension handle `TRANSFER WRITE`. Answers `DENIED` for a program the checker refuses, `NO_QUOTA`, `LIMIT` past 8 live extensions of the world, `BUSY` while another load of the world runs, and `UNAVAILABLE` before the random generator is seeded |
 | 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). With flag bit 0 `REPLAY` it instead replays the log whose `Start` the object already holds at byte 0, and `second` is zero. Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover and for a `Start` of another snapshot or ABI, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
 | 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument`, or in a replay hands over the bytes written before it, and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the root cannot have reached, `DEAD` once the log has ended at `second`, with the last record's number in `value` and in `extra` why a replay stopped (`replay::check`, 0 for no fault), and `NO_ROOM` without a free pending slot |
 | 70 | `WorldMetrics` | writes the 80-byte record of `native_abi::metrics` for the world `handle` (`INSPECT`), or the caller's for 0, into `buffer` at `at`; completes with the record's size. A `length` below it, or a range outside the buffer, answers `BAD_BUFFER`, and a world that is not live `DEAD` |
@@ -1829,8 +1829,7 @@ raise and its sleep.
 
 An extension is a small program that answers one question for the system, such as whether a request
 for a right is refused. `libs/extension-form` defines its binary form, the checker that decides
-whether it may run in ring 0, and an assembler that builds it in a caller's array. Nothing loads
-one yet.
+whether it may run in ring 0, and an assembler that builds it in a caller's array.
 
 A program is a 20-byte header and at most 448 instructions of 8 bytes. The header holds the magic
 `WZXF`, the version (1), the hook, the declared effects, the register count, the declared cost
@@ -1955,7 +1954,8 @@ the emitter, `Draft::seal` writes the code to sealed frames, `AddressSpace::map_
 nothing else makes one, so no caller can have ring 0 run a byte the emitter did not write.
 
 `emit` writes into 8 pages of the kernel's heap, which never execute and go back when the load
-ends. The code then takes the whole pages it needs, 1 to 8, as arena data frames of the loader's
+ends. No world pays for those pages, so a world has one load at a time and another answers `BUSY`.
+The code then takes the whole pages it needs, 1 to 8, as arena data frames of the loader's
 world. They are written with the traps that fill the last page, then sealed. That flush also makes
 every other processor execute a serializing instruction before the code can run.
 
@@ -1979,7 +1979,7 @@ of buffer 0 once, draws the random word from the kernel's generator, which gives
 charges the pages to the code quota that `handle` names. So only a holder of a code quota can bring
 code into ring 0, as only a holder can make code for ring 3. An extension is an object of the
 loader's world with one handle, and it never enters another world. Its last reference releases the
-code first and credits the quota after that. A snapshot refuses a world that has one.
+code first and credits the quota after that. A snapshot refuses a world in which a handle names one.
 
 ### Entry block and time page
 
