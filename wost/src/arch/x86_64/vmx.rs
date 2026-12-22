@@ -1618,7 +1618,7 @@ fn write_long_guest() -> Result<(), Failure> {
     Ok(())
 }
 
-fn write_host(host_cr0: u64, host_cr4: u64) -> Result<(u16, u16), Failure> {
+fn write_host(host_cr0: u64, host_cr4: u64) -> Result<HostTables, Failure> {
     let mut gdt = TablePointer::empty();
     let mut idt = TablePointer::empty();
     let (cs, ss, tr, fs, gs, ds, es): (u16, u16, u16, u16, u16, u16, u16);
@@ -1672,7 +1672,7 @@ fn write_host(host_cr0: u64, host_cr4: u64) -> Result<(u16, u16), Failure> {
     ] {
         vmwrite(field, value)?;
     }
-    Ok((ds, es))
+    Ok(HostTables { gdt, idt, ds, es })
 }
 
 fn write_controls(capabilities: &Capabilities, eptp: u64) -> Result<(), Failure> {
@@ -1837,17 +1837,32 @@ fn expect_vmcall(expected_rip: u64) -> Result<u64, Failure> {
     Ok(actual + length)
 }
 
-fn restore_data_selectors(ds: u16, es: u16) {
-    // SAFETY: both selectors were loaded on this processor before VM entry, so restoring them
-    // after VMXOFF returns the thread's segment state to its prior value.
-    unsafe {
-        asm!(
-            "mov ds, {ds:x}",
-            "mov es, {es:x}",
-            ds = in(reg) ds,
-            es = in(reg) es,
-            options(nostack, preserves_flags),
-        );
+#[derive(Clone, Copy)]
+struct HostTables {
+    gdt: TablePointer,
+    idt: TablePointer,
+    ds: u16,
+    es: u16,
+}
+
+impl HostTables {
+    // A VM exit loads both table limits as 0xffff.
+    fn restore(&self) {
+        // SAFETY: both pointers and both selectors were read from this processor before VM entry,
+        // interrupts have stayed disabled since, and the tables they name are never freed.
+        unsafe {
+            asm!(
+                "lgdt [{gdt}]",
+                "lidt [{idt}]",
+                "mov ds, {ds:x}",
+                "mov es, {es:x}",
+                gdt = in(reg) &raw const self.gdt,
+                idt = in(reg) &raw const self.idt,
+                ds = in(reg) self.ds,
+                es = in(reg) self.es,
+                options(nostack, preserves_flags),
+            );
+        }
     }
 }
 
@@ -1861,7 +1876,7 @@ enum VmInterval {
     Outside,
     Root {
         current: bool,
-        selectors: Option<(u16, u16)>,
+        tables: Option<HostTables>,
     },
 }
 
@@ -1878,7 +1893,7 @@ impl VmInterval {
         }
         *self = Self::Root {
             current: false,
-            selectors: None,
+            tables: None,
         };
         Ok(())
     }
@@ -1912,16 +1927,16 @@ impl VmInterval {
     fn program_host(&mut self, host: &VmHost) -> Result<(), Failure> {
         let Self::Root {
             current: true,
-            selectors,
+            tables,
         } = self
         else {
             panic!("a current VMCS is required to program host state");
         };
         assert!(
-            selectors.is_none(),
-            "a VMX root interval already owns the host selectors"
+            tables.is_none(),
+            "a VMX root interval already owns the host tables"
         );
-        *selectors = Some(write_host(host.cr0, host.cr4 | VMXE)?);
+        *tables = Some(write_host(host.cr0, host.cr4 | VMXE)?);
         Ok(())
     }
 
@@ -1932,11 +1947,11 @@ impl VmInterval {
     }
 
     fn disable(&mut self, host: &VmHost) {
-        if let Self::Root { selectors, .. } = core::mem::replace(self, Self::Outside) {
+        if let Self::Root { tables, .. } = core::mem::replace(self, Self::Outside) {
             vmxoff();
             write_cr4(host.cr4);
-            if let Some((ds, es)) = selectors {
-                restore_data_selectors(ds, es);
+            if let Some(tables) = tables {
+                tables.restore();
             }
         }
     }
@@ -1955,7 +1970,7 @@ fn enter_until_non_interrupt(
             interval,
             VmInterval::Root {
                 current: true,
-                selectors: Some(_),
+                tables: Some(_),
             }
         ),
         "entering a guest requires a current VMCS with host state"
