@@ -11,6 +11,8 @@ use crate::takeover_history::{History, Misfit};
 use crate::{SERVER, durable_link};
 
 pub(super) type Digest = [u8; 32];
+// Where a replay passed a checkpoint, and the digest there.
+pub(super) type Reached = Option<(u64, Digest)>;
 
 const LOG_PAGES: u32 = 1024;
 const CAPACITY: u64 = LOG_PAGES as u64 * PAGE_BYTES as u64;
@@ -237,20 +239,20 @@ impl World {
         Ok(())
     }
 
-    // Answers the digest at the last checkpoint in the kept log, and how the log ended if it did.
+    // Answers where the last checkpoint in the kept log lies and its digest, and how the log ended if it did.
     pub(super) fn catch_up(
         &mut self,
         program: &mut BootProgram,
         log: &mut Log,
         history: &History,
-    ) -> Result<(Option<Digest>, Option<Over>), Failure> {
+    ) -> Result<(Reached, Option<Over>), Failure> {
         let mut last = None;
         loop {
-            if self.follow(program, log, history)?.is_some() {
+            if let Some(position) = self.follow(program, log, history)? {
                 self.freeze(program)?;
                 let snapshot = self.capture(program)?;
                 self.resume(program)?;
-                last = Some(digest_of(program, snapshot)?);
+                last = Some((position, digest_of(program, snapshot)?));
                 program.handle(Opcode::Close, snapshot)?;
                 continue;
             }

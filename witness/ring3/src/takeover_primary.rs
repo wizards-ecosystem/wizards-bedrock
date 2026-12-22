@@ -242,7 +242,7 @@ impl Machine {
         let base = self.base.as_ref().ok_or(Failure::Child)?;
         let first = base.digest;
         let mut world = World::replay(&mut self.program, &mut self.log, &self.history, base)?;
-        let (digest, over) = world.catch_up(&mut self.program, &mut self.log, &self.history)?;
+        let (last, over) = world.catch_up(&mut self.program, &mut self.log, &self.history)?;
         let over = match over {
             Some(over) => over,
             None => world.finish(&mut self.program)?,
@@ -252,7 +252,7 @@ impl Machine {
             return Ok(Err(over.check));
         }
         // A standby's base can be the last checkpoint itself.
-        Ok(Ok(digest.unwrap_or(first)))
+        Ok(Ok(last.map_or(first, |(_, digest)| digest)))
     }
 
     pub(super) fn serve_peer(&mut self, now: u64) -> Result<(), Failure> {

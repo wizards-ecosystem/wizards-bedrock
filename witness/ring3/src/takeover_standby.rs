@@ -8,14 +8,14 @@ use crate::recording::digest_of;
 use crate::takeover_link::Broken;
 use crate::takeover_machine::{Machine, Peer, SIGN_NS, first_bits};
 use crate::takeover_primary::{Next, Stage};
-use crate::takeover_world::{Checkpoint, Digest, World};
+use crate::takeover_world::{Checkpoint, Reached, World};
 
 // How this machine keeps the holder's world, from its joining to the end of the term.
 pub(super) struct Copying {
     kind: Standby,
     is_reported: bool,
     // The last checkpoint of the replay, for when the same one comes as a snapshot.
-    replayed: Option<(u64, Digest)>,
+    replayed: Reached,
 }
 
 impl Copying {
@@ -293,16 +293,11 @@ impl Machine {
     pub(super) fn take_over(&mut self, now: u64, term: u64, released: u64) -> Result<(), Failure> {
         self.leave_peer();
         self.adopt()?;
-        if let Some(next) = self.next.take() {
-            self.program
-                .handle(Opcode::Close, next.checkpoint.snapshot)?;
-        }
         self.history.cut(released);
         let mut check = self.ending.take().map(|over| over.check);
         if self.is_over {
             check = Some(0);
         }
-        let mut last = self.copying.replayed.map(|(_, digest)| digest);
         if check.is_none() {
             let mut world = match self.world.take() {
                 Some(world) => world,
@@ -312,7 +307,7 @@ impl Machine {
                 }
             };
             let (later, over) = world.catch_up(&mut self.program, &mut self.log, &self.history)?;
-            last = later.or(last);
+            self.copying.replayed = later.or(self.copying.replayed);
             check = match over {
                 Some(over) => Some(over.check),
                 None if world.take_over(&mut self.program)? => None,
@@ -321,13 +316,25 @@ impl Machine {
             self.world = Some(world);
         }
         self.tell(Report::Granted(term))?;
+        // No other machine gets this term, so one with a wrong copy can only stop.
+        if let Some(check) = check.filter(|&check| check != 0) {
+            self.tell(Report::Strayed(check))?;
+            return Err(Failure::Child);
+        }
+        if !self.agree()? {
+            return Err(Failure::Child);
+        }
+        if let Some(next) = self.next.take() {
+            self.program
+                .handle(Opcode::Close, next.checkpoint.snapshot)?;
+        }
         if check.is_none() {
             // The lost primary can have asked for a checkpoint, and the world can be parked there.
             self.stage = Stage::Asking;
             self.probes = true;
             self.announce_at = now;
             // The world may end without another checkpoint, and then this is its last.
-            if let Some(last) = last {
+            if let Some((_, last)) = self.copying.replayed {
                 self.tell(Report::Digest(first_bits(&last)))?;
             }
             return Ok(());
@@ -340,7 +347,10 @@ impl Machine {
         for report in [Report::Digest, Report::Replayed] {
             match self.replay_again()? {
                 Ok(digest) => self.tell(report(first_bits(&digest)))?,
-                Err(check) => return self.tell(Report::Strayed(check)),
+                Err(check) => {
+                    self.tell(Report::Strayed(check))?;
+                    return Err(Failure::Child);
+                }
             }
         }
         Ok(())
