@@ -1,6 +1,6 @@
+use core::net::Ipv4Addr;
 use core::time::Duration;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -10,17 +10,18 @@ use box_order::wire::{Order, Verb};
 use native_abi::witness;
 use native_abi::witness::boxes::{Header, KEY_BYTES, Reason, Report, SECTOR_BYTES, step};
 
-use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Remapping};
-use super::{require_kvm, serial};
+use super::{BlockFixture, Control, Event, Installation, Machine, Nic, Processors, Remapping};
+use super::{require_kvm, serial, storage};
 use crate::cargo::Profile;
+use crate::cli::Devices;
 use crate::image::{self, Kernel};
 use crate::linux_image;
 use crate::microvm;
-use crate::paths::{BOXES_BINARY, Paths, RunDirectory};
+use crate::paths::{BOXES_BINARY, NVME_IMAGE_NAME, Paths, RunDirectory};
 
 pub(super) const MEDIA_NAME: &str = "boxes.img";
-const MEMORY_MIB: u32 = 2048;
-const DEADLINE: Duration = Duration::from_secs(300);
+pub(crate) const MEMORY_MIB: u32 = 2048;
+const DEADLINE: Duration = Duration::from_secs(420);
 const CLONES: u16 = 16;
 // Clones that run at once. Each holds a whole box's reservation, so all sixteen would not fit.
 const WAVE: u16 = 8;
@@ -28,7 +29,10 @@ const ORIGINAL: u16 = 1;
 // The clone killed at work, and more runs than it can finish while another box is copied.
 const KILLED: u16 = ORIGINAL + CLONES + 1;
 const KILLED_RUNS: usize = 100;
-const PEER: &str = "10.0.2.2";
+const PEER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+// Every box takes this host number plus its own, clear of what a hypervisor's network hands out.
+const FIRST_HOST: u8 = 20;
+const LAST_HOST: u8 = FIRST_HOST + KILLED as u8 + 1;
 const DISK_SAMPLE: usize = 1 << 20;
 
 const REQUIRED: &[Record] = &[
@@ -45,6 +49,7 @@ const REQUIRED: &[Record] = &[
 
 struct Script {
     key: Key,
+    peer: Ipv4Addr,
     sequence: u64,
     steps: Vec<[u8; SECTOR_BYTES]>,
     // What the manager must report, in any order. Identities are judged on their own.
@@ -54,9 +59,14 @@ struct Script {
 }
 
 impl Script {
-    fn new(key: [u8; KEY_BYTES], root: &[u8]) -> Result<Self> {
+    fn new(key: [u8; KEY_BYTES], root: &[u8], peer: Ipv4Addr) -> Result<Self> {
+        ensure!(
+            !(FIRST_HOST..=LAST_HOST).contains(&peer.octets()[3]),
+            "the boxes would take the address of their peer {peer}"
+        );
         let mut script = Self {
             key: Key::new(key),
+            peer,
             sequence: 0,
             steps: Vec::new(),
             expected: Vec::new(),
@@ -70,7 +80,7 @@ impl Script {
     fn write(&mut self, root: &[u8]) -> Result<()> {
         let subject = ORIGINAL;
         let group = ORIGINAL.into();
-        let text = format!("disk\n{}run\nid\n", network(subject));
+        let text = format!("disk\n{}run\nid\n", self.network(subject));
         self.order(Verb::Start, subject, group, &text)?;
         self.identities += 1;
         self.expected.extend([
@@ -122,7 +132,7 @@ impl Script {
     }
 
     fn clone_box(&mut self, subject: u16, from: Option<u16>, group: u32) -> Result<()> {
-        let mut text = format!("reseed\n{}", network(subject));
+        let mut text = format!("reseed\n{}", self.network(subject));
         // The original drew its identity before it was copied, so only the image's copies draw one.
         if from.is_none() {
             text.push_str("id\n");
@@ -170,13 +180,15 @@ impl Script {
         self.steps.push(sector);
         self.expected.push(Report::Refused { reason, step });
     }
+
+    fn network(&self, subject: u16) -> String {
+        let [a, b, c, _] = self.peer.octets();
+        let host = u16::from(FIRST_HOST) + subject;
+        format!("net {a}.{b}.{c}.{host} {}\n", self.peer)
+    }
 }
 
-fn network(subject: u16) -> String {
-    format!("net 10.0.2.{} {PEER}\n", 20 + subject)
-}
-
-pub(crate) fn check(paths: &Paths, microvm: bool) -> Result<()> {
+pub(crate) fn check(paths: &Paths, microvm: bool, devices: Devices) -> Result<()> {
     require_kvm()?;
     let mut installation = Installation::locate()?.on_kvm();
     installation.memory_mib = MEMORY_MIB;
@@ -193,20 +205,25 @@ pub(crate) fn check(paths: &Paths, microvm: bool) -> Result<()> {
         &run.image(),
         None,
     )?;
-    let mut key = [0; KEY_BYTES];
-    File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut key))
-        .context("drawing the control system's key")?;
-    let script = Script::new(key, &images[2])?;
-    let media = media(key, &script.steps, &images)?;
-    fs::write(run.path().join(MEDIA_NAME), media).context("writing the boot media")?;
+    let (script, media) = provision(&images, PEER)?;
+    let (block, nic) = match devices {
+        Devices::Virtio => {
+            fs::write(run.path().join(MEDIA_NAME), media).context("writing the boot media")?;
+            (BlockFixture::Boxes, Nic::Virtio)
+        }
+        Devices::Vmware => {
+            storage::write_media_namespace(&run.path().join(NVME_IMAGE_NAME), &media)?;
+            (BlockFixture::Absent, Nic::E1000e)
+        }
+    };
 
-    let command = installation.command_with_network(
+    let command = installation.command_with_nic(
         &run,
         Remapping::Present,
         Processors::Four,
-        BlockFixture::Boxes,
+        block,
         "user,id=wizardnet,ipv6=off",
+        nic,
     )?;
     let mut machine = Machine::launch(command, Control::Qmp)?;
     observe(&mut machine, &script).inspect_err(|_| {
@@ -217,6 +234,45 @@ pub(crate) fn check(paths: &Paths, microvm: bool) -> Result<()> {
             println!("[xtask] the machine's screen is in {}", screen.display());
         }
     })
+}
+
+pub(crate) fn boot_media(paths: &Paths, peer: Ipv4Addr) -> Result<Vec<u8>> {
+    let (_, media) = provision(&artifacts(paths)?, peer)?;
+    Ok(media)
+}
+
+// Judges a finished run by the orders in the media it ran from.
+pub(crate) fn judge_records(media: &[u8], peer: Ipv4Addr, records: &[Record]) -> Result<()> {
+    let header = media
+        .first_chunk()
+        .and_then(Header::decode)
+        .context("the boot media has no header")?;
+    let [_, _, root, _] = header.bounds();
+    let part = |start: u64, end: u64| {
+        media
+            .get(usize::try_from(start)?..usize::try_from(end)?)
+            .context("the boot media is cut short")
+    };
+    let steps = part(SECTOR_BYTES as u64, header.control_bytes())?;
+    let root = part(root, root + u64::from(header.root))?;
+    let script = Script::new(header.key, root, peer)?;
+    ensure!(
+        steps == script.steps.as_flattened(),
+        "the boot media holds other orders than this revision writes"
+    );
+    let mut seen = Seen::default();
+    for record in records {
+        seen.observe(*record)?;
+    }
+    judge(&script, seen)
+}
+
+fn provision(images: &[Vec<u8>; 3], peer: Ipv4Addr) -> Result<(Script, Vec<u8>)> {
+    let mut key = [0; KEY_BYTES];
+    getrandom::fill(&mut key).context("drawing the control system's key")?;
+    let script = Script::new(key, &images[2], peer)?;
+    let media = media(key, &script.steps, images)?;
+    Ok((script, media))
 }
 
 fn artifacts(paths: &Paths) -> Result<[Vec<u8>; 3]> {
@@ -258,12 +314,37 @@ fn media(
     Ok(media)
 }
 
+#[derive(Default)]
+struct Seen {
+    reports: Vec<Report>,
+    identities: Vec<(u16, u32)>,
+    clones: Vec<WorldClone>,
+}
+
+impl Seen {
+    fn observe(&mut self, record: Record) -> Result<()> {
+        match record {
+            Record::WorldClone(clone) => self.clones.push(clone),
+            Record::Exit(exit) => match Report::decode(exit.status) {
+                Some(report @ (Report::Failed { .. } | Report::Crashed { .. })) => {
+                    bail!("the manager reported {report:?}");
+                }
+                Some(Report::Identity { subject, prefix }) => {
+                    self.identities.push((subject, prefix));
+                }
+                Some(report) => self.reports.push(report),
+                None => {}
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 fn observe(machine: &mut Machine, script: &Script) -> Result<()> {
     let deadline = Instant::now() + DEADLINE;
     let mut records = serial::Records::new(REQUIRED);
-    let mut reports = Vec::new();
-    let mut identities = Vec::new();
-    let mut clones = Vec::new();
+    let mut seen = Seen::default();
     loop {
         let line = match machine.next(deadline)? {
             Event::Line(line) => line,
@@ -282,30 +363,21 @@ fn observe(machine: &mut Machine, script: &Script) -> Result<()> {
             continue;
         };
         records.observe(record);
-        match record {
-            Record::WorldClone(clone) => clones.push(clone),
-            Record::Exit(exit) if exit.status == witness::LOADER_AGREED => break,
-            Record::Exit(exit) => match Report::decode(exit.status) {
-                Some(report @ (Report::Failed { .. } | Report::Crashed { .. })) => {
-                    bail!("the manager reported {report:?}");
-                }
-                Some(Report::Identity { subject, prefix }) => identities.push((subject, prefix)),
-                Some(report) => reports.push(report),
-                None => {}
-            },
-            _ => {}
+        if matches!(record, Record::Exit(exit) if exit.status == witness::LOADER_AGREED) {
+            break;
         }
+        seen.observe(record)?;
     }
     records.require_all("box")?;
-    judge(script, reports, &identities, &clones)
+    judge(script, seen)
 }
 
-fn judge(
-    script: &Script,
-    mut reports: Vec<Report>,
-    identities: &[(u16, u32)],
-    clones: &[WorldClone],
-) -> Result<()> {
+fn judge(script: &Script, seen: Seen) -> Result<()> {
+    let Seen {
+        mut reports,
+        identities,
+        clones,
+    } = seen;
     for expected in &script.expected {
         let found = reports.iter().position(|report| report == expected);
         let found = found.with_context(|| format!("the manager never reported {expected:?}"))?;

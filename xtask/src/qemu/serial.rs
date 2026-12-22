@@ -5,7 +5,7 @@ use panic_record::OPEN_PREFIX;
 // QEMU exits with `(value << 1) | 1`, so the kernel's 0x10 arrives as 33.
 pub(super) const SELFTEST_PASSED: i32 = 33;
 
-pub(super) const FULL_PROTECTIONS: Record = Record::Protections(Protections {
+pub(crate) const FULL_PROTECTIONS: Record = Record::Protections(Protections {
     write_protect: true,
     smep: true,
     smap: true,

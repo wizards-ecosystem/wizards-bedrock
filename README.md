@@ -52,7 +52,7 @@ cargo xtask nvme-bench         compare four NVMe queues on both block sizes
 cargo xtask e1000e-check       compare fenced and kernel 82574L on four CPUs in turn
 cargo xtask net-check          exchange Ethernet batches across a fenced driver reconnect
 cargo xtask net-bench          compare four-processor VirtIO networking on Linux TAP
-cargo xtask vmware             generate vm/self-test/ (add --shipped for vm/shipped/)
+cargo xtask vmware             generate vm/self-test/ (or --shipped, --boxes for a Linux box)
 cargo xtask vmx-smoke          run a small 64-bit guest and four clones under QEMU with nested VMX
 cargo xtask box-check --kvm    boot a Linux box, clone it sixteen times and check every copy
 cargo xtask linux-image        write the reference Linux kernel, initramfs and root to target/linux/
@@ -112,6 +112,13 @@ boot volume.
 
 Two workflows run the slow checks on hosted machines when dispatched: `Machine checks` takes a list
 of task lines, one machine each, and `Proofs` runs `verify`.
+
+`cargo xtask vmware --boxes` generates `vm/boxes/`, which runs the orders of `box-check` on
+VMware's devices, and `cargo xtask qualify-vmware --boxes` checks its transcript. It needs nested
+virtualization, the NAT network, `target/linux/` from `cargo xtask linux-image` and 4 GiB of free
+disk. On a Linux host the account that runs Workstation may also need write access to `/dev/vmnet8`,
+since the boxes send from addresses of their own. `cargo xtask box-check --kvm --vmware-devices` runs
+the same drivers in QEMU.
 
 The one-processor VMX witness is separate. `cargo xtask check` and `cargo xtask clippy` compile
 it without booting it. To exercise it, run `cargo xtask vmx-smoke` on Linux with nested Intel VMX

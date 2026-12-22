@@ -1667,6 +1667,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-962** The 82574L accepts every unicast frame. Each box has its own Ethernet address.
   Filling the device's address registers as boxes come and go would add a native call for one
   caller, and the manager already drops frames for addresses no box has.
+- **D-963** The box machine for VMware runs the shipped kernel, which already admits VMware's
+  processor identity. Its qualification rebuilds the expected reports from the media and the stored
+  peer address, so the generated directory holds no list of answers that could be edited to pass.
 
 ## DMA isolation and PCI
 

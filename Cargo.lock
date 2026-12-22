@@ -871,6 +871,7 @@ dependencies = [
  "elf64",
  "fatfs",
  "fscommon",
+ "getrandom",
  "image-store",
  "linux-boot",
  "miniz_oxide",

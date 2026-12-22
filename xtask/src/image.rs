@@ -1,6 +1,7 @@
 pub(crate) mod corpus;
 mod esp;
 mod mbr;
+pub(crate) mod media;
 mod witness;
 
 use std::fs::File;

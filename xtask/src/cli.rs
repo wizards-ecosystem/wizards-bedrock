@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use crate::cargo::Profile;
 use crate::image::{Kernel, PinMode};
 use crate::model::Part;
+use crate::vmware::Machine;
 
 pub const HELP: &str = "\
 cargo xtask: build orchestrator for The Wizard's Bedrock
@@ -38,7 +39,8 @@ NOT IN CI:
     world-probe       run the same functional checks and report times without qualification
     box-check --kvm   boot one Linux box, clone it sixteen times and require every answer;
                       needs nested VMX and 2 GiB; with --microvm, first time snapshot restores
-                      of a Firecracker microVM on the same machine
+                      of a Firecracker microVM on the same machine; with --vmware-devices, use
+                      an 82574L NIC and media on the NVMe boot volume instead of VirtIO
     linux-image       build target/linux/ from pinned downloads: vmlinuz, initramfs, root.img
     linux-image-plan <bzImage> <RAM-MiB> [CMDLINE [INITRAMFS]]
                       plan a Linux kernel load and stage its boot parameters
@@ -65,10 +67,13 @@ OPTIONS:
     --all             clean only: also remove the generated vm/ directory
     --shipped         vmware tasks: select the image users boot, not self-test
     --vmx-smoke       vmware tasks: select the nested VMX exit witness
+    --boxes           vmware tasks: select the Linux box machine; its network peer is the
+                      gateway of VMware's NAT network
     --four-cpus       test-boot: repeat the self-test boot with four processors
     --kvm             world-check: required, since the bars are for a real processor
                       box-check: required, since a guest needs the host's VMX
     --microvm         box-check: also time microVM snapshot restores
+    --vmware-devices  box-check: give the machine the devices VMware offers
     --per-cpu-pins    ipc-bench: use one world pin publication slot per processor
     --quiescent-pins  ipc-bench: reclaim after observing processor quiescence
     --part=K/N        model-check: run every Nth configuration, starting at the Kth
@@ -112,6 +117,7 @@ pub enum Task {
     WorldCheck,
     BoxCheck {
         microvm: bool,
+        devices: Devices,
     },
     WorldProbe,
     VmxSmoke,
@@ -123,10 +129,10 @@ pub enum Task {
         initramfs: Option<PathBuf>,
     },
     Vmware {
-        kernel: Kernel,
+        machine: Machine,
     },
     QualifyVmware {
-        kernel: Kernel,
+        machine: Machine,
     },
     Check {
         message_format: Option<String>,
@@ -157,6 +163,13 @@ pub enum FmtMode {
     Check,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Devices {
+    #[default]
+    Virtio,
+    Vmware,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CleanScope {
     Build,
@@ -171,12 +184,14 @@ struct Options {
     all: bool,
     shipped: bool,
     vmx_smoke: bool,
+    boxes: bool,
     part: Option<Part>,
     kvm: bool,
     four_cpus: bool,
     pins: Option<PinMode>,
     timings: bool,
     microvm: bool,
+    devices: Devices,
     passthrough: Option<Vec<OsString>>,
 }
 
@@ -229,10 +244,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
             "--all" => options.all = true,
             "--shipped" => options.shipped = true,
             "--vmx-smoke" => options.vmx_smoke = true,
+            "--boxes" => options.boxes = true,
             "--four-cpus" => options.four_cpus = true,
             "--kvm" => options.kvm = true,
             "--timings" => options.timings = true,
             "--microvm" => options.microvm = true,
+            "--vmware-devices" => options.devices = Devices::Vmware,
             "--per-cpu-pins" | "--quiescent-pins" => {
                 let pins = if flag == "--per-cpu-pins" {
                     PinMode::PerCpu
@@ -281,7 +298,15 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     if options.vmx_smoke && !matches!(name, "vmware" | "qualify-vmware") {
         bail!("`--vmx-smoke` does not apply to `{name}`");
     }
-    if options.vmx_smoke && options.shipped {
+    if options.boxes && !matches!(name, "vmware" | "qualify-vmware") {
+        bail!("`--boxes` does not apply to `{name}`");
+    }
+    if [options.vmx_smoke, options.shipped, options.boxes]
+        .iter()
+        .filter(|&&selected| selected)
+        .count()
+        > 1
+    {
         bail!("select only one VMware image");
     }
     if options.four_cpus && name != "test-boot" {
@@ -299,6 +324,9 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     if options.microvm && name != "box-check" {
         bail!("`--microvm` does not apply to `{name}`");
     }
+    if options.devices != Devices::Virtio && name != "box-check" {
+        bail!("`--vmware-devices` does not apply to `{name}`");
+    }
     if options.message_format.is_some() && name != "check" {
         bail!("`--message-format` does not apply to `{name}`");
     }
@@ -313,12 +341,14 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
 
 fn task_named(name: &str, options: Options) -> Result<Task> {
     let profile = options.profile.unwrap_or_default();
-    let kernel = if options.vmx_smoke {
-        Kernel::VmxSmoke
+    let machine = if options.boxes {
+        Machine::Boxes
+    } else if options.vmx_smoke {
+        Machine::Kernel(Kernel::VmxSmoke)
     } else if options.shipped {
-        Kernel::Shipped
+        Machine::Kernel(Kernel::Shipped)
     } else {
-        Kernel::SelfTest
+        Machine::Kernel(Kernel::SelfTest)
     };
     Ok(match name {
         "build" => Task::Build(profile),
@@ -345,13 +375,14 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "world-check" => bail!("`world-check` times the host's processor; pass `--kvm`"),
         "box-check" if options.kvm => Task::BoxCheck {
             microvm: options.microvm,
+            devices: options.devices,
         },
         "box-check" => bail!("`box-check` runs guests on the host's VMX; pass `--kvm`"),
         "world-probe" => Task::WorldProbe,
         "linux-image" => Task::LinuxImage,
         "vmx-smoke" => Task::VmxSmoke,
-        "vmware" => Task::Vmware { kernel },
-        "qualify-vmware" => Task::QualifyVmware { kernel },
+        "vmware" => Task::Vmware { machine },
+        "qualify-vmware" => Task::QualifyVmware { machine },
         "check" => Task::Check {
             message_format: options.message_format,
         },

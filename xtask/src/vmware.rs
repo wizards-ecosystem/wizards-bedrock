@@ -1,16 +1,20 @@
+use core::net::Ipv4Addr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use boot_record::{Exit, Fact, Processors, Protections, Ran, Record};
+use boot_record::{Exit, Fact, Processors, Ran, Record};
 use native_abi::witness;
 use panic_record::OPEN_PREFIX;
 
 use crate::cargo::Profile;
 use crate::image::{self, Kernel};
-use crate::paths::{self, Paths, RunDirectory};
-use crate::qemu::storage::{NAMESPACE_BYTES, write_namespace};
-use crate::qemu::{VMX_SMOKE_PASSED, read_record};
+use crate::paths::{self, BOXES_BINARY, Paths, RunDirectory, WITNESS_PACKAGE};
+use crate::qemu::storage::{
+    MEDIA_NAMESPACE_BYTES, NAMESPACE_BYTES, read_media_namespace, write_media_namespace,
+    write_namespace,
+};
+use crate::qemu::{VMX_SMOKE_PASSED, boxes, read_record, serial::FULL_PROTECTIONS};
 use crate::sha256;
 
 const VMDK_TEMPLATE: &str = include_str!("../templates/bedrock.vmdk.in");
@@ -26,13 +30,64 @@ const SERIAL_SUFFIX: &str = ".log";
 const PROCESSORS: usize = 4;
 const HEADS: u64 = 255;
 const SECTORS_PER_TRACK: u64 = 63;
+const MEMORY_MIB: u32 = 512;
+const PEER_NAME: &str = "network-peer.txt";
+const NAT_CONFIGURATION: &str = if cfg!(windows) {
+    r"C:\ProgramData\VMware\vmnetnat.conf"
+} else {
+    "/etc/vmware/vmnet8/nat/nat.conf"
+};
+const NESTED_VMX: &str = "vhv.enable = \"TRUE\"\n";
+// Slot 224 is the first function of pciBridge6, beside the bridges that hold the NVMe controllers.
+const NAT_ADAPTER: &str = "ethernet0.present = \"TRUE\"
+ethernet0.virtualDev = \"e1000e\"
+ethernet0.connectionType = \"nat\"
+ethernet0.addressType = \"generated\"
+ethernet0.pciSlotNumber = \"224\"
+";
 
-pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Machine {
+    Kernel(Kernel),
+    Boxes,
+}
+
+impl Machine {
+    const fn kernel(self) -> Kernel {
+        match self {
+            Self::Kernel(kernel) => kernel,
+            Self::Boxes => Kernel::Shipped,
+        }
+    }
+
+    const fn program(self) -> &'static str {
+        match self {
+            Self::Kernel(_) => WITNESS_PACKAGE,
+            Self::Boxes => BOXES_BINARY,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Kernel(kernel) => kernel.label(),
+            Self::Boxes => "boxes",
+        }
+    }
+}
+
+pub(crate) fn generate(paths: &Paths, machine: Machine) -> Result<()> {
+    let boxes = match machine {
+        Machine::Boxes => {
+            let peer = nat_gateway()?;
+            Some((peer, boxes::boot_media(paths, peer)?))
+        }
+        Machine::Kernel(_) => None,
+    };
     let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("the host clock predates the Unix epoch")?;
     let generation = (elapsed.as_nanos() << 32) | u128::from(std::process::id());
-    let directory = vm_directory(paths, kernel);
+    let directory = vm_directory(paths, machine);
     if directory.exists() {
         std::fs::remove_dir_all(&directory)
             .with_context(|| format!("resetting {}", directory.display()))?;
@@ -41,14 +96,25 @@ pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
         .with_context(|| format!("creating {}", directory.display()))?;
 
     let flat = directory.join(FLAT_NAME);
-    image::build(paths, Profile::Release, kernel, &flat, Some(generation))?;
+    build_image(paths, machine, &flat, generation)?;
     let (bytes, digest) = digest(&flat)?;
     write_descriptor(&directory.join(VMDK_NAME), FLAT_NAME, bytes)?;
-    write_namespace(&directory.join(NVME_FLAT_NAME))?;
+    let namespace = directory.join(NVME_FLAT_NAME);
+    let namespace_bytes = match &boxes {
+        Some((peer, media)) => {
+            write(&directory.join(PEER_NAME), peer.to_string().as_bytes())?;
+            write_media_namespace(&namespace, media)?;
+            MEDIA_NAMESPACE_BYTES
+        }
+        None => {
+            write_namespace(&namespace)?;
+            NAMESPACE_BYTES
+        }
+    };
     write_descriptor(
         &directory.join(NVME_VMDK_NAME),
         NVME_FLAT_NAME,
-        NAMESPACE_BYTES,
+        namespace_bytes,
     )?;
     write(
         &directory.join(crate::platform_acpi::DMA_HANDOFF_FILE),
@@ -56,20 +122,26 @@ pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
     )?;
 
     let serial = format!("{SERIAL_PREFIX}{generation:032x}{SERIAL_SUFFIX}");
-    let display_name = match kernel {
-        Kernel::SelfTest => DISPLAY_NAME.to_string(),
+    let display_name = match machine {
+        Machine::Kernel(Kernel::SelfTest) => DISPLAY_NAME.to_string(),
         other => format!("{DISPLAY_NAME} ({})", other.label()),
     };
-    let processors = if kernel == Kernel::VmxSmoke {
+    let processors = if machine == Machine::Kernel(Kernel::VmxSmoke) {
         1
     } else {
         PROCESSORS
+    };
+    let (memory_mib, extra) = match machine {
+        Machine::Boxes => (boxes::MEMORY_MIB, [NESTED_VMX, NAT_ADAPTER].as_slice()),
+        Machine::Kernel(Kernel::VmxSmoke) => (MEMORY_MIB, [NESTED_VMX].as_slice()),
+        Machine::Kernel(_) => (MEMORY_MIB, [].as_slice()),
     };
     let mut vmx = render(
         VMX_TEMPLATE,
         &[
             ("DISPLAY_NAME", display_name),
             ("PROCESSORS", processors.to_string()),
+            ("MEMORY_MIB", memory_mib.to_string()),
             ("VMDK_NAME", VMDK_NAME.to_string()),
             ("NVME_VMDK_NAME", NVME_VMDK_NAME.to_string()),
             (
@@ -79,9 +151,7 @@ pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
             ("SERIAL_LOG", serial.clone()),
         ],
     )?;
-    if kernel == Kernel::VmxSmoke {
-        vmx.push_str("vhv.enable = \"TRUE\"\n");
-    }
+    vmx.extend(extra.iter().copied());
     let vmx_path = directory.join(VMX_NAME);
     write(&vmx_path, vmx.as_bytes())?;
     let serial_log = directory.join(&serial);
@@ -90,7 +160,7 @@ pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
     println!("[xtask] VMware VM ready: {}", vmx_path.display());
     println!(
         "[xtask] VMware {} image: {bytes} bytes, sha256 {}",
-        kernel.label(),
+        machine.label(),
         sha256::hex(&digest)
     );
     println!("[xtask] open it in VMware Workstation");
@@ -98,12 +168,12 @@ pub(crate) fn generate(paths: &Paths, kernel: Kernel) -> Result<()> {
         "[xtask] serial output will appear in {}",
         serial_log.display()
     );
-    print_checklist(kernel);
+    print_checklist(machine);
     Ok(())
 }
 
-pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
-    let directory = vm_directory(paths, kernel);
+pub(crate) fn qualify(paths: &Paths, machine: Machine) -> Result<()> {
+    let directory = vm_directory(paths, machine);
     let (transcript, generation) = transcript_path(&directory)?;
     let text = std::fs::read_to_string(&transcript)
         .with_context(|| format!("reading {}", transcript.display()))?
@@ -125,19 +195,38 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
         "the VMware transcript must contain its generated image identity once"
     );
     let run = RunDirectory::create(paths)?;
-    image::build(
-        paths,
-        Profile::Release,
-        kernel,
-        &run.image(),
-        Some(generation),
-    )?;
+    build_image(paths, machine, &run.image(), generation)?;
     ensure!(
         digest(&directory.join(FLAT_NAME))? == digest(&run.image())?,
         "the VMware boot image differs from a fresh build"
     );
-    match kernel {
-        Kernel::SelfTest => {
+    match machine {
+        Machine::Boxes => {
+            require_records(
+                &records,
+                &[
+                    FULL_PROTECTIONS,
+                    Record::Exit(Exit {
+                        status: witness::SUPERVISOR_AGREED,
+                    }),
+                    Record::Exit(Exit {
+                        status: witness::LOADER_AGREED,
+                    }),
+                ],
+            )?;
+            ensure!(
+                !text.contains("iommu: fault"),
+                "the VMware transcript records a DMA fault"
+            );
+            let peer = directory.join(PEER_NAME);
+            let peer = std::fs::read_to_string(&peer)
+                .with_context(|| format!("reading {}", peer.display()))?
+                .parse()
+                .with_context(|| format!("{} holds no address", peer.display()))?;
+            let media = read_media_namespace(&directory.join(NVME_FLAT_NAME))?;
+            boxes::judge_records(&media, peer, &records)?;
+        }
+        Machine::Kernel(Kernel::SelfTest) => {
             let verdicts = records
                 .iter()
                 .filter_map(|record| match *record {
@@ -159,7 +248,7 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
                 verdict.failed
             );
         }
-        Kernel::Shipped => {
+        Machine::Kernel(Kernel::Shipped) => {
             require_records(
                 &records,
                 &[
@@ -176,7 +265,7 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
                 ],
             )?;
         }
-        Kernel::VmxSmoke => {
+        Machine::Kernel(Kernel::VmxSmoke) => {
             let verdicts = records
                 .iter()
                 .filter_map(|record| match *record {
@@ -205,30 +294,26 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
                     Record::Ran(Ran { processors: 1 }),
                     Record::Fact(Fact::DmaFenceStrict),
                     Record::Fact(Fact::IommuTranslating),
-                    Record::Protections(Protections {
-                        write_protect: true,
-                        smep: true,
-                        smap: true,
-                        umip: true,
-                        nx: true,
-                    }),
+                    FULL_PROTECTIONS,
                 ],
             )?;
             println!(
                 "[xtask] VMware {} transcript {} verifies",
-                kernel.label(),
+                machine.label(),
                 transcript.display()
             );
             return Ok(());
         }
-        Kernel::IpcBench(_)
-        | Kernel::BlockBench
-        | Kernel::E1000eWitness
-        | Kernel::E1000eTimings
-        | Kernel::NetBench
-        | Kernel::NvmeBench
-        | Kernel::ShippedOnKvm
-        | Kernel::NetworkWitness => {
+        Machine::Kernel(
+            Kernel::IpcBench(_)
+            | Kernel::BlockBench
+            | Kernel::E1000eWitness
+            | Kernel::E1000eTimings
+            | Kernel::NetBench
+            | Kernel::NvmeBench
+            | Kernel::ShippedOnKvm
+            | Kernel::NetworkWitness,
+        ) => {
             bail!("special-purpose images are outside VMware release qualification")
         }
     }
@@ -247,7 +332,7 @@ pub(crate) fn qualify(paths: &Paths, kernel: Kernel) -> Result<()> {
     )?;
     println!(
         "[xtask] VMware {} transcript {} verifies",
-        kernel.label(),
+        machine.label(),
         transcript.display()
     );
     Ok(())
@@ -303,7 +388,16 @@ fn write_descriptor(path: &Path, flat_name: &str, bytes: u64) -> Result<()> {
     write(path, vmdk.as_bytes())
 }
 
-fn print_checklist(kernel: Kernel) {
+fn print_checklist(machine: Machine) {
+    let kernel = match machine {
+        Machine::Kernel(kernel) => kernel,
+        Machine::Boxes => {
+            println!("[xtask] this machine needs nested virtualization and VMware's NAT network;");
+            println!("        it is done when the fresh serial log has the loader's exit record:");
+            println!("        `status={}`", witness::LOADER_AGREED);
+            return;
+        }
+    };
     match kernel {
         Kernel::SelfTest => {
             println!("[xtask] this is the self-test kernel; it needs no input:");
@@ -368,8 +462,30 @@ fn transcript_path(directory: &Path) -> Result<(PathBuf, u128)> {
     }
 }
 
-fn vm_directory(paths: &Paths, kernel: Kernel) -> PathBuf {
-    paths.vm_dir().join(kernel.label())
+fn vm_directory(paths: &Paths, machine: Machine) -> PathBuf {
+    paths.vm_dir().join(machine.label())
+}
+
+fn build_image(paths: &Paths, machine: Machine, at: &Path, generation: u128) -> Result<()> {
+    image::build_with_program(
+        paths,
+        Profile::Release,
+        machine.kernel(),
+        machine.program(),
+        at,
+        Some(generation),
+    )
+}
+
+fn nat_gateway() -> Result<Ipv4Addr> {
+    let text = std::fs::read_to_string(NAT_CONFIGURATION).with_context(|| {
+        format!("reading VMware's NAT gateway from {NAT_CONFIGURATION}; is Workstation installed?")
+    })?;
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == "ip")
+        .and_then(|(_, network)| network.trim().strip_suffix("/24")?.parse().ok())
+        .with_context(|| format!("{NAT_CONFIGURATION} has no `ip = A.B.C.D/24` line"))
 }
 
 fn digest(path: &Path) -> Result<(u64, [u8; 32])> {

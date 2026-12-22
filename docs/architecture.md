@@ -1919,6 +1919,18 @@ nested virtualization enabled. Its transcript and the opt-in KVM run each requir
 confirmation of the guest and its clones and a clean one-check verdict. The normal gate compiles the VMX
 image's feature set but never enters a guest.
 
+With `--boxes` it generates `vm/boxes/`: the shipped kernel with the box program, four processors,
+2 GiB, nested virtualization and an 82574L on VMware's NAT network. The second NVMe namespace is a
+FAT32 volume that holds the boot media as `BOXES.IMG`. The kernel follows a file's cluster chain
+from its start for every 512 bytes it reads, so the volume has 64 KiB clusters, and FAT32's least
+cluster count makes it 4 GiB. The orders are those of `box-check` under a key drawn for the
+generation. The boxes ping the NAT gateway, which generation reads from Workstation's
+`vmnetnat.conf` (`nat.conf` on Linux) and keeps in `network-peer.txt`, and take host numbers 21 to
+39, below the addresses VMware leases. `qualify-vmware --boxes` reads the media back from the
+namespace, requires that its orders are the ones this revision writes, and derives from them the
+reports the transcript must hold. It judges them with the code `box-check` uses. It also requires
+the generated image identity, an image equal to a fresh build, no DMA fault and no panic.
+
 `libs/linux-boot` plans how a Linux kernel enters a guest through the 64-bit boot protocol entry.
 It accepts a relocatable x86-64 bzImage with boot protocol 2.12 to 2.15, a high-loaded 64-bit
 entry and a power-of-two kernel alignment. Guest RAM must be page-aligned, above 1 MiB and at most
@@ -2000,6 +2012,10 @@ wants fewer container runs from the killed box than it was given, and accepts no
 - the SHA-256 of the first MiB of `root.img` from inside the guest;
 - a reseed, a ping and an identity of its own from each clone;
 - a refusal of an order under another key, of a replayed one and of a clone across trust groups.
+
+With `--vmware-devices` the machine has no VirtIO device. An `e1000e` joins the same user network
+and the media is a file on the NVMe volume, laid out as in `vm/boxes/`. The required reports are the
+same.
 
 It prints how long each clone took and how much of that it ran, from its `world-clone` record. With `--microvm` it first boots a
 Firecracker microVM with 128 MiB, the same initramfs and one processor on the same machine, takes a

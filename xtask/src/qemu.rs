@@ -4,7 +4,7 @@ pub(crate) mod e1000e;
 pub(crate) mod network;
 pub(crate) mod nvme;
 mod selftest;
-mod serial;
+pub(crate) mod serial;
 pub(crate) mod storage;
 pub(crate) mod store;
 #[cfg(test)]
@@ -70,6 +70,8 @@ enum BlockFixture {
     Store(u8),
     NvmeBench,
     Boxes,
+    // No block device; the caller has written the NVMe namespace.
+    Absent,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -193,6 +195,7 @@ impl Installation {
                 storage::write_namespace(&namespace)?;
                 "wizard0"
             }
+            BlockFixture::Absent => "wizard0",
         };
         let geometry = if self.native_4k {
             ",logical_block_size=4096,physical_block_size=4096"
@@ -302,6 +305,7 @@ impl Installation {
                     ),
                 ]);
             }
+            BlockFixture::Absent => return Ok(command),
         }
         command.args(["-device", "virtio-blk-pci,drive=wizardblk,disable-legacy=on,iommu_platform=on,bus=blockport,num-queues=4"]);
         Ok(command)

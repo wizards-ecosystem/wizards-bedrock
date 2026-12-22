@@ -26,6 +26,7 @@ use anyhow::Result;
 use crate::cli::Task;
 use crate::image::Kernel;
 use crate::paths::{Paths, RunDirectory};
+use crate::vmware::Machine;
 
 pub fn run(task: Task) -> Result<()> {
     let paths = Paths::discover()?;
@@ -46,8 +47,8 @@ pub fn run(task: Task) -> Result<()> {
         Task::IpcBench {
             kernel,
             qemu_args: None,
-        }
-        | Task::Vmware { kernel } => vmware::generate(&paths, kernel),
+        } => vmware::generate(&paths, Machine::Kernel(kernel)),
+        Task::Vmware { machine } => vmware::generate(&paths, machine),
         Task::IpcBench {
             kernel,
             qemu_args: Some(qemu_args),
@@ -71,7 +72,7 @@ pub fn run(task: Task) -> Result<()> {
         }
         Task::StoreCheck => tasks::store_check(&paths),
         Task::WorldCheck => exercise(&paths, Kernel::ShippedOnKvm, qemu::store::world::qualify),
-        Task::BoxCheck { microvm } => qemu::boxes::check(&paths, microvm),
+        Task::BoxCheck { microvm, devices } => qemu::boxes::check(&paths, microvm, devices),
         Task::WorldProbe => exercise(&paths, Kernel::Shipped, qemu::store::world::probe),
         Task::LinuxImagePlan {
             image,
@@ -92,7 +93,7 @@ pub fn run(task: Task) -> Result<()> {
         }),
         Task::NvmeBench => exercise(&paths, Kernel::NvmeBench, qemu::nvme::bench),
         Task::NetCheck => exercise(&paths, Kernel::NetworkWitness, qemu::network::exercise),
-        Task::QualifyVmware { kernel } => vmware::qualify(&paths, kernel),
+        Task::QualifyVmware { machine } => vmware::qualify(&paths, machine),
         Task::Check { message_format } => tasks::check(&paths, message_format.as_deref()),
         Task::Clippy => tasks::clippy(&paths),
         Task::Fmt(mode) => tasks::fmt(&paths, mode),

@@ -196,8 +196,9 @@ hosted Xeon 6975P-C, one level of virtualization deeper than the microVM, three 
 other box running took 0.72 to 0.85 ms and the sixteen beside each other ran for 0.83 to 3.5 ms
 each. Sixteen Firecracker 1.19.0 restores of a 128 MiB guest took 2.3 to 4.3 ms.
 `cargo xtask vmx-smoke` runs a small 64-bit guest through port access, interrupts, a freeze and
-four clones. Compiling the image does not exercise VMX. The phase qualifies when a
-fresh Workstation transcript shows a box and a driver world runs a passed-through device.
+four clones. Compiling the image does not exercise VMX. The phase qualifies when
+`cargo xtask box-check --kvm` also passes with `--vmware-devices`, `cargo xtask qualify-vmware
+--boxes` accepts a fresh Workstation transcript and a driver world runs a passed-through device.
 
 At `c4b0202d`, `cargo xtask ci`, the four-CPU release boot and all six driver checks
 passed on QEMU. The release and debug self-tests and the four-CPU boot each passed 46/46.

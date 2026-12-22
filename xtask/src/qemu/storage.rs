@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use fscommon::{BufStream, StreamSlice};
 use native_abi::witness::block_write;
 
-use crate::image::corpus;
+use crate::image::{corpus, media};
 use crate::paths::RunDirectory;
 
 // The FAT and VirtIO fixtures are sector addressed for either native NVMe block size.
@@ -14,6 +14,7 @@ const BLOCK_BYTES: u64 = 512;
 // The FAT32 volume starts where a partition table would put it, so the reader takes a base.
 const VOLUME_SECTOR: u64 = 2048;
 pub(crate) const NAMESPACE_BYTES: u64 = VOLUME_SECTOR * BLOCK_BYTES + corpus::VOLUME_BYTES as u64;
+pub(crate) const MEDIA_NAMESPACE_BYTES: u64 = VOLUME_SECTOR * BLOCK_BYTES + media::VOLUME_BYTES;
 pub(super) const SCRATCH_IMAGE_NAME: &str = "block-scratch.img";
 
 type Seed = [u8; 32];
@@ -219,16 +220,41 @@ const fn signature(lba: u64) -> u64 {
 }
 
 pub(crate) fn write_namespace(path: &Path) -> Result<()> {
+    write_volume(path, NAMESPACE_BYTES, |volume| corpus::populate(volume))
+}
+
+pub(crate) fn write_media_namespace(path: &Path, media: &[u8]) -> Result<()> {
+    write_volume(path, MEDIA_NAMESPACE_BYTES, |volume| {
+        media::populate(volume, media)
+    })
+}
+
+pub(crate) fn read_media_namespace(path: &Path) -> Result<Vec<u8>> {
+    let volume = File::open(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|file| {
+            let start = VOLUME_SECTOR * BLOCK_BYTES;
+            Ok(StreamSlice::new(file, start, MEDIA_NAMESPACE_BYTES)?)
+        });
+    volume
+        .and_then(|volume| media::read(BufStream::new(volume)))
+        .with_context(|| format!("reading the NVMe namespace {}", path.display()))
+}
+
+fn write_volume(
+    path: &Path,
+    bytes: u64,
+    populate: impl FnOnce(BufStream<StreamSlice<&mut File>>) -> Result<()>,
+) -> Result<()> {
     let written = (|| -> Result<()> {
         let mut file = crate::paths::create_read_write(path)?;
-        file.set_len(NAMESPACE_BYTES)?;
+        file.set_len(bytes)?;
         for lba in 0..VOLUME_SECTOR {
             file.seek(SeekFrom::Start(lba * BLOCK_BYTES))?;
             file.write_all(&signature(lba).to_le_bytes())?;
         }
-        let volume = StreamSlice::new(&mut file, VOLUME_SECTOR * BLOCK_BYTES, NAMESPACE_BYTES)?;
-        corpus::populate(BufStream::new(volume))?;
-        Ok(())
+        let volume = StreamSlice::new(&mut file, VOLUME_SECTOR * BLOCK_BYTES, bytes)?;
+        populate(BufStream::new(volume))
     })();
     written.with_context(|| format!("writing the NVMe namespace {}", path.display()))
 }
