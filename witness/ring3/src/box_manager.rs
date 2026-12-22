@@ -240,7 +240,11 @@ impl Manager {
         self.admit(slot, subject, group, world, channel);
         self.program.handle(Opcode::Close, process)?;
         let (session, data) = (&mut self.program.session, &mut self.program.data);
-        send_packet(session, data, channel, &setup, &[])
+        match send_packet(session, data, channel, &setup, &[]) {
+            // The next sweep finds a monitor that has already ended and retires its box.
+            Err(Failure::Refused(Opcode::ChannelWrite, status::PEER_CLOSED)) => Ok(()),
+            sent => sent,
+        }
     }
 
     fn admit(&mut self, slot: usize, subject: u16, group: u32, world: u64, channel: u64) {
