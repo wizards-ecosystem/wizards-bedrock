@@ -37,6 +37,7 @@ fn posture(ebx: u32, edx: u32, capabilities: u64) -> Speculation {
     Speculation::read(
         CpuidLeaf::new(0, ebx, 0, edx),
         CpuidLeaf::new(0, 0, 0, 0),
+        CpuidLeaf::new(0, 0, 0, 0),
         |_| capabilities,
     )
 }

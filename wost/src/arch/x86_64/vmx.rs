@@ -585,16 +585,24 @@ impl Guest {
 
     fn serve(&mut self, context: &mut ThreadContext, root: &mut Root, clock: &Clock<'_>) -> Step {
         const ENTRY_FAILED: u32 = 1 << 31;
+        const MACHINE_CHECK: u32 = 41;
+        const EVENT_VALID: u32 = 1 << 31;
         let reason = root.current.read(field::EXIT_REASON) as u32;
+        assert!(
+            reason & !ENTRY_FAILED != MACHINE_CHECK,
+            "a machine check arrived while a guest was entered"
+        );
         if reason & ENTRY_FAILED != 0 {
             return unsupported(reason);
         }
         let interrupted = root.current.read(field::INTERRUPTED_EVENT) as u32;
-        if let Some(again) = Injection::again(
-            interrupted,
-            root.current.read(field::INTERRUPTED_EVENT_CODE) as u32,
-            root.current.read(field::INSTRUCTION_LENGTH) as u32,
-        ) {
+        if interrupted & EVENT_VALID != 0
+            && let Some(again) = Injection::again(
+                interrupted,
+                root.current.read(field::INTERRUPTED_EVENT_CODE) as u32,
+                root.current.read(field::INSTRUCTION_LENGTH) as u32,
+            )
+        {
             match again.external() {
                 Some(vector) => self.processor.pending = Some(vector),
                 None => self.processor.injection = Some(again),
@@ -658,7 +666,7 @@ impl Guest {
         self.processor.injection = Some(Injection::exception(vector));
     }
 
-    fn exception(&mut self, root: &Root) {
+    fn exception(&mut self, root: &mut Root) {
         let information = root.current.read(field::EXIT_EVENT) as u32;
         let Some(found) = Injection::again(
             information,
@@ -667,6 +675,9 @@ impl Guest {
         ) else {
             panic!("a guest exception exit names no exception");
         };
+        if found.vector() == event::NON_MASKABLE && crate::panic::is_panicking() {
+            percpu::acknowledge_stop();
+        }
         assert!(
             !matches!(found.vector(), event::NON_MASKABLE | event::MACHINE_CHECK),
             "vector {} arrived while a guest ran",
@@ -676,6 +687,13 @@ impl Guest {
             self.processor
                 .debug
                 .report(root.current.read(field::QUALIFICATION));
+            // The next entry checks that a step under a one-instruction block is recorded.
+            if root.current.read(field::RFLAGS) & RFLAGS_TF != 0
+                && root.current.read(field::BLOCKING) & BLOCKED != 0
+            {
+                let pending = root.current.read(field::PENDING_DEBUG);
+                write_guest(root, field::PENDING_DEBUG, pending | SINGLE_STEP);
+            }
         }
         self.processor.injection = Some(found);
     }
@@ -929,10 +947,12 @@ fn takes_interrupts(root: &Root) -> bool {
 
 // Steps the guest past the instruction that exited, as its completion would have.
 fn advance(root: &mut Root) {
-    let next = root
-        .current
-        .read(field::RIP)
-        .wrapping_add(root.current.read(field::INSTRUCTION_LENGTH));
+    const LONG_CODE: u64 = 1 << 13;
+    let rip = root.current.read(field::RIP);
+    let mut next = rip.wrapping_add(root.current.read(field::INSTRUCTION_LENGTH));
+    if next >> 32 != rip >> 32 && root.current.read(field::CS_ACCESS) & LONG_CODE == 0 {
+        next &= u64::from(u32::MAX);
+    }
     write_guest(root, field::RIP, next);
     let blocking = root.current.read(field::BLOCKING);
     if blocking & BLOCKED != 0 {

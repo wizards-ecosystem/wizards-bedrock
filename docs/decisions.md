@@ -1633,6 +1633,14 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-940** The network driver's pinned thread takes over the process's ring, since only a pinned
   thread may notify the device. Passing frames between two threads would add a second copy and a
   queue between them.
+- **D-941** A periodic timer tick waits a whole period after the guest ends the last one, and ticks
+  it was too slow for are dropped. Linux ticks a thousand times a second while it boots, and under
+  nested virtualisation one tick's port accesses can take longer than that. Delivering every tick
+  on time would leave such a guest nothing but ticks. Linux keeps time by the counter once it is up.
+- **D-942** Run a guest only on a processor with enhanced IBRS, which keeps the guest's ring 0 from
+  steering the host's branches. The kernel is built without retpolines, and a barrier on every exit
+  would cost more than the exit. Branch history is cleared on each exit, and switched off for ring 0
+  at boot where the processor offers it.
 
 ## DMA isolation and PCI
 

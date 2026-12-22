@@ -23,6 +23,9 @@ const ARCH_CAPABILITIES_MSR: u32 = 0x0000_010A;
 pub const SPEC_CTRL_MSR: u32 = 0x0000_0048;
 
 const SPEC_CTRL_IBRS: u64 = 1 << 0;
+const SPEC_CTRL_BHI_DIS_S: u64 = 1 << 10;
+
+const BHI_CTRL_BIT: u32 = 1 << 4;
 
 mod capability {
     pub(super) const RDCL_NO: u64 = 1 << 0;
@@ -249,12 +252,14 @@ pub struct Speculation {
     capabilities: Option<u64>,
     transactional_memory: bool,
     predictor_barrier: bool,
+    history_control: bool,
 }
 
 impl Speculation {
     // The MSR read faults unless the feature bit says it exists.
     pub fn read(
         leaf_7: CpuidLeaf,
+        leaf_7_2: CpuidLeaf,
         address_size_leaf: CpuidLeaf,
         read_msr: impl FnOnce(u32) -> u64,
     ) -> Self {
@@ -264,6 +269,7 @@ impl Speculation {
             transactional_memory: leaf_7.ebx & RTM_BIT != 0,
             predictor_barrier: leaf_7.edx & IBRS_IBPB_BIT != 0
                 || address_size_leaf.ebx & AMD_IBPB_BIT != 0,
+            history_control: leaf_7_2.edx & BHI_CTRL_BIT != 0,
         }
     }
 
@@ -274,6 +280,11 @@ impl Speculation {
     // Whether a guest that fills its own page tables cannot read this processor's L1 data cache.
     pub const fn guests_cannot_sample_l1(&self) -> bool {
         self.rdcl_no() || self.has(capability::SKIP_L1DFL_VMENTRY)
+    }
+
+    // Whether what a guest trained in its own ring 0 predicts no branch of the host's.
+    pub const fn guests_cannot_steer_branches(&self) -> bool {
+        self.enhanced_ibrs()
     }
 
     pub const fn capabilities(&self) -> Option<u64> {
@@ -310,11 +321,14 @@ impl Speculation {
     }
 
     pub const fn spec_ctrl_after(&self, current: u64) -> u64 {
+        let mut wanted = current;
         if self.wants_boot_ibrs() {
-            current | SPEC_CTRL_IBRS
-        } else {
-            current
+            wanted |= SPEC_CTRL_IBRS;
         }
+        if self.history_control {
+            wanted |= SPEC_CTRL_BHI_DIS_S;
+        }
+        wanted
     }
 
     const fn has(&self, bit: u64) -> bool {

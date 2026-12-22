@@ -99,6 +99,9 @@ impl Capabilities {
         if !speculation.guests_cannot_sample_l1() {
             return Err(Refusal::Unsupported("L1 data cache immune to a guest"));
         }
+        if !speculation.guests_cannot_steer_branches() {
+            return Err(Refusal::Unsupported("branch prediction immune to a guest"));
+        }
         let basic = msr::read(BASIC);
         let revision = basic as u32;
         let bytes = (basic >> 32) & 0x1fff;
@@ -245,7 +248,7 @@ impl Tables {
     fn read() -> Self {
         let mut gdt = TablePointer::empty();
         let mut idt = TablePointer::empty();
-        let (cs, ss, ds, es, fs, gs, tr): (u16, u16, u16, u16, u16, u16, u16);
+        let (cs, ss, ds, es, tr): (u16, u16, u16, u16, u16);
         // SAFETY: these instructions only read this processor's live tables and selectors.
         unsafe {
             asm!(
@@ -255,8 +258,6 @@ impl Tables {
                 "mov {ss:x}, ss",
                 "mov {ds:x}, ds",
                 "mov {es:x}, es",
-                "mov {fs:x}, fs",
-                "mov {gs:x}, gs",
                 "str {tr:x}",
                 gdt = in(reg) &raw mut gdt,
                 idt = in(reg) &raw mut idt,
@@ -264,14 +265,12 @@ impl Tables {
                 ss = out(reg) ss,
                 ds = out(reg) ds,
                 es = out(reg) es,
-                fs = out(reg) fs,
-                gs = out(reg) gs,
                 tr = out(reg) tr,
                 options(nostack),
             );
         }
         assert!(
-            (cs | ss | tr) & 7 == 0 && fs == 0 && gs == 0,
+            (cs | ss | tr) & 7 == 0,
             "a guest exit cannot restore this processor's selectors"
         );
         Self {
@@ -285,7 +284,8 @@ impl Tables {
         }
     }
 
-    // A guest exit loads both table limits as 0xffff and nulls the data selectors.
+    // A guest exit loads both table limits as 0xffff and nulls the data selectors. Ring 3 may have
+    // left `fs` or `gs` named; it gets both back null over the bases it had, as after a switch.
     fn restore(&self) {
         // SAFETY: both pointers and both selectors were read from this processor before the guest
         // ran, interrupts have stayed off since, and the tables they name are never freed.

@@ -165,7 +165,12 @@ in it.
   guest write turns off a bit the host holds.
 - **Interval.** A processor holds a guest only inside one interval with interrupts off. When the
   interval ends no control structure is current, VMX is off and the host's registers, extended state
-  and descriptor tables hold what they held before.
+  and descriptor tables hold what they held before. The exceptions are `CR2` and the syscall
+  registers, which the host never reads with the syscall instruction off, and the `fs` and `gs`
+  selectors, which end null over unchanged bases.
+- **Prediction.** No branch the host takes after a guest exit is predicted from what the guest
+  trained. A processor that cannot promise that, or whose L1 data cache a guest could read, runs no
+  guest.
 - **Orders.** The manager creates, copies, stops or kills a box only on an order whose tag the
   control system's key made and whose sequence is above every order it admitted before. A refused
   order changes no box. Nothing a guest or a monitor sends is an order.

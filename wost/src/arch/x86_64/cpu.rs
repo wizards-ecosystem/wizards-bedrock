@@ -517,6 +517,11 @@ pub(super) fn speculation_posture() -> Speculation {
     } else {
         CpuidResult::default()
     };
+    let controls = if leaf.eax >= 2 {
+        cpuid(7, 2)
+    } else {
+        CpuidResult::default()
+    };
     let sizes = if max_leaf(0x8000_0000) >= ADDRESS_SIZE_LEAF {
         cpuid(ADDRESS_SIZE_LEAF, 0)
     } else {
@@ -524,6 +529,7 @@ pub(super) fn speculation_posture() -> Speculation {
     };
     Speculation::read(
         CpuidLeaf::new(leaf.eax, leaf.ebx, leaf.ecx, leaf.edx),
+        CpuidLeaf::new(controls.eax, controls.ebx, controls.ecx, controls.edx),
         CpuidLeaf::new(sizes.eax, sizes.ebx, sizes.ecx, sizes.edx),
         msr::read,
     )
