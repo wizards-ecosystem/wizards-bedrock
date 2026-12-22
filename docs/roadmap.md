@@ -372,11 +372,21 @@ Phase 10:
   admission. Direct NVMe reads and file turns charge the same device service tree.
   Explicit bandwidth reservations remain open.
 
-Built and compiled, not yet booted:
-Phases 13, 14 and 15 and parts of Phases 16 and 18 are written, reviewed and compiled. None of this
-code has run on any machine, in QEMU or elsewhere, and no test of it has run. None of these phases
-is complete. Each needs its witness, the boot smoke check and a VMware boot, and the milestone needs
-its proofs.
+Phases 13 to 18:
+Phases 13, 14 and 15 and parts of Phases 16 and 18 are built and run. None of these phases is
+complete.
+
+On December 22, 2026 at `0b0b5451` every step of `cargo xtask ci`, the four-CPU boot, all six driver
+checks and the crash log, replay, durable, echo and recovery checks passed on hosted QEMU machines.
+On the hosts' own processors `world-check --kvm`, `vmx-smoke` and `box-check --kvm` passed, the last
+also with `--vmware-devices`. Fresh Workstation boots of the self-test, 47/47, and of the shipped
+machine passed `qualify-vmware`. Verus checked every proven crate with nothing assumed. TLC
+classified every model configuration as expected, the widest search at `033db696` with the same
+model files.
+
+The witnesses of Phases 13, 15 and 16 are machines of their own and have run on QEMU only. A
+Workstation boot covers their kernel code only as far as the self-test does. Each list below ends
+with what the phase still lacks.
 
 Phase 13:
 - A receive and transmit pair of a card is a handle a driver's world can hold, its interrupt
@@ -391,7 +401,9 @@ Phase 13:
   from one program to the next with its unread claims, and a tenant ends with its last program.
 - `cargo xtask echo-check` is the witness: TCP from the host to two tenants on each card, a listener
   handed on under load, and a third tenant whose programs flood, forge and break the protocol and
-  look for the others' bytes. It counts kernel entries and copies per frame.
+  look for the others' bytes.
+- For each frame on the 82574L that check counted 0.15 to 0.17 kernel entries of the driver, 0.09 to
+  0.10 of the stack and 0.06 of the echo program, and 1.5 copies by the stack.
 - Open in the phase: outgoing connections and datagram sockets for programs, SYN cookies, user
   interrupts, vmxnet3 and cloud cards. The witness runs on QEMU only.
 
@@ -425,7 +437,8 @@ Phase 16, the kernel's half on one machine:
   kills a world in the middle of a conversation, takes over and replays the joined log.
 - `cargo xtask durable-check` is its witness on one machine: a server with its TCP stack in its own
   memory is killed in the middle of a stream, a hot or a warm standby takes over from the copied
-  log, and the client's connection goes on. It reports how long a frame waits for the copy.
+  log, and the client's connection goes on. Under emulation a frame waited 87 to 90 us on average
+  for the copy of a hot standby and 23 to 48 us for that of a warm one, over two runs.
 - Open in the phase: the witness across two hosts, a transport for snapshots and logs between them,
   snapshots in increments, the fence for a dead primary, placement and a measured cost of the commit
   mark.
