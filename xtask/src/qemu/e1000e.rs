@@ -14,7 +14,7 @@ use crate::paths::RunDirectory;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 const BATCHES: usize = e1000e::TOTAL_BATCHES;
-const BOOTS: usize = 3;
+const BOOTS: usize = 15;
 
 pub(crate) fn exercise(run: &RunDirectory) -> Result<()> {
     let mut ratios = [[0.0; e1000e::GENERATIONS]; BOOTS];
