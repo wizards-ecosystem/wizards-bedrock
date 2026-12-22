@@ -14,6 +14,12 @@ const INVALID_OPCODE_VECTOR: u64 = 6;
 
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
+    if let Some(object) = program.grants.crash_log.take() {
+        let digest = crate::crash_log::show(&mut program, object)?;
+        if entry.argument() == witness::behaviour::SUPERVISOR_CRASH_LOG {
+            return Ok(witness::crash_log::agreed(&digest));
+        }
+    }
     if let Some(store) = program.grants.image_store {
         return crate::stored_image::exercise(&mut program, store);
     }

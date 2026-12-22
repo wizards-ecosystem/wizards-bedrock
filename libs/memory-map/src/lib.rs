@@ -7,6 +7,10 @@ const PAGE_SIZE: u64 = 4096;
 
 const MAX_REGIONS: usize = 128;
 
+pub const CRASH_LOG_BYTES: u64 = 4 * PAGE_SIZE;
+const CRASH_LOG_LIMIT: u64 = 1 << 32;
+const CRASH_LOG_LEAST_RUN: u64 = 16 << 20;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MemoryKind {
     Usable,
@@ -17,6 +21,8 @@ pub enum MemoryKind {
     AcpiNvs,
     Reserved,
     BadMemory,
+    // The kernel's own claim on usable memory; no bootloader reports it.
+    CrashLog,
     Other(u64),
 }
 
@@ -40,6 +46,7 @@ impl MemoryKind {
                 | Self::Framebuffer
                 | Self::AcpiReclaimable
                 | Self::AcpiNvs
+                | Self::CrashLog
         )
     }
 
@@ -67,6 +74,7 @@ impl fmt::Display for MemoryKind {
             Self::AcpiNvs => formatter.write_str("acpi nvs"),
             Self::Reserved => formatter.write_str("reserved"),
             Self::BadMemory => formatter.write_str("bad memory"),
+            Self::CrashLog => formatter.write_str("crash log"),
             Self::Other(value) => write!(formatter, "unknown type {value}"),
         }
     }
@@ -181,6 +189,43 @@ impl MemoryMap {
             regions: stored,
             count,
         })
+    }
+
+    // A full map or no large enough run leaves the machine without a crash log.
+    #[must_use]
+    pub fn with_crash_log(mut self) -> Self {
+        if let Some(base) = self.crash_log_site()
+            && let Some(slot) = self.regions.get_mut(self.count)
+        {
+            *slot = MemoryRegion {
+                base,
+                len: CRASH_LOG_BYTES,
+                kind: MemoryKind::CrashLog,
+            };
+            self.count += 1;
+        }
+        self
+    }
+
+    pub fn crash_log(&self) -> Option<u64> {
+        self.regions()
+            .find(|region| region.kind == MemoryKind::CrashLog)
+            .map(|region| region.base)
+    }
+
+    // The most aligned address in the middle half of the largest run: the next boot's map may
+    // move the ends of a run by a few pages, which almost never moves this address.
+    fn crash_log_site(&self) -> Option<u64> {
+        let (base, end) = self
+            .allocatable_runs()
+            .map(|run| (run.base(), (run.base() + run.bytes()).min(CRASH_LOG_LIMIT)))
+            .filter(|(base, end)| end.saturating_sub(*base) >= CRASH_LOG_LEAST_RUN)
+            .max_by_key(|(base, end)| end - base)?;
+        let quarter = (end - base) / 4;
+        let below = base + quarter - 1;
+        let last = end - quarter - CRASH_LOG_BYTES;
+        let alignment = 1 << (below ^ last).ilog2();
+        Some(last - last % alignment)
     }
 
     pub fn regions(&self) -> impl Iterator<Item = MemoryRegion> + '_ {

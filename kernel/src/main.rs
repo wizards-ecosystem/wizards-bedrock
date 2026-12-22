@@ -15,6 +15,7 @@ mod arena;
 mod banner;
 mod channel;
 mod console;
+mod crash;
 mod dev;
 mod devfs;
 mod e1000e;
@@ -181,6 +182,7 @@ fn kernel_main(boot: BootInfo, mut context: ThreadContext) -> ! {
         .map(|memory| (*memory.map(), memory.direct()))
         .map_err(|reason| *reason);
     mem::init(boot.memory, early_dma);
+    let crash_log = crash::recover();
     let interrupts = mem::init_paging(layout, boot.image, boot.rsdp);
     if let Ok(rsdp) = boot.rsdp {
         iommu::discover(rsdp);
@@ -204,6 +206,7 @@ fn kernel_main(boot: BootInfo, mut context: ThreadContext) -> ! {
         dma_quiesced,
         processors: boot.processors,
         processor_table,
+        crash_log,
     });
     match mem::map_boot_stack(&mut context) {
         Some(stack) => task::continue_on_stack(context, stack, boot_continue, GUARDED_STACK),
@@ -228,6 +231,7 @@ struct Handoff {
     processor_table: Option<acpi::ProcessorTable>,
     dma_non_requester: Option<pci_config::QualifiedNonRequester>,
     dma_quiesced: Option<pci_config::QuiescedIsaRequester>,
+    crash_log: Option<alloc::vec::Vec<u8>>,
 }
 
 static HANDOFF: SpinLock<Leaf, Option<Handoff>> = SpinLock::new(None);
@@ -260,6 +264,7 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
         dma_quiesced,
         processors,
         processor_table,
+        crash_log,
     }) = HANDOFF.lock_leaf().take()
     else {
         panic!("the boot handoff is gone; boot_continue ran twice");
@@ -359,12 +364,21 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     #[cfg(feature = "qemu-kvm")]
     info!("qemu-kvm: image marker v1");
 
+    #[cfg(feature = "crash-probe")]
+    info!("crash-probe: image marker v1");
+
     match restored {
         Ok(Some(bytes)) => {
             info!("nvme-store: starting the verified loader from NVMe");
-            user::boot(context, Ok(&bytes), witness, store_grant);
+            user::boot(
+                context,
+                Ok(&bytes),
+                witness,
+                store_grant,
+                crash_log.as_deref(),
+            );
         }
-        Ok(None) => user::boot(context, loader, witness, store_grant),
+        Ok(None) => user::boot(context, loader, witness, store_grant, crash_log.as_deref()),
         Err(()) => warn!("nvme-store: image admission failed; ring 3 stays closed"),
     }
     info!(
@@ -373,6 +387,12 @@ fn boot_continue(context: &mut ThreadContext, stack: usize) -> ! {
     );
     thread::report_processors();
     info!("{}", Record::Fact(Fact::Settled));
+
+    #[cfg(feature = "crash-probe")]
+    if crash_log.is_none() {
+        crash::probe(context);
+    }
+
     echo_keystrokes(context)
 }
 

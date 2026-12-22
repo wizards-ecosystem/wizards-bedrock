@@ -312,7 +312,8 @@ pub(crate) fn qualify(paths: &Paths, machine: Machine) -> Result<()> {
             | Kernel::NetBench
             | Kernel::NvmeBench
             | Kernel::ShippedOnKvm
-            | Kernel::NetworkWitness,
+            | Kernel::NetworkWitness
+            | Kernel::CrashProbe,
         ) => {
             bail!("special-purpose images are outside VMware release qualification")
         }
@@ -421,7 +422,8 @@ fn print_checklist(machine: Machine) {
         | Kernel::NetBench
         | Kernel::E1000eWitness
         | Kernel::E1000eTimings
-        | Kernel::NetworkWitness => {
+        | Kernel::NetworkWitness
+        | Kernel::CrashProbe => {
             println!("[xtask] this fixture requires the QEMU test harness");
         }
         Kernel::VmxSmoke => {

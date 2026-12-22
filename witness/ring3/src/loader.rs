@@ -29,7 +29,8 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
         | witness::behaviour::SUPERVISOR_E1000E
         | witness::behaviour::SUPERVISOR_NVME
         | witness::behaviour::SUPERVISOR_NETWORK
-        | witness::behaviour::SUPERVISOR_NET_BENCH) => selected,
+        | witness::behaviour::SUPERVISOR_NET_BENCH
+        | witness::behaviour::SUPERVISOR_CRASH_LOG) => selected,
         _ => witness::behaviour::SUPERVISOR,
     };
     let supervisor = program.spawn(Child {
@@ -39,6 +40,11 @@ fn launch(entry: &Entry) -> Result<(), Failure> {
         grants: Some(grants),
     })?;
     let (kind, code) = program.wait(supervisor)?;
+    if argument == witness::behaviour::SUPERVISOR_CRASH_LOG {
+        return (kind == wait::EXITED && witness::crash_log::is_agreed(code))
+            .then_some(())
+            .ok_or(Failure::Child);
+    }
     if grants.image_store.is_some() {
         return (kind == wait::EXITED && code == witness::image_store::SUPERVISOR_AGREED)
             .then_some(())

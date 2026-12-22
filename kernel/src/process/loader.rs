@@ -48,6 +48,7 @@ pub(crate) fn spawn_loader(
     loader: &[u8],
     images: &[Image<'_>],
     store_grant: Option<crate::nvme::StoreGrant>,
+    crash_log: Option<&[u8]>,
 ) -> Result<ObservationRef, Refusal> {
     let root = world::root().ok_or(Refusal::Dead)?;
     let world = registry::hold(root).ok_or(Refusal::Dead)?;
@@ -60,7 +61,8 @@ pub(crate) fn spawn_loader(
     let console_slot = images.len() + 2 + usize::from(directory.is_some());
     let input_slot = console_slot + usize::from(console);
     let store_slot = input_slot + usize::from(input);
-    let count = store_slot + usize::from(store_grant.is_some());
+    let crash_slot = store_slot + usize::from(store_grant.is_some());
+    let count = crash_slot + usize::from(crash_log.is_some());
     if count > roles.len() {
         return Err(Refusal::Limit);
     }
@@ -83,6 +85,9 @@ pub(crate) fn spawn_loader(
     if store_grant.is_some() {
         roles[store_slot] = role::IMAGE_STORE;
     }
+    if crash_log.is_some() {
+        roles[crash_slot] = role::CRASH_LOG;
+    }
     let mut message = [0u8; MESSAGE_BYTES as usize];
     let length = bootstrap::encode(
         &roles[..count],
@@ -91,15 +96,20 @@ pub(crate) fn spawn_loader(
         &mut message,
     )
     .ok_or(Refusal::Limit)?;
-    let mut earmark = earmark(context, &world, loader, images)?;
+    let mut earmark = earmark(context, &world, loader, images, crash_log)?;
     let mut seat = None;
     let mut endpoint = None;
     let staged = stage(context, (root, &world), &mut earmark, loader, &mut seat).and_then(|top| {
         let lone = channel::alone(&mut earmark, &world).ok_or(Refusal::NoMemory)?;
         endpoint = Some(lone);
         let mut moved = NONE_MOVED;
-        for (at, image) in images.iter().enumerate() {
-            match sealed(context, &world, &mut earmark, image.bytes, None) {
+        let contents = images
+            .iter()
+            .enumerate()
+            .map(|(at, image)| (at, image.bytes))
+            .chain(crash_log.map(|log| (crash_slot, log)));
+        for (at, bytes) in contents {
+            match sealed(context, &world, &mut earmark, bytes, None) {
                 Ok(object) => moved[at] = Some((ObjectRef::Memory(object), SEALED_RIGHTS)),
                 Err(refusal) => {
                     release_moved(&world, &mut moved);
@@ -152,6 +162,8 @@ pub(crate) fn spawn_loader(
             } else if cfg!(feature = "network-witness") {
                 crate::info!("network-witness: image marker v1");
                 native_abi::witness::behaviour::SUPERVISOR_NETWORK
+            } else if cfg!(feature = "crash-probe") && crash_log.is_some() {
+                native_abi::witness::behaviour::SUPERVISOR_CRASH_LOG
             } else {
                 0
             },
@@ -184,12 +196,13 @@ pub(crate) fn spawn_loader(
     spawned
 }
 
-// The loader's space, its image and its stack, the images and the bootstrap endpoint.
+// The loader's space, its image and its stack, the images, the crash log and the endpoint.
 fn earmark(
     context: &mut ThreadContext,
     world: &World,
     loader: &[u8],
     images: &[Image<'_>],
+    crash_log: Option<&[u8]>,
 ) -> Result<Earmark, Refusal> {
     let object = |bytes: usize| {
         let pages = u32::try_from(bytes.div_ceil(PAGE_SIZE as usize)).ok()?;
@@ -199,9 +212,9 @@ fn earmark(
     };
     let frames = images
         .iter()
-        .try_fold(0u32, |sum, image| {
-            sum.checked_add(object(image.bytes.len())?)
-        })
+        .map(|image| image.bytes)
+        .chain(crash_log)
+        .try_fold(0u32, |sum, bytes| sum.checked_add(object(bytes.len())?))
         .and_then(|sum| sum.checked_add(object(loader.len())?))
         .and_then(|sum| sum.checked_add(object(STACK_PAGES as usize * PAGE_SIZE as usize)?))
         .and_then(|sum| sum.checked_add(Space::frames_for()))

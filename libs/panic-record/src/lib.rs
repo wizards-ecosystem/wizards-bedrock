@@ -5,7 +5,11 @@
     deny(clippy::expect_used, clippy::panic, clippy::unwrap_used)
 )]
 
+mod stored;
+
 use core::fmt::{self, Write as _};
+
+pub use stored::{Stored, store};
 
 pub const OPEN_PREFIX: &str = "[error] KERNEL PANIC on thread '";
 

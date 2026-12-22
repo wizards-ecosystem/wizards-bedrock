@@ -51,6 +51,7 @@ cargo xtask block-bench        compare four VirtIO block queues at batch 32
 cargo xtask nvme-bench         compare four NVMe queues on both block sizes
 cargo xtask e1000e-check       compare fenced and kernel 82574L on four CPUs in turn
 cargo xtask net-check          exchange Ethernet batches across a fenced driver reconnect
+cargo xtask crash-log-check    panic, reset the machine and require the next boot to report it
 cargo xtask net-bench          compare four-processor VirtIO networking on Linux TAP
 cargo xtask vmware             generate vm/self-test/ (or --shipped, --boxes for a Linux box)
 cargo xtask vmx-smoke          run a small 64-bit guest and four clones under QEMU with nested VMX
@@ -85,7 +86,7 @@ on the exact commit.
 | Step | Task | What it requires |
 |---:|---|---|
 | 1 | `fmt --check` | formatted source |
-| 2 | `clippy` | no lint on the host graph or the shipped, self-test, VMX, device and IPC kernel graphs |
+| 2 | `clippy` | no lint on the host graph or the shipped, self-test, VMX, device, crash probe and IPC kernel graphs |
 | 3 | `test` | host tests pass |
 | 4 | `supply-chain` | every locked crate has a reviewed license row in `supply-chain/inventory.txt` |
 | 5 | `verify-vendor` | every vendored binary matches its `CHECKSUMS` digest |
@@ -176,7 +177,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `nvme-queue` | queue geometry, completion decoding and batch retirement |
 | `object-pool` | object slot indices, generations that retire, strong counts and page arithmetic |
 | `order-tree` | an intrusive augmented AVL tree over records the caller stores, with a one-descent pick; it requires the keys in one tree to be strictly ordered, so wrapping deadlines must lie within half the ring |
-| `panic-record` | escaped, framed panic records |
+| `panic-record` | escaped, framed panic records and the checksummed form that survives a reset |
 | `path-walk` | paths that cannot name an ancestor |
 | `pci-config` | configuration-space addresses, capability lists, BARs, claims, topology and which function a guest may own |
 | `pixel` | colour and framebuffer offset arithmetic |

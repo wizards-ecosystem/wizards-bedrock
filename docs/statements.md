@@ -20,6 +20,10 @@ against them. A statement changes only together with the code it governs.
   exception: they let the guest execute its own writable pages, which no address space maps.
 - **Zero on crossing.** A frame that passes from one owner to another holds only zeros at that
   moment. Memory that ring 3 or a device can reach is built only from frames known to be zero.
+- **Crash log.** The crash log's bytes belong to no frame record. No allocation, device mapping, DMA
+  domain or user mapping names them, and at most one holder in the kernel can touch
+  them. A boot reports a recovered panic only when the region holds one complete record, whatever
+  wrote it. A panic is stored only after the earlier record was read and cleared.
 - **Boot provenance.** Only the memory map the bootloader handed over can start the allocator or
   open firmware memory. No safe caller can build a value that does either.
 

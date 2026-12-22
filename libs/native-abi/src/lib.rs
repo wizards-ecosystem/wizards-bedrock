@@ -141,7 +141,7 @@ pub mod bootstrap {
     pub const MAGIC: u32 = 0x5342_5A57;
     // A reader refuses another major and ignores a larger minor.
     pub const MAJOR: u16 = 1;
-    pub const MINOR: u16 = 2;
+    pub const MINOR: u16 = 3;
     pub const HEADER_BYTES: usize = 32;
     pub const ROLE_BYTES: usize = 4;
     pub const IMAGE_SIZE_BYTES: usize = size_of::<u64>();
@@ -170,6 +170,7 @@ pub mod bootstrap {
         pub const CODE_QUOTA: u16 = 7;
         pub const IMAGE_STORE: u16 = 8;
         pub const STORED_IMAGE: u16 = 9;
+        pub const CRASH_LOG: u16 = 10;
     }
 
     pub fn encode(
@@ -238,6 +239,12 @@ pub mod bootstrap {
         }
         Some(total)
     }
+}
+
+// The object of a `CRASH_LOG` role: the text's byte count as a little-endian `u64`, then the text of
+// an earlier boot's panic in printable ASCII.
+pub mod crash_log {
+    pub const TEXT_AT: usize = size_of::<u64>();
 }
 
 pub mod entry {
@@ -641,6 +648,21 @@ pub mod witness {
         pub const PRIVATE_PAGE: u64 = 51;
         pub const CHECKPOINT: u64 = 52;
         pub const EVENT_RAISER: u64 = 53;
+        pub const SUPERVISOR_CRASH_LOG: u64 = 54;
+    }
+
+    // The supervisor's status after it read a crash log: a tag over the start of the text's SHA-256.
+    pub mod crash_log {
+        const TAG: u64 = 0x4352;
+
+        pub const fn agreed(digest: &[u8; 32]) -> u64 {
+            let [a, b, c, d, e, f, ..] = *digest;
+            (TAG << 48) | u64::from_be_bytes([0, 0, a, b, c, d, e, f])
+        }
+
+        pub const fn is_agreed(status: u64) -> bool {
+            status >> 48 == TAG
+        }
     }
 
     pub mod image_store {

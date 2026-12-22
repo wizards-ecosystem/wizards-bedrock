@@ -22,6 +22,7 @@ const IPC_PER_CPU_IMAGE_MARKER: &str = "ipc-bench: per-cpu image marker v1";
 const IPC_QUIESCENT_IMAGE_MARKER: &str = "ipc-bench: quiescent image marker v1";
 const NETWORK_WITNESS_IMAGE_MARKER: &str = "network-witness: image marker v1";
 const BLOCK_BENCH_IMAGE_MARKER: &str = "block-bench: image marker v1";
+const CRASH_PROBE_IMAGE_MARKER: &str = "crash-probe: image marker v1";
 const VMX_SMOKE_IMAGE_MARKER: &str = "vmx-smoke: image marker v1";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,6 +44,7 @@ pub enum Kernel {
     NetBench,
     NvmeBench,
     NetworkWitness,
+    CrashProbe,
     VmxSmoke,
     ShippedOnKvm,
 }
@@ -61,6 +63,7 @@ impl Kernel {
             Self::NetBench => &["net-bench"],
             Self::NvmeBench => &["nvme-bench"],
             Self::NetworkWitness => &["network-witness"],
+            Self::CrashProbe => &["crash-probe"],
             Self::VmxSmoke => &["vmx-smoke"],
             Self::ShippedOnKvm => &["qemu-kvm"],
         }
@@ -81,6 +84,7 @@ impl Kernel {
             ("net-bench: image marker v1", Self::NetBench),
             ("nvme-bench: image marker v1", Self::NvmeBench),
             (NETWORK_WITNESS_IMAGE_MARKER, Self::NetworkWitness),
+            (CRASH_PROBE_IMAGE_MARKER, Self::CrashProbe),
             (VMX_SMOKE_IMAGE_MARKER, Self::VmxSmoke),
             ("qemu-kvm: image marker v1", Self::ShippedOnKvm),
         ] {
@@ -105,6 +109,7 @@ impl Kernel {
             Self::NetBench => "net-bench",
             Self::NvmeBench => "nvme-bench",
             Self::NetworkWitness => "network-witness",
+            Self::CrashProbe => "crash-probe",
             Self::VmxSmoke => "vmx-smoke",
             Self::ShippedOnKvm => "shipped on KVM",
         }

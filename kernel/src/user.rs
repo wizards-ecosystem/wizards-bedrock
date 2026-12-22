@@ -18,6 +18,8 @@ mod load;
 #[cfg(feature = "selftest")]
 mod selftest;
 
+#[cfg(feature = "crash-probe")]
+pub(crate) use call::has_called;
 #[cfg(feature = "selftest")]
 pub(crate) use call::refusals;
 pub(crate) use call::{ENTRY_STACK_BYTES, begin, call, cross, report, reports_pending};
@@ -83,6 +85,7 @@ pub(crate) fn boot(
     loader: Result<&[u8], wost::boot::HandoffError>,
     witness: Result<&[u8], wost::boot::HandoffError>,
     store_grant: Option<crate::nvme::StoreGrant>,
+    crash_log: Option<&[u8]>,
 ) {
     if let Err(reason) = admission::isolation() {
         crate::warn!("user: {reason}");
@@ -109,7 +112,7 @@ pub(crate) fn boot(
         name: b"witness.elf",
         bytes,
     };
-    match crate::process::spawn_loader(context, loader, &[witness], store_grant) {
+    match crate::process::spawn_loader(context, loader, &[witness], store_grant, crash_log) {
         Ok(_) => crate::info!("user: started the loader"),
         Err(reason) => crate::warn!("user: loader refused: {reason:?}"),
     }

@@ -216,4 +216,4 @@ impl<'authority> DirectSpan<'authority> {
 }
 
 // The `clflush` line every x86-64 processor reports; a smaller line is still covered.
-const CACHE_LINE: usize = 64;
+pub(super) const CACHE_LINE: usize = 64;

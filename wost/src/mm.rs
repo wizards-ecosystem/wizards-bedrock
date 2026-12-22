@@ -1,4 +1,5 @@
 pub(crate) mod counted;
+pub mod crash_log;
 mod direct;
 mod dma;
 mod firmware;
@@ -97,6 +98,7 @@ pub fn init(memory: BootMemory) -> Report {
     *MAP.lock_leaf() = Some(*map);
     COLOURS.store(cache::colours(), Ordering::Release);
     zero_allocatable(map);
+    crash_log::publish(map);
 
     let mut frames = FRAMES.lock_leaf();
     let ignored = seed_frames(&mut frames.space, map);

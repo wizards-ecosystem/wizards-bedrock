@@ -25,6 +25,7 @@ network-witness = []
 net-bench = []
 e1000e-witness = []
 e1000e-timings = ["e1000e-witness"]
+crash-probe = []
 
 [dependencies]
 e1000e.workspace = true

@@ -7,6 +7,7 @@ mod block_driver;
 mod boot_directory;
 mod boot_program;
 mod checkpoint;
+mod crash_log;
 mod e1000e;
 mod event;
 mod event_raise;

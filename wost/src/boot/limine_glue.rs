@@ -219,6 +219,7 @@ fn take_memory_map(request: &'static MemoryMapRequest) -> Result<MemoryMap, Hand
         len: entry.length,
         kind: kind_of(entry.entry_type),
     }))
+    .map(MemoryMap::with_crash_log)
     .map_err(HandoffError::MemoryMap)
 }
 

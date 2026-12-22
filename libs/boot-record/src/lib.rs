@@ -8,7 +8,7 @@
 use core::fmt;
 
 // Bumped with any change to the grammar, the kinds, their fields or the fact names.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 pub const QUALIFICATION_MODULE: &str = "qualify.bin";
 
@@ -30,6 +30,7 @@ pub enum Record {
     Qualification(u128),
     WorldClone(WorldClone),
     WorldResume(u64),
+    RecoveredPanic(RecoveredPanic),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,6 +77,14 @@ pub struct Ran {
 pub struct WorldClone {
     pub elapsed: u64,
     pub ran: u64,
+}
+
+// The panic of an earlier boot, read back from memory. `sequence` counts from 1 and grows by one
+// for each boot in a row that ended in one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RecoveredPanic {
+    pub sequence: u64,
+    pub bytes: usize,
 }
 
 // How a program ended, written when it is collected.
@@ -262,6 +271,10 @@ impl Record {
                 ran: words.count("ran")?,
             }),
             "world-resume" => Self::WorldResume(words.count("ns")?),
+            "recovered-panic" => Self::RecoveredPanic(RecoveredPanic {
+                sequence: words.count("sequence")?,
+                bytes: words.count("bytes")?,
+            }),
             _ => return Err(Error::UnknownKind),
         };
         words.end()?;
@@ -311,6 +324,12 @@ impl fmt::Display for Record {
                 write!(formatter, "world-clone ns={elapsed} ran={ran}")
             }
             Self::WorldResume(ns) => write!(formatter, "world-resume ns={ns}"),
+            Self::RecoveredPanic(RecoveredPanic { sequence, bytes }) => {
+                write!(
+                    formatter,
+                    "recovered-panic sequence={sequence} bytes={bytes}"
+                )
+            }
         }
     }
 }

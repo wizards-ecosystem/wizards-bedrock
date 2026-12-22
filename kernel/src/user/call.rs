@@ -32,6 +32,11 @@ pub(crate) fn reports_pending() -> bool {
         || (REFUSED_CALLS.load(Ordering::Acquire) != 0 && !REPORTED.load(Ordering::Acquire))
 }
 
+#[cfg(feature = "crash-probe")]
+pub(crate) fn has_called() -> bool {
+    EXECUTED.load(Ordering::Acquire)
+}
+
 pub(crate) fn report() {
     if EXECUTED.load(Ordering::Acquire) && !EXECUTION_REPORTED.swap(true, Ordering::AcqRel) {
         info!("user: ring 3 call observed");

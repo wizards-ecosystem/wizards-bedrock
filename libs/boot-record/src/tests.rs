@@ -30,6 +30,10 @@ fn every_record_reads_back_and_a_malformed_one_is_refused() {
             ran: 412_000,
         }),
         Record::WorldResume(7_891_245),
+        Record::RecoveredPanic(RecoveredPanic {
+            sequence: 3,
+            bytes: 118,
+        }),
     ]
     .into_iter()
     .chain(Fact::ALL.map(Record::Fact));

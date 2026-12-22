@@ -1,5 +1,6 @@
 mod boot;
 pub(crate) mod boxes;
+mod crash;
 pub(crate) mod e1000e;
 pub(crate) mod network;
 pub(crate) mod nvme;
@@ -26,6 +27,7 @@ use crate::paths::{self, Paths, RunDirectory};
 use crate::qmp::Qmp;
 
 pub(crate) use self::boot::{boot_check, degraded_check, recovery_check};
+pub(crate) use self::crash::crash_log_check;
 pub(crate) use self::selftest::run_selftest;
 pub(crate) use self::serial::read_record;
 pub(crate) use self::vmx::{VMX_SMOKE_PASSED, vmx_smoke};

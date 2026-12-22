@@ -52,6 +52,11 @@ const CARGO_PASSES: &[CargoPass] = &[
         features: Some("wizard-kernel/network-witness"),
     },
     CargoPass {
+        name: "kernel crash-probe",
+        packages: Packages::Kernel,
+        features: Some("wizard-kernel/crash-probe"),
+    },
+    CargoPass {
         name: "kernel e1000e-witness",
         packages: Packages::Kernel,
         features: Some("wizard-kernel/e1000e-witness"),

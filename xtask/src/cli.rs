@@ -53,6 +53,7 @@ NOT IN CI:
     net-bench         compare kernel and fenced multiqueue VirtIO network drivers
     nvme-bench        compare four kernel and fenced NVMe hardware queues
     net-check         exchange Ethernet frames with two fenced VirtIO driver generations
+    crash-log-check   panic, reset the machine and require the next boot to report the panic
     model-check       run TLC over the models (needs java)
     verify            run Verus over the proven crates (needs verus)
     qualify-vmware    check the serial log of a VMware boot of the generated machine
@@ -113,6 +114,7 @@ pub enum Task {
     NetBench,
     NvmeBench,
     NetCheck,
+    CrashLogCheck,
     StoreCheck,
     WorldCheck,
     BoxCheck {
@@ -370,6 +372,7 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "net-bench" => Task::NetBench,
         "nvme-bench" => Task::NvmeBench,
         "net-check" => Task::NetCheck,
+        "crash-log-check" => Task::CrashLogCheck,
         "store-check" => Task::StoreCheck,
         "world-check" if options.kvm => Task::WorldCheck,
         "world-check" => bail!("`world-check` times the host's processor; pass `--kvm`"),

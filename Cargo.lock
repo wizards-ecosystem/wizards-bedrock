@@ -356,6 +356,9 @@ dependencies = [
 [[package]]
 name = "panic-record"
 version = "0.5.0"
+dependencies = [
+ "bedrock-sha256",
+]
 
 [[package]]
 name = "path-walk"

@@ -51,10 +51,15 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
 }
 
 #[derive(Clone, Copy)]
-struct Console(u64);
+pub(super) struct Console(pub(super) u64);
 
 impl Console {
-    fn write(self, session: &mut Session, data: &mut Data, mut text: &str) -> Result<(), Failure> {
+    pub(super) fn write(
+        self,
+        session: &mut Session,
+        data: &mut Data,
+        mut text: &str,
+    ) -> Result<(), Failure> {
         while !text.is_empty() {
             let length = text.floor_char_boundary(CONSOLE_BYTES);
             let (chunk, rest) = text.split_at(length);

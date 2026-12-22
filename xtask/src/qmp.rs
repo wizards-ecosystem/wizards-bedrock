@@ -105,6 +105,15 @@ impl Qmp {
             .map(drop)
     }
 
+    // Memory survives the reset. `-no-reboot` would make it an exit, so the action is set back first.
+    pub(crate) fn reset(&mut self) -> Result<()> {
+        self.command("set-action", Some(r#"{"reboot": "reset"}"#))
+            .context("allowing a reset")?;
+        self.command("system_reset", None)
+            .context("resetting the machine")
+            .map(drop)
+    }
+
     pub(crate) fn human(&mut self, command_line: &str) -> Result<String> {
         let arguments = format!(r#"{{"command-line": {}}}"#, quote(command_line));
         let value = self

@@ -372,6 +372,7 @@ pub(super) struct BootGrants {
     pub(super) input: Option<u64>,
     pub(super) image_store: Option<u64>,
     pub(super) stored_image: Option<u64>,
+    pub(super) crash_log: Option<u64>,
 }
 
 impl BootGrants {
@@ -416,8 +417,13 @@ impl BootGrants {
                 Rights::READ.union(Rights::TRANSFER),
             ),
             (role::STORED_IMAGE, self.stored_image, Rights::READ),
+            (
+                role::CRASH_LOG,
+                self.crash_log,
+                Rights::READ.union(Rights::MAP),
+            ),
         ];
-        let mut roles = [0; 7];
+        let mut roles = [0; 8];
         let mut count = 0;
         let mut message_bytes = [0; message::BYTES_AT];
         for (role, handle, rights) in offered {
@@ -495,6 +501,7 @@ impl BootGrants {
         let mut input = None;
         let mut image_store = None;
         let mut stored_image = None;
+        let mut crash_log = None;
         for at in (first..sizes_at).step_by(bootstrap::ROLE_BYTES) {
             let index = usize::from(half(at + 2)?);
             if index >= handles {
@@ -526,6 +533,7 @@ impl BootGrants {
                 role::INPUT => &mut input,
                 role::IMAGE_STORE => &mut image_store,
                 role::STORED_IMAGE => &mut stored_image,
+                role::CRASH_LOG => &mut crash_log,
                 _ => continue,
             };
             if slot.replace(handle()).is_some() {
@@ -543,6 +551,7 @@ impl BootGrants {
             input,
             image_store,
             stored_image,
+            crash_log,
         })
     }
 }

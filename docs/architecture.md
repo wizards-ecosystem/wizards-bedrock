@@ -62,6 +62,14 @@ built anywhere else starts no allocator and reads no firmware memory.
 `libs/memory-map` accepts 1 to 128 regions and refuses a larger map whole. An unknown region kind
 is treated like a reserved one: never allocated and never direct-mapped.
 
+`wost::boot` adds one region of its own to the map, the crash log: 16 KiB of the largest usable run
+below 4 GiB, as the memory kind `CrashLog`. That kind is direct-mapped, never allocatable and never
+open to a device mapping, and it wins over the usable region it lies in. The address is the most
+aligned one in the middle half of the run. Firmware and the bootloader allocate near the ends of a
+run, at least a quarter of it away, and a run whose ends move by a few pages between boots almost
+always gives the same address. A machine with no usable run of 16 MiB, or with 128 regions already,
+has no crash log and says so.
+
 `kernel_main` and `boot_continue` in `kernel/src/main.rs` run this order:
 
 1. `iommu::secure_handoff` clears Bus Master Enable on every PCI function and checks the platform
@@ -71,7 +79,8 @@ is treated like a reserved one: never allocated and never direct-mapped.
    `cpu::establish_control_state` sets the control registers and flags the kernel owns;
    `cpu::enable_protections` turns on the supervisor protections; `xstate::init` enables extended
    state.
-3. `mem::init` starts the frame allocator. `mem::init_paging` reads the ACPI interrupt tables,
+3. `mem::init` starts the frame allocator. `crash::recover` reads the previous boot's panic, clears
+   the crash log and arms it for this boot (section 5). `mem::init_paging` reads the ACPI interrupt tables,
    builds the kernel's tables, prepares the tables of the task stack window, rewrites PAT entry 1,
    activates the tables and moves the boot processor onto its entry area (section 3).
 4. `iommu::discover` validates the DMAR, and the boot thread moves to a guarded stack through
@@ -275,7 +284,8 @@ and every release zeroes its frames before they go free: a `Frame` or `Segment` 
 table, heap and DMA frames), a sealed run's release and an arena frame's release or dissolve. No
 allocation path zeroes again, and a frame crosses from free to its next owner, and back, holding
 only zeros. Freeing costs one write of every byte freed; the boot pays one pass over managed
-memory.
+memory. The crash log is the one run of usable RAM that is not zeroed there, and it is not a managed
+frame: `wost::mm::crash_log::take` hands it out as one value at a time, and `commit` gives it back.
 
 Every managed frame has one 8-byte record (`libs/frame-space` `Record`, `wost/src/mm/table.rs`),
 carved at `mm::init` from the first contiguous run large enough. It names the owner (free, kernel,
@@ -615,6 +625,22 @@ bounded poll does `terminate` force-release every `wost` lock through each modul
 and clear the held-rank words; otherwise no lock is forced. Then it calls the kernel reporter. The
 reporter (`kernel/src/panic.rs`) uses `try_lock` only, writes a framed record (`libs/panic-record`)
 to serial and a panic screen to the console, and halts the machine.
+
+Before serial, the reporter stores the panic in the crash log (`kernel/src/crash.rs`). It takes the
+region with one atomic swap, so it waits for nothing, allocates nothing, maps nothing and touches no
+device. The stored form (`panic_record::store`) is a SHA-256 digest, a magic, a version, a length, a
+sequence number and the thread and message on one line of printable ASCII, cut at the end of the
+region. The digest covers everything after it, so a store that a second fault or a reset cut short
+reads as no record. `commit` writes every line of the region back with `CLFLUSH` and a fence,
+because an INIT keeps the caches but a platform reset discards them. The record survives a reset
+that keeps memory powered and firmware that leaves the region alone, and nothing more.
+
+The next boot treats the region as hostile bytes. Anything but a complete record is no record. A
+good one is written as a `recovered-panic` boot record and a `crash-log:` line and copied for ring 3
+(section 7). The region is then cleared, and only then can this boot's panics be stored. A panic
+before that point leaves the earlier record for the next boot. One after it replaces the earlier
+record, which by then is only in the serial log. The sequence number grows by one for each boot in a
+row that ended in a panic.
 
 The TSC is the clock and the local APIC timer is a one-shot alarm (`kernel/src/time.rs`). The alarm
 is armed only for the next slice end, sleeper deadline or world clock refresh, so an idle kernel
@@ -1651,7 +1677,9 @@ world: it copies the loader module into an object sealed for execution, mapped w
 (`native_abi::bootstrap`) into an endpoint with no peer. Each image role carries a sealed
 read-only handle, an exact byte count and a filename. The message also carries the root world
 without `KILL`, the root's code quota, the FAT root directory if mounted, and the available
-console and keyboard handles.
+console and keyboard handles. When the boot recovered a panic, role 10 (`CRASH_LOG`) carries a
+sealed read-only object that holds the text's byte count and the text. The loader passes it to the
+supervisor, which prints it to its console and closes it. The box manager leaves it unread.
 
 The observation (`kernel/src/process/observation.rs`) is an object in the spawner's world, the root
 for a kernel spawn, paid from the spawner's arena. The spawner holds it strongly and the process
@@ -2019,7 +2047,8 @@ the trusted boot module before executing it. It also checks a one-chunk clone, w
 never runs. The writable path ends with a flush, normal shutdown and DMA revocation.
 
 The separate `Serve` boot verifies the active index root, mounts it read-only and uses the trusted
-loader module. Bootstrap 1.2 adds optional roles 8 (store) and 9 (image). Readers still accept 1.1.
+loader module. Bootstrap 1.2 adds optional roles 8 (store) and 9 (image), and 1.3 adds role 10
+(crash log). Readers still accept 1.1.
 The boot world can open a digest and verify its manifest root before delegating the image.
 The full digest fits a 40-byte transit record because an immutable image needs no origin
 count. A namespace sent through a child bootstrap arrives dead. The storage lock holds
@@ -2259,13 +2288,14 @@ checks recovery after VM loss, degraded boots without x2APIC and without an IOMM
 store on both block sizes. `README.md` lists the steps and the tasks outside the gate.
 
 The gate judges a boot only by boot records (`libs/boot-record`), the panic record and the exit
-code. A boot record is one serial line, `[info ] record v9 <kind> <key>=<value>...`, that the
+code. A boot record is one serial line, `[info ] record v10 <kind> <key>=<value>...`, that the
 kernel writes beside the sentence a person reads. The kinds are `verdict` (`passed`, `failed`,
 `expected`), `fact` (`name`, from a closed list), `protections` (`wp`, `smep`, `smap`, `umip`,
 `nx`, each `0` or `1`), `memory` (`colours`, the cache colour count), `processors` (`online`, the
 processors brought online), `ran` (processors that ran non-idle work), `qualification`
 (generated image identity), `world-clone` (elapsed `ns` and the caller's own processor time `ran`),
-`world-resume` (elapsed `ns`), `exit` (`status`) and
+`world-resume` (elapsed `ns`), `recovered-panic` (`sequence` and the text's `bytes`), `exit`
+(`status`) and
 `fault` (`vector`, `error`, `address`, `rip`). The self-test boot
 requires more than one colour: its `-cpu` line sets `x-vendor-cpuid-only=off`, so QEMU's
 AMD-branded TCG processor answers `CPUID` leaf 4. Every field is required and in order, and
@@ -2274,6 +2304,12 @@ A line that opens as a record but has an unknown version, kind, field or fact fa
 Each boot names the records it requires (`xtask/src/qemu/boot.rs`, `xtask/src/qemu/serial.rs`),
 and `qualify-vmware` reads a VMware transcript the same way. The `FAILED` sentences of a
 self-test name failures for the message only.
+
+`cargo xtask crash-log-check` is outside the gate. It boots a kernel built with the `crash-probe`
+feature, which panics once a program has made a call, unless the boot recovered a panic. It then
+resets the machine over QMP with its memory kept. The second boot must write the `recovered-panic`
+record and log the same text, and the supervisor must exit with a status made from the SHA-256 of
+the text it read. The image builder refuses a shipped image that carries the feature's marker.
 
 ## 12. Models
 

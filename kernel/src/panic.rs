@@ -4,7 +4,7 @@ use core::panic::PanicInfo;
 use panic_record::write_record;
 use wost::arch::current::{cpu, task};
 
-use crate::{dev, theme, thread};
+use crate::{crash, dev, theme, thread};
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
@@ -17,6 +17,7 @@ fn report(info: &PanicInfo<'_>) -> ! {
     } else {
         thread::current_name()
     };
+    crash::record(thread, info);
     dev::try_with_uart(|uart| {
         let _ = write_record(uart, thread, info);
     });
