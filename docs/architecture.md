@@ -1125,7 +1125,8 @@ After a queue notification the monitor calls `next_request` until it returns not
 carries its operation, its data segments and a token. The model consumes the block header and the
 frame header, and answers malformed sector ranges and unsupported commands itself. `finish` takes
 tokens in any order. A reset of the device ends every outstanding token, and `is_live` tells the
-monitor to drop such a request before it writes data. A chain holds at most 34 segments, and the
+monitor to drop such a request before it writes data. The guest's processor stays stopped while
+`finish` runs. A frame is 14 to 1514 bytes, so a full frame with a VLAN tag is dropped. A chain holds at most 34 segments, and the
 block device advertises 32 for data.
 
 `write_acpi_tables` fills one page that belongs at guest physical `0xe0000`, inside the range the
@@ -1860,12 +1861,13 @@ checks recovery after VM loss, degraded boots without x2APIC and without an IOMM
 store on both block sizes. `README.md` lists the steps and the tasks outside the gate.
 
 The gate judges a boot only by boot records (`libs/boot-record`), the panic record and the exit
-code. A boot record is one serial line, `[info ] record v8 <kind> <key>=<value>...`, that the
+code. A boot record is one serial line, `[info ] record v9 <kind> <key>=<value>...`, that the
 kernel writes beside the sentence a person reads. The kinds are `verdict` (`passed`, `failed`,
 `expected`), `fact` (`name`, from a closed list), `protections` (`wp`, `smep`, `smap`, `umip`,
 `nx`, each `0` or `1`), `memory` (`colours`, the cache colour count), `processors` (`online`, the
 processors brought online), `ran` (processors that ran non-idle work), `qualification`
-(generated image identity), `world-clone` and `world-resume` (elapsed `ns`), `exit` (`status`) and
+(generated image identity), `world-clone` (elapsed `ns` and the caller's own processor time `ran`),
+`world-resume` (elapsed `ns`), `exit` (`status`) and
 `fault` (`vector`, `error`, `address`, `rip`). The self-test boot
 requires more than one colour: its `-cpu` line sets `x-vendor-cpuid-only=off`, so QEMU's
 AMD-branded TCG processor answers `CPUID` leaf 4. Every field is required and in order, and

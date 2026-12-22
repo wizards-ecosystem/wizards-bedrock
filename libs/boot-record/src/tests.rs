@@ -25,7 +25,10 @@ fn every_record_reads_back_and_a_malformed_one_is_refused() {
             rip: 0x40_0123,
         }),
         Record::Qualification(u128::MAX),
-        Record::WorldClone(865_492),
+        Record::WorldClone(WorldClone {
+            elapsed: 865_492,
+            ran: 412_000,
+        }),
         Record::WorldResume(7_891_245),
     ]
     .into_iter()

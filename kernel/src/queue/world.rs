@@ -1,4 +1,4 @@
-use boot_record::{Fact, Record};
+use boot_record::{Fact, Record, WorldClone};
 use native_abi::Rights;
 use native_abi::ring::{Completion, Opcode, Submission, status};
 use native_abi::world::{BYTES, VERSION, flags, offset};
@@ -22,7 +22,7 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
     if crate::world::root() != Some(process.here.world) {
         return refuse(token, status::DENIED);
     }
-    let start = crate::time::now_ns();
+    let start = (crate::time::now_ns(), crate::thread::processor_ns());
     let Ok(slot) = process.table_ref.reserve_slot() else {
         return refuse(token, status::NO_HANDLE_SLOT);
     };
@@ -74,9 +74,12 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
     };
     match slot.install(process.context, object, rights, rights) {
         Ok(handle) => {
-            let elapsed = crate::time::now_ns().saturating_sub(start);
+            let elapsed = crate::time::now_ns().saturating_sub(start.0);
+            let ran = crate::thread::processor_ns().saturating_sub(start.1);
             match submission.opcode {
-                Opcode::WorldClone => crate::info!("{}", Record::WorldClone(elapsed)),
+                Opcode::WorldClone => {
+                    crate::info!("{}", Record::WorldClone(WorldClone { elapsed, ran }));
+                }
                 Opcode::WorldLoad => {
                     crate::info!("{}", Record::WorldResume(elapsed));
                     crate::info!("{}", Record::Fact(Fact::WorldRestored));

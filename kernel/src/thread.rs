@@ -279,6 +279,7 @@ struct Wait {
 struct Sched {
     entity: Entity,
     started: u64,
+    ran_ns: u64,
     lag: i64,
     delegated_ns: u64,
     cpu: usize,
@@ -306,6 +307,7 @@ impl Sched {
         Self {
             entity: Entity::new(BASE_WEIGHT),
             started: 0,
+            ran_ns: 0,
             lag: 0,
             delegated_ns: 0,
             cpu,
@@ -1048,6 +1050,7 @@ fn charge(thread: &Thread, now: u64) -> (u64, bool) {
         let ran = now.saturating_sub(sched.started);
         sched.apply_debit();
         sched.entity.charge(ran);
+        sched.ran_ns = sched.ran_ns.saturating_add(ran);
         sched.started = now;
         if sched.entity.slice_is_spent() {
             sched.entity.renew_deadline(SLICE_NS);
@@ -1250,6 +1253,16 @@ pub(crate) fn current() -> Option<ThreadRef> {
 
 pub(crate) fn current_id() -> u64 {
     current().map_or(0, ThreadRef::id)
+}
+
+pub(crate) fn processor_ns() -> u64 {
+    current().and_then(ThreadRef::hold).map_or(0, |thread| {
+        sched(&thread, |sched| {
+            sched
+                .ran_ns
+                .saturating_add(time::scheduler_now_ns().saturating_sub(sched.started))
+        })
+    })
 }
 
 // One lock at a time. Each processor contributes intervals already closed on that processor.

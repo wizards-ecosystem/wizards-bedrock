@@ -8,7 +8,7 @@
 use core::fmt;
 
 // Bumped with any change to the grammar, the kinds, their fields or the fact names.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 pub const QUALIFICATION_MODULE: &str = "qualify.bin";
 
@@ -28,7 +28,7 @@ pub enum Record {
     Exit(Exit),
     Fault(Fault),
     Qualification(u128),
-    WorldClone(u64),
+    WorldClone(WorldClone),
     WorldResume(u64),
 }
 
@@ -69,6 +69,13 @@ pub struct Processors {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ran {
     pub processors: usize,
+}
+
+// `ran` is the caller's own processor time; the rest of `elapsed` it spent queued.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WorldClone {
+    pub elapsed: u64,
+    pub ran: u64,
 }
 
 // How a program ended, written when it is collected.
@@ -250,7 +257,10 @@ impl Record {
                 rip: words.count("rip")?,
             }),
             "qualification" => Self::Qualification(words.count("image")?),
-            "world-clone" => Self::WorldClone(words.count("ns")?),
+            "world-clone" => Self::WorldClone(WorldClone {
+                elapsed: words.count("ns")?,
+                ran: words.count("ran")?,
+            }),
             "world-resume" => Self::WorldResume(words.count("ns")?),
             _ => return Err(Error::UnknownKind),
         };
@@ -297,7 +307,9 @@ impl fmt::Display for Record {
                 "fault vector={vector} error={error} address={address} rip={rip}"
             ),
             Self::Qualification(image) => write!(formatter, "qualification image={image}"),
-            Self::WorldClone(ns) => write!(formatter, "world-clone ns={ns}"),
+            Self::WorldClone(WorldClone { elapsed, ran }) => {
+                write!(formatter, "world-clone ns={elapsed} ran={ran}")
+            }
             Self::WorldResume(ns) => write!(formatter, "world-resume ns={ns}"),
         }
     }

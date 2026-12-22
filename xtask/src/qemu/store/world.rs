@@ -3,7 +3,7 @@ use std::fs;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
-use boot_record::{Exit, Fact, Record};
+use boot_record::{Exit, Fact, Record, WorldClone};
 use image_store::{Error, ReadOnly};
 use native_abi::witness;
 use nvme::{StoreStep, WORLD_STORE_OWNER};
@@ -36,13 +36,15 @@ const REQUIRED: &[Record] = &[
 const COPIES: usize = 16;
 
 struct Sample {
-    clones: [u64; COPIES],
+    clones: [WorldClone; COPIES],
     resume: u64,
 }
 
 impl Sample {
     fn qualifies(&self) -> bool {
-        self.clones.iter().all(|ns| (1..1_000_000).contains(ns))
+        self.clones
+            .iter()
+            .all(|clone| (1..1_000_000).contains(&clone.elapsed))
             && (1..10_000_000).contains(&self.resume)
     }
 }
@@ -98,8 +100,10 @@ fn measure(run: &RunDirectory, mut installation: Installation) -> Result<[Sample
             "damaged world index was admitted"
         );
         println!(
-            "[xtask] NVMe {bytes}-byte blocks, world clones (ns) {:?}, resume (ns) {}",
-            result.clones, result.resume
+            "[xtask] NVMe {bytes}-byte blocks, world clones (ns) {:?}, on a processor (ns) {:?}, resume (ns) {}",
+            result.clones.map(|clone| clone.elapsed),
+            result.clones.map(|clone| clone.ran),
+            result.resume
         );
         Ok(result)
     };
@@ -116,7 +120,7 @@ fn boot(run: &RunDirectory, installation: &Installation, bytes: u32) -> Result<S
     let mut settled = false;
     let mut loader = false;
     let mut supervisor = false;
-    let mut clones = [0; COPIES];
+    let mut clones = [WorldClone { elapsed: 0, ran: 0 }; COPIES];
     let mut slots = clones.iter_mut();
     let mut resume = None;
     while !settled || !loader || !supervisor {
@@ -141,9 +145,9 @@ fn boot(run: &RunDirectory, installation: &Installation, bytes: u32) -> Result<S
             Record::Exit(exit) if exit.status == witness::SUPERVISOR_NO_DIRECTORY => {
                 supervisor = true;
             }
-            Record::WorldClone(ns) => {
-                ensure!(ns != 0, "zero world clone duration");
-                *slots.next().context("unexpected extra world clone")? = ns;
+            Record::WorldClone(clone) => {
+                ensure!(clone.elapsed != 0, "zero world clone duration");
+                *slots.next().context("unexpected extra world clone")? = clone;
             }
             Record::WorldResume(ns) => {
                 ensure!(
