@@ -1979,8 +1979,9 @@ it. It draws a key, signs the orders and writes them with the images to `boxes.i
 offers as a read-only VirtIO disk. The network is QEMU's user network, whose gateway `10.0.2.2`
 answers pings. The first box boots, is frozen, and then answers `disk`, `net`, `run` and `id`. Its
 clones run eight at a time, each in its own trust group, and answer `reseed`, `net` and `id`. One
-more clone copies the running box and one is killed at work. The check compares the reports with
-the ones the orders call for and accepts no other:
+more clone copies the running box. Another is given more runs of the container than it can finish
+meanwhile and is killed at work. The check compares the reports with the ones the orders call for,
+wants fewer container runs from the killed box than it was given, and accepts no other report:
 
 - one `box: ready`, from the first box, and none from a clone;
 - a frozen image that had answered no `id`;

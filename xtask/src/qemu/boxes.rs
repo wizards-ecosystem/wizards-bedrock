@@ -23,6 +23,9 @@ const CLONES: u16 = 16;
 // Clones that run at once. Each holds a whole box's reservation, so all sixteen would not fit.
 const WAVE: u16 = 8;
 const ORIGINAL: u16 = 1;
+// The clone killed at work, and more runs than it can finish while another box is copied.
+const KILLED: u16 = ORIGINAL + CLONES + 1;
+const KILLED_RUNS: usize = 100;
 const PEER: &str = "10.0.2.2";
 const DISK_SAMPLE: usize = 1 << 20;
 
@@ -104,15 +107,15 @@ impl Script {
                 self.stop(subject, subject.into(), 0)?;
             }
         }
-        // A copy of the box that has been running, for its own group, and one killed at work.
-        let subject = first + CLONES;
+        let killed = Verb::Clone { from: None };
+        self.order(killed, KILLED, KILLED.into(), &"run\n".repeat(KILLED_RUNS))?;
+        self.clones += 1;
+        // A copy of the box that has been running, for its own group.
+        let subject = KILLED + 1;
         self.clone_box(subject, from, group)?;
         self.stop(subject, group, 0)?;
-        let subject = subject + 1;
-        self.order(Verb::Clone { from: None }, subject, subject.into(), "")?;
-        self.clones += 1;
-        self.order(Verb::Kill, subject, subject.into(), "")?;
-        self.expected.push(Report::Killed { subject });
+        self.order(Verb::Kill, KILLED, KILLED.into(), "")?;
+        self.expected.push(Report::Killed { subject: KILLED });
         self.stop(ORIGINAL, group, 1)
     }
 
@@ -303,6 +306,12 @@ fn judge(
         let found = found.with_context(|| format!("the manager never reported {expected:?}"))?;
         reports.swap_remove(found);
     }
+    let sent = reports.len();
+    reports.retain(|report| *report != Report::Ran { subject: KILLED });
+    ensure!(
+        sent - reports.len() < KILLED_RUNS,
+        "box {KILLED} had finished its work when it was killed"
+    );
     ensure!(reports.is_empty(), "unexpected reports: {reports:?}");
     ensure!(
         identities.len() == script.identities,
@@ -326,7 +335,7 @@ fn judge(
     );
     let (image, others) = clones.split_at(CLONES.into());
     println!(
-        "[xtask] box clones from the frozen image (ns) {:?}, then of the running box and one to kill (ns) {:?}",
+        "[xtask] box clones from the frozen image (ns) {:?}, then of one to kill and the running box (ns) {:?}",
         image.iter().map(|clone| clone.elapsed).collect::<Vec<_>>(),
         others.iter().map(|clone| clone.elapsed).collect::<Vec<_>>(),
     );
