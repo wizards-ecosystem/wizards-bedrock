@@ -1,0 +1,37 @@
+name: Proofs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      VERUS_ROOT: /home/runner/verus
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            /home/runner/verus/verus-src/source/target-verus/release
+            /home/runner/verus/SHA256SUMS
+          key: verus-${{ hashFiles('tools/verus/**') }}
+      - name: Build the pinned Verus
+        run: |
+          rustup toolchain install "$(sed -n 's/^rustc //p' tools/verus/VERSION)" --profile minimal --component rustc-dev --component llvm-tools
+          release="$VERUS_ROOT/verus-src/source/target-verus/release"
+          if [ ! -x "$release/verus" ]; then
+            CARGO_BUILD_JOBS=$(nproc) bash tools/verus/build.sh "$VERUS_ROOT"
+          fi
+          (cd "$release" && sha256sum --check "$VERUS_ROOT/SHA256SUMS")
+          echo "$release" >> "$GITHUB_PATH"
+      - name: Prove every verified crate
+        run: |
+          rustup toolchain install
+          cargo xtask verify

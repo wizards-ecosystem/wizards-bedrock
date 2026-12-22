@@ -108,6 +108,9 @@ GNU fetch and release build with empty Cargo and rustup homes.
 The self-test and shipped machines require threads on all four processors and a mounted NVMe
 boot volume.
 
+Two workflows run the slow checks on hosted machines when dispatched: `Machine checks` takes a list
+of task lines, one machine each, and `Proofs` runs `verify`.
+
 The one-processor VMX witness is separate. `cargo xtask check` and `cargo xtask clippy` compile
 it without booting it. To exercise it, run `cargo xtask vmx-smoke` on Linux with nested Intel VMX
 and read/write access to `/dev/kvm`. The command checks KVM access and locates QEMU and its
