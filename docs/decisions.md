@@ -2216,6 +2216,30 @@ number and is added here, as one entry or as an amending id on the entry it chan
   feature panics on purpose, resets the machine with its memory kept, and requires the next boot and
   its ring 3 program to report the same text. No released image can carry the feature.
 
+## Replay
+
+- **D-1005** The log of a recorded world lives in a sealable memory object of the root, pinned by a
+  reference and a writer. A shareable object could be mapped by another world, and the log holds the
+  world key.
+- **D-1006** A log is one handle with `WRITE` alone, and closing it ends the recorded world. No
+  world may run on unlogged, and one fixed reader needs no lock to find.
+- **D-1007** Time page version 3 adds a recorded mode, in which the page moves only inside a kernel
+  entry. A program that spins on the page would otherwise wait for ever and could not tell why. The
+  refresh alarm stays armed for such a world, because it is what brings the spinning thread of a
+  killed one back into the kernel.
+- **D-1008** A recorded call reserves room for the most it can be told before it next waits, and
+  hands over what it wrote before every wait. Reserving once for a whole call would let repeated
+  wakes fill the log with bytes the reader may not free.
+- **D-1009** The log holds every message a recorded world reads and does not mark the ones its own
+  channels carried. Replay executes those and compares, and the only endpoint with an outside peer
+  is the one `WorldRecord` moved in.
+- **D-1010** A call or operation outside the list of a recorded world answers `DENIED` and leaves no
+  record, because the answer never varies. A message that names handles is refused at its sender in
+  both directions; one queued before the start answers `DENIED` to its reader and stays at the head.
+- **D-1011** `ReplyReceive` logs the status of its reply on its own. The world learns only that a
+  reply was refused, but whether the reply right is spent depends on the caller outside, and a
+  replay that guesses would give out different handles from then on.
+
 ## Build, gate and release
 
 - **D-881** Resolve the Bedrock workspace from the directory where `xtask` runs.
