@@ -2570,6 +2570,37 @@ number and is added here, as one entry or as an amending id on the entry it chan
   answer and its release, and between two requests. Half the rounds wait for the request's record
   before they read a frame, since the second case is otherwise rare. The other half check that the
   kernel keeps the order.
+- **D-1103** `libs/takeover` alone decides which machine may let a frame of a world out, acknowledge
+  its log, claim and hold a term. The ring 3 program, the check on the host and the proofs use the
+  same code, because a rule written twice can differ. It takes messages and log positions as
+  arguments and has no clock and no input or output, so what makes a machine suspect another stays
+  outside the rules that keep it safe.
+- **D-1104** Two machines cannot tell a lost peer from a cut link, so an arbiter grants each term
+  once, to the first that asks for the one after its newest. It answers every request with its
+  newest grant and has no separate refusal, because a refusal that comes late could reach a machine
+  that has won since. A request for term 0 only asks. The holder's sign of life carries the same
+  grant, so a machine that was dropped learns it without the arbiter. There is one arbiter, and it
+  forgets no grant while a machine that knew it runs. While it cannot be reached no term is gained,
+  a healthy pair goes on, and nothing false is sent. A group of arbiters that agree among themselves
+  was left out: it is a consensus protocol of its own and changes nothing in the rules here.
+- **D-1105** A primary that pairs tells its standby the highest log position that anything let out
+  so far depends on, and the standby claims only once it holds that much. Frames that left while the
+  primary was alone waited for no acknowledgement, so without this floor a standby could take over
+  with less than the client had seen. A standby that is granted a term counts all it held as let
+  out, since the lost primary may have done so.
+- **D-1106** A claim changes only what a machine asks the arbiter, and it is never withdrawn. Until
+  the answer the primary goes on releasing and the standby goes on holding and acknowledging. A
+  standby goes live only when it learns of its grant, and it then holds all it ever acknowledged, so
+  to stop at the claim would protect nothing and would let a false suspicion stall a healthy pair
+  while the arbiter cannot be reached.
+- **D-1107** A primary pairs once in a term and leaves the pair only when it learns of a grant of a
+  later term, its own or another machine's. A machine never joins a term it had a part in, and one
+  that loses its copy draws a new identity. So an old acknowledgement never vouches for a newer and
+  shorter copy, and an old grant is never taken twice. The price is a whole new copy after each lost
+  claim.
+- **D-1108** Log positions between machines count from the start of the world's one log, across
+  snapshots and takeovers, and are ends of whole records, because a takeover accepts no part of a
+  record and each kernel counts from the start its own replay began at.
 
 ## Build, gate and release
 
