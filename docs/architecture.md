@@ -1021,8 +1021,8 @@ that read and the call ends the wait at once.
 | 61 | `NetworkInterrupt` | completes with the interrupt sequence of the network queue `handle`, of either card, once it differs from `second`, at once when it already does. Needs `READ` and the bound process. It has no deadline and accepts cancellation. Answers `DEAD` once the loan has ended and `NO_ROOM` without a free pending slot |
 | 62 | `EventOpen` | completes with a handle `DUPLICATE TRANSFER WRITE` to the calling process's own event |
 | 63 | `EventRead` | completes with the calling process's event count once it differs from `argument`, at once when it already does. It has no deadline and accepts cancellation. Answers `LIMIT` at the last count and `NO_ROOM` without a free pending slot |
-| 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
-| 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument` and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the reader cannot have reached, `DEAD` once the log has ended at `second` and `NO_ROOM` without a free pending slot |
+| 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). With flag bit 0 `REPLAY` it instead replays the log whose `Start` the object already holds at byte 0, and `second` is zero. Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover and for a `Start` of another snapshot or ABI, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
+| 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument`, or in a replay hands over the bytes written before it, and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the root cannot have reached, `DEAD` once the log has ended at `second`, with the last record's number in `value` and in `extra` why a replay stopped (`replay::check`, 0 for no fault), and `NO_ROOM` without a free pending slot |
 | 70 | `WorldMetrics` | writes the 80-byte record of `native_abi::metrics` for the world `handle` (`INSPECT`), or the caller's for 0, into `buffer` at `at`; completes with the record's size. A `length` below it, or a range outside the buffer, answers `BAD_BUFFER`, and a world that is not live `DEAD` |
 
 The receipt pins the digest, stored length and expanded length. The archive binds the native entry and ring versions,
@@ -1227,8 +1227,8 @@ kernel keeps a reference and a writer on it, so closing its handle does not free
 answers `BUSY`. The root gives each log an object of its own; two logs over one object overwrite
 each other, which harms only the root's own records. The kernel and the root each have a position,
 counted in bytes from the start of the stream; a byte lies at its position modulo the object's size.
-The kernel never reads the log back, and `LogAdvance` refuses a root position below the last one or
-past the kernel's.
+The kernel never reads a recording back, and `LogAdvance` refuses a root position below the last one
+or past the kernel's.
 
 The stream is a run of `native_abi::replay` records, the format of the block receipts in section 8.
 Sequence numbers start at 1 and rise by one. `Record::prefix` splits the first record off a stream
@@ -1237,13 +1237,14 @@ and `Event::decode` checks its payload. Integers are little endian.
 | Kind | Record | Payload |
 |---:|---|---|
 | 1 | `BlockCommit` | a block receipt, never in a log |
-| 2 | `Start` | 64 bytes: the ring, entry and time page versions and a zero word (`u32` each), the clone identity, the world time it starts at, the 32-byte world key |
+| 2 | `Start` | 80 bytes: the ring, entry and time page versions and 1 if the clone was given an endpoint, else 0 (`u32` each), the clone identity, the world time it starts at, the 32-byte world key, the snapshot's 16-byte identity |
 | 3 | `Time` | the world time now served |
-| 4 | `Completion` | the 32-byte ring completion, then what a successful `ChannelRead` left in buffer 0 |
+| 4 | `Completion` | the 32-byte ring completion, its zero last word replaced by the pending slot it came from, counted from 1, or 0 for one answered at once, then what a successful `ChannelRead` left in buffer 0 |
 | 5 | `Return` | the call number and `rax`, then what `Call`, `Receive` or `ReplyReceive` left in buffer 0 |
 | 6 | `Random` | up to 256 bytes of a draw |
 | 8 | `End` | the ending's kind and detail, as `Wait` reports them |
 | 9 | `Reply` | the status (`u32`) of the reply half of a `ReplyReceive` |
+| 10 | `Pending` | nothing: a submission that waits, which a later `Completion` ends |
 
 Bytes from buffer 0 are the descriptor's 32-byte header and, on success, the message. `Start` comes
 first and `End` last. Between them each call writes a `Time`, the completions and random bytes in
@@ -1264,7 +1265,64 @@ and the reaper once that thread is gone.
 
 The log's handle cannot be copied or moved. Closing it, or the end of the root process that holds
 it, ends the recorded world first, so no world runs on unlogged. A pending `LogAdvance` then answers
-`DEAD`.
+`DEAD`. Once a world is dying nothing more is logged but its `End`, so a log is always what a live
+run saw and then how it ended.
+
+### Replayed worlds
+
+`WorldRecord` with `REPLAY` starts another clone of the same snapshot and runs it against a log
+(`kernel/src/world/recording/replay.rs`, `kernel/src/queue/replay.rs`). The clone takes every outside
+input from the log, does everything else itself, and is held to the log at each record a recording
+would write there.
+
+**Start.** The root puts the `Start` record at byte 0 of the object before it submits. The kernel
+reads it first and answers `DENIED`, before a world exists, unless it is a valid record 1 whose ring,
+entry and time page versions are this kernel's, whose snapshot identity is the one named by
+`handle`, and whose time is on the snapshot's grid and not before its capture. A snapshot draws its
+identity when it is captured or loaded, so a log replays only from the snapshot object it was
+recorded from, in the boot that holds it. The clone takes the key, the identity and the time from
+the record. If the recorded clone was given an endpoint, the replay has one in the same slot whose
+peer is closed: nothing sent on it can arrive anywhere, and the kernel knows it as the one endpoint
+the log answers for.
+
+**Handing the log over.** The positions keep their owners and change their work. The root writes
+records at their positions, modulo the object's size, and hands them over with `LogAdvance`, at most
+the object's size past the kernel's position. The kernel's position says what it consumed, and so
+which bytes the root may fill again. A thread waits only at the start of a turn, until the records up
+to the next `Time`, `Return` or `End` are there, and before it exits or retires on a fault, until its
+`End` is there. A log that stops short leaves it waiting, and a kill or a close of the log ends the
+wait.
+
+**Reading.** The root can write the object while the kernel reads it. The scan for the end of a turn
+looks only at headers and decides only when to go on. Then each record is copied once into the log's
+own record, and the copy alone is measured, decoded, checked for its sequence number and used. A
+length beyond the longest record or beyond what was handed over is refused before the copy.
+
+| Point | What a replay does |
+|---|---|
+| Call admitted, or a wait over | takes the next `Time` as its clock and never sleeps. A time below the last, or off the grid, stops it |
+| Completion, `Return` | compares every word, and every byte left in buffer 0, with the record |
+| `ChannelRead`, `Receive`, `Call` on the outside endpoint | checks its own arguments, then takes status, message and size from the record. A received call mints a reply right that no caller waits on |
+| `ChannelWrite` on the outside endpoint | checks its own arguments and message, takes the status and sends nothing |
+| Channels inside the world | executes and compares |
+| Reply half of `ReplyReceive` | checks its own arguments, takes the status, and spends the right on `OK` and `PEER_CLOSED` alone |
+| `Random` | takes the bytes |
+| `NO_MEMORY` and `BUSY` answered at once, `NO_MEMORY` and `LIMIT` of a `Call` | returns the refusal and executes nothing, since free frames, other holders and the caller's own callers decided it |
+| Every other operation | executes and compares |
+| Ending | compares the kind and detail |
+
+**Divergence.** The first record that does not hold ends the world: the kernel keeps which check
+failed, kills the replay, and its thread retires instead of returning to ring 3. The last
+`LogAdvance` answers `DEAD` with that record's number and the check. A log that ends in a kill may
+end anywhere, so a replay that reaches it there is killed too, without a fault. A replay the root
+kills early reports the last record it agreed with and no fault.
+
+An answer that came from outside is an input, not a claim, so a changed message byte, random byte or
+outside status is not found at its own record. It is found where the program's behaviour first
+differs, if it does. A replay needs the frames its recording had: a refusal for lack of frames that
+the log does not hold stops it. `Checkpoint` still parks a replay until the root resumes it, as it
+did the recording. A program that was killed while it spun without entering the kernel spins in the
+replay too, until the root kills it.
 
 ### Guests
 
@@ -1839,7 +1897,8 @@ program's thread runs. Spawn takes the target world's clock (`registry::clock`) 
 world's page.
 
 A recorded world's clock moves only in `WorldClock::advance`, once when a call is admitted and once
-after each wait, and each move is logged. `now_ns` returns the value last served, a deadline has
+after each wait, and each move is logged. In a replay `WorldClock::serve` moves it at the same points
+to the logged value. `now_ns` returns the value last served, a deadline has
 passed exactly when that value reaches it (`decision_ns`), and the refresh alarm, which still bounds
 how long a killed program can run on, leaves the page alone. A program that spins on such a page
 would wait for ever, so the mode word says `recorded` and the program must enter the kernel to see

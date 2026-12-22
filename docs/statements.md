@@ -35,7 +35,10 @@ against them. A statement changes only together with the code it governs.
   returned, so captured generator state reveals no earlier output.
 - **World keys.** Each world holds a key drawn fresh from the generator and never derived from its
   parent. A value derived from the key is stored once and never recomputed. A copied world gets a
-  new key, so two copies never share randomness produced after the copy.
+  new key, so two copies never share randomness produced after the copy. A replay is the one
+  exception: it takes the key of its recording from the log. No one can meet the two at once,
+  because a replay holds no live endpoint, device or shared memory and sends nothing. The kernel
+  refuses a replay an endpoint before its world exists, and its one list refuses the rest.
 
 ## Clock
 
@@ -125,7 +128,8 @@ against them. A statement changes only together with the code it governs.
 - **Recorded start.** A recorded world is a clone of a resident snapshot with one process, one
   thread, no descendants, no raw time right and no guest. A snapshot that does not fit is refused
   before a world exists. The log's first record is written before the clone's thread runs and holds
-  the ABI versions, the world key, the identity and the time the clone starts with.
+  the ABI versions, the world key, the snapshot's identity, and the identity and time the clone
+  starts with.
 - **Recorded inputs.** What a recorded world observes through the kernel is a function of its
   snapshot, its log and its own steps. It is served only the calls and operations on one list, no
   handle enters or leaves it but the reply right of a call it receives, and no other world spawns,
@@ -136,7 +140,24 @@ against them. A statement changes only together with the code it governs.
   world can still return to ring 3, and no unread byte of a log with memory of its own is
   overwritten: a thread without room waits, and a kill ends the wait. The reader's position moves
   only forward and never past the writer's. No world but the root can map the log's memory, the
-  kernel never reads it back or prints from it, and closing the log ends its world.
+  kernel never reads a recording back or prints from any log, and closing the log ends its world.
+- **Replay.** Equal logs give equal states: two replays of one log from one snapshot that both reach
+  a record have shown their program the same registers, ring, buffer, time and handles up to it. At
+  each point where a recording writes a record, a replay either computes the same record or stops. A
+  replay starts only from the snapshot and the ABI versions its log names, or no world exists.
+- **Replay input.** The root can change the log while the kernel reads it. Each record is copied once,
+  and only the copy is checked and used. No log byte can panic the kernel, make it read outside the
+  log's memory or write outside the replay's own descriptor and room. A log that ends early makes the
+  thread wait, and a kill ends the wait.
+- **Replay confinement.** Nothing leaves a replay. The endpoint its log stands for has no peer, its
+  writes are answered and not sent, and its reply rights name no caller. A replay that fails a check
+  is killed before its thread can return to ring 3, and its log answers with the number of the record
+  and the check that failed.
+- **Replay limits.** What came from outside is supplied and not compared, so a log altered there is
+  noticed only where the program then acts differently. The sources under Clock, Limit are not in a
+  log. A replay with fewer frames than its recording may stop at a refusal the recording did not
+  meet, and one that runs while the kernel loses its clock may stop at an answer the recording did
+  not get.
 - **Diff.** The same process ordinal and aligned virtual page must resolve in
   both resident images. Compare every byte at its mapped object offset once.
   Report the exact count and least differing index, or the page length as the
