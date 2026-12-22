@@ -220,11 +220,6 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let guest = session
         .submit(Submission::simple(Opcode::GuestCreate, 0, RAM_BYTES))?
         .value;
-    let owned = if device == 0 {
-        None
-    } else {
-        Some(attach(guest, device)?)
-    };
     let mut ram = Ram(guest);
     let staged = stage(&mut session, &data, &mut ram, sizes)?;
     write_tables(&mut ram, &staged).map_err(outside)?;
@@ -234,6 +229,12 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             ..Submission::simple(Opcode::Unmap, 0, view)
         })?;
     }
+    // Attaching gives the guest all its RAM, which the world cannot hold beside the two files.
+    let owned = if device == 0 {
+        None
+    } else {
+        Some(attach(guest, device)?)
+    };
     let Entry64 { rip, rsi } = staged.entry64();
     call(
         Call::GuestStart,
