@@ -2404,6 +2404,20 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-1035** A recorded world cannot make a staged space. The reaper clears a closed one, and when
   it does so decides whether a later seal answers `BUSY`, which a replay that does not sleep could
   not repeat. Such a world cannot spawn, so it loses nothing.
+- **D-1065** `WorldDigest` returns the SHA-256 of a resident snapshot's save stream without its
+  accessed bits, to a root holder of `INSPECT`. It reuses the stream because that already has one
+  form for all a snapshot holds, so equal digests mean equal state, and a field added to an image
+  enters the digest with it. Accessed bits are left out because the processor and the reclaimer
+  change them without the program. A guest is refused, since the stream has no form for one.
+- **D-1066** A log holds no digest, and record kind 7 stays unused. A digest needs a parked world
+  and a capture that the root asks for, so a replay has no point in its stream where it could check
+  one alone. The root compares the digests of two captures taken at the same `Checkpoint`.
+- **D-1067** `cargo xtask replay-check` is outside the gate. It boots the shipped kernel once with
+  `bedrock-replay`, replays one recorded run and one recorded failure 100 times each, and requires
+  equal digests and endings. It then changes one byte in a completion value, a return value and a
+  sequence number, and requires the divergence at that record for that reason. A replay does not
+  compare the bytes a log supplies, so one with a drawn byte changed must instead reach the
+  checkpoint with a digest of its own, without which a digest that covers nothing would pass.
 
 ## Build, gate and release
 
