@@ -10,7 +10,8 @@ use crate::supervisor::{CHILD_FRAMES, retire_world, usage, with_world, with_worl
 
 const PROCESSES: usize = 4;
 const COPIES: usize = 16;
-const FROZEN_FRAMES: u32 = 512;
+// Each process of a machine with paired roots needs two sets of tables.
+const FROZEN_FRAMES: u32 = 1024;
 const TIMEOUT_NS: u64 = 2_000_000_000;
 const ROLE_SHIFT: u32 = witness::DRAWN.trailing_zeros() - PROCESSES.ilog2();
 const SAMPLE_BITS: u32 = ROLE_SHIFT - u16::BITS;
