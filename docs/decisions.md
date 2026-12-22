@@ -2525,6 +2525,22 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-1093** A refused `LogTakeOver` leaves the log, the world and the endpoint as they were, so the
   root can ask again. The one frame the step needs is lent by the caller's world, because a world
   that had used all of its own could otherwise never be taken over.
+- **D-1094** `cargo xtask durable-check` is outside the gate. It boots the shipped kernel with
+  `bedrock-durable`, kills a recorded TCP server in the middle of each stream and requires that its
+  client sees no reset and no wrong byte. A replay of the joined log must then reach the digest of
+  the world that took over. The image is its own because a kernel names one supervisor for each
+  image.
+- **D-1095** The commit rule belongs to the gateway in ring 3. It takes a frame, then reads the
+  log's position, and releases the frame once the standby's log holds all up to there. Read in the
+  other order, an input logged between the two could be missing. The kernel already hands over every
+  input before an output (D-1087), so no mark travels with a frame.
+- **D-1096** The gateway repairs nothing. A frame lost with the primary, dropped for lack of room or
+  sent twice is TCP's to repair, so neither the world nor its client has a protocol for a takeover.
+- **D-1097** In the check the loss falls at a drawn step and the log is not read after it. Rounds go
+  on until it has fallen before the copy held the request, between that and the answer, between the
+  answer and its release, and between two requests. Half the rounds wait for the request's record
+  before they read a frame, since the second case is otherwise rare. The other half check that the
+  kernel keeps the order.
 
 ## Build, gate and release
 

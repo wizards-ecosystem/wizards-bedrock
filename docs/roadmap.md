@@ -417,8 +417,12 @@ Phase 16, the kernel's half on one machine:
   `LogTakeOver` lets a replay go on live where the handed log ends, with a new peer behind its
   outside endpoint and the same log (`kernel/src/world/recording/replay.rs`). The loader's program
   kills a world in the middle of a conversation, takes over and replays the joined log.
-- Open in the phase: its witness, a transport for snapshots and logs between hosts, snapshots in
-  increments, the fence for a dead primary, placement and the measured cost of the commit mark.
+- `cargo xtask durable-check` is its witness on one machine: a server with its TCP stack in its own
+  memory is killed in the middle of a stream, a hot or a warm standby takes over from the copied
+  log, and the client's connection goes on. It reports how long a frame waits for the copy.
+- Open in the phase: the witness across two hosts, a transport for snapshots and logs between them,
+  snapshots in increments, the fence for a dead primary, placement and a measured cost of the commit
+  mark.
 
 Phase 18:
 - A panic, with the newest trace records of each processor, goes to a reserved region that the next
