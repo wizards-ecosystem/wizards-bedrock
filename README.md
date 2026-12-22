@@ -196,6 +196,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `socket-abi` | the layout of a socket session between a program and the network stack, its requests, events and claims |
 | `stack-layout` | guarded stack geometry |
 | `store-publication` | the image store's publication order, allocation, manifest pages and index |
+| `takeover` | which machine may let a frame out, acknowledge, claim and hold a term when a world's machine is lost, and the messages that carry it |
 | `timebase` | ticks to nanoseconds by multiply and shift |
 | `tmpfs` | mutable files owned by a ring 3 server |
 | `tlb-generation` | shootdown generations, CPU sets, PCID slots and acknowledgements |

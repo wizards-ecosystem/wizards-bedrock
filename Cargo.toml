@@ -52,6 +52,7 @@ members = [
     "libs/socket-abi",
     "libs/stack-layout",
     "libs/store-publication",
+    "libs/takeover",
     "libs/timebase",
     "libs/tmpfs",
     "libs/tlb-generation",
@@ -124,6 +125,7 @@ default-members = [
     "libs/socket-abi",
     "libs/stack-layout",
     "libs/store-publication",
+    "libs/takeover",
     "libs/timebase",
     "libs/tmpfs",
     "libs/tlb-generation",
@@ -200,6 +202,7 @@ slab-layout = { path = "libs/slab-layout" }
 socket-abi = { path = "libs/socket-abi" }
 stack-layout = { path = "libs/stack-layout" }
 store-publication = { path = "libs/store-publication" }
+takeover = { path = "libs/takeover" }
 timebase = { path = "libs/timebase" }
 tlb-generation = { path = "libs/tlb-generation" }
 trace-ring = { path = "libs/trace-ring" }

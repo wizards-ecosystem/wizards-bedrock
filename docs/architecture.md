@@ -2054,6 +2054,68 @@ does one whose reset found the queue of 64 answers full. The driver fills the te
 drops the rest. The pages of its tables and the ring stay with the stack's world, which was given
 them at its start, and nobody reads them again.
 
+### The loss of a machine
+
+`libs/takeover` decides which machine answers for a recorded world when the one that runs it may be
+lost. It holds no clock, no address and no input or output: each call takes a message or a log
+position and answers from a few words of state. No program calls it yet.
+
+A `Member` is one machine. Its role is the only thing that says whether a frame may go out.
+
+| Role | Lets a frame out | Acknowledges | Claims |
+|---|---|---|---|
+| `Founding`, asks for term 1 as every machine does first | no | no | no |
+| `Idle`, holds no world that may answer | no | no | no |
+| `Alone` | yes | no | no |
+| `Paired` with one standby | up to the position the standby acknowledged | no | yes |
+| `Joining`, may still lack something that left | no | once it holds a base | no |
+| `Following` | no | yes | yes |
+| `Claiming`, asks for the next term | as before the claim: a primary as `Paired`, a standby never | no | it has |
+
+**Positions.** A position counts bytes from the start of the world's one log, across snapshots and
+takeovers, and is the end of a whole record, since `LogTakeOver` takes only whole records. The
+position a kernel gives counts from the `Start` record its replay began at, so ring 3 adds where
+that record lies. A machine holds a position when it has a whole snapshot, the `Start` record that
+names it and every record from there to the position.
+
+**Pairing.** A primary that is alone lets frames out before any other machine holds their inputs.
+When it pairs, frames begin to wait first, and then it tells the standby the highest position that
+anything let out so far depends on. The standby may claim only once it holds that much. A machine
+that is granted a term as a standby counts all it held as let out, because the lost primary may have
+done so. Until the standby has the pairing message and that much of the log, the loss of the primary
+is the loss of the world.
+
+**Terms.** A primary pairs once in a term, so at most two machines can claim the next one. A claim
+ends only with a grant of a later term. If the grant names the machine it is `Alone`, and otherwise
+it is `Idle` and its world must go. The holder's own `Alive` message carries its grant and has the
+same effect, so a standby that was dropped learns it from either. A machine joins only a term it had
+no part in. One that loses its copy earlier draws a new identity and begins again, as after a restart.
+
+**The arbiter.** `Arbiter` holds the newest grant. It gives the term after it to the first that asks
+and answers every request with the newest grant, so a lost answer is had by asking again. A request
+for term 0 only asks. The rest depends on three things that the arbiter's owner must provide:
+
+- There is one arbiter. Two of them grant one term twice.
+- It never forgets a grant while a machine that knew it still runs. An arbiter that restarts either
+  reads its grant back from storage it wrote before it answered, or starts empty only after every
+  machine that knew the old one has stopped.
+- An identity names one run of one machine. A machine restored from an image of its running state
+  has the identity of the original and must not run beside it or after it.
+
+While the arbiter cannot be reached nobody gains a term. A machine that is alone serves on, and a
+pair serves on as long as the standby acknowledges. If one of a pair is lost then, the other waits:
+a primary keeps back the frames that were not acknowledged and a standby does not serve. Nothing
+false is sent, and the service resumes when the arbiter answers. A term granted to a machine that
+stops before it learns of the grant, or that was alone, has no successor. Its world is lost, and only
+an empty arbiter starts another.
+
+**On the wire.** `takeover::wire` has the fixed forms. A request to the arbiter and its answer are one
+datagram of 32 bytes each. The link between two machines carries framed messages of at most
+`MESSAGE_BYTES`: `Hello`, `Alive`, `Snapshot`, `Log`, `Acknowledgement`, `Pairing` and `Digest`. All
+but `Hello` name their term. A decoder accepts exactly what an encoder writes. The forms carry no
+secret and no signature, and a log holds the world's key, so the machines and the arbiter need a
+network of their own.
+
 ### The form of an extension
 
 An extension is a small program that answers one question for the system, such as whether a request
