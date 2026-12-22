@@ -5,6 +5,7 @@ pub mod control;
 // Verus cannot check the closure that asks the processor, or the types these two borrow.
 #[cfg_attr(verus_only, verifier::external)]
 pub mod cpuid;
+pub mod device;
 #[cfg_attr(verus_only, verifier::external)]
 pub mod event;
 pub mod injection;

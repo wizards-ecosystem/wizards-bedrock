@@ -1,10 +1,11 @@
 use core::fmt;
 use core::sync::atomic::Ordering;
 
+use guest_cpu::device::{Messages, place};
 use native_abi::guest::{DEVICE_WINDOW, DEVICE_WINDOW_BYTES, DeviceBar, DeviceFacts};
 use pci_config::{
-    Address, Bar, Capabilities, FunctionLevelReset, HeaderType, MemoryBarRange, Messages, Msix,
-    MsixControl, header, is_assignable, place_windows,
+    Address, BARS, Bar, Capabilities, FunctionLevelReset, HeaderType, MemoryBarRange, Msix,
+    MsixControl, Window, header, is_assignable,
 };
 use timebase::PollLimit;
 use wost::arch::current::pci::{FunctionReset, MappedBar, read};
@@ -180,7 +181,7 @@ impl Device {
             msix: self.msix,
             generation,
             queue,
-            messages: Messages::default(),
+            messages: Messages::new(time::now_ns()),
         });
         self.lease
             .set_msix(self.msix, MsixControl::Enabled)
@@ -290,8 +291,7 @@ fn describe(lease: &pci::Device, function: &Function) -> Option<(Msix, DeviceFac
             paging::admit_device_range(address, window.size).ok()?;
         }
     }
-    let bars = place_windows(windows, DEVICE_WINDOW, DEVICE_WINDOW_BYTES)?
-        .map(|(register, bytes)| DeviceBar { register, bytes });
+    let bars = place_bars(windows)?;
     Some((
         msix,
         DeviceFacts {
@@ -301,6 +301,35 @@ fn describe(lease: &pci::Device, function: &Function) -> Option<(Msix, DeviceFac
             bars,
         },
     ))
+}
+
+// Refuses a port BAR. A register holds the type bits of its BAR below the address.
+fn place_bars(windows: [Option<Window>; BARS]) -> Option<[DeviceBar; BARS]> {
+    let mut bars = [DeviceBar::default(); BARS];
+    for (placed, window) in bars.iter_mut().zip(windows) {
+        match window.map(|window| (window.bar, window.size)) {
+            None | Some((Bar::Absent, _)) => {}
+            Some((Bar::Io { .. }, _) | (_, 0)) => return None,
+            Some((
+                Bar::Memory {
+                    wide, prefetchable, ..
+                },
+                bytes,
+            )) => {
+                let register = u64::from(wide) << 2 | u64::from(prefetchable) << 3;
+                *placed = DeviceBar { register, bytes };
+            }
+        }
+    }
+    let at = place(
+        bars.map(|bar| bar.bytes),
+        DEVICE_WINDOW,
+        DEVICE_WINDOW_BYTES,
+    )?;
+    for (bar, at) in bars.iter_mut().zip(at) {
+        bar.register |= at;
+    }
+    Some(bars)
 }
 
 fn clock_ns() -> Option<u64> {

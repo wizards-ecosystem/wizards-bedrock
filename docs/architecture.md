@@ -1097,8 +1097,8 @@ it for a guest. It is the first function, in enumeration order, that meets all o
 - it has a function level reset and MSI-X, and it is not a display;
 - all its BARs are memory, fill whole pages and fit together in a window of 256 MiB.
 
-`libs/pci-config` decides which functions stand alone, where the BARs go and how many messages may
-wait and how fast they may come.
+`libs/pci-config` decides which functions stand alone. `libs/guest-cpu` decides where the BARs go,
+how many messages may wait and how fast they may come.
 
 The function is reset before its first use and after each use. A reset waits up to 100 ms for the
 function's own requests to end, waits 100 ms after it, and gives the function a second to answer.
@@ -1140,10 +1140,10 @@ timer. `supported` refuses any other processor, and one whose L1 data cache a gu
 whose branches a guest could steer. Every exit clears the branch history and refills the return
 predictor before the first return. The
 rules that need no hardware are in `libs/guest-cpu`: the CPUID answers, which control register bits
-and model-specific registers the guest may have, how events are delivered again, and the form of a
-nested entry.
-Verus checks the nested entries, the control registers, the model-specific registers and the events
-given to a guest in `guest-cpu`.
+and model-specific registers the guest may have, how events are delivered again, the form of a
+nested entry, and the place and messages of a device the guest owns.
+Verus checks the nested entries, the control registers, the model-specific registers, the events
+given to a guest and the rules for its device in `guest-cpu`.
 
 `run` keeps the guest on a processor for one interval at a time. An interval disables interrupts,
 enters VMX root operation, loads the control structure, swaps extended state and enters the guest.
@@ -2058,7 +2058,7 @@ answer, and the answer is one line that starts with `box: `.
 | `drive write` | writes 1 MiB of random bytes to the NVMe disk, then hashes what it reads back past the page cache | `box: drive SHA256 ok` or `failed` |
 | `drive read` | hashes the first MiB of the NVMe disk | `box: drive SHA256 ok` or `failed` |
 | `run` | unpacks the stored OCI image into a bundle and runs it with `crun` | `box: run ok` or `failed` |
-| `reseed` | looks in the kernel log for a reseed after a virtual machine fork | `box: reseed yes` or `no` |
+| `reseed` | waits up to 10 s for the kernel to log a reseed after a virtual machine fork | `box: reseed yes` or `no` |
 | `off` | powers the machine off | `box: off` |
 
 Any other line answers `box: unknown command`. Copies of a box frozen before its first

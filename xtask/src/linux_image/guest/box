@@ -105,11 +105,16 @@ while read -r command address peer; do
 		answer run $?
 		;;
 	reseed)
-		if dmesg | grep -q 'crng reseeded due to virtual machine fork'; then
-			echo "box: reseed yes"
-		else
-			echo "box: reseed no"
-		fi
+		# Linux reseeds in deferred work, and no command may draw random bytes before it has run.
+		reseeded=no
+		for _ in $(seq 100); do
+			if dmesg | grep -q 'crng reseeded due to virtual machine fork'; then
+				reseeded=yes
+				break
+			fi
+			sleep 0.1
+		done
+		echo "box: reseed $reseeded"
 		;;
 	off)
 		echo "box: off"

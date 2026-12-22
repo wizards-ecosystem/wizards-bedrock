@@ -772,6 +772,7 @@ dependencies = [
  "elf64",
  "entropy",
  "fat32",
+ "guest-cpu",
  "handle-space",
  "image-authority",
  "image-store",

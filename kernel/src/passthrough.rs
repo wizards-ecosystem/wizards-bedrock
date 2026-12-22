@@ -1,8 +1,9 @@
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use guest_cpu::device::Messages;
 use native_abi::guest::DeviceFacts;
 use native_abi::ring::status;
-use pci_config::{Address, Messages, Msix};
+use pci_config::{Address, Msix};
 use world_tree::{NodeRef, WorldState};
 use wost::arch::current::pci::{self, MappedBar};
 use wost::arch::current::percpu;
