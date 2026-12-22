@@ -154,7 +154,7 @@ fn serve(entry: &Entry) -> Result<Infallible, Failure> {
         machine.take_arrivals(now)?;
         machine.consult_arbiter(now)?;
         if machine.member.grant().is_some() {
-            machine.serve_world()?;
+            machine.serve_world(now)?;
             machine.serve_peer(now)?;
         } else {
             machine.meet_holder(now)?;

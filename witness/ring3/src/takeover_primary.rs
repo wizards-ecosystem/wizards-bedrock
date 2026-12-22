@@ -1,11 +1,11 @@
 use native_abi::ring::{Opcode, status};
 use native_abi::witness::takeover::Report;
-use net_core::stack::Frame;
+use net_core::stack::{FRAME_BYTES, Frame};
 use takeover::wire::{Message, Secret};
 use takeover::{Acknowledgement, Role};
 
 use crate::boot_program::{BootProgram, Failure};
-use crate::durable_link::put_frame;
+use crate::durable_link::{put_frame, take_frame};
 use crate::takeover_history;
 use crate::takeover_link::Broken;
 use crate::takeover_machine::{Machine, Peer, SIGN_NS, first_bits};
@@ -103,7 +103,7 @@ impl Machine {
         }
     }
 
-    pub(super) fn serve_world(&mut self) -> Result<(), Failure> {
+    pub(super) fn serve_world(&mut self, now: u64) -> Result<(), Failure> {
         self.copy_log()?;
         let Some(world) = &self.world else {
             return Ok(());
@@ -115,6 +115,7 @@ impl Machine {
         if self.probes && world.try_freeze(&mut self.program)? {
             self.stage = Stage::Frozen;
             self.probes = false;
+            self.empty_channel(now)?;
         }
         self.settle()?;
         if self.next.is_none() {
@@ -137,6 +138,18 @@ impl Machine {
                 Ok(false) | Err(Failure::Refused(_, status::PEER_CLOSED)) => {}
                 Err(failure) => return Err(failure),
             }
+        }
+        Ok(())
+    }
+
+    // A probe can find the world parked before its word for that checkpoint was read. Read after the
+    // world goes on, it would pass for the word of another one.
+    fn empty_channel(&mut self, now: u64) -> Result<(), Failure> {
+        let mut frame = [0; FRAME_BYTES];
+        while let Some(channel) = self.world.as_ref().and_then(|world| world.channel)
+            && let Some(length) = take_frame(&mut self.program.data, channel, 0, &mut frame)?
+        {
+            self.take_from_world(now, &frame, length)?;
         }
         Ok(())
     }
