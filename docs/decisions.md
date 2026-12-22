@@ -2213,6 +2213,15 @@ number and is added here, as one entry or as an amending id on the entry it chan
   every 10 ms while busy, so a program that never answers holds one session place and nothing else.
 - **D-1042** The stack's memory is made and mapped at start by the ring 3 runtime, which closes the
   only handle to it. Statics would have cost every process of the image the same memory.
+- **D-1068** `echo-check` tests the network service against the host's own TCP stack through QEMU's
+  user network, on both cards. A peer written here would share our reading of TCP, and a TAP device
+  would need privileges. QEMU picks the forwarded host ports and the check reads them back over QMP,
+  so checks that run at once cannot take each other's port. The user network ends each connection at
+  QEMU and starts another to the guest, so the check shows the guest against QEMU's TCP and does not
+  measure the network.
+- **D-1069** `echo-check` retries refused connections only until each tenant has echoed one byte.
+  The service says nothing on serial when it listens, and a line for the check alone would be an
+  interface nobody else reads. Any later refusal is a failure.
 
 ## Extensions
 
