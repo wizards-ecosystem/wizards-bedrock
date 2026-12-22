@@ -2260,6 +2260,19 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-1086** An expired neighbour address still serves while it is asked for again, for at most
   three seconds. Without it, everything to that neighbour would wait for an answer once a minute,
   and a reset sent then would be lost.
+- **D-1098** A listener's accept queue holds 32 connections, half of the connection table, and a SYN
+  that finds no place in the queue or the table gets no answer. The peer sends it again. An answer
+  would promise a place there may not be, and some peers lose bytes when a handshake is answered
+  twice.
+- **D-1099** The ACK of a segment that ends exactly at the next expected number is used, although
+  the segment itself has been received before. BSD stacks repeat their FIN on every ACK until it is
+  acknowledged, and without this each such ACK was dropped and the data sent again a second later.
+  Older segments still count for nothing, so forging an ACK takes the exact number.
+- **D-1100** Amends D-1068. In `echo-check` each guest port has one host port. QEMU shows the guest
+  the client's port behind one address, so with several host ports two open connections could look
+  like one, and a new SYN then ended an old connection. QEMU listens with a backlog of one, so the
+  check connects again only once Linux shows that the last connection has been taken. That makes a
+  Linux host a requirement.
 
 ## Extensions
 

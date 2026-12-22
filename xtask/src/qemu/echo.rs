@@ -136,8 +136,8 @@ impl Forward {
             u32::from_ne_bytes(self.door.ip().octets()),
             self.door.port()
         );
-        let sockets = std::fs::read_to_string("/proc/net/tcp")
-            .context("reading the host's connections, which needs Linux")?;
+        let sockets =
+            std::fs::read_to_string("/proc/net/tcp").context("reading the host's connections")?;
         sockets
             .lines()
             .find_map(|line| {
@@ -244,6 +244,10 @@ impl Guest {
 }
 
 pub(crate) fn check(paths: &Paths) -> Result<()> {
+    ensure!(
+        cfg!(target_os = "linux"),
+        "the echo check paces its connections by what Linux shows of them"
+    );
     let run = RunDirectory::create(paths)?;
     image::build_with_program(
         paths,
