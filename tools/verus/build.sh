@@ -24,7 +24,7 @@ if [ ! -x z3-src/build/z3 ]; then
     rm -rf z3-src/build compat
     # g++ 12 ships no <format>; the shim stands in for it, and the Z3 tree stays as pinned.
     mkdir compat
-    cp "$here/format" compat/format
+    echo '#include <format>' | g++ -std=c++20 -fsyntax-only -x c++ - || cp "$here/format" compat/format
     (cd z3-src && CXXFLAGS="-I$root/compat" python3 scripts/mk_make.py && cd build && make -j"$CARGO_BUILD_JOBS")
 fi
 z3-src/build/z3 --version | grep -q "Z3 version $(pin z3) "
