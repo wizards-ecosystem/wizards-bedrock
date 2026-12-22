@@ -38,6 +38,7 @@ dma-loan.workspace = true
 eevdf.workspace = true
 elf64.workspace = true
 entropy.workspace = true
+extension-form.workspace = true
 fat32.workspace = true
 guest-cpu.workspace = true
 handle-space.workspace = true

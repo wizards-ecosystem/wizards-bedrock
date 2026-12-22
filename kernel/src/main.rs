@@ -19,6 +19,7 @@ mod crash;
 mod dev;
 mod devfs;
 mod e1000e;
+mod extension;
 mod fs;
 mod guest;
 mod handle;

@@ -3,6 +3,7 @@ use core::fmt;
 use boot_record::{Memory, Record};
 use stack_layout::StackLayout;
 use wost::arch::current::cpu;
+use wost::arch::current::extension::{Code, SealedCode};
 #[cfg(feature = "selftest")]
 use wost::arch::current::paging::UserMapError;
 use wost::arch::current::paging::{
@@ -278,6 +279,11 @@ pub(crate) fn map_task(
         space.map_task(slot, record, stack, entry, 0, interruptible)
     })
     .unwrap_or(Err(MapError::Inactive(cpu::page_table_base())))
+}
+
+pub(crate) fn map_code(context: &mut ThreadContext, code: SealedCode) -> Result<Code, MapError> {
+    with_active_space(context, |space| space.map_code(code))
+        .unwrap_or(Err(MapError::Inactive(cpu::page_table_base())))
 }
 
 // Only a dead or unstarted task off every processor comes here; the caller waits for the flush.

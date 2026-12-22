@@ -4,7 +4,7 @@ use memory_object::{ObjectState, Seal, StateRefusal};
 use native_abi::Rights;
 use native_abi::limits::MAPPERS;
 use native_abi::ring::{Completion, Submission, flags, status};
-use world_tree::WorldState;
+use world_tree::{NodeRef, WorldState};
 use wost::arch::current::paging::{MapError, UserAccess};
 use wost::mm::pool::{self, Earmark};
 use wost::mm::slab::Hold;
@@ -205,6 +205,14 @@ pub(super) fn register(
     answer(token, 0)
 }
 
+pub(super) fn code_quota(process: &mut Process<'_, '_>, handle: u64) -> Result<NodeRef, u32> {
+    match process.table.resolve(process.context, handle) {
+        Ok((ObjectRef::CodeQuota(node), held)) if held.contains(Rights::MODIFY) => Ok(node),
+        Ok(_) => Err(status::DENIED),
+        Err(error) => Err(unresolved(error)),
+    }
+}
+
 // A strong reference and a writer, so neither a close nor a seal ends an object the kernel writes
 // after this operation; `memory::unpin` gives both back.
 pub(super) fn pin(world: &World, local: Local<MemoryObject>, kind: Kind) -> Result<(), u32> {
@@ -237,15 +245,12 @@ pub(super) fn seal(mut process: Process<'_, '_>, submission: Submission) -> Comp
     };
     let quota = match kind {
         Seal::Read => None,
-        Seal::Execute => match process.table.resolve(process.context, submission.second) {
-            Ok((ObjectRef::CodeQuota(node), held)) if held.contains(Rights::MODIFY) => {
-                match registry::hold(node) {
-                    Some(world) => Some((node, world)),
-                    None => return refuse(token, status::DEAD),
-                }
-            }
-            Ok(_) => return refuse(token, status::DENIED),
-            Err(error) => return refuse(token, unresolved(error)),
+        Seal::Execute => match code_quota(&mut process, submission.second) {
+            Ok(node) => match registry::hold(node) {
+                Some(world) => Some((node, world)),
+                None => return refuse(token, status::DEAD),
+            },
+            Err(code) => return refuse(token, code),
         },
     };
     let local = match resolve(&mut process, submission.handle, Rights::WRITE) {

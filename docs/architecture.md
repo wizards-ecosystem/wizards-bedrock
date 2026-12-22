@@ -842,7 +842,8 @@ per-type rights are `READ` (8), `WRITE` (9), `EXECUTE` (10), `MAP` (11), `TRAVER
 `ENUMERATE` (13) and `MODIFY` (14). An undefined bit is refused, never masked. The object types are
 an `Endpoint`, a `File`, a `Directory`, a memory object, a world, a reply right, a staged space, a
 process observation, a code quota, the console, its input, the image store, a stored image, a
-snapshot, a guest, a network queue, a process event, the log of a recorded world and the trace
+snapshot, a guest, a network queue, a process event, an extension, the log of a recorded world and
+the trace
 (`kernel/src/object.rs`).
 
 Each process's table is an object in its world's table pool (`kernel/src/handle.rs`). Its capacity
@@ -886,9 +887,10 @@ table lock, each needing `TRANSFER` and keeping the rights the descriptor names 
 holds, then commits the message into the peer's inbox under the peer's lock. A full inbox answers
 `FULL`, a closed peer `PEER_CLOSED`, a peer that kept moving between worlds through the write
 `BUSY`, and moving the receiving endpoint into its own inbox `DENIED`, as does moving a sealable
-memory object, a guest, the trace, or another world's object, into another world, or a world handle
-into a world that is neither it nor an ancestor; each restores every taken handle with its value and
-rights. A writing endpoint that left its table in a message meanwhile answers `BAD_HANDLE`. A
+memory object, a guest, an extension, the trace, or another world's object, into another world, or a
+world handle into a world that is neither it nor an ancestor; each restores every taken handle with
+its value and rights. A writing endpoint that left its table in a message meanwhile answers
+`BAD_HANDLE`. A
 committed message's handles are erased from the writer's table, and each object's strong reference
 moves with it, held by the inbox until a reader installs it. The writer reaches the peer only under
 a strong reference of its own, so the peer cannot go mid-write.
@@ -1077,6 +1079,7 @@ that read and the call ends the wait at once.
 | 61 | `NetworkInterrupt` | completes with the interrupt sequence of the network queue `handle`, of either card, once it differs from `second`, at once when it already does. Needs `READ` and the bound process. It has no deadline and accepts cancellation. Answers `DEAD` once the loan has ended and `NO_ROOM` without a free pending slot |
 | 62 | `EventOpen` | completes with a handle `DUPLICATE TRANSFER WRITE` to the calling process's own event |
 | 63 | `EventRead` | completes with the calling process's event count once it differs from `argument`, at once when it already does. It has no deadline and accepts cancellation. Answers `LIMIT` at the last count and `NO_ROOM` without a free pending slot |
+| 64 | `ExtensionLoad` | checks and emits the rights program of `length` bytes at `at` in buffer 0, and charges its pages to the code quota `handle` (`MODIFY`). Completes with an extension handle `TRANSFER WRITE`. Answers `DENIED` for a program the checker refuses, `NO_QUOTA`, `LIMIT` past 8 live extensions of the world, and `UNAVAILABLE` before the random generator is seeded |
 | 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). With flag bit 0 `REPLAY` it instead replays the log whose `Start` the object already holds at byte 0, and `second` is zero. Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover and for a `Start` of another snapshot or ABI, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
 | 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument`, or in a replay hands over the bytes written before it, and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the root cannot have reached, `DEAD` once the log has ended at `second`, with the last record's number in `value` and in `extra` why a replay stopped (`replay::check`, 0 for no fault), and `NO_ROOM` without a free pending slot |
 | 70 | `WorldMetrics` | writes the 80-byte record of `native_abi::metrics` for the world `handle` (`INSPECT`), or the caller's for 0, into `buffer` at `at`; completes with the record's size. A `length` below it, or a range outside the buffer, answers `BAD_BUFFER`, and a world that is not live `DEAD` |
@@ -1109,7 +1112,7 @@ The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HAND
 (4), `CANCELLED` (5), `NOT_FOUND` (6, no matching operation, mapping or image), `NO_ROOM` (7),
 `BAD_BUFFER` (8), `NO_ENTRY` (9), `BAD_PATH` (10), `UNAVAILABLE` (11), `IO` (12, a device or
 volume failure), `NO_MEMORY` (13, the caller's arena cannot cover the operation), `BUSY` (14),
-`NO_QUOTA` (15, a code quota cannot cover an execute seal), `NO_ADDRESS` (16), `DEAD` (17, the
+`NO_QUOTA` (15, a code quota cannot cover an execute seal or an extension), `NO_ADDRESS` (16), `DEAD` (17, the
 object or its world is gone or dying), `FULL` (18), `PEER_CLOSED` (19), `ABANDONED` (20),
 `TIMED_OUT` (21), `TOO_SMALL` (22) and `LIMIT` (23, a world limit or a fixed per-object limit).
 A pending operation stays
@@ -1970,6 +1973,13 @@ frames to their arena. It needs interrupts on and no spin lock held, as every re
 frame does. Running needs neither: the code takes no lock, has a bounded length and may be
 interrupted or preempted at any instruction. The call is an ordinary indirect call. Enhanced IBRS
 and the IBPB at a change of user root cover it, as they cover the kernel's others.
+
+`ExtensionLoad` (`kernel/src/queue/extension.rs`, `kernel/src/extension.rs`) copies the program out
+of buffer 0 once, draws the random word from the kernel's generator, which gives it to nobody, and
+charges the pages to the code quota that `handle` names. So only a holder of a code quota can bring
+code into ring 0, as only a holder can make code for ring 3. An extension is an object of the
+loader's world with one handle, and it never enters another world. Its last reference releases the
+code first and credits the quota after that. A snapshot refuses a world that has one.
 
 ### Entry block and time page
 

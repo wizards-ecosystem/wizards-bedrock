@@ -8,6 +8,7 @@ use crate::{error, info, time};
 
 mod address_spaces;
 mod clocks;
+mod extensions;
 mod handles;
 mod memory;
 mod processes;
@@ -161,6 +162,10 @@ const CHECKS: &[Check] = &[
     (
         "a user space cannot reach the kernel half",
         address_spaces::a_user_space_cannot_reach_the_kernel_half,
+    ),
+    (
+        "checked code runs only in its place",
+        extensions::checked_code_runs_only_in_its_place,
     ),
     (
         "device mappings refuse allocatable ram",

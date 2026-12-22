@@ -302,10 +302,10 @@ in it.
   every TLB that may hold its translation has been flushed. Success consumes the handle and returns
   exactly one new one; a refusal changes nothing.
 - **Execute.** The execute right exists only on a handle that a seal for execution produced, or on
-  a narrowed copy of one. The live sealed executable pages charged to a quota never exceed its
-  limit. A descendant may reuse executable frames only with zero writers, a completed seal,
-  compatible colours and a separate debit for the full object to the same payer. Aliases
-  share one debit until the last mapping has been flushed.
+  a narrowed copy of one. The live sealed executable pages charged to a quota, those of extensions
+  included, never exceed its limit. A descendant may reuse executable frames only with zero
+  writers, a completed seal, compatible colours and a separate debit for the full object to the same
+  payer. Aliases share one debit until the last mapping has been flushed.
 - **Mappings.** Every present user page-table entry is the image of one mapping record. Unmap and
   protect only remove permission. A frame returns to its arena only when its object has no handle,
   mapping or pin and every flush that covers its removed translations has completed.

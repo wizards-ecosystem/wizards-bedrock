@@ -35,6 +35,7 @@ mod call;
 mod channel;
 mod device;
 mod event;
+mod extension;
 mod log;
 mod memory;
 mod network;
@@ -655,6 +656,7 @@ impl Queue {
             Opcode::NetworkInterrupt => return network::interrupt(self, process, submission),
             Opcode::EventOpen => event::open(process, submission),
             Opcode::EventRead => return event::read(self, submission),
+            Opcode::ExtensionLoad => extension::load(self, process, submission),
             Opcode::WorldMetrics => world::metrics(self, process, submission),
             Opcode::TraceRead => trace::read(self, process, submission),
             Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
@@ -1229,14 +1231,16 @@ impl Fields {
                 handle: true,
                 ..none
             },
-            Opcode::OpenAt | Opcode::WriteConsole | Opcode::ImageOpen | Opcode::WorldMetrics => {
-                Self {
-                    handle: true,
-                    length: true,
-                    buffer: true,
-                    ..none
-                }
-            }
+            Opcode::OpenAt
+            | Opcode::WriteConsole
+            | Opcode::ImageOpen
+            | Opcode::ExtensionLoad
+            | Opcode::WorldMetrics => Self {
+                handle: true,
+                length: true,
+                buffer: true,
+                ..none
+            },
             Opcode::Read | Opcode::ImageRead => Self {
                 handle: true,
                 offset: true,

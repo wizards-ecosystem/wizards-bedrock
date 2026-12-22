@@ -11,6 +11,7 @@ mod crash_log;
 mod e1000e;
 mod event;
 mod event_raise;
+mod extension_load;
 mod handoff;
 mod metrics;
 mod nested_ipc;

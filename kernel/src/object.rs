@@ -3,6 +3,7 @@ use world_tree::NodeRef;
 
 use crate::arena::Local;
 use crate::channel::{self, Endpoint};
+use crate::extension::{self, Extension};
 use crate::guest::{self, Guest};
 use crate::memory::{self, Foreign, MemoryObject};
 use crate::process::{self, Observation, ProcessRef};
@@ -30,6 +31,7 @@ pub(crate) enum ObjectType {
     Guest,
     NetworkQueue,
     Event,
+    Extension,
     Log = 18,
     Trace = 19,
 }
@@ -47,7 +49,9 @@ impl ObjectType {
                 .union(Rights::EXECUTE)
                 .union(Rights::MAP),
             Self::World => Rights::SPAWN.union(Rights::KILL).union(Rights::FREEZE),
-            Self::Reply | Self::Console | Self::Event | Self::Log => Rights::WRITE,
+            Self::Reply | Self::Console | Self::Event | Self::Extension | Self::Log => {
+                Rights::WRITE
+            }
             Self::Space => Rights::MAP,
             Self::Process => Rights::NONE,
             Self::Snapshot => Rights::SPAWN.union(Rights::INSPECT),
@@ -75,6 +79,7 @@ impl ObjectType {
             14 => Self::Guest,
             15 => Self::NetworkQueue,
             16 => Self::Event,
+            17 => Self::Extension,
             18 => Self::Log,
             19 => Self::Trace,
             _ => return None,
@@ -123,6 +128,8 @@ pub(crate) enum ObjectRef {
     NetworkQueue(NetworkQueue),
     // Weak: one process's event count, which any world may be given to raise.
     Event(ProcessRef),
+    // It never leaves its world, and has one handle.
+    Extension(Local<Extension>),
     // A recorded world's log. It never leaves its world, and has one handle.
     Log(Local<Log>),
     // What every processor did, so it never leaves the root world.
@@ -152,6 +159,7 @@ impl ObjectRef {
             Self::Guest(_) => ObjectType::Guest,
             Self::NetworkQueue(_) => ObjectType::NetworkQueue,
             Self::Event(_) => ObjectType::Event,
+            Self::Extension(_) => ObjectType::Extension,
             Self::Log(_) => ObjectType::Log,
             Self::Trace => ObjectType::Trace,
             Self::Dead(kind) => *kind,
@@ -178,6 +186,7 @@ impl ObjectRef {
             | Self::Guest(_)
             | Self::NetworkQueue(_)
             | Self::Event(_)
+            | Self::Extension(_)
             | Self::Log(_)
             | Self::Trace
             | Self::Dead(_) => None,
@@ -204,6 +213,7 @@ impl ObjectRef {
             | Self::Guest(_)
             | Self::NetworkQueue(_)
             | Self::Event(_)
+            | Self::Extension(_)
             | Self::Log(_)
             | Self::Trace
             | Self::Dead(_) => None,
@@ -252,6 +262,7 @@ impl ObjectRef {
                 let [world, place] = process.to_words();
                 (22, [world, place, 0])
             }
+            Self::Extension(extension) => (23, [extension.to_bits(), 0, 0]),
             Self::Log(log) => (24, [log.to_bits(), 0, 0]),
             Self::Trace => (25, [0; 3]),
             Self::StoredImage(digest) => {
@@ -325,6 +336,7 @@ impl ObjectRef {
             20 => Self::Guest(Local::from_bits(first)),
             21 => Self::NetworkQueue(NetworkQueue::from_words([first, second])),
             22 => Self::Event(ProcessRef::from_words([first, second])),
+            23 => Self::Extension(Local::from_bits(first)),
             24 => Self::Log(Local::from_bits(first)),
             25 => Self::Trace,
             _ => return None,
@@ -367,6 +379,7 @@ impl ObjectRef {
             | Self::Snapshot(_)
             | Self::Guest(_)
             | Self::NetworkQueue(_)
+            | Self::Extension(_)
             | Self::Log(_) => false,
         }
     }
@@ -382,6 +395,7 @@ impl ObjectRef {
             Self::Input => crate::input::release(),
             Self::Snapshot(local) => crate::world::snapshot::release(world, local),
             Self::Guest(local) => guest::release(world, local),
+            Self::Extension(local) => extension::release(world, local),
             Self::Log(local) => recording::release(world, local),
             Self::File(_)
             | Self::Directory(_)
