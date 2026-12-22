@@ -684,8 +684,9 @@ A handle resolves only in the table that issued it, because each table has its o
 The universal rights are `DUPLICATE` (bit 0), `TRANSFER` (1), `WAIT` (2) and `INSPECT` (3). The
 per-type rights are `READ` (8), `WRITE` (9), `EXECUTE` (10), `MAP` (11), `TRAVERSE` (12),
 `ENUMERATE` (13) and `MODIFY` (14). An undefined bit is refused, never masked. The object types are
-an `Endpoint`, a `File`, a `Directory`, a memory object, a world and a reply right
-(`kernel/src/object.rs`).
+an `Endpoint`, a `File`, a `Directory`, a memory object, a world, a reply right, a staged space, a
+process observation, a code quota, the console, its input, the image store, a stored image, a
+snapshot and a guest (`kernel/src/object.rs`).
 
 Each process's table is an object in its world's table pool (`kernel/src/handle.rs`). Its capacity
 is the world's handles limit (64 for the root world), and its entry pages, 32 entries each, are
@@ -727,12 +728,12 @@ table lock, each needing `TRANSFER` and keeping the rights the descriptor names 
 holds, then commits the message into the peer's inbox under the peer's lock. A full inbox answers
 `FULL`, a closed peer `PEER_CLOSED`, a peer that kept moving between worlds through the write
 `BUSY`, and moving the receiving endpoint into its own inbox `DENIED`, as does moving a sealable
-memory object, or another world's object, into another world, or a world handle into a world that
-is neither it nor an ancestor; each restores every taken handle with its value and rights. A writing
-endpoint that left its table in a message meanwhile answers `BAD_HANDLE`. A committed message's
-handles are erased from the writer's table, and each object's strong reference moves with it, held
-by the inbox until a reader installs it. The writer reaches the peer only under a strong reference
-of its own, so the peer cannot go mid-write.
+memory object, a guest, or another world's object, into another world, or a world handle into a
+world that is neither it nor an ancestor; each restores every taken handle with its value and
+rights. A writing endpoint that left its table in a message meanwhile answers `BAD_HANDLE`. A
+committed message's handles are erased from the writer's table, and each object's strong reference
+moves with it, held by the inbox until a reader installs it. The writer reaches the peer only under
+a strong reference of its own, so the peer cannot go mid-write.
 
 `ChannelRead` reads the head message into the descriptor at its buffer offset when it fits the
 declared room, reserving a table slot for each moved handle first; a message too large answers
@@ -898,15 +899,17 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 49 | `WorldFreeze` | root holder of `FREEZE` closes a live leaf to spawns once all its threads park. Returns the count or `BUSY` |
 | 50 | `WorldResume` | root holder of `FREEZE` opens a frozen leaf and releases the parked threads. Returns the count or `BUSY` |
 | 51 | `WorldSnapshot` | root captures a frozen direct child with `FREEZE SPAWN INSPECT`. Returns a `SPAWN INSPECT` snapshot handle and process count |
-| 52 | `WorldClone` | root instantiates a snapshot with `SPAWN`. Returns a new world handle and the identity seen at the continuation |
+| 52 | `WorldClone` | root instantiates a snapshot with `SPAWN`. Returns a new world handle and the identity seen at the continuation. A nonzero `second` moves the caller's endpoint into the first process's reconnect slot. It needs `TRANSFER` and every right the slot kept, or answers `DENIED`, as does a snapshot without the slot |
 | 53 | `WorldProcess` | root acquires a process observation by zero-based index in a clone with `INSPECT` |
-| 54 | `WorldSave` | root publishes the resident snapshot on the exclusive world volume and receives a receipt handle and byte count. Without the volume it returns `UNAVAILABLE`, and `IO` once the volume's controller has stopped |
+| 54 | `WorldSave` | root publishes the resident snapshot on the exclusive world volume and receives a receipt handle and byte count. A snapshot with a guest answers `DENIED`. Without the volume it returns `UNAVAILABLE`, and `IO` once the volume's controller has stopped |
 | 55 | `WorldLoad` | root restores a receipt with `SPAWN` into a fresh child. Returns the world handle and continuation identity, or `IO` once the volume's controller has stopped |
 | 56 | `WorldDiff` | root compares a page at aligned virtual address `offset` in process ordinal `argument` with `INSPECT` on both resident snapshots (`handle`, `second`). Returns the differing byte count and first differing offset, or 0 and 4096 for equality |
+| 57 | `GuestCreate` | makes the caller's world's one guest with `argument` bytes of RAM, whole pages up to 64 GiB. Returns a `READ WRITE EXECUTE` handle. Answers `LIMIT` past that size or for a second guest and `UNAVAILABLE` where the processor cannot run one |
 
 The receipt pins the digest, stored length and expanded length. The archive binds the native entry and ring versions,
 resource limits, clock policy and elapsed time to the saved process set. Each process carries its
-continuation, event counter, handle slots, drained ring, memory records, bytes and working set.
+continuation, event counter, handle slots, drained ring, memory records, bytes, working set and the
+read-only objects its handles name, by mapping record where one has the same object.
 Restore checks the entire stream before admitting a child. A sealed object at the same extent
 as in the preceding process can refer to that backing after a full byte comparison at capture.
 Other pages encode as zero, a literal or a reference to a byte-identical earlier literal in a
@@ -970,9 +973,13 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 19 | `EventWait` | returns the process event count if different from `rdi`, otherwise waits until the absolute world deadline in `rsi`. Zero in `rdi` always observes without waiting |
 | 20 | `EventSignal` | advances the count, wakes all process event waiters and returns the new count. Exhaustion returns `LIMIT` without wrapping |
 | 21 | `Checkpoint` | a non-root process parks its sole thread until resumed. Requires a drained ring and no registered buffers. Returns zero on resume, the new identity in a clone or a negative ring status |
+| 22 | `GuestStart` | gives guest `rdi` (`EXECUTE`) its first state: RIP `rsi`, RSI `rdx`, CR3 `r10` and GDT base `r8`. Answers `BUSY` once started |
+| 23 | `GuestRun` | runs guest `rdi` (`EXECUTE`) with the `Resume` word in `rsi` until it exits or the world clock reaches `rdx` (`u64::MAX` none), and returns the `Exit` word. Answers `DENIED` before a start and `DEAD` once the process is ending |
+| 24 | `GuestRead` | copies `r10` bytes, at most 4096, from guest physical `rsi` of guest `rdi` (`READ`) to user address `rdx`. A range outside guest RAM or an unusable address answers `BAD_BUFFER` |
+| 25 | `GuestWrite` | like `GuestRead` in the other direction, with `WRITE`. Answers `NO_MEMORY` when the arena has no frame for a page |
 
 Device calls authorize the caller against the queue lease and its generation. A waiter
-rechecks that lease when it wakes. Device and event calls return the negated ring status
+rechecks that lease when it wakes. Device, event and guest calls return the negated ring status
 on refusal.
 
 Each process owns one event count starting at one. A coordinator observes the count
@@ -1018,31 +1025,61 @@ it still contends for the ring's wait-list lock with them.
 
 ### Native snapshots
 
-A snapshot holds the process continuations, event counters, sealed backing objects,
-accessed-page bitmaps, handle slots, ring contents and buffer 0 in the root arena.
-It admits one thread per process, no registered buffers and no foreign or
-cross-process writable mappings. Live handles must name locally mapped, writable
-sealable objects. The snapshot records the first mapping of each object and the
-handle's rights. It preserves generations and retired slots. Only when
-`Checkpoint` returns a positive clone identity, XOR each saved handle once
-with the translation at ring offset 32 to address the new table. Clones retain the
-original virtual addresses. Each gets new tables, a new key and stream, and an epoch
-based on the captured clock. Sealed pages with compatible colours remain shared.
-The private initializer stays copy-on-write. A locally mapped writable sealable object stays
-copy-on-write when the child's colours can host its sealed source, including when retained handles
-or aliases name it. The child prepays its data frames. A mapped write, memory copy or seal promotes
-the whole object under the child's exclusive mapping permit. The promotion takes the sealed source
-and prepaid frames together, leaving the object marked as promoting. The kernel copies its pages,
-checks all aliases, replaces their source leaves with read-only child leaves and waits for the
-source TLB flush. It then enables writes on the child aliases that requested them, waits for that
-flush, installs the child's frames and releases the source. Refusal before replacement restores
-the same deferred backing. Other writable objects copy eagerly. A recapture saves the child's
-current bytes.
+A snapshot holds the process continuations, event counters, sealed backing objects, accessed-page
+bitmaps, handle slots, ring contents and buffer 0 in the root arena. It admits one thread per
+process, no registered buffers and no foreign or cross-process writable mappings. A live handle may
+name four things. A writable sealable object must be mapped by its process, and the snapshot
+records its first mapping. An object sealed read-only needs no mapping. Its contents are kept once
+per process image, and a clone whose colours can host them gets a read-only object of its own over
+the same frames, so it copies nothing; a recapture of that clone keeps the same frames again. One
+handle of the world may name its guest. One handle of each process may name an endpoint, whose
+queue and peer stay behind: the clone's slot keeps its rights and answers `DEAD`, except the one
+`WorldClone.second` fills. That move is the clone's last step that can refuse, before any thread
+runs, so a refused clone leaves the endpoint with its caller. Any other reference refuses the
+capture. The snapshot preserves generations and retired slots. Only when `Checkpoint` returns a
+positive clone identity, XOR each saved handle once with the translation at ring offset 32 to
+address the new table. Clones retain the original virtual addresses. Each gets new tables, a new
+key and stream, and an epoch based on the captured clock, rounded up to its precision. Sealed pages
+with compatible colours remain shared. The private initializer stays copy-on-write. A locally
+mapped writable sealable object stays copy-on-write when the child's colours can host its sealed
+source, including when retained handles or aliases name it. The child prepays its data frames. A
+mapped write, memory copy or seal promotes the whole object under the child's exclusive mapping
+permit. The promotion takes the sealed source and prepaid frames together, leaving the object
+marked as promoting. The kernel copies its pages, checks all aliases, replaces their source leaves
+with read-only child leaves and waits for the source TLB flush. It then enables writes on the child
+aliases that requested them, waits for that flush, installs the child's frames and releases the
+source. Refusal before replacement restores the same deferred backing. Other writable objects copy
+eagerly. A recapture saves the child's current bytes.
 Snapshot capture holds an exclusive permit on the source world's mapping gate. Mapping changes,
 space loans and returns, process commits, revocations and teardown hold read permits from that
 world. A pending capture prevents new readers; it scans aliases after existing readers leave.
 Spawn into a descendant takes the source permit before the target permit.
 The kernel restores all processes before allowing any to return to user mode.
+
+### Guests
+
+A world owns at most one guest, a machine with one virtual processor and its own RAM
+(`kernel/src/guest.rs`, over `wost::arch::current::vmx`). The world's arena pays for the guest's
+control pages when it is made and for each page of RAM when the guest first touches it or its
+monitor first writes it. The handle carries neither `DUPLICATE` nor `TRANSFER`, so the guest stays
+with the process that made it and ends when that handle closes. A call in progress holds a
+reference of its own, and the last reference frees the guest outside every pool lock. Only then may
+the world make another.
+
+One thread uses a guest at a time. The calls and a capture try a thread lock and answer `BUSY` when
+another thread holds it. User memory is copied through a 4096-byte kernel buffer while the lock is
+free, because making a clone's page writable can block. `GuestRun` holds it for the whole run and
+asks after every host interrupt whether the process is ending.
+
+The guest's time stamp counter reads the world clock's nanoseconds times the calibrated rate. A
+world with raw counter access gets the processor's counter plus a fixed offset from the world's
+epoch. A trapped world is served its rounded clock on each read. A deadline becomes the first
+counter reading at which the world clock has reached it. Without a trusted clock `GuestRun` answers
+`UNAVAILABLE`.
+
+A capture freezes a started guest into the root arena and answers `BUSY` for one that is running or
+never started. A clone's guest starts from that image, at a cost that does not depend on its RAM,
+and its counter goes on from the clone's clock. A guest is never saved to a volume.
 
 ### Virtual processor entry
 

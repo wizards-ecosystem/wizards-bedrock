@@ -1921,6 +1921,20 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-926** The guest starts and stays in 64-bit mode with no local APIC, no extended state past
   SSE and no hardware random source. Linux needs none of them, each would add state to every
   freeze, and a random instruction would let copies diverge from what the box's stream gives them.
+- **D-927** Exclude a second thread from a guest with a try-lock that answers `BUSY`, not a wait. A
+  run can last until its deadline, so a waiter would sleep on another thread's guest without one of
+  its own, and a monitor with one thread per guest never meets the refusal.
+- **D-928** Derive a guest's counter from the world clock through the inverse of the calibrated
+  conversion, and round a snapshot's elapsed time up to the clock precision. Saving the guest's own
+  counter would give a world two clocks that part at each clone. Rounding down would let a raw
+  counter in a clone read below the captured one; rounding up costs at most one precision step.
+- **D-929** Give a clone its own read-only object over the snapshot's sealed frames instead of a
+  weak name for the root's object. Handles, mappings and seals then follow the rules of any local
+  object, and the counted source keeps the frames, as an inherited executable does.
+- **D-930** Move the reconnect endpoint after every process of the clone is restored and before any
+  thread is dispatched. Moving it first would need a way back out of a dying clone. The caller must
+  hold every right the slot kept, because granting the slot's rights regardless would let a clone
+  widen a weakened endpoint.
 
 ## Build, gate and release
 

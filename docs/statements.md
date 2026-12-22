@@ -97,6 +97,21 @@ against them. A statement changes only together with the code it governs.
   Reuse across process images requires identical seals, extents and object bytes.
   Translating a saved handle preserves the slot, generation and rights, and
   resolves only to the corresponding private copy. A stale handle stays stale.
+  Sealed contents a handle names are captured once per process image, and a clone
+  that borrows their frames can neither write nor unseal them.
+- **Guest.** A world has at most one guest, named by one handle that never leaves the
+  process that made it. The world's arena pays for all of it, and its frames return
+  before that arena closes. At most one thread uses it at a time; any other call or
+  capture answers `BUSY` and changes nothing. A run ends once its process is dying.
+  A snapshot holds only a started guest that no thread is using. No clone sees a write
+  another clone or the captured guest makes, no guest is saved to a volume, and a
+  clone's guest counter never reads below the captured one.
+- **Reconnect.** Each process image has at most one endpoint slot, and neither the
+  endpoint's queue nor its peer enters the snapshot. In a clone the slot is dead or,
+  in the first process alone, holds the endpoint the cloning caller gave up, under the
+  rights captured. The caller never gains a right through that move. The endpoint
+  belongs to the caller or to the clone, never both: a refused clone leaves it with the
+  caller, and no thread of the clone runs before the move.
 - **Diff.** The same process ordinal and aligned virtual page must resolve in
   both resident images. Compare every byte at its mapped object offset once.
   Report the exact count and least differing index, or the page length as the
@@ -140,6 +155,8 @@ against them. A statement changes only together with the code it governs.
   translation from that mapping is gone.
   An inherited executable retains its ancestor's sealed backing through the same barrier.
   Each child owns a local object and receives no handle to that backing.
+  A clone's object over sealed captured contents, and a clone's guest over its captured
+  pages, retain the root's frames in the same way.
 - **Refusal.** An arena never uses more frames of a colour than it has reserved. A request past the
   reservation returns a refusal to its caller and changes no state, in that world or any other.
 - **Separation.** Nothing a world does allocates from another world's arena or lowers its free

@@ -28,6 +28,7 @@ const FAULT_BASE: u64 = BOUNDARY + 12 * PAGE_BYTES as u64;
 const FAULT_ALIAS: u64 = BOUNDARY + 14 * PAGE_BYTES as u64;
 const COLD_BASE: u64 = BOUNDARY + 16 * PAGE_BYTES as u64;
 const SEAL_BASE: u64 = BOUNDARY + 18 * PAGE_BYTES as u64;
+const HELD_BASE: u64 = BOUNDARY + 20 * PAGE_BYTES as u64;
 const WORKER: u64 = 0x434c_4f4e_4500;
 static READY: AtomicUsize = AtomicUsize::new(0);
 static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
@@ -118,14 +119,20 @@ fn publish(
 fn issue(
     session: &mut Session,
     snapshot: u64,
+    endpoint: u64,
     copies: &mut [Option<CopyWorld>; COPIES],
-) -> Result<(), Failure> {
+) -> Result<u64, Failure> {
     let request = Submission {
         handle: snapshot,
         ..Submission::simple(Opcode::WorldClone, 0, 0)
     };
     let first = start_workers(session)
-        .and_then(|()| session.publish(&[request]))
+        .and_then(|()| {
+            session.publish(&[Submission {
+                second: endpoint,
+                ..request
+            }])
+        })
         .inspect_err(|_| cancel_workers())?;
     let mut published = 1;
     let issued = publish(session, request, &mut published);
@@ -165,7 +172,11 @@ fn issue(
             return Err(Failure::Child);
         }
     }
-    Ok(())
+    answers
+        .iter()
+        .find(|done| done.token == first)
+        .map(|done| done.extra)
+        .ok_or(Failure::Child)
 }
 
 #[derive(Clone, Copy)]
@@ -317,11 +328,18 @@ fn clone_all(
     saved: &mut Option<u64>,
 ) -> Result<(), Failure> {
     let copies = &mut cohort.copies;
+    let link = program.handle(Opcode::ChannelCreate, 0)?;
     let mut result = (|| {
-        issue(&mut program.session, snapshot, copies)?;
+        let connected = issue(&mut program.session, snapshot, link.extra, copies)?;
         for copy in copies.iter().flatten() {
             freeze(program, copy.world)?;
         }
+        handoff::receive::<0>(
+            &mut program.session,
+            &mut program.data,
+            link.value,
+            connected,
+        )?;
         let copy = copies[0].ok_or(Failure::Child)?;
         let changed = program.handle(Opcode::WorldSnapshot, copy.world)?.value;
         let compared = compare(&mut program.session, snapshot, changed, copy.identity)
@@ -360,6 +378,7 @@ fn clone_all(
         }
         Ok(())
     })();
+    result = result.and(program.handle(Opcode::Close, link.value).map(|_| ()));
     for copy in copies.iter().flatten() {
         result = result.and(program.handle(Opcode::WorldKill, copy.world).map(|_| ()));
     }
@@ -493,7 +512,6 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     if role >= PROCESSES as u64 {
         return Err(Failure::Child);
     }
-    session.simple(Opcode::Close, entry.bootstrap_handle())?;
     let memory = session.memory(2)?;
     let base = BOUNDARY - PAGE_BYTES as u64;
     session.map(0, memory, base, 2, flags::MAP_WRITE)?;
@@ -517,6 +535,21 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     session.simple(Opcode::Close, mapping_only)?;
     let mut page = Data::mapped(BOUNDARY);
     let stamp = (role + 1).to_le_bytes();
+    let held = session.memory(1)?;
+    session.map(0, held, HELD_BASE, 1, flags::MAP_WRITE)?;
+    Data::mapped(HELD_BASE).write(0, &stamp);
+    session.submit(Submission {
+        argument: HELD_BASE,
+        length: 1,
+        ..Submission::simple(Opcode::Unmap, 0, 0)
+    })?;
+    let held = session
+        .submit(Submission {
+            handle: held,
+            flags: flags::SEAL_READ,
+            ..Submission::simple(Opcode::MemorySeal, 0, 0)
+        })?
+        .value;
     let mut alias = Data::mapped(HANDLE_ALIAS);
     alias.read(0, &mut marker);
     if marker != [0; 8] {
@@ -567,9 +600,11 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut fault_memory = fault_memory ^ delta;
     let mut cold_memory = cold_memory ^ delta;
     let seal_memory = seal_memory ^ delta;
+    let mut held = held ^ delta;
+    let mut endpoint = entry.bootstrap_handle() ^ delta;
     if (identity == 0) != (delta == 0)
         || !matches!(
-            session.simple(Opcode::Close, entry.bootstrap_handle() ^ delta),
+            session.simple(Opcode::Close, mapping_only ^ delta),
             Err(Failure::Refused(Opcode::Close, status::BAD_HANDLE))
         )
     {
@@ -618,6 +653,20 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     Data::mapped(HANDLE_ALIAS).read(0, &mut marker);
     if u64::from_le_bytes(marker) != identity {
         return Err(Failure::Child);
+    }
+    if !matches!(
+        session.map(0, held, HELD_BASE, 1, flags::MAP_WRITE),
+        Err(Failure::Refused(Opcode::Map, status::DENIED))
+    ) {
+        return Err(Failure::Child);
+    }
+    session.map(0, held, HELD_BASE, 1, 0)?;
+    // Only one process of one copy was given a peer.
+    if identity != 0 {
+        match handoff::send(&mut session, &mut data, endpoint, identity, &[]) {
+            Ok(()) | Err(Failure::Refused(Opcode::ChannelWrite, status::DEAD)) => {}
+            Err(failure) => return Err(failure),
+        }
     }
     let mut fresh = draw(&mut session, &data)?;
     if fresh == before {
@@ -681,7 +730,15 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             memory ^= second_delta;
             fault_memory ^= second_delta;
             cold_memory ^= second_delta;
+            held ^= second_delta;
+            endpoint ^= second_delta;
             identity = next;
+            if !matches!(
+                handoff::send(&mut session, &mut data, endpoint, identity, &[]),
+                Err(Failure::Refused(Opcode::ChannelWrite, status::DEAD))
+            ) {
+                return Err(Failure::Child);
+            }
             let previous = fresh;
             fresh = draw(&mut session, &data)?;
             if fresh == previous {
@@ -728,6 +785,12 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     if marker != [0; 8] {
         return Err(Failure::Child);
     }
+    Data::mapped(HELD_BASE).read(0, &mut marker);
+    if marker != stamp {
+        return Err(Failure::Child);
+    }
+    session.simple(Opcode::Close, held)?;
+    session.simple(Opcode::Close, endpoint)?;
     session.simple(Opcode::Close, memory)?;
     session.simple(Opcode::Close, fault_memory)?;
     session.simple(Opcode::Close, cold_memory)?;
