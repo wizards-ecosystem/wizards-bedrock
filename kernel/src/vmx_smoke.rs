@@ -154,7 +154,7 @@ fn exercise(context: &mut ThreadContext) -> Result<(), Failure> {
         let begun = time::now_ns();
         let mut earmark = pool::earmark(context, arena, Guest::FRAMES + TOUCHED_FRAMES)
             .map_err(Failure::Arena)?;
-        let mut clone = Guest::restore(&mut earmark, &image)?;
+        let mut clone = Guest::restore(&mut earmark, &image, pool::full_mask())?;
         drop(earmark);
         let restored = time::now_ns();
         for round in 0..=copy {

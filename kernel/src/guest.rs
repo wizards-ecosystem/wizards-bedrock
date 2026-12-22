@@ -22,7 +22,6 @@ pub(crate) const RIGHTS: Rights = ObjectType::Guest.per_type_rights();
 
 type GuestPool = Pool<Guest, 1>;
 
-// A world's one guest.
 #[derive(Debug)]
 pub(crate) struct Guests {
     pool: GuestPool,
@@ -31,13 +30,7 @@ pub(crate) struct Guests {
 
 // Held by the one call that uses the guest; every other call answers `BUSY`.
 #[derive(Debug)]
-pub(crate) struct Guest(ThreadLock<rank::Device, Machine>);
-
-#[derive(Debug)]
-struct Machine {
-    guest: vmx::Guest,
-    started: bool,
-}
+pub(crate) struct Guest(ThreadLock<rank::Device, vmx::Guest>);
 
 impl Guests {
     pub(crate) const fn new() -> Self {
@@ -63,7 +56,7 @@ const fn refused(refusal: vmx::Refusal) -> u32 {
 fn insert(
     context: &mut ThreadContext,
     world: &World,
-    started: bool,
+    frames: u32,
     make: impl FnOnce(&mut Earmark) -> Result<vmx::Guest, vmx::Refusal>,
 ) -> Result<Local<Guest>, u32> {
     vmx::supported().map_err(refused)?;
@@ -72,17 +65,16 @@ fn insert(
         return Err(status::LIMIT);
     }
     let made = GuestPool::frames_for(1)
-        .and_then(|frames| frames.checked_add(vmx::Guest::FRAMES))
+        .and_then(|slot| slot.checked_add(frames))
         .ok_or(status::NO_MEMORY)
         .and_then(|frames| {
             pool::earmark(context, world.arena(), frames).map_err(|_| status::NO_MEMORY)
         })
         .and_then(|mut earmark| {
             let guest = make(&mut earmark).map_err(refused)?;
-            let machine = Machine { guest, started };
             Ok(guests
                 .pool
-                .insert(&mut earmark, || Guest(ThreadLock::new(machine))))
+                .insert(&mut earmark, || Guest(ThreadLock::new(guest))))
         });
     if made.is_err() {
         guests.claimed.store(false, Ordering::Release);
@@ -101,7 +93,7 @@ pub(crate) fn create(
     if bytes > MAX_RAM {
         return Err(status::LIMIT);
     }
-    insert(context, world, false, |earmark| {
+    insert(context, world, vmx::Guest::FRAMES, |earmark| {
         vmx::Guest::new(earmark, bytes)
     })
 }
@@ -111,8 +103,9 @@ pub(crate) fn restore(
     world: &World,
     image: &GuestImage,
 ) -> Result<Local<Guest>, u32> {
-    insert(context, world, true, |earmark| {
-        vmx::Guest::restore(earmark, image)
+    let colours = world.colours();
+    insert(context, world, image.frames_for(colours), |earmark| {
+        vmx::Guest::restore(earmark, image, colours)
     })
 }
 
@@ -122,14 +115,11 @@ pub(crate) fn freeze(
     from: &World,
     local: Local<Guest>,
 ) -> Result<GuestImage, u32> {
-    with_guest(from, local, |machine| {
-        if !machine.started {
+    with_guest(from, local, |guest| {
+        if !guest.is_started() {
             return Err(status::BUSY);
         }
-        machine
-            .guest
-            .freeze(context, owner.arena())
-            .map_err(refused)
+        guest.freeze(context, owner.arena()).map_err(refused)
     })
 }
 
@@ -146,13 +136,13 @@ pub(crate) fn release(world: &World, local: Local<Guest>) {
 fn with_guest<R>(
     world: &World,
     local: Local<Guest>,
-    operate: impl FnOnce(&mut Machine) -> Result<R, u32>,
+    operate: impl FnOnce(&mut vmx::Guest) -> Result<R, u32>,
 ) -> Result<R, u32> {
     let guests = &world.guests.pool;
     guests.acquire(local).map_err(|_| status::BAD_HANDLE)?;
     let result = guests.hold(local).ok_or(status::DEAD).and_then(|guest| {
-        let mut machine = guest.0.try_lock().ok_or(status::BUSY)?;
-        operate(&mut machine)
+        let mut guest = guest.0.try_lock().ok_or(status::BUSY)?;
+        operate(&mut guest)
     });
     release(world, local);
     result
@@ -181,11 +171,10 @@ pub(crate) fn start(
 ) -> Result<u64, u32> {
     let (world, process) = here.hold().ok_or(status::DEAD)?;
     let local = resolve(context, &process, handle, Rights::EXECUTE)?;
-    with_guest(&world, local, |machine| {
-        if !machine.guest.start(start) {
+    with_guest(&world, local, |guest| {
+        if !guest.start(start) {
             return Err(status::BUSY);
         }
-        machine.started = true;
         Ok(0)
     })
 }
@@ -218,16 +207,14 @@ pub(crate) fn run(
         },
     };
     let local = resolve(context, &process, handle, Rights::EXECUTE)?;
-    with_guest(&world, local, |machine| {
-        machine
-            .guest
+    with_guest(&world, local, |guest| {
+        guest
             .run(context, Resume::decode(resume), clock, &mut || {
                 !here.is_dying()
             })
             .map(Exit::encode)
             .map_err(|refusal| match refusal {
-                RunRefusal::NotStarted => status::DENIED,
-                RunRefusal::Busy => status::BUSY,
+                RunRefusal::NotStarted | RunRefusal::BadResume => status::DENIED,
                 RunRefusal::Stopped => status::DEAD,
             })
     })
@@ -251,8 +238,8 @@ pub(crate) fn read(
     let mut bytes = [0; COPY_BYTES];
     let bytes = &mut bytes[..transfer_length(length)?];
     let local = resolve(context, &process, handle, Rights::READ)?;
-    with_guest(&world, local, |machine| {
-        machine.guest.read(at, bytes).map_err(refused)
+    with_guest(&world, local, |guest| {
+        guest.read(at, bytes).map_err(refused)
     })?;
     loop {
         match usercopy::copy_to_user(into, bytes) {
@@ -276,8 +263,8 @@ pub(crate) fn write(
     let bytes = &mut bytes[..transfer_length(length)?];
     usercopy::copy_from_user(from, bytes).map_err(|_| status::BAD_BUFFER)?;
     let local = resolve(context, &process, handle, Rights::WRITE)?;
-    with_guest(&world, local, |machine| {
-        machine.guest.write(context, at, bytes).map_err(refused)
+    with_guest(&world, local, |guest| {
+        guest.write(context, at, bytes).map_err(refused)
     })?;
     Ok(0)
 }

@@ -12,7 +12,7 @@ use super::{cpu, interrupt, percpu, xstate};
 use crate::mm::counted::Counted;
 use crate::mm::direct_pointer;
 use crate::mm::nested::{Change, Fault, FrozenSpace, NestedSpace};
-use crate::mm::pool::{self, ArenaFrame, ArenaId, Earmark, FrameKind};
+use crate::mm::pool::{self, ArenaFrame, ArenaId, ColourMask, Earmark, FrameKind};
 use crate::sync::ThreadContext;
 
 mod field;
@@ -44,7 +44,8 @@ impl core::error::Error for Refusal {}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RunRefusal {
     NotStarted,
-    Busy,
+    // It answers a read no one waits for, or brings an interrupt the guest cannot take yet.
+    BadResume,
     Stopped,
 }
 
@@ -239,7 +240,7 @@ impl Processor {
         if resume.interrupt.is_some() && !self.interruptible
             || resume.read.is_some() && self.reading.is_none()
         {
-            return Err(RunRefusal::Busy);
+            return Err(RunRefusal::BadResume);
         }
         if let Some(value) = resume.read
             && let Some((_, width)) = self.reading.take()
@@ -321,9 +322,19 @@ impl Guest {
         Self::assemble(earmark, capabilities, memory, state, Processor::EMPTY)
     }
 
-    pub fn restore(earmark: &mut Earmark, image: &GuestImage) -> Result<Self, Refusal> {
+    // Needs `image.frames_for(colours)` frames, and shares the image's own only within `colours`.
+    pub fn restore(
+        earmark: &mut Earmark,
+        image: &GuestImage,
+        colours: ColourMask,
+    ) -> Result<Self, Refusal> {
         let capabilities = Capabilities::read()?;
-        let memory = NestedSpace::over(take(earmark, FrameKind::Table)?, &image.0.memory);
+        let root = take(earmark, FrameKind::Table)?;
+        let memory = if image.0.memory.is_within(colours) {
+            NestedSpace::over(root, &image.0.memory)
+        } else {
+            NestedSpace::copy_of(root, &image.0.memory, earmark)
+        };
         let state = image.0.state.copy_of(take(earmark, FrameKind::ArenaData)?);
         Self::assemble(earmark, capabilities, memory, state, image.0.processor)
     }
@@ -378,6 +389,10 @@ impl Guest {
         true
     }
 
+    pub const fn is_started(&self) -> bool {
+        self.processor.started
+    }
+
     pub fn read(&self, at: u64, into: &mut [u8]) -> Result<(), Refusal> {
         Ok(self.memory.read(at, into)?)
     }
@@ -388,7 +403,7 @@ impl Guest {
         at: u64,
         from: &[u8],
     ) -> Result<(), Refusal> {
-        // A failed write may still have replaced earlier pages.
+        // A refused write may still have replaced a page with its copy.
         self.cached = None;
         self.memory.write(context, at, from)?;
         Ok(())
@@ -852,6 +867,14 @@ pub struct GuestImage(Counted<Frozen>);
 impl GuestImage {
     pub fn bytes(&self) -> u64 {
         self.0.memory.bytes()
+    }
+
+    pub fn frames_for(&self, colours: ColourMask) -> u32 {
+        if self.0.memory.is_within(colours) {
+            Guest::FRAMES
+        } else {
+            Guest::FRAMES + self.0.memory.frames()
+        }
     }
 }
 

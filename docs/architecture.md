@@ -974,9 +974,9 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 20 | `EventSignal` | advances the count, wakes all process event waiters and returns the new count. Exhaustion returns `LIMIT` without wrapping |
 | 21 | `Checkpoint` | a non-root process parks its sole thread until resumed. Requires a drained ring and no registered buffers. Returns zero on resume, the new identity in a clone or a negative ring status |
 | 22 | `GuestStart` | gives guest `rdi` (`EXECUTE`) its first state: RIP `rsi`, RSI `rdx`, CR3 `r10` and GDT base `r8`. Answers `BUSY` once started |
-| 23 | `GuestRun` | runs guest `rdi` (`EXECUTE`) with the `Resume` word in `rsi` until it exits or the world clock reaches `rdx` (`u64::MAX` none), and returns the `Exit` word. Answers `DENIED` before a start and `DEAD` once the process is ending |
+| 23 | `GuestRun` | runs guest `rdi` (`EXECUTE`) with the `Resume` word in `rsi` until it exits or the world clock reaches `rdx` (`u64::MAX` none), and returns the `Exit` word. Answers `DENIED` before a start, or for a `Resume` that answers no pending read or brings an interrupt the guest cannot take, and `DEAD` once the process is ending |
 | 24 | `GuestRead` | copies `r10` bytes, at most 4096, from guest physical `rsi` of guest `rdi` (`READ`) to user address `rdx`. A range outside guest RAM or an unusable address answers `BAD_BUFFER` |
-| 25 | `GuestWrite` | like `GuestRead` in the other direction, with `WRITE`. Answers `NO_MEMORY` when the arena has no frame for a page |
+| 25 | `GuestWrite` | like `GuestRead` in the other direction, with `WRITE`. Answers `NO_MEMORY`, with no byte written, when the arena has no frame for a page |
 
 Device calls authorize the caller against the queue lease and its generation. A waiter
 rechecks that lease when it wakes. Device, event and guest calls return the negated ring status
@@ -1079,7 +1079,8 @@ counter reading at which the world clock has reached it. Without a trusted clock
 
 A capture freezes a started guest into the root arena and answers `BUSY` for one that is running or
 never started. A clone's guest starts from that image, at a cost that does not depend on its RAM,
-and its counter goes on from the clone's clock. A guest is never saved to a volume.
+and its counter goes on from the clone's clock. A clone whose colours leave out any the image uses
+gets a copy of the image instead, and its arena pays for it. A guest is never saved to a volume.
 
 ### Virtual processor entry
 

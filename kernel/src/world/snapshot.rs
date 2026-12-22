@@ -205,7 +205,6 @@ pub(crate) fn instantiate(
     })
 }
 
-// The rights an endpoint takes in the first process of a clone.
 pub(crate) fn reconnect_rights(owner: &World, local: Local<Snapshot>) -> Result<Rights, u32> {
     with_snapshot(owner, local, |backing| match backing {
         Backing::Resident(image) => {

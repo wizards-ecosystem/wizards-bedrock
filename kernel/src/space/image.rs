@@ -23,7 +23,7 @@ pub(crate) struct Image {
     held: Pages<Held>,
 }
 
-// The read-only objects its handles name: each captured object and the owner's sealed copy.
+// Each captured object beside the owner's sealed copy of it.
 #[derive(Debug)]
 struct Held([Option<(Local<MemoryObject>, Local<MemoryObject>)>; HELD]);
 
