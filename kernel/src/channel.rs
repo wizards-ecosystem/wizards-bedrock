@@ -15,7 +15,7 @@ use crate::queue::{self, CallCell, Caller, QueueRef};
 use crate::rank;
 use crate::thread::Sleeper;
 use crate::world::registry::{self, Pin};
-use crate::world::{EndpointPool, World, recording};
+use crate::world::{EndpointPool, World, recording, tally};
 
 const _: () = assert!(
     MESSAGE_BYTES <= BYTES as u32 && MESSAGE_HANDLES <= HANDLES as u32,
@@ -644,6 +644,7 @@ fn commit(
         .inbox
         .push(length, handles)
         .map_err(|_| WriteRefusal::Full)?;
+    tally::sent(from.world, bytes.len());
     let mut done = 0;
     for span in entry.descriptor.byte_spans() {
         let chunk = &bytes[done..done + usize::from(span.len)];

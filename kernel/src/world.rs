@@ -5,6 +5,7 @@ mod mapping;
 pub(crate) mod recording;
 pub(crate) mod registry;
 pub(crate) mod snapshot;
+pub(crate) mod tally;
 mod teardown;
 
 use core::fmt;
@@ -35,7 +36,7 @@ pub(crate) use create::{Refusal, Request, create};
 pub(crate) use freeze::{checkpoint, freeze, resume};
 pub(crate) use mapping::{MappingGate, MappingPermit};
 pub(crate) use recording::Recording;
-pub(crate) use teardown::{KillRefusal, inspect, kill, kill_for, step};
+pub(crate) use teardown::{KillRefusal, inspect, kill, kill_for, metrics, step};
 
 // The kernel keeps 1/32 of each colour for its heap, page tables and threads.
 const MARGIN_DIVISOR: u32 = 32;

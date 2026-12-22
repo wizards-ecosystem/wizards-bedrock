@@ -12,6 +12,7 @@ mod e1000e;
 mod event;
 mod event_raise;
 mod handoff;
+mod metrics;
 mod nested_ipc;
 mod network;
 mod nvme_driver;
@@ -126,6 +127,12 @@ fn behave(entry: &Entry) -> u64 {
     }
     if entry.argument() == witness::behaviour::RECORDED {
         return match recorded::run(entry) {
+            Ok(()) => AGREED,
+            Err(failure) => failure.exit_status(),
+        };
+    }
+    if entry.argument() == witness::behaviour::METERED {
+        return match metrics::run(entry) {
             Ok(()) => AGREED,
             Err(failure) => failure.exit_status(),
         };

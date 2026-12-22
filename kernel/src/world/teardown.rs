@@ -1,9 +1,11 @@
 use core::sync::atomic::Ordering;
 
+use native_abi::metrics::Metrics;
 use world_tree::{Admission, Limits, MAX_DEPTH, NodeRef, Path, Progress, WorldState, WorldStep};
 use wost::arch::current::paging;
 use wost::mm::pool::{self, ArenaId, Dissolved};
 
+use super::tally::{self, Count};
 use super::{Killer, WORDS, registry};
 use crate::thread::ThreadContext;
 use crate::{memory, reaper, space, thread};
@@ -55,6 +57,25 @@ fn condemn(node: NodeRef, killer: Option<Killer>) -> Result<bool, KillRefusal> {
 pub(crate) fn inspect(node: NodeRef) -> Option<(usize, usize)> {
     let world = registry::pin(node, Admission::Live)?;
     pool::usage(world.arena).map(|usage| (usage.reserved(), usage.used()))
+}
+
+// The counts are summed one processor at a time, so a world that runs meanwhile is no snapshot.
+// Interrupts include those for other worlds' devices and timers, so only the root gets them.
+pub(crate) fn metrics(node: NodeRef, reader: NodeRef) -> Option<Metrics> {
+    let world = registry::pin(node, Admission::Live)?;
+    let total = |count| tally::total(node, count);
+    Some(Metrics {
+        calls: total(Count::Calls),
+        faults: total(Count::Faults),
+        interrupts: (super::root() == Some(reader)).then(|| total(Count::Interrupts)),
+        operations: total(Count::Operations),
+        messages_sent: total(Count::MessagesSent),
+        messages_received: total(Count::MessagesReceived),
+        bytes_sent: total(Count::BytesSent),
+        bytes_received: total(Count::BytesReceived),
+        threads: world.threads.live(),
+        processes: world.processes.live(),
+    })
 }
 
 // One step of the world teardown; each waits only on its own threads, pins, or another world's

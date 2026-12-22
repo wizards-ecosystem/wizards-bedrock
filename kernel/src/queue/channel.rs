@@ -16,7 +16,7 @@ use crate::channel::{
 };
 use crate::handle::Reservations;
 use crate::object::ObjectRef;
-use crate::world::{World, recording};
+use crate::world::{World, recording, tally};
 
 const HEADER: usize = ENTRIES_AT;
 
@@ -441,6 +441,7 @@ pub(super) fn attempt(
         ) {
             return Some(refuse(token, status::BAD_BUFFER));
         }
+        tally::received(process.world.node(), usize::from(bytes));
         *delivered = caller;
         return Some(Completion {
             token,

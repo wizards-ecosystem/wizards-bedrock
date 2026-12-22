@@ -12,6 +12,7 @@ use wost::arch::current::usercopy;
 
 use super::vector;
 use crate::thread::{self, ThreadContext};
+use crate::world::tally::{self, Count};
 
 #[cfg(feature = "selftest")]
 mod selftest;
@@ -34,6 +35,14 @@ pub(crate) fn init() {
 }
 
 fn on_user_entry(context: &mut ThreadContext, registers: &mut UserRegisters<'_>, entry: UserEntry) {
+    if let Some(thread) = thread::current() {
+        let count = match entry {
+            UserEntry::Call => Count::Calls,
+            UserEntry::Fault(..) => Count::Faults,
+            UserEntry::Interrupted => Count::Interrupts,
+        };
+        tally::add(thread.world(), count, 1);
+    }
     match entry {
         UserEntry::Call => {
             #[cfg(feature = "selftest")]

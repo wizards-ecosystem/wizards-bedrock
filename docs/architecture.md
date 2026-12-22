@@ -584,6 +584,32 @@ time. This is a cumulative sample, with no simultaneous snapshot across processo
 Each charge updates every ancestor. A departing child leaves its contribution in the
 parent. The new generation of a reused slot starts at zero. Cached file turns compete
 for service but add no sectors to the reported read count.
+
+`WorldMetrics` reads what a world did, which `WorldInspect` does not report
+(`kernel/src/world/tally.rs`). Each processor has one cache line per arena node, so a count is one
+atomic add to a line that no other processor normally writes. The lines take 2 MiB of zeroed memory
+for 2048 nodes on 16 processors, and a node's are cleared before its next world is published. A read
+sums them one processor at a time and takes no lock for a count. The record is version 1.
+
+| Field | Counts |
+|---|---|
+| calls | entries through the `0x80` gate, at entry, so the reading call and one that never returns are in it |
+| faults | faults taken in ring 3, those the kernel resolves included |
+| interrupts | interrupts of any kind taken in ring 3; one that arrives during a call or a guest's run is not counted |
+| operations | submissions taken off the world's rings, refused ones included. Each posts one completion, so completions have no field |
+| messages and bytes sent | messages, calls and replies the kernel accepted from the world, and their payload |
+| messages and bytes received | messages, calls and replies the kernel delivered into the world's buffers, and their payload |
+| threads, processes | records that exist now, an ended one included until the reaper frees it |
+
+Bytes are channel payload alone: no descriptor, no moved handle and no copy by another operation.
+A sent message is counted before anyone can read it, a reply before its caller wakes, and a call at
+entry. So a program that has received a message finds in the record everything its sender did up to
+that send. Counts cover the world alone, never its descendants, and a clone starts at zero.
+
+A world handle enters only its own world or an ancestor's, so only those read the record. They get
+every field that the world's own programs cause. Interrupts include those for other worlds' devices
+and timers, so the root alone gets that count. For any other reader its flag is clear and it is zero.
+
 Every queue link, sleeper link and the running and idle threads are holds of the thread's record and
 world, so a decision reaches each thread without the registry and its locks; a thread holds its
 world only while it is queued, asleep or running, which is never past the point teardown already
@@ -996,6 +1022,7 @@ that read and the call ends the wait at once.
 | 63 | `EventRead` | completes with the calling process's event count once it differs from `argument`, at once when it already does. It has no deadline and accepts cancellation. Answers `LIMIT` at the last count and `NO_ROOM` without a free pending slot |
 | 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
 | 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument` and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the reader cannot have reached, `DEAD` once the log has ended at `second` and `NO_ROOM` without a free pending slot |
+| 70 | `WorldMetrics` | writes the 80-byte record of `native_abi::metrics` for the world `handle` (`INSPECT`), or the caller's for 0, into `buffer` at `at`; completes with the record's size. A `length` below it, or a range outside the buffer, answers `BAD_BUFFER`, and a world that is not live `DEAD` |
 
 The receipt pins the digest, stored length and expanded length. The archive binds the native entry and ring versions,
 resource limits, clock policy and elapsed time to the saved process set. Each process carries its

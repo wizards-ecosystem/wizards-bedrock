@@ -54,6 +54,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     })?;
     crate::private_page::exercise(&mut program)?;
     crate::event_raise::exercise(&mut program)?;
+    crate::metrics::exercise(&mut program)?;
     crate::checkpoint::exercise(&mut program)?;
     crate::recorded::exercise(&mut program)?;
     let endpoints = with_world(&mut program, CHILD_FRAMES, handoff::take)?;

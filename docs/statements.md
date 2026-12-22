@@ -168,6 +168,11 @@ against them. A statement changes only together with the code it governs.
 - **File work.** Each world's queued and running requests fit its own FIFO. Only the matching
   operation can claim a turn. It keeps its slot across a partial lookup or seek, and a cancelled turn
   cannot complete against a reused pending slot. The frame returns after the last turn leaves.
+- **Metrics.** A world's counts start at zero before it is published and never fall while it lives.
+  Every gate call is counted before it is served, every submission before it is admitted, and every
+  sent message and reply before it can be read. A reader who learned of an event from the world finds
+  it counted. A read during other work is no snapshot across fields or processors. The
+  count of interrupts, which other worlds can raise, is given only to the root.
 
 ## Guests
 

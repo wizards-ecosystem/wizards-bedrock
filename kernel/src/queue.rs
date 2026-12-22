@@ -28,6 +28,7 @@ use crate::thread::{self, Start, ThreadContext};
 use crate::timepage::WorldClock;
 use crate::wait::WaitQueue;
 use crate::world::recording::{self, Inbound, Log};
+use crate::world::tally::{self, Count};
 use crate::world::{QueuePool, Recording, World, registry};
 
 mod call;
@@ -459,6 +460,7 @@ impl Queue {
         let mut served = 0;
 
         while let Some(submission) = self.take(submission_tail) {
+            tally::add(self.world, Count::Operations, 1);
             let process = Process {
                 context: &mut *context,
                 world: &world,
@@ -642,6 +644,7 @@ impl Queue {
             Opcode::NetworkInterrupt => return network::interrupt(self, process, submission),
             Opcode::EventOpen => event::open(process, submission),
             Opcode::EventRead => return event::read(self, submission),
+            Opcode::WorldMetrics => world::metrics(self, process, submission),
             Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
         })
     }
@@ -1205,12 +1208,14 @@ impl Fields {
                 handle: true,
                 ..none
             },
-            Opcode::OpenAt | Opcode::WriteConsole | Opcode::ImageOpen => Self {
-                handle: true,
-                length: true,
-                buffer: true,
-                ..none
-            },
+            Opcode::OpenAt | Opcode::WriteConsole | Opcode::ImageOpen | Opcode::WorldMetrics => {
+                Self {
+                    handle: true,
+                    length: true,
+                    buffer: true,
+                    ..none
+                }
+            }
             Opcode::Read | Opcode::ImageRead => Self {
                 handle: true,
                 offset: true,

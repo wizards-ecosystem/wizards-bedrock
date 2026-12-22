@@ -40,7 +40,11 @@ impl<T, const N: usize> Pool<T, N> {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.state.lock_leaf().live == 0
+        self.live() == 0
+    }
+
+    pub(crate) fn live(&self) -> u32 {
+        self.state.lock_leaf().live
     }
 
     // Every page returns to the arena; the pool can then serve another arena.

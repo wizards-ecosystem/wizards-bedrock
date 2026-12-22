@@ -6,7 +6,7 @@ use wost::mm::pool::{self, ArenaId, FrameKind, Refused};
 use wost::mm::slab::{Hold, Removal};
 use wost::sync::{Leaf, PinGuard, SpinLock};
 
-use super::{Donation, Killer, Time, World, WorldKey};
+use super::{Donation, Killer, Time, World, WorldKey, tally};
 use crate::arena::{Local, Pool};
 use crate::rank;
 use crate::thread::ThreadContext;
@@ -163,6 +163,7 @@ pub(super) fn prepare(
         panic!("arena node {} lost the record it just built", arena.index());
     };
     entry.record.store(record.to_bits(), Ordering::Relaxed);
+    tally::reset(arena.index());
     *entry.remains.lock_leaf() = Some(Remains {
         path,
         arena,

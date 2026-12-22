@@ -1,5 +1,6 @@
 use boot_record::{Fact, Record, WorldClone};
 use native_abi::Rights;
+use native_abi::metrics::BYTES as METRICS_BYTES;
 use native_abi::ring::{Completion, Opcode, Submission, status};
 use native_abi::world::{BYTES, VERSION, flags, offset};
 use world_tree::{Limits, NodeRef};
@@ -339,14 +340,18 @@ pub(super) fn kill(
 }
 
 // Handle 0 names the caller's own world.
+fn inspected(process: &mut Process<'_, '_>, handle: u64) -> Result<NodeRef, u32> {
+    match handle {
+        0 => Ok(process.here.world),
+        handle => resolve(process, handle, Rights::INSPECT),
+    }
+}
+
 pub(super) fn inspect(mut process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
-    let node = match submission.handle {
-        0 => process.here.world,
-        handle => match resolve(&mut process, handle, Rights::INSPECT) {
-            Ok(node) => node,
-            Err(status) => return refuse(token, status),
-        },
+    let node = match inspected(&mut process, submission.handle) {
+        Ok(node) => node,
+        Err(status) => return refuse(token, status),
     };
     if submission.flags == native_abi::ring::flags::WORLD_SERVICE {
         use crate::world::registry;
@@ -376,6 +381,35 @@ pub(super) fn inspect(mut process: Process<'_, '_>, submission: Submission) -> C
             ..answer(token, reserved as u64)
         },
         None => refuse(token, status::DEAD),
+    }
+}
+
+pub(super) fn metrics(
+    queue: &Queue,
+    mut process: Process<'_, '_>,
+    submission: Submission,
+) -> Completion {
+    let token = submission.token;
+    let node = match inspected(&mut process, submission.handle) {
+        Ok(node) => node,
+        Err(status) => return refuse(token, status),
+    };
+    let (Some(buffer), Ok(at)) = (
+        queue.buffer(submission.buffer),
+        usize::try_from(submission.at),
+    ) else {
+        return refuse(token, status::BAD_BUFFER);
+    };
+    if (submission.length as usize) < METRICS_BYTES {
+        return refuse(token, status::BAD_BUFFER);
+    }
+    let Some(record) = crate::world::metrics(node, process.here.world) else {
+        return refuse(token, status::DEAD);
+    };
+    if buffer.write(at, &record.encode()) {
+        answer(token, METRICS_BYTES as u64)
+    } else {
+        refuse(token, status::BAD_BUFFER)
     }
 }
 

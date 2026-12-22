@@ -19,7 +19,7 @@ use crate::channel::{self, ArmRefusal, Endpoint, Moved, NONE_MOVED, NONE_RECEIVE
 use crate::handle::{Reservations, TableRef};
 use crate::object::ObjectRef;
 use crate::thread::{self, Thread, ThreadContext, ThreadRef};
-use crate::world::{self, World};
+use crate::world::{self, World, tally};
 
 pub(crate) const RIGHTS: Rights = Rights::TRANSFER.union(Rights::WRITE);
 
@@ -421,6 +421,8 @@ fn claim(
             })
         });
     assert!(copied, "a reply left the room its caller declared");
+    tally::sent(world.node(), bytes.len());
+    tally::received(there.node(), bytes.len());
     {
         let mut stage = call.stage.lock_leaf();
         let Some(stage) = stage.as_mut() else {
