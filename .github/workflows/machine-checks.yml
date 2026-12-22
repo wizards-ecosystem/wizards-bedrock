@@ -1,42 +1,38 @@
-name: Nested VMX
+name: Machine checks
 
 on:
   workflow_dispatch:
     inputs:
-      task:
-        description: Task to run under KVM
-        type: choice
-        options:
-          - vmx-smoke
-        default: vmx-smoke
+      tasks:
+        description: JSON array of xtask command lines, one job each
+        type: string
+        default: '["vmx-smoke"]'
 
 permissions:
   contents: read
 
-concurrency:
-  group: nested-vmx-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  nested-vmx:
+  machine:
+    name: ${{ matrix.task }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJSON(inputs.tasks) }}
     container:
       image: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
-      options: --device /dev/kvm
+      options: --privileged
     env:
       QEMU_FIRMWARE_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
       QEMU_FIRMWARE_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
+      TASK: ${{ matrix.task }}
     steps:
-      - name: Report the processor
-        run: |
-          grep -m1 'model name' /proc/cpuinfo
-          grep -m1 -ow -e vmx -e svm /proc/cpuinfo || true
-          cat /sys/module/kvm_intel/parameters/nested || true
       - name: Install QEMU and the build tools
         run: |
+          grep -m1 'model name' /proc/cpuinfo
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl gcc git libc6-dev ovmf qemu-system-x86
+          apt-get install -y --no-install-recommends ca-certificates curl default-jre-headless gcc git libc6-dev ovmf python3 qemu-system-x86 util-linux
           qemu-system-x86_64 --version
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -46,5 +42,5 @@ jobs:
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
           "$HOME/.cargo/bin/rustup" toolchain install
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Run the witness
-        run: cargo xtask ${{ inputs.task }}
+      - name: Run the task
+        run: cargo xtask $TASK

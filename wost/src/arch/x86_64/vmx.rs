@@ -3,7 +3,7 @@ use core::arch::x86_64::__cpuid_count;
 use core::fmt;
 
 use crate::mm::pool::{self, ArenaFrame, ArenaId, Earmark, FrameKind, SealedFrame};
-use crate::mm::slab::ObjectPage;
+use crate::mm::slab::{ObjectPage, Released};
 use crate::sync::ThreadContext;
 
 use super::apic;
@@ -484,6 +484,15 @@ fn owner_page<T>(frame: ArenaFrame, value: T) -> ObjectPage<T, 1> {
     page
 }
 
+fn retire_owner<T>(mut page: ObjectPage<T, 1>) {
+    assert!(
+        matches!(page.release(0, 0), Ok(Released::NowZero)),
+        "a retired guest owner page is still referenced"
+    );
+    page.drop_in_place(0, 0)
+        .unwrap_or_else(|reason| panic!("a retired guest owner page refused removal: {reason}"));
+}
+
 impl GuestPage {
     fn leaf(&self) -> Leaf<'_> {
         match self {
@@ -857,26 +866,18 @@ impl GuestPageSet {
                             entry.page.retire(flush);
                         }
                     }
-                    slot_page.drop_in_place(0, 0).unwrap_or_else(|reason| {
-                        panic!("a retired guest slot page refused removal: {reason:?}")
-                    });
+                    retire_owner(slot_page);
                 }
                 let region_index = chunk_index * REGIONS_PER_CHUNK + region_in_chunk;
                 assert!(
                     directory.write_at(region_index * 8, &[0; 8]),
                     "a retired EPT refused region removal"
                 );
-                region.drop_in_place(0, 0).unwrap_or_else(|reason| {
-                    panic!("a retired guest region refused removal: {reason:?}")
-                });
+                retire_owner(region);
             }
-            chunk.drop_in_place(0, 0).unwrap_or_else(|reason| {
-                panic!("a retired guest chunk refused removal: {reason:?}")
-            });
+            retire_owner(chunk);
         }
-        self.0.drop_in_place(0, 0).unwrap_or_else(|reason| {
-            panic!("a retired guest directory refused removal: {reason:?}")
-        });
+        retire_owner(self.0);
     }
 }
 
