@@ -29,7 +29,10 @@ const QUOTA_RIGHTS: Rights = Rights::TRANSFER.union(Rights::MODIFY);
 const DIRECTORY_RIGHTS: Rights = Rights::TRANSFER
     .union(Rights::ENUMERATE)
     .union(Rights::TRAVERSE);
-const CONSOLE_RIGHTS: Rights = Rights::TRANSFER.union(Rights::WRITE);
+const CONSOLE_RIGHTS: Rights = Rights::DUPLICATE
+    .union(Rights::TRANSFER)
+    .union(Rights::WRITE);
+const TRACE_RIGHTS: Rights = Rights::TRANSFER.union(Rights::READ);
 const INPUT_RIGHTS: Rights = Rights::TRANSFER.union(Rights::READ);
 
 // A boot module handed to the loader: an image role named by its argument.
@@ -62,7 +65,8 @@ pub(crate) fn spawn_loader(
     let input_slot = console_slot + usize::from(console);
     let store_slot = input_slot + usize::from(input);
     let crash_slot = store_slot + usize::from(store_grant.is_some());
-    let count = crash_slot + usize::from(crash_log.is_some());
+    let trace_slot = crash_slot + usize::from(crash_log.is_some());
+    let count = trace_slot + 1;
     if count > roles.len() {
         return Err(Refusal::Limit);
     }
@@ -88,6 +92,7 @@ pub(crate) fn spawn_loader(
     if crash_log.is_some() {
         roles[crash_slot] = role::CRASH_LOG;
     }
+    roles[trace_slot] = role::TRACE;
     let mut message = [0u8; MESSAGE_BYTES as usize];
     let length = bootstrap::encode(
         &roles[..count],
@@ -136,6 +141,7 @@ pub(crate) fn spawn_loader(
             let rights = Rights::TRANSFER.union(Rights::READ);
             moved[store_slot] = Some((ObjectRef::ImageStore, rights));
         }
+        moved[trace_slot] = Some((ObjectRef::Trace, TRACE_RIGHTS));
         if !channel::post_alone(&world, lone, &message[..length], &mut moved) {
             release_moved(&world, &mut moved);
             return Err(Refusal::Limit);

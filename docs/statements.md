@@ -23,7 +23,8 @@ against them. A statement changes only together with the code it governs.
 - **Crash log.** The crash log's bytes belong to no frame record. No allocation, device mapping, DMA
   domain or user mapping names them, and at most one holder in the kernel can touch
   them. A boot reports a recovered panic only when the region holds one complete record, whatever
-  wrote it. A panic is stored only after the earlier record was read and cleared.
+  wrote it. A panic is stored only after the earlier record was read and cleared. Its trace is stored
+  only once the panic is complete, and nothing done for the trace can undo that.
 - **Boot provenance.** Only the memory map the bootloader handed over can start the allocator or
   open firmware memory. No safe caller can build a value that does either.
 
@@ -195,6 +196,9 @@ against them. A statement changes only together with the code it governs.
   finds it counted. A received one is counted before the read or call that takes it completes. A
   read during other work is no snapshot across fields or processors. The count of interrupts, which
   other worlds can raise, is given only to the root.
+- **Trace.** Each processor's ring has one writer at a time, which never waits. A reader gets every
+  record whole and in order, or finds it in the count of lost ones. The trace enters no world but the
+  root, and no record reveals a kernel address.
 
 ## Guests
 

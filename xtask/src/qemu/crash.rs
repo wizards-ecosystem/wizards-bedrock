@@ -57,13 +57,22 @@ fn until_handed_over(machine: &mut Machine, text: &str) -> Result<()> {
         sequence: 1,
         bytes: text.len(),
     };
-    let logged = format!("[warn ] crash-log: {text}");
-    let read = crash_log::agreed(&sha256::digest(text.as_bytes()));
+    let mut handed_text = String::new();
+    let mut traced = 0;
     let (mut reported, mut shown, mut handed) = (false, false, false);
     loop {
         let line = next_line(machine, deadline, "hand the panic to ring 3")?;
         require_no_panic(&line, "second crash probe")?;
-        shown |= line == logged;
+        if let Some(logged) = line.strip_prefix("[warn ] crash-log: ") {
+            if shown {
+                handed_text.push('\n');
+                traced += 1;
+            } else {
+                ensure!(logged == text, "the second boot logged a different text");
+                shown = true;
+            }
+            handed_text.push_str(logged);
+        }
         match read_record(&line)? {
             Some(Record::RecoveredPanic(recovered)) => {
                 ensure!(
@@ -73,12 +82,16 @@ fn until_handed_over(machine: &mut Machine, text: &str) -> Result<()> {
                 reported = true;
             }
             Some(Record::Exit(exit)) if crash_log::is_agreed(exit.status) => {
-                ensure!(exit.status == read, "ring 3 read a different text");
+                ensure!(
+                    exit.status == crash_log::agreed(&sha256::digest(handed_text.as_bytes())),
+                    "ring 3 read a different text"
+                );
                 handed = true;
             }
             Some(Record::Exit(exit)) if exit.status == LOADER_AGREED => {
                 ensure!(reported, "the second boot wrote no recovered-panic record");
-                ensure!(shown, "the second boot logged a different text");
+                ensure!(shown, "the second boot never logged the text");
+                ensure!(traced != 0, "the panic kept no trace record");
                 ensure!(handed, "ring 3 never read the crash log");
                 return Ok(());
             }

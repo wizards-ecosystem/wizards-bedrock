@@ -278,6 +278,7 @@ impl Frozen {
                     return false;
                 };
                 held.commit(&permit, space, 0);
+                process.record_start();
                 held.life.lock_leaf().continuation = Some(self.continuation);
                 held.event.store(self.event, Ordering::Release);
                 true

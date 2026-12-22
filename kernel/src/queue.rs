@@ -44,6 +44,7 @@ mod ring;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod terminal;
+mod trace;
 mod virtio;
 mod work;
 mod world;
@@ -655,6 +656,7 @@ impl Queue {
             Opcode::EventOpen => event::open(process, submission),
             Opcode::EventRead => return event::read(self, submission),
             Opcode::WorldMetrics => world::metrics(self, process, submission),
+            Opcode::TraceRead => trace::read(self, process, submission),
             Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
         })
     }
@@ -1238,6 +1240,14 @@ impl Fields {
             Opcode::Read | Opcode::ImageRead => Self {
                 handle: true,
                 offset: true,
+                length: true,
+                buffer: true,
+                ..none
+            },
+            Opcode::TraceRead => Self {
+                handle: true,
+                second: true,
+                argument: true,
                 length: true,
                 buffer: true,
                 ..none

@@ -12,6 +12,7 @@ use wost::arch::current::usercopy;
 
 use super::vector;
 use crate::thread::{self, ThreadContext};
+use crate::trace::{self, Kind};
 use crate::world::tally::{self, Count};
 
 #[cfg(feature = "selftest")]
@@ -27,8 +28,12 @@ pub(crate) use selftest::{
     smap_survived_the_last_syscall, user_copy_recoveries,
 };
 
-static HANDLERS: interrupt::Handlers =
-    interrupt::Handlers::new(on_trap, on_user_entry, refuse_invalid_user_return);
+static HANDLERS: interrupt::Handlers = interrupt::Handlers::new(
+    on_trap,
+    on_user_entry,
+    refuse_invalid_user_return,
+    on_slow_flush,
+);
 
 pub(crate) fn init() {
     interrupt::init(&HANDLERS, Some(vector::SYSCALL));
@@ -43,8 +48,13 @@ fn on_user_entry(context: &mut ThreadContext, registers: &mut UserRegisters<'_>,
         };
         tally::add(thread.world(), count, 1);
     }
+    if let UserEntry::Fault(_, address) = entry {
+        let cause = u64::from(registers.vector()) | registers.error_code() << u32::BITS;
+        trace::record(Kind::Fault, cause, address);
+    }
     match entry {
         UserEntry::Call => {
+            trace::record(Kind::Call, registers.rax(), 0);
             #[cfg(feature = "selftest")]
             observe_syscall_entry(registers);
             crate::user::call(context, registers);
@@ -76,6 +86,10 @@ fn on_user_entry(context: &mut ThreadContext, registers: &mut UserRegisters<'_>,
     thread::prepare_user_return(context);
 }
 
+fn on_slow_flush(waiting_for: u64) {
+    trace::record(Kind::SlowFlush, waiting_for, 0);
+}
+
 fn refuse_invalid_user_return(
     context: &mut ThreadContext,
     registers: &UserRegisters<'_>,
@@ -90,6 +104,10 @@ fn refuse_invalid_user_return(
 // Nothing here logs: a fault may arrive under a held lock, and the console lock could deadlock.
 fn on_trap(frame: &TrapFrame) -> TrapExit {
     let cause = TrapCause::decode(frame.vector(), frame.error_code());
+    // Only a maskable vector records here, which no record in progress on this processor admits.
+    if let TrapCause::Interrupt(vector) = cause {
+        trace::record(Kind::Interrupt, vector.into(), frame.is_from_user().into());
+    }
     match cause {
         TrapCause::Fault(trap_cause::Fault::Breakpoint) => TrapExit::resume(),
 

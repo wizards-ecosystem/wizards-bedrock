@@ -2,12 +2,15 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use tlb_generation::{Action, CpuSet, Extent, Shootdown, advance, catch_up};
 
-use super::super::{interrupt, percpu};
+use super::super::{cpu, interrupt, percpu};
 use super::AddressSpaceRoots;
 use crate::sync::ThreadContext;
 
 // Every shootdown takes the next generation; a processor records the newest one it flushed for.
 static REQUESTED: AtomicU64 = AtomicU64::new(0);
+
+// Counter ticks a flush may wait before it is reported: about a millisecond at 1 GHz.
+const SLOW_TICKS: u64 = 1 << 20;
 
 // Processors that may hold a stale translation, by index, and the generation each must reach.
 #[derive(PartialEq, Eq, Debug)]
@@ -59,7 +62,17 @@ impl Flush {
         );
         // A merged token may name a processor that answered an older generation; ask it again.
         percpu::send_shootdown(self.laggards());
-        while !self.is_complete() {
+        let start = cpu::timestamp();
+        let mut reported = false;
+        loop {
+            let laggards = self.laggards();
+            if laggards == 0 {
+                return;
+            }
+            if !reported && cpu::timestamp().wrapping_sub(start) > SLOW_TICKS {
+                reported = true;
+                (interrupt::handlers().on_slow_flush)(laggards);
+            }
             core::hint::spin_loop();
         }
     }

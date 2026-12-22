@@ -514,6 +514,7 @@ dependencies = [
  "packet-ring",
  "socket-abi",
  "tmpfs",
+ "trace-ring",
  "virtio",
  "witness-rt",
 ]
@@ -590,6 +591,10 @@ version = "0.5.0"
 dependencies = [
  "vstd",
 ]
+
+[[package]]
+name = "trace-ring"
+version = "0.5.0"
 
 [[package]]
 name = "trap-cause"
@@ -821,6 +826,7 @@ dependencies = [
  "service-tree",
  "stack-layout",
  "timebase",
+ "trace-ring",
  "trap-cause",
  "virtio",
  "wake-state",

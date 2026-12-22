@@ -20,6 +20,7 @@ use crate::handle::TableRef;
 use crate::queue::QueueRef;
 use crate::space::Space;
 use crate::thread::{self, SpawnError, Start, ThreadContext, ThreadRef};
+use crate::trace::{self, Kind};
 use crate::user::Launch;
 use crate::world::{MappingPermit, Recording, World, registry};
 
@@ -371,6 +372,14 @@ impl ProcessRef {
 
     pub(crate) const fn world(self) -> NodeRef {
         self.world
+    }
+
+    fn record_start(self) {
+        trace::record(Kind::ProcessStarted, self.traced(), 0);
+    }
+
+    fn traced(self) -> u64 {
+        trace::named(self.world, self.process.to_bits())
     }
 
     pub(crate) fn hold(self) -> Option<(Hold<World>, Hold<Process>)> {

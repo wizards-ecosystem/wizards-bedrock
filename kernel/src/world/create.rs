@@ -7,6 +7,7 @@ use wost::arch::current::cpu::CounterAccess;
 
 use super::{Donation, Time, World, WorldKey, registry, teardown};
 use crate::thread::ThreadContext;
+use crate::trace::{self, Kind};
 use crate::{random, timepage};
 
 // What a parent gives a child: frames of each colour in the mask (0 for the parent's), limits,
@@ -121,7 +122,14 @@ pub(super) fn create_keyed(
             CreationStep::Refused(cause) | CreationStep::Unwound(cause) => {
                 return Err(cause.into());
             }
-            CreationStep::Published => return Ok(child.node()),
+            CreationStep::Published => {
+                trace::record(
+                    Kind::WorldCreated,
+                    child.node().node.into(),
+                    parent.node.into(),
+                );
+                return Ok(child.node());
+            }
         };
         let Ok(next) = creation.next(event) else {
             panic!("world creation took an event its step does not admit");

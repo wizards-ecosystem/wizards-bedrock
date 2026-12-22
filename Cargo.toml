@@ -54,6 +54,7 @@ members = [
     "libs/timebase",
     "libs/tmpfs",
     "libs/tlb-generation",
+    "libs/trace-ring",
     "libs/trap-cause",
     "libs/virtio",
     "libs/virtio-queue",
@@ -124,6 +125,7 @@ default-members = [
     "libs/timebase",
     "libs/tmpfs",
     "libs/tlb-generation",
+    "libs/trace-ring",
     "libs/trap-cause",
     "libs/virtio",
     "libs/virtio-queue",
@@ -197,6 +199,7 @@ stack-layout = { path = "libs/stack-layout" }
 store-publication = { path = "libs/store-publication" }
 timebase = { path = "libs/timebase" }
 tlb-generation = { path = "libs/tlb-generation" }
+trace-ring = { path = "libs/trace-ring" }
 trap-cause = { path = "libs/trap-cause" }
 virtio = { path = "libs/virtio" }
 virtio-queue = { path = "libs/virtio-queue" }

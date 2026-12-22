@@ -56,7 +56,7 @@ fn field<const N: usize>(region: &[u8], at: usize) -> Option<[u8; N]> {
 // Text past the end of the region is cut. The digest goes in last, so a store that stops early
 // leaves no record.
 #[must_use = "a refused store left no record"]
-pub fn store(region: &mut [u8], sequence: u64, thread: &str, body: impl fmt::Display) -> bool {
+pub fn store(region: &mut [u8], sequence: u64, body: impl fmt::Display) -> bool {
     let Some((header, text)) = region.split_first_chunk_mut::<TEXT_AT>() else {
         return false;
     };
@@ -64,7 +64,7 @@ pub fn store(region: &mut [u8], sequence: u64, thread: &str, body: impl fmt::Dis
         into: text,
         length: 0,
     };
-    let _ = write!(SingleLine::new(&mut writer), "thread '{thread}': {body}");
+    let _ = write!(SingleLine::new(&mut writer), "{body}");
     let Ok(length) = u32::try_from(writer.length) else {
         return false;
     };

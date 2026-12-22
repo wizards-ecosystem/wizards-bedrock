@@ -481,6 +481,11 @@ pub(crate) fn counter_ticks(ns: u64) -> u64 {
     published().invert(ns)
 }
 
+// The reading of a counter as `now_ns` counts, whether or not the clock is still trusted.
+pub(crate) fn counter_ns(counter: u64) -> u64 {
+    published().elapsed(ORIGIN.load(Ordering::Relaxed), counter)
+}
+
 // The least reading of the processor's counter at which `now_ns` answers at least this.
 pub(crate) fn counter_at(ns: u64) -> u64 {
     let ticks = counter_ticks(ns);

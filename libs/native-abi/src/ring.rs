@@ -178,6 +178,7 @@ pub enum Opcode {
     WorldRecord,
     LogAdvance,
     WorldMetrics,
+    TraceRead,
     Unknown(u32),
 }
 
@@ -244,6 +245,7 @@ impl Opcode {
             67 => Self::WorldRecord,
             68 => Self::LogAdvance,
             70 => Self::WorldMetrics,
+            71 => Self::TraceRead,
             other => Self::Unknown(other),
         }
     }
@@ -310,6 +312,7 @@ impl Opcode {
             Self::WorldRecord => 67,
             Self::LogAdvance => 68,
             Self::WorldMetrics => 70,
+            Self::TraceRead => 71,
             Self::Unknown(other) => other,
         }
     }

@@ -8,6 +8,7 @@ use wost::mm::pool::{self, ArenaId, Dissolved};
 use super::tally::{self, Count};
 use super::{Killer, WORDS, registry};
 use crate::thread::ThreadContext;
+use crate::trace::{self, Kind};
 use crate::{memory, reaper, space, thread};
 
 // Surrendered frames one dissolve call scrubs and credits.
@@ -44,6 +45,7 @@ fn condemn(node: NodeRef, killer: Option<Killer>) -> Result<bool, KillRefusal> {
         registry::mark_dying(node)
     };
     if killed {
+        trace::record(Kind::WorldKilled, node.node.into(), 0);
         pool::condemn(world.arena);
     }
     drop(world);
@@ -143,6 +145,7 @@ pub(crate) fn step(context: &mut ThreadContext, node: NodeRef, step: WorldStep) 
             paging::recall_borrowed().wait(context);
             let progress = dissolve(&remains.path, remains.arena);
             if progress == Progress::Done {
+                trace::record(Kind::WorldEnded, node.node.into(), 0);
                 for killer in remains.killers.into_iter().flatten() {
                     killer.queue.complete_kill(killer.pending, killer.id);
                 }

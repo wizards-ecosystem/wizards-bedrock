@@ -195,6 +195,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `timebase` | ticks to nanoseconds by multiply and shift |
 | `tmpfs` | mutable files owned by a ring 3 server |
 | `tlb-generation` | shootdown generations, CPU sets, PCID slots and acknowledgements |
+| `trace-ring` | trace records and the per-processor ring that overwrites its oldest and counts what a reader lost |
 | `trap-cause` | exception vector and error-code decoding |
 | `virtio` | VirtIO PCI transport descriptions |
 | `vtd` | VT-d registers, tables and invalidation |

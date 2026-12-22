@@ -52,6 +52,7 @@ mod thread;
 mod time;
 mod timepage;
 mod tmpfs;
+mod trace;
 mod user;
 mod vfs;
 mod virtio_pci;

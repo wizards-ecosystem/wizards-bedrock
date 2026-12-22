@@ -25,6 +25,7 @@ mod stored_image;
 mod supervisor;
 mod terminal;
 mod tmpfs;
+mod trace;
 mod worlds;
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -133,6 +134,12 @@ fn behave(entry: &Entry) -> u64 {
     }
     if entry.argument() == witness::behaviour::METERED {
         return match metrics::run(entry) {
+            Ok(()) => AGREED,
+            Err(failure) => failure.exit_status(),
+        };
+    }
+    if entry.argument() == witness::behaviour::TRACE_EXPORTER {
+        return match trace::run(entry) {
             Ok(()) => AGREED,
             Err(failure) => failure.exit_status(),
         };

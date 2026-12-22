@@ -267,11 +267,15 @@ pub type UserEntryHandler = fn(&mut ThreadContext, &mut UserRegisters<'_>, UserE
 
 pub type InvalidReturnHandler = fn(&mut ThreadContext, &UserRegisters<'_>, UserReturnError) -> !;
 
+// Takes the processors, by index, that have kept a flush waiting past its bound.
+pub type SlowFlushHandler = fn(u64);
+
 #[derive(Debug)]
 pub struct Handlers {
     on_trap: Handler,
     on_user_entry: UserEntryHandler,
     on_invalid_return: InvalidReturnHandler,
+    pub(super) on_slow_flush: SlowFlushHandler,
 }
 
 impl Handlers {
@@ -279,11 +283,13 @@ impl Handlers {
         on_trap: Handler,
         on_user_entry: UserEntryHandler,
         on_invalid_return: InvalidReturnHandler,
+        on_slow_flush: SlowFlushHandler,
     ) -> Self {
         Self {
             on_trap,
             on_user_entry,
             on_invalid_return,
+            on_slow_flush,
         }
     }
 }
@@ -683,7 +689,7 @@ fn flags() -> u64 {
     value
 }
 
-fn handlers() -> &'static Handlers {
+pub(super) fn handlers() -> &'static Handlers {
     let registered = HANDLERS.load(Ordering::Acquire);
     if registered.is_null() {
         cpu::halt_forever();

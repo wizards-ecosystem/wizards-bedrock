@@ -335,6 +335,7 @@ fn build(
             return false;
         };
         held.commit(permit, space, handle);
+        process.record_start();
         true
     };
     let spawned = thread::spawn_in_space(

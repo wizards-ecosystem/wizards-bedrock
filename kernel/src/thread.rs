@@ -23,6 +23,7 @@ use crate::processors::MAX_PROCESSORS;
 use crate::queue::CallSlot;
 use crate::time::{self, NANOSECONDS_PER_MS};
 use crate::timepage::WorldClock;
+use crate::trace::{self, Kind};
 use crate::wait::WaitQueue;
 use crate::world::{self, ThreadPool, World, registry};
 use crate::{mem, rank};
@@ -927,6 +928,8 @@ impl RunQueue {
 
     // `next` leaves the queue and is claimed, so no other processor can pick it or free it.
     fn switch_in(&mut self, cpu: usize, next: Resolved, now: u64) -> Claimed {
+        let left = current().map_or(0, |left| trace::named(left.world, left.id()));
+        trace::record_as(Some(next.at), Kind::Switch, left, self.ready as u64);
         self.active = if self.is_idle(next.at) {
             None
         } else {

@@ -367,6 +367,7 @@ pub(super) struct BootGrants {
     pub(super) image_store: Option<u64>,
     pub(super) stored_image: Option<u64>,
     pub(super) crash_log: Option<u64>,
+    pub(super) trace: Option<u64>,
 }
 
 impl BootGrants {
@@ -382,10 +383,10 @@ impl BootGrants {
     }
 
     fn send(self, session: &mut Session, data: &mut Data, endpoint: u64) -> Result<(), Failure> {
-        let (transfer, traverse) = if self.image.is_some() {
-            (Rights::TRANSFER, Rights::TRAVERSE)
+        let (transfer, traverse, duplicate) = if self.image.is_some() {
+            (Rights::TRANSFER, Rights::TRAVERSE, Rights::DUPLICATE)
         } else {
-            (Rights::NONE, Rights::NONE)
+            (Rights::NONE, Rights::NONE, Rights::NONE)
         };
         let offered = [
             (
@@ -403,7 +404,11 @@ impl BootGrants {
                 self.directory,
                 Rights::ENUMERATE.union(traverse).union(transfer),
             ),
-            (role::CONSOLE, self.console, Rights::WRITE.union(transfer)),
+            (
+                role::CONSOLE,
+                self.console,
+                Rights::WRITE.union(transfer).union(duplicate),
+            ),
             (role::INPUT, self.input, Rights::READ.union(transfer)),
             (
                 role::IMAGE_STORE,
@@ -416,8 +421,9 @@ impl BootGrants {
                 self.crash_log,
                 Rights::READ.union(Rights::MAP),
             ),
+            (role::TRACE, self.trace, Rights::READ.union(transfer)),
         ];
-        let mut roles = [0; 8];
+        let mut roles = [0; 9];
         let mut count = 0;
         let mut message_bytes = [0; message::BYTES_AT];
         for (role, handle, rights) in offered {
@@ -496,6 +502,7 @@ impl BootGrants {
         let mut image_store = None;
         let mut stored_image = None;
         let mut crash_log = None;
+        let mut trace = None;
         for at in (first..sizes_at).step_by(bootstrap::ROLE_BYTES) {
             let index = usize::from(half(at + 2)?);
             if index >= handles {
@@ -528,6 +535,7 @@ impl BootGrants {
                 role::IMAGE_STORE => &mut image_store,
                 role::STORED_IMAGE => &mut stored_image,
                 role::CRASH_LOG => &mut crash_log,
+                role::TRACE => &mut trace,
                 _ => continue,
             };
             if slot.replace(handle()).is_some() {
@@ -546,6 +554,7 @@ impl BootGrants {
             image_store,
             stored_image,
             crash_log,
+            trace,
         })
     }
 }

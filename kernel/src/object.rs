@@ -31,13 +31,16 @@ pub(crate) enum ObjectType {
     NetworkQueue,
     Event,
     Log = 18,
+    Trace = 19,
 }
 
 impl ObjectType {
     pub(crate) const fn per_type_rights(self) -> Rights {
         match self {
             Self::Endpoint | Self::NetworkQueue => Rights::READ.union(Rights::WRITE),
-            Self::File | Self::Input | Self::ImageStore | Self::StoredImage => Rights::READ,
+            Self::File | Self::Input | Self::ImageStore | Self::StoredImage | Self::Trace => {
+                Rights::READ
+            }
             Self::Directory => Rights::TRAVERSE.union(Rights::ENUMERATE),
             Self::Memory => Rights::READ
                 .union(Rights::WRITE)
@@ -73,6 +76,7 @@ impl ObjectType {
             15 => Self::NetworkQueue,
             16 => Self::Event,
             18 => Self::Log,
+            19 => Self::Trace,
             _ => return None,
         })
     }
@@ -121,6 +125,8 @@ pub(crate) enum ObjectRef {
     Event(ProcessRef),
     // A recorded world's log. It never leaves its world, and has one handle.
     Log(Local<Log>),
+    // What every processor did, so it never leaves the root world.
+    Trace,
     // An object whose world died in transit, or that may not enter its holder's world: every use
     // answers `DEAD`.
     Dead(ObjectType),
@@ -147,6 +153,7 @@ impl ObjectRef {
             Self::NetworkQueue(_) => ObjectType::NetworkQueue,
             Self::Event(_) => ObjectType::Event,
             Self::Log(_) => ObjectType::Log,
+            Self::Trace => ObjectType::Trace,
             Self::Dead(kind) => *kind,
         }
     }
@@ -172,6 +179,7 @@ impl ObjectRef {
             | Self::NetworkQueue(_)
             | Self::Event(_)
             | Self::Log(_)
+            | Self::Trace
             | Self::Dead(_) => None,
         }
     }
@@ -197,6 +205,7 @@ impl ObjectRef {
             | Self::NetworkQueue(_)
             | Self::Event(_)
             | Self::Log(_)
+            | Self::Trace
             | Self::Dead(_) => None,
         }
     }
@@ -244,6 +253,7 @@ impl ObjectRef {
                 (22, [world, place, 0])
             }
             Self::Log(log) => (24, [log.to_bits(), 0, 0]),
+            Self::Trace => (25, [0; 3]),
             Self::StoredImage(digest) => {
                 // An immutable image has no world-local reference to release.
                 bytes[0] = 18;
@@ -316,6 +326,7 @@ impl ObjectRef {
             21 => Self::NetworkQueue(NetworkQueue::from_words([first, second])),
             22 => Self::Event(ProcessRef::from_words([first, second])),
             24 => Self::Log(Local::from_bits(first)),
+            25 => Self::Trace,
             _ => return None,
         };
         let origin = if matches!(object, Self::StoredImage(_)) {
@@ -349,6 +360,7 @@ impl ObjectRef {
             | Self::ImageStore
             | Self::StoredImage(_)
             | Self::Event(_)
+            | Self::Trace
             | Self::Dead(_) => true,
             Self::Reply(_)
             | Self::Input
@@ -381,6 +393,7 @@ impl ObjectRef {
             | Self::StoredImage(_)
             | Self::NetworkQueue(_)
             | Self::Event(_)
+            | Self::Trace
             | Self::Dead(_) => {}
         }
     }

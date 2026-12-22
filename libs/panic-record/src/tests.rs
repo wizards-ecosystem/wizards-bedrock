@@ -17,10 +17,10 @@ fn a_hostile_body_cannot_forge_the_terminal_record() {
 fn only_a_complete_stored_record_reads_back() {
     let mut region = [0xa5; 128];
     assert_eq!(Stored::read(&region), None);
-    assert!(store(&mut region, 7, "main", "first\nsecond \u{1b}"));
+    assert!(store(&mut region, 7, "first\nsecond \u{1b}"));
     let stored = Stored {
         sequence: 7,
-        text: "thread 'main': first\\nsecond ?",
+        text: "first\\nsecond ?",
     };
     assert_eq!(Stored::read(&region), Some(stored));
 
@@ -34,9 +34,9 @@ fn only_a_complete_stored_record_reads_back() {
         assert_eq!(Stored::read(&region[..length]), None, "{length} bytes");
     }
 
-    assert!(store(&mut region, 8, "main", "long ".repeat(40)));
+    assert!(store(&mut region, 8, "long ".repeat(40)));
     let cut = Stored::read(&region).unwrap();
     assert_eq!(cut.sequence, 8);
     assert_eq!(cut.text.len(), region.len() - 56);
-    assert!(format!("thread 'main': {}", "long ".repeat(40)).starts_with(cut.text));
+    assert!("long ".repeat(40).starts_with(cut.text));
 }

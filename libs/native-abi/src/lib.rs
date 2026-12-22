@@ -42,6 +42,8 @@ pub mod limits {
     // Bytes and moved handles of one channel message, and the span of its descriptor.
     pub const MESSAGE_BYTES: u32 = 2048;
     pub const MESSAGE_HANDLES: u32 = 16;
+    // Processors a trace can have a ring for.
+    pub const TRACE_RINGS: u32 = 16;
     pub const MESSAGE_SPAN: usize = super::message::BYTES_AT + MESSAGE_BYTES as usize;
     // Pending `Wait`s on one process, prepaid in its observation.
     pub const OBSERVERS: u32 = 4;
@@ -142,7 +144,7 @@ pub mod bootstrap {
     pub const MAGIC: u32 = 0x5342_5A57;
     // A reader refuses another major and ignores a larger minor.
     pub const MAJOR: u16 = 1;
-    pub const MINOR: u16 = 3;
+    pub const MINOR: u16 = 4;
     pub const HEADER_BYTES: usize = 32;
     pub const ROLE_BYTES: usize = 4;
     pub const IMAGE_SIZE_BYTES: usize = size_of::<u64>();
@@ -172,6 +174,7 @@ pub mod bootstrap {
         pub const IMAGE_STORE: u16 = 8;
         pub const STORED_IMAGE: u16 = 9;
         pub const CRASH_LOG: u16 = 10;
+        pub const TRACE: u16 = 11;
     }
 
     pub fn encode(
@@ -242,8 +245,8 @@ pub mod bootstrap {
     }
 }
 
-// The object of a `CRASH_LOG` role: the text's byte count as a little-endian `u64`, then the text of
-// an earlier boot's panic in printable ASCII.
+// The object of a `CRASH_LOG` role: the text's byte count as a little-endian `u64`, then an
+// earlier boot's panic on one line of printable ASCII and a line for each trace record it kept.
 pub mod crash_log {
     pub const TEXT_AT: usize = size_of::<u64>();
 }
@@ -652,6 +655,7 @@ pub mod witness {
         pub const SUPERVISOR_CRASH_LOG: u64 = 54;
         pub const RECORDED: u64 = 90;
         pub const METERED: u64 = 100;
+        pub const TRACE_EXPORTER: u64 = 101;
     }
 
     // The supervisor's status after it read a crash log: a tag over the start of the text's SHA-256.

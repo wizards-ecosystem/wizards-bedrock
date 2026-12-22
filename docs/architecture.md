@@ -611,6 +611,49 @@ A world handle enters only its own world or an ancestor's, so only those read th
 every field that the world's own programs cause. Interrupts include those for other worlds' devices
 and timers, so the root alone gets that count. For any other reader its flag is clear and it is zero.
 
+The trace (`kernel/src/trace.rs`, over `libs/trace-ring`) keeps the last 1024 events of every
+processor, always on. Each processor has one 32 KiB ring in zeroed kernel memory, and a full ring
+overwrites its oldest record. A record is four little-endian words: the kind (bits 0 to 7), the
+processor (8 to 15), the world's node (16 to 31) and the thread's place in its world (32 to 63);
+the time; and two arguments. A ring holds the processor's own counter as the time, and a read turns
+it into nanoseconds of the kernel's clock. A name in the table is a node in bits 32 to 47 over a
+place in bits 0 to 31. Generations are left out, so a name can return after its world, thread or
+process ended.
+
+| Kind | Event | First | Second | What it tells |
+|---:|---|---|---|---|
+| 1 | context switch, by the thread that comes in | name of the thread that leaves | threads ready on the queue | who holds a processor, and who waits for it |
+| 2 | gate call from ring 3 | call number | 0 | the last thing a stuck or dead thread asked for |
+| 3 | fault in ring 3 | vector, with the error code from bit 32 | address of a page fault | why a program died, or why it is slow |
+| 4 | interrupt | vector | 1 if it met ring 3 | a storm, or a device or timer that went quiet |
+| 5 | world created | its node | its parent's node | whose node this is from here on |
+| 6 | world killed | its node | 0 | where its teardown started |
+| 7 | world ended, its frames given back | its node | 0 | how long the teardown took |
+| 8 | process started | its name | 0 | whose threads follow |
+| 9 | process ended | its name, with the `Wait` kind from bit 48 | the `Wait` detail | how it ended |
+| 10 | flush still waiting after 2^20 counter ticks, once for each wait | processors that have not answered, by bit | 0 | which processor holds up a revocation or an unmap |
+
+A translation shootdown, a stop request and a fault in ring 0 leave no record. The first would fill
+the rings, and the panic report covers the other two.
+
+A processor's ring has one writer. `trace::record` turns interrupts off, chooses the ring, reads the
+counter, writes and restores the flag. So the thread cannot move to another processor between the
+choice and the write, and no interrupt handler can write in between. Exception handlers do not record:
+a ring 3 fault is recorded by the thread that took it, once it runs with interrupts on. A record
+takes no lock, allocates nothing and writes only its own processor's lines and the interrupt ledger
+of its thread. In a release build it is about 170 instructions from a thread and 140 from an interrupt
+or a switch, with one `LFENCE` and one `RDTSC` among them.
+
+A reader never stops the writer. The writer publishes how many records it has begun before it touches
+a slot, and how many it has ended after. A reader takes the ended count, copies, and then reads the
+begun count. A record whose slot had been taken again by then is dropped and counted as lost, so a
+reader gets each record whole or knows that it is missing. A reader writes nothing in the ring.
+
+The trace shows raw host time and what every world does and when. So one object names it, only the
+kernel's bootstrap message hands it out, and the object cannot enter a world other than the root:
+the handle has `READ` and `TRANSFER`, a move into another world is refused, and it has no
+`DUPLICATE`. No record reveals a kernel address.
+
 Every queue link, sleeper link and the running and idle threads are holds of the thread's record and
 world, so a decision reaches each thread without the registry and its locks; a thread holds its
 world only while it is queued, asleep or running, which is never past the point teardown already
@@ -699,19 +742,28 @@ After the serial record and before its closing line, the reporter stores the pan
 closing line means that the store has ended. It takes the region with one atomic swap, so it waits
 for nothing, allocates nothing, maps nothing and touches no device. The stored form
 (`panic_record::store`) is a SHA-256 digest, a magic, a version, a length, a sequence number and the
-thread and message on one line of printable ASCII, cut at the end of the region. The digest covers
-everything after it, so a store that a second fault or a reset cut short reads as no record.
+thread and message on one line of printable ASCII, cut at the end of its half of the region. The
+digest covers everything after it, so a store that a second fault or a reset cut short reads as no
+record.
+
+The region has two halves, each with a record of this form. The panic takes the first. Once it is
+complete and written back, the reporter stores the newest 8 trace records of each processor in the
+second, under the same sequence number, in the text form of `trace_ring::Record`. It loads the rings
+of the stopped processors and takes no lock. A fault there loses the trace and the closing line,
+never the panic. A processor stopped inside a record left that record unpublished.
+
 `commit` writes every line of the region back with `CLFLUSH` and a fence, because an INIT keeps the
 caches but a platform reset discards them. The record survives a reset that keeps memory powered and
 firmware that leaves the region alone, and nothing more.
 
 The next boot treats the region as hostile bytes. Anything but a complete record is no record. A
-good one is written as a `recovered-panic` boot record and a `crash-log:` line and copied for ring 3
-(section 7). The region is then cleared, and only then can this boot's panics be stored. A panic
-before that point leaves the earlier record for the next boot. One after it replaces the earlier
-record, which by then is only in the serial log. So the recovered panic is the latest one stored,
-which need not be the last boot's. The sequence number grows by one for each stored panic and starts
-again at 1 after a boot that stored none.
+good one is written as a `recovered-panic` boot record and a `crash-log:` line, with a further line
+for each trace record stored beside it, and copied for ring 3 (section 7). The region is then
+cleared, and only then can this boot's panics be stored. A panic before that point leaves the
+earlier record for the next boot. One after it replaces the earlier record, which by then is only in
+the serial log. So the recovered panic is the latest one stored, which need not be the last boot's.
+The sequence number grows by one for each stored panic and starts again at 1 after a boot that
+stored none.
 
 The TSC is the clock and the local APIC timer is a one-shot alarm (`kernel/src/time.rs`). The alarm
 is armed only for the next slice end, sleeper deadline or world clock refresh, so an idle kernel
@@ -786,7 +838,7 @@ per-type rights are `READ` (8), `WRITE` (9), `EXECUTE` (10), `MAP` (11), `TRAVER
 `ENUMERATE` (13) and `MODIFY` (14). An undefined bit is refused, never masked. The object types are
 an `Endpoint`, a `File`, a `Directory`, a memory object, a world, a reply right, a staged space, a
 process observation, a code quota, the console, its input, the image store, a stored image, a
-snapshot, a guest, a network queue, a process event and the log of a recorded world
+snapshot, a guest, a network queue, a process event, the log of a recorded world and the trace
 (`kernel/src/object.rs`).
 
 Each process's table is an object in its world's table pool (`kernel/src/handle.rs`). Its capacity
@@ -830,8 +882,8 @@ table lock, each needing `TRANSFER` and keeping the rights the descriptor names 
 holds, then commits the message into the peer's inbox under the peer's lock. A full inbox answers
 `FULL`, a closed peer `PEER_CLOSED`, a peer that kept moving between worlds through the write
 `BUSY`, and moving the receiving endpoint into its own inbox `DENIED`, as does moving a sealable
-memory object, a guest, or another world's object, into another world, or a world handle into a
-world that is neither it nor an ancestor; each restores every taken handle with its value and
+memory object, a guest, the trace, or another world's object, into another world, or a world handle
+into a world that is neither it nor an ancestor; each restores every taken handle with its value and
 rights. A writing endpoint that left its table in a message meanwhile answers `BAD_HANDLE`. A
 committed message's handles are erased from the writer's table, and each object's strong reference
 moves with it, held by the inbox until a reader installs it. The writer reaches the peer only under
@@ -1024,6 +1076,7 @@ that read and the call ends the wait at once.
 | 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). With flag bit 0 `REPLAY` it instead replays the log whose `Start` the object already holds at byte 0, and `second` is zero. Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover and for a `Start` of another snapshot or ABI, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
 | 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument`, or in a replay hands over the bytes written before it, and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the root cannot have reached, `DEAD` once the log has ended at `second`, with the last record's number in `value` and in `extra` why a replay stopped (`replay::check`, 0 for no fault), and `NO_ROOM` without a free pending slot |
 | 70 | `WorldMetrics` | writes the 80-byte record of `native_abi::metrics` for the world `handle` (`INSPECT`), or the caller's for 0, into `buffer` at `at`; completes with the record's size. A `length` below it, or a range outside the buffer, answers `BAD_BUFFER`, and a world that is not live `DEAD` |
+| 71 | `TraceRead` | copies whole 32-byte records of processor `argument` from the trace `handle` (`READ`), from position `second` on, into `length` bytes of `buffer` at `at`. Completes with the next position, and in `extra` how many records before it were overwritten unread; the rest of the distance was copied. Answers `NOT_FOUND` for a processor number of 16 or more, `DENIED` for a position past the newest record and `BAD_BUFFER` for less room than one record |
 
 The receipt pins the digest, stored length and expanded length. The archive binds the native entry and ring versions,
 resource limits, clock policy and elapsed time to the saved process set. Each process carries its
@@ -2097,8 +2150,9 @@ world: it copies the loader module into an object sealed for execution, mapped w
 read-only handle, an exact byte count and a filename. The message also carries the root world
 without `KILL`, the root's code quota, the FAT root directory if mounted, and the available
 console and keyboard handles. When the boot recovered a panic, role 10 (`CRASH_LOG`) carries a
-sealed read-only object that holds the text's byte count and the text. The loader passes it to the
-supervisor, which prints it to its console and closes it. The box manager leaves it unread.
+sealed read-only object that holds a byte count, the panic and its trace records, one to a line. The
+loader passes it to the supervisor, which prints it to its console and closes it. Role 11 (`TRACE`)
+carries the trace with `TRANSFER READ`. The box manager leaves both unread.
 
 The observation (`kernel/src/process/observation.rs`) is an object in the spawner's world, the root
 for a kernel spawn, paid from the spawner's arena. The spawner holds it strongly and the process
@@ -2123,6 +2177,12 @@ and transfers both endpoints through the supervisor. The supervisor removes the 
 passes the live endpoints to a successor, which reads the queued traffic in order and sends a new
 message over the same pair. Every child world is killed and its handle closed before the
 supervisor reports agreement.
+
+The supervisor gives the trace to an exporter (`witness/ring3/src/trace.rs`), a process of the root
+world that holds only that handle and a duplicate of the console's. The exporter drains every
+processor's ring three times, 10 ms apart, and prints for each the records read, the records lost and
+the newest four records. Printing them all would fill the trace again. It fails if a record names
+another processor, goes back in time or is malformed, or if its own calls are missing.
 
 The loader hands the supervisor the boot directory with rights to enumerate it and to open what it
 holds. The supervisor enumerates the directory when it is mounted. It starts a ring 3 terminal with
@@ -2734,8 +2794,9 @@ self-test name failures for the message only.
 `cargo xtask crash-log-check` is outside the gate. It boots a kernel built with the `crash-probe`
 feature, which panics once a program has made a call, unless the boot recovered a panic. It then
 resets the machine over QMP with its memory kept. The second boot must write the `recovered-panic`
-record and log the same text, and the supervisor must exit with a status made from the SHA-256 of
-the text it read. The image builder refuses a shipped image that carries the feature's marker.
+record and log the same text with at least one trace record, and the supervisor must exit with a
+status made from the SHA-256 of all the text it read. The image builder refuses a shipped image that
+carries the feature's marker.
 
 ## 12. Models
 

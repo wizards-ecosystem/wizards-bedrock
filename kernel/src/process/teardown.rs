@@ -5,8 +5,12 @@ use world_tree::{ProcessStep, Progress, WorldState};
 use super::observation::observe;
 use super::{Process, ProcessRef, status_of};
 use crate::thread::ThreadContext;
+use crate::trace::{self, Kind};
 use crate::world::{World, registry};
 use crate::{info, warn};
+
+// A world's node takes sixteen bits above a process's place, and how it ended goes above both.
+const ENDING_SHIFT: u32 = 48;
 
 pub(super) fn finish(here: ProcessRef, context: &mut ThreadContext) -> bool {
     let Some((world, process)) = here.hold() else {
@@ -20,7 +24,7 @@ pub(super) fn finish(here: ProcessRef, context: &mut ThreadContext) -> bool {
                 crate::virtio_pci::driver::NETWORK.stop_process(here);
                 crate::e1000e::stop_process(here);
                 crate::nvme_driver::stop_process(here);
-                exit(&world, &process)
+                exit(here, &world, &process)
             }
             ProcessStep::Quiesce => quiesce(&process),
             ProcessStep::AbandonQueue => abandon(&process),
@@ -50,7 +54,7 @@ pub(super) fn finish(here: ProcessRef, context: &mut ThreadContext) -> bool {
 }
 
 // P0: the status is fixed once, then written where the spawner observes it.
-fn exit(world: &World, process: &Process) -> Progress {
+fn exit(here: ProcessRef, world: &World, process: &Process) -> Progress {
     let status = {
         let mut life = process.life.lock_leaf();
         let status = status_of(life.ending);
@@ -61,6 +65,11 @@ fn exit(world: &World, process: &Process) -> Progress {
         status
     };
     let (kind, detail) = super::observation::ending(status);
+    trace::record(
+        Kind::ProcessEnded,
+        here.traced() | kind << ENDING_SHIFT,
+        detail,
+    );
     if let Some(recording) = world.recording() {
         recording.end(kind, detail);
     }
