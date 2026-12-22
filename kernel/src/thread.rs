@@ -730,8 +730,8 @@ impl RunQueue {
         // Only while a program's thread runs, so an idle kernel still takes no alarm.
         let clock_refresh = running
             .owner
-            .and_then(|_| clock_of(running.at.world).refresh_interval_ns())
-            .map(|interval| now.saturating_add(interval));
+            .is_some()
+            .then(|| now.saturating_add(clock_of(running.at.world).refresh_interval_ns()));
         // Every sleeper is due once the clock is revoked.
         let earliest_sleeper = self.sleepers.as_ref().and_then(|first| {
             if time::is_calibrated() {

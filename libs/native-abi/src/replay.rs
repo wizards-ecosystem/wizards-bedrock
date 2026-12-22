@@ -20,6 +20,7 @@ pub enum Kind {
     Return = 5,
     Random = 6,
     End = 8,
+    Reply = 9,
 }
 
 impl Kind {
@@ -32,6 +33,7 @@ impl Kind {
             5 => Self::Return,
             6 => Self::Random,
             8 => Self::End,
+            9 => Self::Reply,
             _ => return None,
         })
     }
@@ -192,6 +194,8 @@ pub enum Event<'a> {
         inbound: &'a [u8],
     },
     Random(&'a [u8]),
+    // How the reply half of a `ReplyReceive` ended, which decides whether its right is spent.
+    Reply(u32),
     End {
         kind: u64,
         detail: u64,
@@ -205,6 +209,7 @@ impl<'a> Event<'a> {
             Kind::BlockCommit => return None,
             Kind::Start => Self::Start(Start::decode(payload)?),
             Kind::Time => Self::Time(u64::from_le_bytes(payload.try_into().ok()?)),
+            Kind::Reply => Self::Reply(u32::from_le_bytes(payload.try_into().ok()?)),
             Kind::Completion => {
                 let (entry, inbound) = payload.split_first_chunk::<COMPLETION_BYTES>()?;
                 if !is_inbound(inbound) {
@@ -294,7 +299,7 @@ mod tests {
         for cut in 0..START_BYTES {
             assert_eq!(Record::prefix(&stream[..cut]), Err(Fault::Short));
         }
-        stream[5] = 7;
+        stream[5] = 0;
         assert_eq!(Record::prefix(&stream), Err(Fault::Malformed));
         for payload in [&[0; 63][..], &[0; 64], &[0xFF; 64], &[0; 65]] {
             assert!(Event::decode(record(Kind::Start, 1, payload)).is_none());

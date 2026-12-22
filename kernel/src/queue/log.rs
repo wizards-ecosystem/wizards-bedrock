@@ -58,14 +58,16 @@ pub(super) fn serve(
 
 impl QueueRef {
     // The log's writer moved or ended; the reader learns it at its next ring wait.
-    pub(crate) fn log_advanced(self, moved: Local<Log>) {
+    pub(crate) fn log_advanced(self, moved: Local<Log>, state: &Log) {
         let Some(queue) = self.hold() else {
             return;
         };
         let mut reading = false;
         for entry in queue.pending.lock_leaf().slots.iter_mut().flatten() {
-            if let PendingKind::LogAdvance { log, ready, .. } = &mut entry.kind
+            // The reader may have seen this move already and be waiting for the next.
+            if let PendingKind::LogAdvance { log, after, ready } = &mut entry.kind
                 && *log == moved
+                && state.advanced(*after).is_some()
             {
                 *ready = true;
                 reading = true;

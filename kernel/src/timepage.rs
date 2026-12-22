@@ -166,9 +166,9 @@ impl WorldClock {
         Epoch(self.epoch.load(Ordering::Acquire))
     }
 
-    // `None` where no interrupt may move the page.
-    pub(crate) fn refresh_interval_ns(&self) -> Option<u64> {
-        (!self.is_recorded()).then(|| self.precision_ns().max(MIN_REFRESH_NS))
+    // Kept for a recorded world too, whose killed program may enter the kernel in no other way.
+    pub(crate) fn refresh_interval_ns(&self) -> u64 {
+        self.precision_ns().max(MIN_REFRESH_NS)
     }
 
     pub(crate) fn precision_ns(&self) -> u64 {

@@ -1194,9 +1194,11 @@ granted to it.
 
 The log is a byte ring over a sealable memory object of the root, which no other world can map. The
 kernel keeps a reference and a writer on it, so closing its handle does not free it and a seal
-answers `BUSY`. The kernel and the root each have a position, counted in bytes from the start of the
-stream; a byte lies at its position modulo the object's size. The kernel never reads the log back,
-and `LogAdvance` refuses a root position below the last one or past the kernel's.
+answers `BUSY`. The root gives each log an object of its own; two logs over one object overwrite
+each other, which harms only the root's own records. The kernel and the root each have a position,
+counted in bytes from the start of the stream; a byte lies at its position modulo the object's size.
+The kernel never reads the log back, and `LogAdvance` refuses a root position below the last one or
+past the kernel's.
 
 The stream is a run of `native_abi::replay` records, the format of the block receipts in section 8.
 Sequence numbers start at 1 and rise by one. `Record::prefix` splits the first record off a stream
@@ -1211,13 +1213,16 @@ and `Event::decode` checks its payload. Integers are little endian.
 | 5 | `Return` | the call number and `rax`, then what `Call`, `Receive` or `ReplyReceive` left in buffer 0 |
 | 6 | `Random` | up to 256 bytes of a draw |
 | 8 | `End` | the ending's kind and detail, as `Wait` reports them |
+| 9 | `Reply` | the status (`u32`) of the reply half of a `ReplyReceive` |
 
 Bytes from buffer 0 are the descriptor's 32-byte header and, on success, the message. `Start` comes
 first and `End` last. Between them each call writes a `Time`, the completions and random bytes in
-the order the world gets them, another `Time` after each wait and a `Return`. A refused call outside
-the list above leaves no record, since the refusal never varies. The log does not tell a channel
-with both ends inside the world from one that reaches outside: it holds every message read, and the
-only endpoint with an outside peer is the one `WorldRecord` moved in.
+the order the world gets them, another `Time` after each wait and a `Return`. A `Reply` stands
+before the receive that follows it: whether its right is spent depends on the caller outside, and
+the world itself learns only that it was refused. A refused call outside the list above leaves no
+record, since the refusal never varies. The log does not tell a channel with both ends inside the
+world from one that reaches outside: it holds every message read, and the only endpoint with an
+outside peer is the one `WorldRecord` moved in.
 
 Before a call is served, and again after each wait, the thread hands over what it wrote and waits
 until the log has room for the most a call can be told before it next waits, and for the `End`. That
@@ -1719,10 +1724,11 @@ program's thread runs. Spawn takes the target world's clock (`registry::clock`) 
 world's page.
 
 A recorded world's clock moves only in `WorldClock::advance`, once when a call is admitted and once
-after each wait, and each move is logged. `now_ns` returns the value last served, no refresh alarm
-is armed for the world, and a deadline has passed exactly when that value reaches it
-(`decision_ns`). A program that spins on such a page would wait for ever, so the mode word says
-`recorded` and the program must enter the kernel to see time pass.
+after each wait, and each move is logged. `now_ns` returns the value last served, a deadline has
+passed exactly when that value reaches it (`decision_ns`), and the refresh alarm, which still bounds
+how long a killed program can run on, leaves the page alone. A program that spins on such a page
+would wait for ever, so the mode word says `recorded` and the program must enter the kernel to see
+time pass.
 
 ## 7. Processes and the loader
 

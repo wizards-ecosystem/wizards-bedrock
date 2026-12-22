@@ -208,7 +208,7 @@ pub(crate) fn release(owner: &World, local: Local<Log>) {
         }
         log.closed.store(true, Ordering::Release);
         log.room.wake_all();
-        log.reader.log_advanced(local);
+        log.reader.log_advanced(local, &log);
     }
     put(owner, local);
 }
@@ -353,13 +353,13 @@ impl Recording {
         log.published
             .store(log.writer().position, Ordering::Release);
         log.ended.store(true, Ordering::Release);
-        log.reader.log_advanced(self.log);
+        log.reader.log_advanced(self.log, &log);
     }
 
     fn publish(self, log: &Log) {
         let position = log.writer().position;
         if log.published.swap(position, Ordering::AcqRel) != position {
-            log.reader.log_advanced(self.log);
+            log.reader.log_advanced(self.log, log);
         }
     }
 }

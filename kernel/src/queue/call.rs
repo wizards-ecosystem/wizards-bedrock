@@ -3,6 +3,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use channel_state::{CallEvent, CallState, Cell, CellRefusal};
 use native_abi::Rights;
 use native_abi::message::{BYTES, BYTES_AT, DELIVERED, FLAGS_AT, REPLY_REFUSED};
+use native_abi::replay::Kind;
 use native_abi::ring::{Completion, Opcode, SUBMISSIONS, Submission, status};
 use world_tree::NodeRef;
 use wost::mm::pool::{self, ArenaFrame, Earmark, FrameKind};
@@ -876,6 +877,9 @@ impl Queue {
             ..Submission::about(Opcode::Reply, 0, right, 0)
         };
         let replied = reply(self, process, submission).status;
+        if let Some(recording) = self.recording {
+            recording.record(Kind::Reply, &replied.to_le_bytes(), None);
+        }
         drop(held);
         drop(world);
         let received = self.receive(context, (here, table), exchange);

@@ -193,6 +193,7 @@ impl Seen {
                 }
             }
             Event::Return { call, .. } => self.returned |= call == Call::RingEnter,
+            Event::Reply(_) => return Err(Failure::Child),
             Event::Random(bytes) => {
                 self.draw = Some(bytes.try_into().map_err(|_| Failure::Child)?);
             }
