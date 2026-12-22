@@ -365,6 +365,13 @@ number and is added here, as one entry or as an amending id on the entry it chan
   entire busy queue disordered. The insertion splits only an ordered pair, so it adds no
   inversion. Arrivals still append in constant time to keep a batch of wakes from searching
   the list once per wake. Steals take the first off-processor thread in this order.
+- **D-1133** The current task, the trap depth and the held ranks lie in the entry page, and each is
+  read in one load through `GS`. A thread asks for them with interrupts on. When the address of the
+  processor's block came first, a thread that was moved between the two loads read the state of the
+  processor it had left, which could end a correct program without a record or panic the kernel over
+  a lock nobody held wrongly. Turning interrupts off around each read would cost more on every
+  kernel call. A stripped root maps the page, so it shows the address of a task record beside the
+  block's.
 
 ## Memory
 

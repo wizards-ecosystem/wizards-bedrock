@@ -366,11 +366,11 @@ pub fn current_tag() -> Option<[u64; 2]> {
 }
 
 pub fn has_thread() -> bool {
-    percpu::current().current_task.load(Ordering::Acquire) != percpu::NO_THREAD
+    percpu::current_task() != percpu::NO_THREAD
 }
 
 pub(super) fn current_record() -> Option<&'static Record> {
-    let address = percpu::current().current_task.load(Ordering::Acquire);
+    let address = percpu::current_task();
     if address == percpu::NO_THREAD {
         return None;
     }
@@ -566,7 +566,9 @@ fn prepare(next: Claimed, leaving: u8) -> (*mut u64, u64) {
         current.map_or(percpu::NO_THREAD, Record::address),
         Ordering::Relaxed,
     );
-    block.current_task.store(next.address(), Ordering::Release);
+    percpu::entry()
+        .current_task
+        .store(next.address(), Ordering::Release);
 
     // Root, route and privilege stack move together before the target can run.
     let roots = next.page_table();

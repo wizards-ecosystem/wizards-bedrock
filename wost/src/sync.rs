@@ -23,11 +23,11 @@ impl_lock_after!(Unlocked => Leaf);
 
 // Interrupting or switching away while this holds can strand a lock.
 pub(crate) fn holds_spin_lock() -> bool {
-    percpu::current().held_ranks() != HeldRanks::empty()
+    percpu::held_ranks() != HeldRanks::empty()
 }
 
 pub(crate) fn holds_leaf() -> bool {
-    percpu::current().held_ranks().take(LEAF).is_none()
+    percpu::held_ranks().take(LEAF).is_none()
 }
 
 // Thread locks move with their thread when it is preempted, so their ranks are kept per thread.
@@ -36,7 +36,7 @@ fn thread_ranks() -> &'static AtomicU64 {
 }
 
 pub(crate) fn forget_held_ranks(_panic: &PanicToken) {
-    percpu::current().set_held_ranks(HeldRanks::empty());
+    percpu::set_held_ranks(HeldRanks::empty());
     thread_ranks().store(0, Ordering::Relaxed);
 }
 
@@ -186,8 +186,7 @@ impl<L: Level, T> SpinLock<L, T> {
     fn acquire(&self, leaf: bool) -> Result<Option<SpinLockGuard<'_, L, T>>, HeldRanks> {
         // Disable first, or an interrupt after the exchange finds the lock held with interrupts on.
         let interrupts = interrupt::disable();
-        let percpu = percpu::current();
-        let held = percpu.held_ranks();
+        let held = percpu::held_ranks();
         let Some(next) = admit(held, L::RANK, leaf) else {
             interrupts.restore();
             return Err(held);
@@ -197,7 +196,7 @@ impl<L: Level, T> SpinLock<L, T> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         {
             Ok(_) => {
-                percpu.set_held_ranks(next);
+                percpu::set_held_ranks(next);
                 Ok(Some(SpinLockGuard {
                     lock: self,
                     interrupts,
@@ -255,12 +254,11 @@ impl<L: Level, T> DerefMut for SpinLockGuard<'_, L, T> {
 
 impl<L: Level, T> Drop for SpinLockGuard<'_, L, T> {
     fn drop(&mut self) {
-        let percpu = percpu::current();
-        let Some(held) = release(percpu.held_ranks(), L::RANK, self.leaf) else {
+        let Some(held) = release(percpu::held_ranks(), L::RANK, self.leaf) else {
             panic!("lock order: rank {} released but not held", L::RANK);
         };
         // Release, then restore: the other order lets an interrupt reach code that holds the lock.
-        percpu.set_held_ranks(held);
+        percpu::set_held_ranks(held);
         self.lock.locked.store(false, Ordering::Release);
         self.interrupts.restore_in_place();
     }
@@ -276,8 +274,7 @@ pub struct PinGuard<L: Level> {
 impl<L: Level> PinGuard<L> {
     pub fn take() -> Self {
         let interrupts = interrupt::disable();
-        let percpu = percpu::current();
-        let held = percpu.held_ranks();
+        let held = percpu::held_ranks();
         let Some(next) = admit(held, L::RANK, false) else {
             panic!(
                 "lock order: pin rank {} taken while holding ranks {:#x}",
@@ -285,7 +282,7 @@ impl<L: Level> PinGuard<L> {
                 held.bits()
             );
         };
-        percpu.set_held_ranks(next);
+        percpu::set_held_ranks(next);
         Self {
             interrupts,
             level: PhantomData,
@@ -302,11 +299,10 @@ impl<L: Level> fmt::Debug for PinGuard<L> {
 
 impl<L: Level> Drop for PinGuard<L> {
     fn drop(&mut self) {
-        let percpu = percpu::current();
-        let Some(held) = release(percpu.held_ranks(), L::RANK, false) else {
+        let Some(held) = release(percpu::held_ranks(), L::RANK, false) else {
             panic!("lock order: pin rank {} released but not held", L::RANK);
         };
-        percpu.set_held_ranks(held);
+        percpu::set_held_ranks(held);
         self.interrupts.restore_in_place();
     }
 }

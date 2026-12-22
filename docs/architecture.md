@@ -152,16 +152,19 @@ interrupts off.
 Each processor has an entry area in the entry window, at `0xfffffe8000000000` plus 128 KiB per
 processor (`wost/src/arch/x86_64/percpu.rs`). Page 0 is the entry page: its own address, the
 processor's block, its table page and its paired-root route (state, full root, stripped root, task
-stack top and transition stack top), all the entry assembly reads before it switches roots. Page 1
-holds the GDT and TSS. Above them, each over an unmapped guard page, sit the 16 KiB transition stack
-and the double-fault, NMI and machine-check stacks, which the TSS names as IST1 to IST3. Page 22 is
-the guard of the 32 KiB interrupt stack in pages 23 to 30. The entry page, the tables and the four
-stacks below form the entry enclave a stripped root copies; the interrupt stack is mapped in the
-full root only, so no stripped root maps it, which the stripped root's leaf count proves. The block
-holds the trap depth, the interrupt stack top, the live frame, the current task, the owner of the
-live interrupt exclusion, the held-rank word and the last user root. Loading an area walks the live
-tables for the interrupt stack's unmapped guard and its writable, non-executable pages before it
-publishes the top; until then the top is zero.
+stack top and transition stack top), all the entry assembly reads before it switches roots. It also
+holds the current task, the trap depth and the held-rank word. A thread asks for these three with
+interrupts on, when it can go on on another processor after any instruction. One load through `GS`
+gives each, where the address of the block and a second load through it could give another
+processor's answer. Page 1 holds the GDT and TSS. Above them, each over an unmapped guard page, sit
+the 16 KiB transition stack and the double-fault, NMI and machine-check stacks, which the TSS names
+as IST1 to IST3. Page 22 is the guard of the 32 KiB interrupt stack in pages 23 to 30. The entry
+page, the tables and the four stacks below form the entry enclave a stripped root copies; the
+interrupt stack is mapped in the full root only, so no stripped root maps it, which the stripped
+root's leaf count proves. The block holds the interrupt stack top, the live frame, the owner of the
+live interrupt exclusion and the last user root. Loading an area walks the live tables for the
+interrupt stack's unmapped guard and its writable, non-executable pages before it publishes the top;
+until then the top is zero.
 
 The boot processor runs on a static entry page, static tables and one shared fault stack from the
 first instruction of `boot::enter` until paging is active. `percpu::bring_up_boot_processor` then
@@ -725,7 +728,7 @@ and compiles only when the lock's level is declared after `M`. The thread's own 
 `ThreadContext`, which is `Held<Unlocked>`, so no blocking call compiles under the guard.
 `lock_leaf` takes no token and is for take, mutate and return with no call-out. `lock_ranked` takes
 the rank alone with no token, for the scheduler's locks that trap code takes and leaf locks nest
-under. Each processor's per-CPU block holds a word of the ranks it holds: a spin lock is taken only
+under. Each processor's entry page holds a word of the ranks it holds: a spin lock is taken only
 when its rank is above every one held, and a leaf guard also holds `Leaf`, so nothing at all is
 taken under it. A violation panics before the lock is waited on, and a user copy under a leaf guard
 panics too. `ThreadLock` is for long work such as console output: it leaves interrupts on and

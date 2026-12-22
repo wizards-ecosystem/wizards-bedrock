@@ -311,7 +311,7 @@ const NO_USER_GATE: u16 = u16::MAX;
 static USER_GATE: AtomicU16 = AtomicU16::new(NO_USER_GATE);
 
 pub(crate) fn in_trap() -> bool {
-    percpu::current().trap_depth.load(Ordering::Relaxed) != 0
+    percpu::trap_depth() != 0
 }
 
 pub(crate) fn is_live_frame(frame: &TrapFrame) -> bool {
@@ -738,9 +738,11 @@ const fn is_paranoid(vector: u64) -> bool {
 
 // The depth turns non-zero before the stack does, so a trap nested anywhere in between stays put.
 fn trap(raw: *mut RawTrapFrame, vector: u64, interrupted: u64) {
-    let here = percpu::current();
+    let here = percpu::entry();
     let outer = here.trap_depth.fetch_add(1, Ordering::Relaxed);
-    let top = here.interrupt_stack_top.load(Ordering::Relaxed);
+    let top = percpu::current()
+        .interrupt_stack_top
+        .load(Ordering::Relaxed);
     let exit = if outer == 0 && top != 0 && !is_paranoid(vector) {
         // SAFETY: `load_area` checked the stack below `top` mapped, writable and guarded for this
         // processor alone, and the depth this call raised from zero proves no trap code is on it.
@@ -779,7 +781,7 @@ extern "C" fn trap_phase(raw: *mut RawTrapFrame) -> ExitSwitch {
         "a trap exit was made for another frame"
     );
     assert!(
-        here.trap_depth.load(Ordering::Relaxed) == 1 && !is_paranoid(saved.vector),
+        percpu::trap_depth() == 1 && !is_paranoid(saved.vector),
         "only an outermost maskable trap switches threads"
     );
     ExitSwitch::prepare(next)

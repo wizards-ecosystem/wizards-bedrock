@@ -32,10 +32,12 @@ impl Flush {
 
     // Every other processor past the newest shootdown requested so far, so past every earlier one.
     pub(crate) fn barrier() -> Self {
-        Self(Shootdown::pending(
-            CpuSet::from_bits(percpu::others()),
-            REQUESTED.load(Ordering::Acquire),
-        ))
+        // The processor left out must still be this one when the generation is read.
+        let disabled = interrupt::disable();
+        let others = CpuSet::from_bits(percpu::others());
+        let newest = REQUESTED.load(Ordering::Acquire);
+        disabled.restore();
+        Self(Shootdown::pending(others, newest))
     }
 
     pub fn is_complete(&self) -> bool {

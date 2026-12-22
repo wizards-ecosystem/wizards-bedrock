@@ -86,6 +86,10 @@ pub(super) struct EntryPage {
     pub(super) retain_tags: AtomicU64,
     pub(super) task_stack_top: AtomicU64,
     transition_stack_top: AtomicU64,
+    // A thread reads these with interrupts on, so they lie where one instruction reaches them.
+    pub(super) current_task: AtomicUsize,
+    pub(super) trap_depth: AtomicUsize,
+    held_ranks: AtomicU64,
 }
 
 impl EntryPage {
@@ -100,6 +104,9 @@ impl EntryPage {
             retain_tags: AtomicU64::new(0),
             task_stack_top: AtomicU64::new(0),
             transition_stack_top: AtomicU64::new(0),
+            current_task: AtomicUsize::new(NO_THREAD),
+            trap_depth: AtomicUsize::new(0),
+            held_ranks: AtomicU64::new(0),
         }
     }
 
@@ -129,6 +136,9 @@ pub(super) mod entry_field {
     pub(in crate::arch::x86_64) const TASK_STACK_TOP: usize = offset_of!(EntryPage, task_stack_top);
     pub(in crate::arch::x86_64) const TRANSITION_STACK_TOP: usize =
         offset_of!(EntryPage, transition_stack_top);
+    pub(super) const CURRENT_TASK: usize = offset_of!(EntryPage, current_task);
+    pub(super) const TRAP_DEPTH: usize = offset_of!(EntryPage, trap_depth);
+    pub(super) const HELD_RANKS: usize = offset_of!(EntryPage, held_ranks);
 }
 
 const _: () = assert!(
@@ -154,13 +164,10 @@ pub(crate) struct PerCpu {
     apic_id: AtomicU32,
     stopped: AtomicBool,
     next_online: AtomicPtr<Self>,
-    held_ranks: AtomicU64,
     last_user_root: AtomicU64,
-    pub(super) trap_depth: AtomicUsize,
     // Zero until `load_area` has checked the stack, so traps before then stay where they land.
     pub(super) interrupt_stack_top: AtomicU64,
     pub(super) live_frame: AtomicPtr<RawTrapFrame>,
-    pub(super) current_task: AtomicUsize,
     // The task this processor just left, let go by the next one once its switch completes.
     pub(super) previous_task: AtomicUsize,
     // Where a threadless context's registers go when it enters its first task.
@@ -184,12 +191,9 @@ impl PerCpu {
             apic_id: AtomicU32::new(apic_id),
             stopped: AtomicBool::new(false),
             next_online: AtomicPtr::new(core::ptr::null_mut()),
-            held_ranks: AtomicU64::new(0),
             last_user_root: AtomicU64::new(UNKNOWN_ROOT),
-            trap_depth: AtomicUsize::new(0),
             interrupt_stack_top: AtomicU64::new(0),
             live_frame: AtomicPtr::new(core::ptr::null_mut()),
-            current_task: AtomicUsize::new(NO_THREAD),
             previous_task: AtomicUsize::new(NO_THREAD),
             abandoned: AtomicU64::new(0),
             threadless_ranks: AtomicU64::new(0),
@@ -272,14 +276,6 @@ impl PerCpu {
             }
         }
     }
-
-    pub(crate) fn held_ranks(&self) -> HeldRanks {
-        HeldRanks::from_bits(self.held_ranks.load(Ordering::Relaxed))
-    }
-
-    pub(crate) fn set_held_ranks(&self, held: HeldRanks) {
-        self.held_ranks.store(held.bits(), Ordering::Relaxed);
-    }
 }
 
 // The boot processor runs before memory exists, so its block and first entry page are static.
@@ -313,7 +309,7 @@ pub(crate) fn enter_bootstrap() {
     BOOT_ENTRY
         .tables
         .store(segment::boot_tables(), Ordering::Relaxed);
-    BOOT_BLOCK
+    BOOT_ENTRY
         .current_task
         .store(task::boot_record(), Ordering::Release);
     BOOT_BLOCK
@@ -361,6 +357,45 @@ pub(crate) fn current() -> &'static PerCpu {
     }
     // SAFETY: every entry page's block is `BOOT_BLOCK` or a block its bring-up made permanent.
     unsafe { &*block }
+}
+
+// A thread can go on on another processor after any instruction, so what it asks about its own
+// with interrupts on comes in one load, never through an address it read before.
+fn read_here<const FIELD: usize>() -> u64 {
+    const {
+        assert!(
+            FIELD + size_of::<u64>() <= size_of::<EntryPage>(),
+            "the field lies outside the entry page"
+        );
+    }
+    let value: u64;
+    // SAFETY: as in `entry`: `GS` names this processor's entry page in ring 0 Rust, and the field
+    // lies inside it.
+    unsafe {
+        asm!(
+            "mov {value}, qword ptr gs:[{field}]",
+            value = out(reg) value,
+            field = const FIELD,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    value
+}
+
+pub(super) fn current_task() -> usize {
+    read_here::<{ entry_field::CURRENT_TASK }>() as usize
+}
+
+pub(super) fn trap_depth() -> usize {
+    read_here::<{ entry_field::TRAP_DEPTH }>() as usize
+}
+
+pub(crate) fn held_ranks() -> HeldRanks {
+    HeldRanks::from_bits(read_here::<{ entry_field::HELD_RANKS }>())
+}
+
+pub(crate) fn set_held_ranks(held: HeldRanks) {
+    entry().held_ranks.store(held.bits(), Ordering::Relaxed);
 }
 
 // The boot processor is index 0 before its area exists as after.
@@ -438,6 +473,7 @@ fn map_area(
     space: &mut AddressSpace,
     index: usize,
     block: &'static PerCpu,
+    task: usize,
 ) -> Result<u64, MapError> {
     let base = area_base(index);
     if index >= AREAS
@@ -459,6 +495,7 @@ fn map_area(
         .store(core::ptr::from_ref(block).cast_mut(), Ordering::Relaxed);
     page.tables
         .store((base + TABLES) as usize as *mut Tables, Ordering::Relaxed);
+    page.current_task.store(task, Ordering::Relaxed);
     page.transition_stack_top
         .store(base + TRANSITION_TOP, Ordering::Release);
     Ok(base)
@@ -502,8 +539,12 @@ pub fn bring_up_boot_processor(space: &mut AddressSpace) -> Result<u64, MapError
         core::ptr::eq(current(), &BOOT_BLOCK),
         "only the boot processor runs on the boot block"
     );
-    let base = map_area(space, 0, &BOOT_BLOCK)?;
+    let base = map_area(space, 0, &BOOT_BLOCK, current_task())?;
     let disabled = interrupt::disable();
+    assert!(
+        trap_depth() == 0 && held_ranks() == HeldRanks::empty(),
+        "the boot processor changes its entry page inside no trap and no spin lock"
+    );
     assert_eq!(
         entry().route_state.load(Ordering::Acquire),
         kpti::ROUTE_EMPTY,
@@ -671,7 +712,7 @@ pub fn start_processor(
         return Err(MapError::Conflict(area_base(index)));
     }
     let block: &'static PerCpu = Box::leak(Box::new(PerCpu::new(waiting.apic_id(), index)));
-    let area = map_area(space, index, block)?;
+    let area = map_area(space, index, block, NO_THREAD)?;
     let stack = stack.retain()?;
     let launch = Box::leak(Box::new(Launch {
         root: paging::active_root(),
