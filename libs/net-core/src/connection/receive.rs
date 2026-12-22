@@ -5,13 +5,19 @@ use crate::sequence::SequenceNumber;
 use crate::wire::tcp::{Flags, Header};
 
 use super::{
-    ACKNOWLEDGMENT_DELAY_NS, CHALLENGE_PERIOD_NS, CHALLENGES_PER_PERIOD, Connection, End, State,
-    TIME_WAIT_NS, count, refuse, segment_length,
+    ACKNOWLEDGMENT_DELAY_NS, Connection, End, State, TIME_WAIT_NS, count, refuse, segment_length,
 };
 
 enum Stop {
     Answered(Option<Header>),
     Failed(ring::Error),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Unexpected {
+    Synchronize,
+    Probe,
+    Stray,
 }
 
 impl From<ring::Error> for Stop {
@@ -120,14 +126,18 @@ impl Connection {
         {
             self.expire_at = Some(self.clock.saturating_add(TIME_WAIT_NS));
         }
-        // Lost ACKs and window probes are always answered; other empty segments could echo forever.
-        let probe = start.advance(1) == self.receive_next;
-        let answer = if header.flags.contains(Flags::SYN) || length == 0 && !probe {
-            self.challenge()
+        // An answer to an empty segment is itself empty, so without a limit two connections whose
+        // numbers were forged apart would answer each other for ever.
+        let unexpected = if header.flags.contains(Flags::SYN) {
+            Unexpected::Synchronize
+        } else if length > 0 {
+            return Err(Stop::Answered(Some(self.acknowledge())));
+        } else if start.advance(1) == self.receive_next {
+            Unexpected::Probe
         } else {
-            Some(self.acknowledge())
+            Unexpected::Stray
         };
-        Err(Stop::Answered(answer))
+        Err(Stop::Answered(self.challenge(unexpected)))
     }
 
     fn check_reset(&mut self, header: &Header) -> Result<(), Stop> {
@@ -135,7 +145,7 @@ impl Connection {
             return Ok(());
         }
         if header.sequence != self.receive_next.0 {
-            return Err(Stop::Answered(self.challenge()));
+            return Err(Stop::Answered(self.challenge(Unexpected::Stray)));
         }
         self.finish(match self.state {
             State::SynReceived => End::Refused,
@@ -147,7 +157,7 @@ impl Connection {
 
     fn check_synchronize(&mut self, header: &Header) -> Result<(), Stop> {
         if header.flags.contains(Flags::SYN) {
-            return Err(Stop::Answered(self.challenge()));
+            return Err(Stop::Answered(self.challenge(Unexpected::Synchronize)));
         }
         Ok(())
     }
@@ -173,7 +183,7 @@ impl Connection {
         let flight = self.send_highest.count_since(self.unacknowledged);
         let oldest = SequenceNumber(self.unacknowledged.0.wrapping_sub(self.largest_send_window));
         if !acknowledgment.is_in_window(oldest, self.largest_send_window + flight + 1) {
-            return Err(Stop::Answered(self.challenge()));
+            return Err(Stop::Answered(self.challenge(Unexpected::Stray)));
         }
         if self.unacknowledged.is_before(acknowledgment) {
             self.advance_unacknowledged(acknowledgment)?;
@@ -187,6 +197,7 @@ impl Connection {
                 .acknowledge_duplicate(self.unacknowledged, self.send_highest)
         {
             self.send_first = true;
+            self.resent = self.unacknowledged;
         }
         if self.unacknowledged == acknowledgment {
             self.update_send_window(header, window);
@@ -336,9 +347,11 @@ impl Connection {
         self.take_round_trip_sample();
         self.retransmit_at = None;
         self.unanswered_since = None;
-        self.send_first = self
+        let lost = self
             .congestion
             .acknowledge(advance, acknowledgment, self.send_highest);
+        // An ACK inside the segment sent again says nothing about the one after it.
+        self.send_first = lost && self.resent.is_at_or_before(acknowledgment);
         Ok(())
     }
 
@@ -382,15 +395,12 @@ impl Connection {
         self.window_acknowledgment = SequenceNumber(header.acknowledgment);
     }
 
-    fn challenge(&mut self) -> Option<Header> {
-        if self.clock.saturating_sub(self.challenge_period) >= CHALLENGE_PERIOD_NS {
-            self.challenge_period = self.clock;
-            self.challenges = 0;
-        }
-        if self.challenges == CHALLENGES_PER_PERIOD {
-            return None;
-        }
-        self.challenges += 1;
-        Some(self.acknowledge())
+    fn challenge(&mut self, unexpected: Unexpected) -> Option<Header> {
+        let limit = match unexpected {
+            Unexpected::Synchronize => &mut self.synchronize_answers,
+            Unexpected::Probe => &mut self.probe_answers,
+            Unexpected::Stray => &mut self.stray_answers,
+        };
+        limit.admit(self.clock).then(|| self.acknowledge())
     }
 }

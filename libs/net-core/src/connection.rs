@@ -26,8 +26,9 @@ const MAXIMUM_RECEIVE_WINDOW: u32 = 0xffff << 4;
 const TIME_WAIT_NS: u64 = 60 * SECOND_NS;
 const ACKNOWLEDGMENT_DELAY_NS: u64 = SECOND_NS / 25;
 const GIVE_UP_AFTER_NS: u64 = 180 * SECOND_NS;
-const CHALLENGE_PERIOD_NS: u64 = 5 * SECOND_NS;
-const CHALLENGES_PER_PERIOD: u8 = 10;
+const EXPIRIES_BEFORE_GIVING_UP: u8 = 3;
+const ANSWER_PERIOD_NS: u64 = 5 * SECOND_NS;
+const ANSWERS_PER_PERIOD: u8 = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -146,6 +147,28 @@ struct Timed {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct AnswerLimit {
+    since: u64,
+    given: u8,
+}
+
+impl AnswerLimit {
+    const fn admit(&mut self, now: u64) -> bool {
+        if now.saturating_sub(self.since) >= ANSWER_PERIOD_NS {
+            *self = Self {
+                since: now,
+                given: 0,
+            };
+        }
+        let admitted = self.given < ANSWERS_PER_PERIOD;
+        if admitted {
+            self.given += 1;
+        }
+        admitted
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Connection {
     pub policy: Policy,
     local: SocketAddrV4,
@@ -169,6 +192,8 @@ pub struct Connection {
     send_closed: bool,
     // Send from the first unacknowledged byte, whatever the congestion window or segment size.
     send_first: bool,
+    // The end of the last segment that was.
+    resent: SequenceNumber,
 
     receive_ring: ByteRing,
     ranges: Ranges,
@@ -192,8 +217,10 @@ pub struct Connection {
     acknowledge_at: Option<u64>,
     expire_at: Option<u64>,
 
-    challenge_period: u64,
-    challenges: u8,
+    // Counted apart, so strays that anyone can forge do not use up the answers a real peer needs.
+    synchronize_answers: AnswerLimit,
+    probe_answers: AnswerLimit,
+    stray_answers: AnswerLimit,
 }
 
 impl Connection {
@@ -204,6 +231,10 @@ impl Connection {
         initial_send: SequenceNumber,
         capacity: Capacity,
     ) -> Self {
+        let answers = AnswerLimit {
+            since: now,
+            given: 0,
+        };
         Self {
             policy: Policy::default(),
             local,
@@ -223,6 +254,7 @@ impl Connection {
             scale: None,
             send_closed: false,
             send_first: false,
+            resent: initial_send,
             receive_ring: ByteRing::new(capacity.receive),
             ranges: Ranges::default(),
             receive_next: SequenceNumber(0),
@@ -241,8 +273,9 @@ impl Connection {
             retransmit_at: None,
             acknowledge_at: None,
             expire_at: None,
-            challenge_period: now,
-            challenges: 0,
+            synchronize_answers: answers,
+            probe_answers: answers,
+            stray_answers: answers,
         }
     }
 
@@ -296,11 +329,17 @@ impl Connection {
     }
 
     // Bytes written before the handshake ends wait for it.
-    pub fn write(&mut self, send_storage: &mut [u8], data: &[u8]) -> Result<usize, Error> {
+    pub fn write(
+        &mut self,
+        now: u64,
+        send_storage: &mut [u8],
+        data: &[u8],
+    ) -> Result<usize, Error> {
         if !self.may_write() {
             return Err(Error::Closed);
         }
         let count = self.send_ring.append(send_storage, data)?;
+        self.observe(now);
         self.settle();
         Ok(count)
     }
@@ -317,10 +356,11 @@ impl Connection {
     }
 
     // Ends sending once everything written has gone. Reading goes on until the peer finishes.
-    pub fn close(&mut self) {
+    pub fn close(&mut self, now: u64) {
+        self.observe(now);
         match self.state {
             State::Closed => {}
-            State::SynSent => self.finish(End::Finished),
+            State::SynSent if self.send_ring.length() == 0 => self.finish(End::Finished),
             _ => {
                 self.send_closed = true;
                 self.settle();
@@ -427,10 +467,12 @@ impl Connection {
         self.acknowledging_header(sequence, Flags::ACK)
     }
 
-    // The highest number sent, unless the peer has since taken back the window it lay in.
+    // The highest number sent, unless the peer has since taken back the window it lay in. Scaling
+    // rounds the announced window down by less than one unit, and our FIN may lie on its edge.
     fn acknowledging_sequence(&self) -> SequenceNumber {
         let flight = self.send_highest.count_since(self.unacknowledged);
-        if self.state == State::SynReceived || flight <= self.send_window {
+        let unit = 1 << self.scale.map_or(0, |scale| scale.send);
+        if self.state == State::SynReceived || flight <= self.send_window.saturating_add(unit) {
             self.send_highest
         } else {
             self.unacknowledged.advance(self.send_window)

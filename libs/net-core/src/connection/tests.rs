@@ -91,8 +91,8 @@ impl Pair {
 fn a_fin_that_overtakes_data_takes_effect_once_the_gap_fills() {
     let mut pair = connect(LARGE);
     let data: Vec<u8> = (0..1500).map(|index| index as u8).collect();
-    pair.client.write(&mut pair.client_send, &data).unwrap();
-    pair.client.close();
+    pair.client.write(0, &mut pair.client_send, &data).unwrap();
+    pair.client.close(0);
     let first = pair.client_segment(0).unwrap();
     let second = pair.client_segment(0).unwrap();
     assert!(
@@ -147,7 +147,7 @@ fn a_fin_that_overtakes_data_takes_effect_once_the_gap_fills() {
 fn a_closed_window_is_probed_at_growing_intervals_for_as_long_as_the_peer_answers() {
     let mut pair = connect(SMALL);
     let data = *b"twelve bytes";
-    pair.client.write(&mut pair.client_send, &data).unwrap();
+    pair.client.write(0, &mut pair.client_send, &data).unwrap();
     let mut now = 0;
     let filling = pair.client_segment(now).unwrap();
     assert_eq!(filling.1, data[..SMALL], "no byte past the window");
@@ -197,7 +197,7 @@ fn a_closed_window_is_probed_at_growing_intervals_for_as_long_as_the_peer_answer
 #[test]
 fn only_a_reset_with_the_exact_number_ends_a_connection() {
     let mut pair = connect(LARGE);
-    pair.client.write(&mut pair.client_send, b"x").unwrap();
+    pair.client.write(0, &mut pair.client_send, b"x").unwrap();
     let (genuine, _) = pair.client_segment(0).unwrap();
     let forged = |flags, sequence: u32, acknowledgment: u32| {
         let header = Header {
@@ -232,4 +232,25 @@ fn only_a_reset_with_the_exact_number_ends_a_connection() {
         Some(End::Reset),
         "the exact number resets"
     );
+}
+
+#[test]
+fn two_connections_whose_numbers_were_forged_apart_stop_answering_each_other() {
+    let mut pair = connect(LARGE);
+    let to_server = pair.client.acknowledge();
+    let to_client = pair.server.acknowledge();
+    pair.give_server(0, &(to_server, vec![0]));
+    pair.client
+        .receive(0, &to_client, &[0], &mut pair.client_receive)
+        .unwrap();
+
+    let mut answer = Some(pair.client.acknowledge());
+    let mut answers = 0;
+    while let Some(header) = answer {
+        assert!(answers < 100, "the answers never end");
+        answers += 1;
+        answer = pair
+            .give_server(0, &(header, Vec::new()))
+            .and_then(|header| pair.give_client(0, &header));
+    }
 }

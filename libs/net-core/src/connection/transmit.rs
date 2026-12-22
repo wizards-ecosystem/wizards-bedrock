@@ -2,7 +2,7 @@ use crate::ring;
 use crate::sequence::SequenceNumber;
 use crate::wire::tcp::{Flags, Header};
 
-use super::{Connection, End, State, Timed, count, opening_header};
+use super::{Connection, EXPIRIES_BEFORE_GIVING_UP, End, State, Timed, count, opening_header};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Segment<'a> {
@@ -173,9 +173,11 @@ impl Connection {
     // Returns a window probe, or prepares the state for what `next_send` should send again.
     fn time_out(&mut self) -> Option<Header> {
         self.retransmit_at = None;
-        if self
-            .unanswered_since
-            .is_some_and(|since| self.clock.saturating_sub(since) >= self.policy.give_up_after_ns)
+        // Time alone would end a connection whose own service had stalled before it tried again.
+        if self.backoff.saturating_add(self.probes) >= EXPIRIES_BEFORE_GIVING_UP
+            && self.unanswered_since.is_some_and(|since| {
+                self.clock.saturating_sub(since) >= self.policy.give_up_after_ns
+            })
         {
             self.finish(End::TimedOut);
             return None;
@@ -261,6 +263,9 @@ impl Connection {
         }
         if self.send_next.is_before(end) {
             self.send_next = end;
+        }
+        if self.send_first {
+            self.resent = end;
         }
         self.send_first = false;
         self.note_sent();

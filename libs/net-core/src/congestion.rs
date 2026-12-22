@@ -78,7 +78,8 @@ impl Congestion {
                 self.phase = Phase::Open;
                 return false;
             }
-            Phase::Timeout(until) if !unacknowledged.is_before(until) => self.phase = Phase::Open,
+            // Duplicates of `until` itself answer copies sent after the timeout, not a new loss.
+            Phase::Timeout(until) if until.is_before(unacknowledged) => self.phase = Phase::Open,
             Phase::Timeout(_) | Phase::Open => {}
         }
         if self.window < self.threshold {
