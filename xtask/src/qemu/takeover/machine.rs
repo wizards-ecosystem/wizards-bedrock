@@ -29,8 +29,14 @@ pub(super) struct Guest {
     machine: Machine,
     _run: RunDirectory,
     term: Option<u64>,
-    follows: Option<Standby>,
+    follows: Option<(u64, Standby)>,
     digests: Vec<Digest>,
+    // The newest digest it had taken when it took over. The primary may have been lost before it
+    // reported the same.
+    pub(super) unconfirmed: Option<u64>,
+    // The end of its QEMU is part of the check.
+    is_doomed: bool,
+    is_gone: bool,
     pub(super) served: Vec<u64>,
     has_replayed: bool,
 }
@@ -60,6 +66,9 @@ impl Guest {
             term: None,
             follows: None,
             digests: Vec::new(),
+            unconfirmed: None,
+            is_doomed: false,
+            is_gone: false,
             served: Vec::new(),
             has_replayed: false,
         })
@@ -69,8 +78,23 @@ impl Guest {
         self.term
     }
 
-    pub(super) const fn follows(&self) -> Option<Standby> {
+    // As a standby in this term.
+    pub(super) fn follows(&self, term: u64) -> Option<Standby> {
         self.follows
+            .filter(|(followed, _)| *followed == term)
+            .map(|(_, standby)| standby)
+    }
+
+    pub(super) fn process(&self) -> u32 {
+        self.machine.child.id()
+    }
+
+    pub(super) const fn doom(&mut self) {
+        self.is_doomed = true;
+    }
+
+    pub(super) const fn is_gone(&self) -> bool {
+        self.is_gone
     }
 
     pub(super) const fn has_ended(&self) -> bool {
@@ -92,6 +116,9 @@ impl Guest {
     }
 
     pub(super) fn report_hang(&mut self) {
+        if self.is_gone {
+            return;
+        }
         println!("[xtask] takeover: machine {}:", self.number);
         self.machine.report_hang();
     }
@@ -99,9 +126,16 @@ impl Guest {
     // The next report, or none once the machine has been silent for a moment.
     pub(super) fn next(&mut self) -> Result<Option<Report>> {
         let number = self.number;
+        if self.is_gone {
+            return Ok(None);
+        }
         loop {
             let line = match self.machine.next(Instant::now() + POLL)? {
                 Event::Line(line) => line,
+                Event::Exited(_) if self.is_doomed => {
+                    self.is_gone = true;
+                    return Ok(None);
+                }
                 Event::Exited(status) => bail!("QEMU of machine {number} exited ({status})"),
                 Event::TimedOut => return Ok(None),
             };
@@ -136,6 +170,9 @@ impl Guest {
                     granted == Some(term),
                     "machine {number} claims term {term}, and the arbiter gave it {granted:?}"
                 );
+                if self.follows.is_some() {
+                    self.unconfirmed = self.taken().last();
+                }
                 self.term = Some(term);
                 self.follows = None;
             }
@@ -153,7 +190,7 @@ impl Guest {
                     "machine {number} holds {:?} and follows in term {term}",
                     self.term
                 );
-                self.follows = Some(standby);
+                self.follows = Some((term, standby));
             }
             Report::Digest(digest) => self.digests.push(match self.term {
                 Some(_) => Digest::Given(digest),

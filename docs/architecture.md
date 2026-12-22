@@ -3453,28 +3453,46 @@ network namespace with one TAP interface at 10.77.0.1/16, and xtask runs itself 
 
 - **Hub.** Each machine's card is a `-netdev dgram` on two loopback ports. The hub (`takeover/hub.rs`)
   forwards frames between the machines and the TAP interface one at a time and learns where an address
-  is, as a switch does. The seed decides whether frames for the service's address go where it was last
-  heard or to every machine. A frame a receiver has no room for is lost.
+  is, as a switch does. Frames for the service's address go where it was last heard or, after half of
+  the losses, to every machine. A frame a receiver has no room for is lost.
 - **Client and arbiter.** Both use Linux's own network at 10.77.0.1. The arbiter is
-  `takeover::Arbiter` on UDP port 7101. The client opens one TCP connection to 10.77.0.2 port 7, sends
-  requests of 1 to 3000 drawn bytes one at a time and compares each answer with its own count and hash.
-- **Course.** The first machine must be granted term 1 and serves alone while 4000 answers are timed,
-  after 500 that are not. The second starts and must report that it follows, and the client goes on
-  meanwhile with a pause of up to 20 ms after each answer. The same number is timed again, and the
-  client closes. The machine that holds the term must then end the server and replay its log.
-- **Judged by the frames** (`takeover/judge.rs`). Each sequence number of the service's stream has one
-  value and the stream has one start, whichever machine sent it. Only a machine to whose identity the
-  arbiter granted a term sends from the service's address, and each term has one holder. Once the
-  holder of a later term has sent from that address, no earlier one acknowledges more of the client's
-  stream than had been carried to a machine by then. An answer it sends late is no fault.
+  `takeover::Arbiter` on UDP port 7101. The client opens one TCP connection to 10.77.0.2 port 7 for
+  the whole check, sends requests of 1 to 3000 drawn bytes one at a time and compares each answer with
+  its own count and hash. It pauses up to 20 ms between two requests while nothing is timed or lost.
+- **Losses** (`takeover/loss.rs`). Five kinds, each at least twice: the primary killed, the standby
+  killed, the link between the two cut, the primary cut off from everybody, and the primary stopped
+  with SIGSTOP and continued with what had queued. Each falls at a drawn point: before a request is
+  whole, between a request and its answer, between two requests, or after a part of a later snapshot
+  that is not the last. The hub holds every frame while it checks the point and takes the machine or
+  link away, and tries again at the next request if the point has passed. No frame that a machine
+  sends after that moment is carried. No loss falls while a machine asks for a term. The link, the
+  cut and the stop end up to a second after the service answers again. Then the machine that lost its
+  term must follow again, or a new one is started and must follow. So each loss but the last is
+  followed by another, met by the pair that the first one left.
+- **Delay.** Standbys are killed first, until the same primary was timed with both kinds and alone:
+  4000 answers each, after 500 that are not timed. The check prints the median, the 99th percentile
+  and, for each loss, the longest time between two answers. It holds none of them to a target.
+- **Judged by the frames** (`takeover/judge.rs`). The hub reads the link's TCP streams
+  (`takeover/link.rs`) and holds the machines to these rules:
+  - Each sequence number of the service's stream has one value and the stream has one start, whichever
+    machine sent it. No machine resets it.
+  - Only a machine to whose identity the arbiter granted a term sends from the service's address, and
+    each term has one holder.
+  - A paired primary acknowledges only client bytes that had been carried before the log, up to the
+    position its standby last confirmed, crossed the link. All later bytes lie behind that position.
+    While the link is cut nothing is confirmed, so this limit stands still.
+  - Once the holder of a later term has sent from the service's address, no earlier one acknowledges
+    more than had been carried by then. An answer it sends late is no fault.
+  - The holder of the newest term never acknowledges less than the client has been told before.
 - **Judged by the reports** (`native_abi::witness::takeover`). A machine that reports a term must have
-  been given it. Every digest of a standby is also a primary's, and there is at least one. The
-  survivor's replay ends with the digest of its last checkpoint, and every server ends in the client's
-  state. A panic, a fault, an IOMMU fault, any other exit status or the end of a QEMU fails the check.
+  been given it. Every digest of a standby is also a primary's, but for the newest that a standby had
+  when it took over, since the primary may have been lost before it reported the same. The survivor's
+  replay ends with the digest of its last checkpoint, and every server ends in the client's state. A
+  panic, a fault, an IOMMU fault, any other exit status or the end of a QEMU that was not killed fails
+  the check.
 
-Each step has 120 seconds. The check prints its seed, and `--seed=N` draws the same again. It takes no
-machine or link away, so it shows neither a takeover nor the fence. It prints the median and the 99th
-percentile of the answers with no bar.
+Each step has 120 seconds. The check prints its seed, and `--seed=N` draws the same losses again.
+`--loss=KIND` tries one kind twice and times nothing.
 
 `cargo xtask echo-check` is outside the gate and needs a Linux host but no privileges. It boots the
 shipped kernel with `bedrock-network` twice, on the VirtIO card and on the 82574L, and talks to all
