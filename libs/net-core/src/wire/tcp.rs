@@ -83,7 +83,9 @@ impl fmt::Display for Error {
 impl core::error::Error for Error {}
 
 impl Header {
+    // Outside a SYN both known options are skipped like any other, so a peer cannot change them.
     fn read_options(&mut self, mut options: &[u8]) -> Result<(), Error> {
+        let opening = self.flags.contains(Flags::SYN);
         while let Some((&kind, rest)) = options.split_first() {
             match kind {
                 option::END => break,
@@ -95,6 +97,7 @@ impl Header {
                         .filter(|_| length >= 2)
                         .ok_or(Error::Option)?;
                     match (kind, whole) {
+                        _ if !opening => {}
                         (option::MAXIMUM_SEGMENT_SIZE, &[_, _, high, low]) => {
                             self.maximum_segment_size
                                 .get_or_insert(u16::from_be_bytes([high, low]));

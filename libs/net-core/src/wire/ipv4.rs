@@ -105,7 +105,11 @@ pub fn parse(packet: &[u8]) -> Result<(Header, &[u8]), Error> {
     }
     let header = fields(packet)?;
     let source = header.source;
-    if source.is_multicast() || source.is_broadcast() || source.is_loopback() {
+    if source.is_unspecified()
+        || source.is_multicast()
+        || source.is_broadcast()
+        || source.is_loopback()
+    {
         return Err(Error::Source);
     }
     Ok((header, payload))

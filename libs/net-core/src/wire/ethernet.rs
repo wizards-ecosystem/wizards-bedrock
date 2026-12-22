@@ -4,9 +4,6 @@ use super::read;
 
 pub const HEADER_BYTES: usize = 14;
 
-// Customer tag, service tag and the older stacked tag.
-const TAGS: [u16; 3] = [0x8100, 0x88a8, 0x9100];
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MacAddress(pub [u8; 6]);
 
@@ -34,7 +31,6 @@ pub struct Header {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
     Truncated,
-    Tagged,
     UnsupportedType(u16),
     ShortBuffer,
 }
@@ -43,7 +39,6 @@ impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Truncated => formatter.write_str("truncated Ethernet header"),
-            Self::Tagged => formatter.write_str("VLAN tagged frame"),
             Self::UnsupportedType(value) => write!(formatter, "unsupported EtherType {value:#06x}"),
             Self::ShortBuffer => formatter.write_str("no room for an Ethernet header"),
         }
@@ -58,7 +53,6 @@ pub fn parse(frame: &[u8]) -> Result<(Header, &[u8]), Error> {
     let ether_type = match u16::from_be_bytes(read(frame, 12).ok_or(Error::Truncated)?) {
         0x0800 => EtherType::Ipv4,
         0x0806 => EtherType::Arp,
-        value if TAGS.contains(&value) => return Err(Error::Tagged),
         value => return Err(Error::UnsupportedType(value)),
     };
     let payload = frame.get(HEADER_BYTES..).ok_or(Error::Truncated)?;
