@@ -539,6 +539,10 @@ impl Queue {
         self.served.load(Ordering::Acquire)
     }
 
+    fn completion_tail(&self) -> u32 {
+        self.ring.lock_leaf().protocol.completions().tail()
+    }
+
     fn admit(&self, process: Process<'_, '_>, submission: Submission) -> Option<Completion> {
         let token = submission.token;
         let Some(used) = Fields::of(submission.opcode) else {
@@ -958,11 +962,13 @@ impl Queue {
             .min()
     }
 
+    // `seen` is the completion tail the caller last read, so one posted since then ends the wait.
     pub(crate) fn wait(
         &self,
         context: &mut ThreadContext,
         here: QueueRef,
         table: TableRef,
+        seen: u32,
     ) -> usize {
         let before = self.served_count();
         loop {
@@ -970,7 +976,10 @@ impl Queue {
             self.expire(self.decision_ns());
             self.serve_ready(context, here, table);
             self.waiters.pass_on();
-            if self.served_count() != before || self.is_quiet() || crate::world::current_is_dying()
+            if self.served_count() != before
+                || self.completion_tail() != seen
+                || self.is_quiet()
+                || crate::world::current_is_dying()
             {
                 return self.served_since(before);
             }

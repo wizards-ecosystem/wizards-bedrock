@@ -329,7 +329,9 @@ in it.
 - **Pending operation.** While a thread sleeps in `RingWait`, no pending operation of that ring is
   ready or past its deadline without a wake that will reach the thread. This holds for an operation
   another thread submitted after it fell asleep, also when it was ready at admission, and for a call
-  whose peer answered while another thread was ending it.
+  whose peer answered while another thread was ending it. A completion posted after the caller last
+  read the completion tail it names ends the wait, so none is missed between that read and the
+  sleep.
 
 ## Processors
 

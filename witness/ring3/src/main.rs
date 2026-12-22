@@ -518,7 +518,7 @@ fn conserve(ring: &mut Session, data: &mut Data) -> Result<(), Failure> {
     if committed.status != status::OK {
         return Err(Failure::RefusedHandleLost);
     }
-    if witness_rt::call(Call::RingWait, 0) != 1 {
+    if witness_rt::call(Call::RingWait, ring.head.into()) != 1 {
         return Err(Failure::ReadNotReady);
     }
     let late = ring.collect()?;
@@ -691,7 +691,7 @@ fn call_across(ring: &mut Session, data: &mut Data, birth: u64) -> Result<(), Fa
             if let Ok(completion) = ring.collect() {
                 break completion;
             }
-            witness_rt::call(Call::RingWait, 0);
+            witness_rt::call(Call::RingWait, ring.head.into());
         };
         match (ended.token, ended.status) {
             (THIRD, status::ABANDONED) | (FOURTH, status::PEER_CLOSED) => {}
@@ -1073,7 +1073,9 @@ fn pair(ring: &mut Session) -> Result<(u64, u64), Failure> {
 // Served at once, or armed and served by the next ring wait.
 fn awaited(ring: &mut Session, submission: Submission) -> Result<Completion, Failure> {
     ring.publish(submission);
-    if witness_rt::call(Call::RingEnter, 0) == 0 && witness_rt::call(Call::RingWait, 0) != 1 {
+    if witness_rt::call(Call::RingEnter, 0) == 0
+        && witness_rt::call(Call::RingWait, ring.head.into()) != 1
+    {
         return Err(Failure::ReadNotReady);
     }
     ring.collect()

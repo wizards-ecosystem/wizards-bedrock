@@ -182,7 +182,7 @@ impl Waits {
             witness_rt::call(Call::RingEnter, 0);
         }
         if self.ring.completion_tail() == self.completed {
-            witness_rt::call(Call::RingWait, 0);
+            witness_rt::call(Call::RingWait, self.completed.into());
         }
         while self.ring.completion_tail() != self.completed {
             let answer = self.ring.completion(self.completed);

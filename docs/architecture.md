@@ -936,7 +936,9 @@ A thread in `RingWait` samples the ring's `readied` count, scans the pending ent
 due, and sleeps until the earliest deadline it saw unless the count has moved. An operation left
 pending by `RingEnter` advances that count and wakes the ring after its entry is in place. So a
 thread already asleep scans again with the new entry, whether that entry was ready when it was
-inserted or has an earlier deadline than the ones before it.
+inserted or has an earlier deadline than the ones before it. A process end, a kill and a file open
+post from another thread, so the caller names the completion tail it last read: one posted between
+that read and the call ends the wait at once.
 
 | Opcode | Name | Effect |
 |---:|---|---|
@@ -1050,7 +1052,7 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 0 | `Exit` | ends the process with the status in `rdi`; every other thread of the process retires on its way back to ring 3, and a waiting one is woken to do so. It does not return |
 | 1 | `RingEnter` | reaps up to the completion head, expires due timers, serves submissions; returns how many completions it posted |
 | 2 | `ThreadBase` | sets `FS_BASE` to `rdi`; `-EINVAL` outside user space |
-| 3 | `RingWait` | returns at once when nothing is in flight, else sleeps until an operation is due and serves it |
+| 3 | `RingWait` | returns at once when nothing is in flight or the completion tail is not `rdi`, the tail the caller last read, else sleeps until an operation is due and serves it; returns how many completions were posted meanwhile |
 | 4 | `ThreadExit` | ends the calling thread. The last thread supplies the status in `rdi` unless exit, fault or kill ended the process first. It does not return |
 | 5 | `Call` | calls endpoint `rdi` with the descriptor in buffer `rsi` at `rdx`, deadline `r10` in world nanoseconds (`u64::MAX` none); returns the status, the reply in the same descriptor |
 | 6 | `Receive` | reads endpoint `rdi`'s head message into the descriptor in buffer `rsi` at `rdx`, waiting until deadline `r10`; returns the status, with the reply right of a call in the descriptor |
@@ -1583,14 +1585,15 @@ A pass that moved nothing ends in one sleep. `RingWait` returns for the card's i
 process's event, since a `NetworkInterrupt` and an `EventRead` both stay pending on the ring. Each
 names the last count its own completion gave. Before the sleep the driver arms the card, sets its
 word in the stack's ring and looks at both again. Whatever comes after that look moves a count, so
-the wait returns. With no room on the card it waits for the card alone and leaves the stack's ring
-as it is. The first sleep may return at once and cost an empty pass.
+the wait returns. With no room on the card it asks only the card for a wake and leaves its word in
+the stack's ring clear. The first sleep may return at once and cost an empty pass.
 
 A side that finds a bad index, length or message kind ends itself. When the stack's world dies its
 object is revoked. The driver then faults on the next touch, or its raise answers `DEAD`, and it
-ends. When the driver dies the stack keeps its object and its raise answers `DEAD`, which it ignores.
-The supervisor waits for both processes. Once either ends it retires both worlds and ends with a
-failure. It does not start them again.
+ends. When the driver dies the stack keeps its object and its raise answers `DEAD`, which it
+ignores. The supervisor waits for both processes. Once either ends it retires both worlds and ends
+with the exit status of the first. Any failure on the way retires what was started. It does not
+start them again.
 
 ### The form of an extension
 

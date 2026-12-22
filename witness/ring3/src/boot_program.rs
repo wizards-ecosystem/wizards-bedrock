@@ -610,10 +610,11 @@ impl Session {
     pub(super) fn enter_and_wait(&self, first: u32) {
         witness_rt::call(Call::RingEnter, 0);
         if self.ring.completion_tail() == first {
-            witness_rt::call(Call::RingWait, 0);
+            witness_rt::call(Call::RingWait, first.into());
         }
     }
 
+    // Waits for the answers of every request since `first`.
     pub(super) fn collect(
         &mut self,
         first: u32,
@@ -621,9 +622,18 @@ impl Session {
     ) -> Result<(), Failure> {
         if answers.len() > ring::COMPLETIONS as usize
             || self.next.wrapping_sub(first) as usize != answers.len()
-            || self.ring.completion_tail() != self.next
         {
             return Err(Failure::Ring);
+        }
+        let mut posted = self.ring.completion_tail();
+        while posted != self.next {
+            witness_rt::call(Call::RingWait, posted.into());
+            let tail = self.ring.completion_tail();
+            // A wait that ends with nothing posted found nothing in flight.
+            if tail == posted {
+                return Err(Failure::Ring);
+            }
+            posted = tail;
         }
         for (index, answer) in answers.iter_mut().enumerate() {
             *answer = self.ring.completion(first.wrapping_add(index as u32));

@@ -12,7 +12,7 @@ pub(super) use self::virtio::Virtio;
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::packet::{offer_packet, read_packet};
 use crate::queue_pages::{Loan, open_pair, send_pair};
-use crate::worlds::{CHILD_FRAMES, create_world};
+use crate::worlds::{CHILD_FRAMES, create_world, retire_world};
 
 const QUEUE: u64 = 0x4000_0000;
 const STACK_BASE: u64 = 0x4010_0000;
@@ -84,6 +84,21 @@ pub(super) fn start<N: Nic>(
         Err(failure) => return Err(failure),
     };
     let world = create_world(program, CHILD_FRAMES, 2)?;
+    match launch::<N>(program, world, memory, role) {
+        Ok((process, channel)) => Ok(Some((world, process, channel))),
+        Err(failure) => {
+            let _ = retire_world(program, world);
+            Err(failure)
+        }
+    }
+}
+
+fn launch<N: Nic>(
+    program: &mut BootProgram,
+    world: u64,
+    memory: u64,
+    role: u64,
+) -> Result<(u64, u64), Failure> {
     let attached = program.session.submit(Submission {
         second: memory,
         ..Submission::about(N::ATTACH, 0, world, 0)
@@ -103,7 +118,7 @@ pub(super) fn start<N: Nic>(
     };
     let queue = open_pair(program, loan, 0)?;
     send_pair(program, channel, queue)?;
-    Ok(Some((world, process, channel)))
+    Ok((process, channel))
 }
 
 // The entry thread's whole part. The pinned thread then has the ring to itself and ends the process.

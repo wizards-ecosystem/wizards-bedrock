@@ -132,7 +132,7 @@ fn dispatch(context: &mut thread::ThreadContext, registers: &mut UserRegisters<'
             let result = crate::world::checkpoint(context, registers);
             registers.set_return(status_or_value(result));
         }
-        Call::RingWait => registers.set_return(wait_ring(context)),
+        Call::RingWait => registers.set_return(wait_ring(context, registers.rdi() as u32)),
         Call::Uptime => registers.set_return(
             thread::current_process()
                 .and_then(|process| registry::clock(process.world()))
@@ -345,7 +345,7 @@ fn authority_of() -> Option<(QueueRef, TableRef)> {
     Some((objects.ring, objects.table))
 }
 
-fn wait_ring(context: &mut thread::ThreadContext) -> u64 {
+fn wait_ring(context: &mut thread::ThreadContext, seen: u32) -> u64 {
     let Some((here, table)) = authority_of() else {
         return ENOSYS;
     };
@@ -353,7 +353,7 @@ fn wait_ring(context: &mut thread::ThreadContext) -> u64 {
         return ENOSYS;
     };
 
-    ring.wait(context, here, table) as u64
+    ring.wait(context, here, table, seen) as u64
 }
 
 // A thread a program created starts with its argument in `rdi` and no entry block.
