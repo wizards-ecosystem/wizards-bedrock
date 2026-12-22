@@ -1905,11 +1905,13 @@ or nothing is left to do. A debt goes on to the next turn and unused credit is l
 
 A turn at the card that a full ring cuts short goes on in the next pass with the credit it has left.
 So the turns follow one another in a circle whatever the driver's pace is. Of two tenants that both
-have frames to send, neither is charged over 36 KiB more than the other in any stretch of time. With
-`n` such tenants each gets at least one part in `n` of what the card is charged, and more when
-others have less to send. A frame shorter than 256 bytes is charged as that many, because it costs
-the card and the stack a place and a copy too. A session that runs out of credit starts its next
-turn at the area it did not reach, so no connection of a program waits for another for good.
+have frames to send, neither is charged over 36 KiB more than the other in any stretch of time. So
+with `n` such tenants each gets one part in `n` of what the card is charged over a long time, and
+more when others have less to send. A frame shorter than 256 bytes is charged as that many, because
+it costs the card and the stack a place and a copy too. A session serves the two directions of an
+area one after the other, and when it runs out of credit its next turn starts at the direction it
+did not reach. So no connection of a program waits for another for good, nor one direction of a
+connection for the other.
 
 Beside its credit a turn costs a bounded amount: at most 16 claims for each listener, one raise for
 each session and one look at each table. So a pass is bounded whatever the tenants do. A tenant's
@@ -1944,7 +1946,7 @@ with it. The connections the first program adopted stay in its session and end w
 server hands its listener on after 16 connections and ends when the last of these has.
 
 The stack takes no part and needs none: its end of the channel stays where it is. While the other
-end moves, a write waits out at most four freezes, each one bounded step of the kernel, and then
+end moves, a write waits out at most five freezes, each one bounded step of the kernel, and then
 answers `BUSY`. The stack keeps the connection and offers its claim again after 10 ms, as it does
 when the endpoint is `FULL` of expired claims. A program that moves an endpoint without end
 therefore costs the stack one write every 10 ms and loses its own connections after 10 seconds.
@@ -1956,9 +1958,10 @@ sends one that retires the tenant. The stack then reads no more of its arrivals,
 and listeners and resets every connection, also those a program had closed whose last bytes were
 still on their way. The tenant keeps its turns at the card until these resets are in the ring, and
 then the stack drops it. From then on its address answers nothing, ARP included. A peer whose
-hardware address the stack no longer knows gets no reset and finds out by its own timeouts. The
-driver fills the tenant's ring once and drops the rest. The pages of its tables and the ring stay
-with the stack's world, which was given them at its start, and nobody reads them again.
+hardware address the stack no longer knows gets no reset and finds out by its own timeouts, and so
+does one whose reset found the queue of 64 answers full. The driver fills the tenant's ring once and
+drops the rest. The pages of its tables and the ring stay with the stack's world, which was given
+them at its start, and nobody reads them again.
 
 ### The form of an extension
 

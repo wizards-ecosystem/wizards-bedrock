@@ -343,9 +343,9 @@ impl Service {
                 idle &= arrivals.prepare_sleep().map_err(broken)?;
             }
             port.tenant
-                .each_session(&mut self.system, |attachment, _, _| {
+                .each_session(&mut self.system, |attachment, sockets, _| {
                     // A session that ends here leaves resets to send.
-                    let slept = attachment.prepare_sleep();
+                    let slept = attachment.prepare_sleep(&sockets.stack);
                     idle &= *slept.as_ref().unwrap_or(&false);
                     slept.map(|_| ())
                 })?;

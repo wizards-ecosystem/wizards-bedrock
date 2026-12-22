@@ -140,8 +140,11 @@ impl Client {
         let (HANDOFF, [listener]) = read_packet(&mut self.session, &mut self.data, from)? else {
             return Err(Failure::Child);
         };
-        send_packet(&mut self.session, &mut self.data, from, &HANDOFF, &[])?;
-        Ok(listener)
+        match send_packet(&mut self.session, &mut self.data, from, &HANDOFF, &[]) {
+            // The giver may be gone by now. The listener is here either way.
+            Ok(()) | Err(Failure::Refused(_, status::PEER_CLOSED)) => Ok(listener),
+            Err(failure) => Err(failure),
+        }
     }
 
     // Whether every connection has ended here, with all that was written in the stack.

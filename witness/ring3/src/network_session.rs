@@ -16,6 +16,8 @@ use crate::network_share::{REQUEST, Share};
 use crate::network_sockets::{Sockets, System, Turn, stale};
 use crate::packet::send_packet;
 
+// Each area sends in one step of a turn, and receives or closes in the next.
+const STEPS: usize = 2 * AREAS;
 const PAGES: u32 = SESSION_BYTES.div_ceil(PAGE_BYTES) as u32;
 pub(super) const SPAN: u64 = PAGES as u64 * PAGE_BYTES as u64;
 
@@ -61,7 +63,7 @@ pub(super) struct Attachment {
     events: Producer<Shared>,
     slots: [Slot; AREAS],
     share: Share,
-    // The area a turn starts with: the first one that the last turn had no credit for.
+    // The step a turn starts with: the first one that the last turn had no credit for.
     first: usize,
     pub(super) wake: bool,
 }
@@ -163,26 +165,26 @@ impl Attachment {
         }
         self.wake |= self.requests.release();
         let first = self.first;
-        for index in (first..AREAS).chain(0..first) {
+        for step in (first..STEPS).chain(0..first) {
             if self.share.is_spent() {
-                self.first = index;
+                self.first = step;
                 break;
             }
-            let area = Area::ALL[index];
-            let room = self.events.has_room().map_err(broken)?;
-            let slot = &mut self.slots[index];
+            let area = Area::ALL[step / 2];
+            let slot = &mut self.slots[step / 2];
             let Some(stream) = &mut slot.stream else {
                 continue;
             };
-            moved |= stream.send(
-                &mut slot.outbound,
-                &mut slot.drained,
-                &mut self.share,
-                &mut sockets.stack,
-                turn,
-            )?;
-            self.wake |= slot.outbound.release();
-            if !stream.closing {
+            if step % 2 == 0 {
+                moved |= stream.send(
+                    &mut slot.outbound,
+                    &mut slot.drained,
+                    &mut self.share,
+                    &mut sockets.stack,
+                    turn,
+                )?;
+                self.wake |= slot.outbound.release();
+            } else if !stream.closing {
                 moved |= stream.receive(
                     &mut slot.inbound,
                     &mut slot.blocked,
@@ -191,7 +193,7 @@ impl Attachment {
                     turn,
                 )?;
                 self.wake |= slot.inbound.publish();
-            } else if slot.drained && room {
+            } else if slot.drained && self.events.has_room().map_err(broken)? {
                 let closed = sockets.stack.close(turn.now, stream.connection);
                 closed.map_err(stale)?;
                 slot.stream = None;
@@ -245,6 +247,8 @@ impl Attachment {
                 match &mut slot.stream {
                     Some(stream) if !stream.closing => {
                         stream.closing = true;
+                        // It may have written more since the last look.
+                        slot.drained = false;
                         // The program is given nothing more, so room for it is no reason to wake.
                         slot.blocked = false;
                         Ok(None)
@@ -263,7 +267,7 @@ impl Attachment {
     }
 
     // Asks for a raise for whatever the last pass lacked, and answers whether it still lacks it.
-    pub(super) fn prepare_sleep(&mut self) -> Result<bool, Failure> {
+    pub(super) fn prepare_sleep(&mut self, stack: &Stack) -> Result<bool, Failure> {
         if self.event == 0 {
             return Ok(true);
         }
@@ -278,6 +282,10 @@ impl Attachment {
             let Some(stream) = &slot.stream else {
                 continue;
             };
+            // A timer can end a connection after the session's turn.
+            let end = stream.status(stack)?.end;
+            idle &= slot.drained || end.is_none();
+            idle &= stream.closing || slot.blocked || !stream.owes_failure(end);
             if slot.drained {
                 // A close waits only for room to tell of it.
                 idle &= !(room && stream.closing);
@@ -304,6 +312,10 @@ impl Stream {
     fn status(&self, stack: &Stack) -> Result<Status, Failure> {
         let connection = stack.connection(self.connection).map_err(stale)?;
         Ok(connection.status())
+    }
+
+    fn owes_failure(&self, end: Option<End>) -> bool {
+        end.is_some_and(|end| end != End::Finished) && self.told != Some(Text::Broken)
     }
 
     // Takes a message only when all of it fits. What follows the end of the connection is dropped.
@@ -362,12 +374,11 @@ impl Stream {
         *blocked = false;
         while !share.is_spent() {
             let status = self.status(stack)?;
-            let failed = status.end.is_some_and(|end| end != End::Finished);
             let text = if status.readable > 0 {
                 Text::Bytes
             } else if status.peer_finished && self.told.is_none() {
                 Text::Finish
-            } else if failed && self.told != Some(Text::Broken) {
+            } else if self.owes_failure(status.end) {
                 Text::Broken
             } else {
                 return Ok(moved);
