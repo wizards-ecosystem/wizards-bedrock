@@ -8,7 +8,7 @@ on:
         type: string
         default: '["vmx-smoke"]'
       vmx:
-        description: Run only on the runners whose processor has VMX
+        description: Run only on the runners whose processor can run a guest
         type: boolean
         default: false
 
@@ -36,8 +36,9 @@ jobs:
         id: processor
         run: |
           grep -m1 'model name' /proc/cpuinfo
-          if [ "${{ inputs.vmx }}" = true ] && ! grep -qw vmx /proc/cpuinfo; then
-            echo "::notice::skipped, no VMX"
+          if [ "${{ inputs.vmx }}" = true ] &&
+            ! { grep -qw vmx /proc/cpuinfo && grep -qw ibrs_enhanced /proc/cpuinfo; }; then
+            echo "::notice::skipped, no VMX with enhanced IBRS"
           else
             echo usable=true >> "$GITHUB_OUTPUT"
           fi
