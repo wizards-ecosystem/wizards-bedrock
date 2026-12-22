@@ -25,7 +25,9 @@ getrandom = { workspace = true, features = ["std"] }
 linux-boot.workspace = true
 miniz_oxide.workspace = true
 native-abi.workspace = true
+net-core.workspace = true
 nvme.workspace = true
 image-store.workspace = true
 
 panic-record.workspace = true
+socket-abi.workspace = true

@@ -51,6 +51,7 @@ cargo xtask block-bench        compare four VirtIO block queues at batch 32
 cargo xtask nvme-bench         compare four NVMe queues on both block sizes
 cargo xtask e1000e-check       compare fenced and kernel 82574L on four CPUs in turn
 cargo xtask net-check          exchange Ethernet batches across a fenced driver reconnect
+cargo xtask echo-check         echo TCP from the host through two tenants' stacks on both cards
 cargo xtask crash-log-check    panic, reset the machine and require the next boot to report it
 cargo xtask replay-check       record two programs and replay each 100 times from its log
 cargo xtask net-bench          compare four-processor VirtIO networking on Linux TAP

@@ -53,6 +53,8 @@ NOT IN CI:
     net-bench         compare kernel and fenced multiqueue VirtIO network drivers
     nvme-bench        compare four kernel and fenced NVMe hardware queues
     net-check         exchange Ethernet frames with two fenced VirtIO driver generations
+    echo-check        echo TCP connections from this host through two tenants' stacks, on a
+                      VirtIO card and then on an 82574L; needs no privileges
     crash-log-check   panic, reset the machine and require the next boot to report the panic
     replay-check      record two programs, replay each 100 times to the same digest or failure,
                       and require an altered log to stop at the altered record
@@ -116,6 +118,7 @@ pub enum Task {
     NetBench,
     NvmeBench,
     NetCheck,
+    EchoCheck,
     CrashLogCheck,
     ReplayCheck,
     StoreCheck,
@@ -375,6 +378,7 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "net-bench" => Task::NetBench,
         "nvme-bench" => Task::NvmeBench,
         "net-check" => Task::NetCheck,
+        "echo-check" => Task::EchoCheck,
         "crash-log-check" => Task::CrashLogCheck,
         "replay-check" => Task::ReplayCheck,
         "store-check" => Task::StoreCheck,

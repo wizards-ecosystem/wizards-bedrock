@@ -1724,8 +1724,8 @@ mappings of one page are sound.
 ### The network service
 
 `witness/ring3` builds `bedrock-network` from `src/network_service.rs`. It runs a card for several
-tenants, each with its own Ethernet and IPv4 address. No run command starts it yet. The image
-builder checks its form on every build.
+tenants, each with its own Ethernet and IPv4 address. `cargo xtask echo-check` starts it, and the
+image builder checks its form on every build.
 
 The supervisor runs in the root world. It takes the fenced VirtIO card, or the 82574L where there is
 none, and starts two worlds. The driver's world has the loan of the card. The other world runs the
@@ -2952,6 +2952,28 @@ agreement. A supervisor that finds a claim broken exits with a `native_abi::witn
 status that names it, and the task prints that. The log memory holds the whole stream beside the
 room the kernel keeps for a turn, so this check covers neither a log that wraps nor one handed over
 in parts.
+
+`cargo xtask echo-check` is outside the gate and needs no privileges. It boots the shipped kernel
+with `bedrock-network` twice, on the VirtIO card and on the 82574L, and talks to both echo tenants
+from the host's own TCP stack (`xtask/src/qemu/echo.rs`). QEMU's user network joins the two. It
+forwards two host ports on `127.0.0.1` to each tenant's address, one to the echo port and one to a
+port without a listener. QEMU binds the host ports itself and the check asks it which they are, so
+several checks can run at once. For an address QEMU has not seen, it asks by ARP and holds the
+packet, so a tenant need not announce itself. The guest does not say when it is ready. The check
+retries a refused connection to each tenant until one byte comes back, and after that every
+failure counts.
+
+The connections carry bodies of 1 byte to over 1 MiB, with sizes around a segment, a message of an
+area and a receive buffer. Each has bytes of its own and is compared byte for byte. The scenarios
+are every size in turn, a body read only after the host has closed its sending side, resets by the
+host with an answer unread, a connection to the port without a listener, both tenants from eight
+threads, and 24 connections to one tenant, of which 16 stay open until every area is in use. QEMU
+accepts a connection before the guest answers, so a refusal shows as an end before the first byte.
+It must come within 30 seconds, since QEMU itself gives up after 75.
+
+A panic record, an IOMMU fault, the end of any program, a wrong or missing byte and a connection
+that hangs each fail the check. One deadline of 300 seconds covers each machine. Two seconds after
+the last connection the host ends the machine, because the service does not end by itself.
 
 ## 12. Models
 

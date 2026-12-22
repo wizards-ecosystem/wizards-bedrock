@@ -927,8 +927,10 @@ dependencies = [
  "linux-boot",
  "miniz_oxide",
  "native-abi",
+ "net-core",
  "nvme",
  "panic-record",
+ "socket-abi",
 ]
 
 [[package]]
