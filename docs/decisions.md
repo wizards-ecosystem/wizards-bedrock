@@ -848,6 +848,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   in rate, because the holder pays for them and the process's wakes are bounded by its own waits. A
   process that holds an event handle cannot be captured in a snapshot, since the name would mean
   another process in the copy.
+- **D-985** `RingEnter` wakes the ring after it leaves an operation pending, and so does a call that
+  outlives its deadline because its peer had already answered. No operation then needs a recheck of
+  its own for the case where a thread sleeps in `RingWait` while another submits. Three operations
+  had that gap. The cost is one atomic add, one swap and a look at the wait list for each operation
+  left pending.
 
 ## Processes
 
@@ -2104,6 +2109,19 @@ number and is added here, as one entry or as an amending id on the entry it chan
   and ports under a 128-bit key given to the generator. A peer that sees its own numbers learns
   nothing about another connection's. The hash is written in the crate because it is short and built
   for short inputs.
+- **D-983** A receive and transmit pair of a network card is named by a weak handle that holds the
+  card, the pair's number and the loan generation. It replaces the card, shard and generation
+  numbers a driver passed before, so a program can use only a pair it was handed, and the right for
+  each side is checked. The handle never carries `DUPLICATE` and a pair opens once in a generation,
+  so a pair has one name. It keeps no loan alive. Block and NVMe queues keep their numbers until
+  something needs to hand one on.
+- **D-984** A network loan stays with one world and one process, whatever number of pairs it holds.
+  One DMA domain covers the whole card, so pairs of one card given to two worlds would let each
+  reach the other's buffers. Tenants share a card through the stack service instead.
+- **D-986** The interrupt of a network card wakes a ring only when an operation waits for it:
+  `NetworkInterrupt` leaves its ring in one slot per pair and the handler takes it once. A driver
+  can then wait for its card, its channels, its event and a timer in one place, and the handler's
+  work stays constant.
 
 ## Extensions
 
@@ -2120,6 +2138,27 @@ number and is added here, as one entry or as an amending id on the entry it chan
   so the meaning and cost of an instruction never depend on its neighbours. A read outside the frame
   and a verdict outside the hook's set both give the hook's closed verdict, because a filter that
   fails must refuse.
+
+## Operability
+
+- **D-987** The crash log is 16 KiB of ordinary RAM: the most aligned address in the middle half of
+  the largest usable run below 4 GiB. Every boot of one image on one machine computes the same
+  address, away from both ends of the run, where firmware and the bootloader allocate. It is the one
+  usable run that `mm::init` does not zero (amends D-497), and it is outside the frame allocator, so
+  the exception reaches no other memory. A UEFI variable was the alternative. It would survive power
+  loss, but it needs firmware calls in the panic path.
+- **D-988** A stored panic is one line of printable ASCII under a SHA-256 digest that is written
+  last, and the lines of the region are flushed because a platform reset discards the caches. The
+  reader treats the region as hostile bytes. The reporter writes the panic to serial first, then
+  stores it, then writes the completion record, so a fault while storing loses only the store and
+  the completion record says that the store has ended (amends D-260).
+- **D-989** A boot reads the crash log, clears it, and only then lets its own panics be stored. The
+  recovered text goes to the log, to a `recovered-panic` boot record and to the first program as a
+  sealed read-only object, which the bootstrap names with role 10. A panic before the log was read
+  leaves the older record in place, so the report says an earlier boot rather than the last one.
+- **D-990** `cargo xtask crash-log-check` is outside the gate. It boots a kernel whose `crash-probe`
+  feature panics on purpose, resets the machine with its memory kept, and requires the next boot and
+  its ring 3 program to report the same text. No released image can carry the feature.
 
 ## Build, gate and release
 
