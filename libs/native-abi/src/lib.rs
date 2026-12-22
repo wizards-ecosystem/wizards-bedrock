@@ -294,6 +294,7 @@ pub mod witness {
     pub mod durable;
     pub mod echoed;
     pub mod replayed;
+    pub mod takeover;
 
     pub mod network {
         pub const DRIVER_AGREED: u64 = 0x4e45_5444;
