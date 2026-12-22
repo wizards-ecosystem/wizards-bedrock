@@ -2193,6 +2193,26 @@ number and is added here, as one entry or as an amending id on the entry it chan
   which fixes the message size.
 - **D-1021** The image builder checks the form of all three witness binaries on every build, so a
   program with no run command yet cannot rot.
+- **D-1036** A tenant's world may hold a session with the network stack: one channel, one object
+  that the stack's world owns, and each side's event. It still reaches no other world and no
+  manager. The supervisor fixes the tenant when it opens the session and no message names one, so a
+  session adds no reach beyond the tenant's own network. Amends D-745.
+- **D-1037** A session's memory belongs to the stack's world and has one mapper, so a program's
+  death cannot take a page the stack uses. The price is that a program faults if the stack ends its
+  session.
+- **D-1038** A listener is a channel whose program end can be read, closed and moved but not
+  written. Each accepted connection is one claim on it, with an index, a generation and a random
+  word. Moving the endpoint moves the queued claims, so no table of owners is needed. Every wrong
+  claim draws one answer, so guessing teaches nothing.
+- **D-1039** The end of a stream travels in the stream's own ring, because a request beside it could
+  pass the bytes before it. An area is used again only after the stack has answered its close.
+- **D-1040** A connection whose program ends is reset, because a FIN would tell the peer that a cut
+  stream was whole. A claim nobody adopts is reset after 10 seconds, because it holds a place in the
+  tenant's table.
+- **D-1041** The stack never waits on a channel. It reads them after a raise and otherwise at most
+  every 10 ms while busy, so a program that never answers holds one session place and nothing else.
+- **D-1042** The stack's memory is made and mapped at start by the ring 3 runtime, which closes the
+  only handle to it. Statics would have cost every process of the image the same memory.
 
 ## Extensions
 
