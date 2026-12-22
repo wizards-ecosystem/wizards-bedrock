@@ -3,6 +3,8 @@ use crate::wire::ethernet::MacAddress;
 use crate::wire::ipv4::Ipv4Address;
 
 const ENTRIES: usize = 32;
+// Forged addresses that a program answers must not fill the table and push out real neighbours.
+const ASKING: usize = ENTRIES / 2;
 const LIFE_NS: u64 = 60 * SECOND_NS;
 const REQUEST_PERIOD_NS: u64 = SECOND_NS;
 const REQUESTS: u8 = 3;
@@ -79,7 +81,15 @@ impl Neighbors {
             Some(State::Heard { hardware, until }) if now < until => Some(hardware),
             _ => None,
         };
-        let slot = if held.is_some() {
+        let asking = self
+            .entries
+            .iter()
+            .flatten()
+            .filter(|held| matches!(held.state, State::Asking { .. }))
+            .count();
+        let slot = if asking >= ASKING {
+            None
+        } else if held.is_some() {
             self.find(address)
         } else {
             self.entries

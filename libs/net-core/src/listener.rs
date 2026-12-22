@@ -61,7 +61,8 @@ impl Listener {
             .map(|pending| pending.record)
     }
 
-    // With no room the oldest record goes, so a flood shortens a handshake and never stops one.
+    // With no room the oldest record goes, so a handshake is lost when a table's worth of others
+    // begins within its round trip.
     pub(crate) fn admit(&mut self, pending: Pending) {
         self.arrivals += 1;
         let oldest = self

@@ -213,7 +213,7 @@ impl Stack {
         }
         let bound = self
             .sockets
-            .position(|socket| socket.port == ports.destination_port);
+            .position(|socket| socket.port == ports.destination_port && !socket.unbound);
         let Some(index) = bound else {
             return Err(self.refuse_datagram(peer, packet));
         };

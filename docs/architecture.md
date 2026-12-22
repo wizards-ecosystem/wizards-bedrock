@@ -41,27 +41,29 @@ and receive range in it, and each UDP socket and pending echo has fixed packet s
 | Half-open records of a listener | 128 | the oldest goes |
 | Accept queue of a listener | 16 | a SYN is dropped, and the last ACK of a handshake is ignored while its record lives |
 | UDP sockets | 8 | `bind` is refused |
-| Datagrams of a socket | 16 in, 8 out | an arriving one is dropped, a send is refused |
-| Neighbours | 32 | an unused or refused entry goes, then the oldest answer; while all are being asked for, the frame is lost |
+| Datagrams of a socket | 16 in, 8 out | an arriving one is dropped; a send takes the place of the oldest whose neighbour is silent, or is refused |
+| Neighbours | 32 | an unused or refused entry goes, then the oldest answer; while 16 are being asked for, a frame to another new address is lost |
 | Answers to send | 64, and 4 echoes | the answer is dropped |
 
-`receive(now, frame, storage)` checks a frame, updates state and queues at most one answer. Every drop is
-counted by cause. A segment goes to a connection, then a half-open record, then a listener, and
-otherwise draws a reset. A datagram to an unbound port draws an ICMP port unreachable. Resets with
-unreachables, and echo replies, each have a budget a second of 64 to 127, drawn from the key.
-`transmit(now, storage, out)` writes one frame: queued answers first, then ARP requests, then one
-frame from the next connection, socket or listener in turn. A service calls it until it answers `None`
-and may then sleep until `next_deadline`. The service learns of progress by reading a connection's
-status, and nothing calls back.
+`receive(now, frame, storage)` checks a frame, updates state and queues at most one answer. Every
+drop is counted by cause. A segment goes to a connection, then a half-open record, then a listener,
+and otherwise draws a reset. A datagram to an unbound port draws an ICMP port unreachable. Resets
+with unreachables, and echo replies, each have their own budget a second of 64 to 127, drawn from
+the key. `transmit(now, storage, out)` writes one frame: queued answers first, then ARP requests,
+then one frame from the next connection, socket or listener in turn. A service calls it until it
+answers `None` and may then sleep until `next_deadline`. The service learns of progress by reading a
+connection's status, and nothing calls back.
 
 An answer goes to the hardware address its frame came from, so a forged source starts no address
-lookup. Everything else resolves its next hop first. A connection or socket waits while the stack asks
-three times, a second apart. After that its frames are lost for five seconds and its own timers
-decide. An address learned from a request sent to us serves only until the first use has asked for it.
+lookup. Everything else resolves its next hop first. A connection or datagram waits while the stack
+asks three times, a second apart, and holds back nothing else. After that its frames are lost for
+five seconds and its own timers decide. An address learned from a request sent to us serves only
+until the first use has asked for it.
 
 Closing a connection ends its handle at once. What was written still goes out, but unread bytes, or
-bytes that arrive later, reset it. A closed connection that has not ended after 180 seconds is reset,
-whatever its peer answers; TIME-WAIT keeps its own 60 seconds. No program or kernel crate depends on
+bytes that arrive later, reset it. A closed connection that has not ended after 180 seconds is
+reset, whatever its peer answers, or after 240 in TIME-WAIT. Unbinding a socket ends its handle too,
+and its port is free once its accepted datagrams have gone. No program or kernel crate depends on
 `net-core`.
 
 The kernel uses `deny` rather than `forbid` because `wost::entry!` expands

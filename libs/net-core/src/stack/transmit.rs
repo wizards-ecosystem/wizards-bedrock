@@ -1,6 +1,6 @@
 use core::net::SocketAddrV4;
 
-use crate::connection::State;
+use crate::connection::{State, TIME_WAIT_NS};
 use crate::interface::{Interface, Peer};
 use crate::neighbor::{Resolution, Step};
 use crate::storage::{self, Frame, Storage};
@@ -11,7 +11,8 @@ use crate::wire::ipv4::{Ipv4Address, Protocol};
 use crate::wire::{tcp, udp};
 
 use super::{
-    ABANDONED_LIFE_NS, Discard, Echo, FIRST_LISTENER, FIRST_SOCKET, NEVER, Reply, SOURCES, Stack,
+    ABANDONED_LIFE_NS, DATAGRAM_SOCKETS, Discard, Echo, FIRST_LISTENER, FIRST_SOCKET, NEVER, Reply,
+    SOURCES, Stack,
 };
 
 impl Stack {
@@ -83,6 +84,11 @@ impl Stack {
     // Everything that may have waited for a neighbour looks again.
     pub(super) fn wake_senders(&mut self) {
         self.due[..FIRST_LISTENER].fill(0);
+        for index in 0..DATAGRAM_SOCKETS {
+            if let Some(socket) = self.sockets.at_mut(index) {
+                socket.sending.reconsider();
+            }
+        }
     }
 
     // Drawn, because a plain count would tell each peer how much we send to the others.
@@ -185,9 +191,11 @@ impl Stack {
             return None;
         };
         let address = *connection.remote().ip();
-        let expiry = self.abandoned_at[index]
-            .filter(|_| connection.status().state != State::TimeWait)
-            .map(|at| at.saturating_add(ABANDONED_LIFE_NS));
+        let life = match connection.status().state {
+            State::TimeWait => ABANDONED_LIFE_NS + TIME_WAIT_NS,
+            _ => ABANDONED_LIFE_NS,
+        };
+        let expiry = self.abandoned_at[index].map(|at| at.saturating_add(life));
         if expiry.is_some_and(|at| at <= self.clock) {
             self.reset(index);
             return None;
@@ -197,7 +205,13 @@ impl Stack {
             self.wait(index, deadline.into_iter().chain(expiry).min());
             return None;
         }
-        let hardware = match self.resolve(interface, address) {
+        let expiring = connection.is_expiring(self.clock);
+        let resolution = if expiring {
+            Resolution::Unreachable
+        } else {
+            self.resolve(interface, address)
+        };
+        let hardware = match resolution {
             Resolution::Known(hardware) => Some(hardware),
             Resolution::Waiting => {
                 self.wait(index, expiry);
@@ -238,25 +252,33 @@ impl Stack {
         storage: &mut Storage,
         out: &mut Frame,
     ) -> Option<usize> {
-        let front = self
+        let next = self
             .sockets
             .at(index)
-            .and_then(|socket| socket.sending.front());
-        let Some(datagram) = front else {
+            .and_then(|socket| socket.sending.next());
+        let Some((slot, datagram)) = next else {
             self.wait(FIRST_SOCKET + index, None);
+            let done = self
+                .sockets
+                .at(index)
+                .is_some_and(|socket| socket.unbound && socket.sending.is_empty());
+            if done {
+                self.sockets.remove(index);
+            }
             return None;
         };
         let address = *datagram.remote.ip();
-        let hardware = match self.resolve(interface, address) {
+        let resolution = self.resolve(interface, address);
+        let socket = self.sockets.at_mut(index)?;
+        let hardware = match resolution {
             Resolution::Known(hardware) => Some(hardware),
             Resolution::Waiting => {
-                self.wait(FIRST_SOCKET + index, None);
+                socket.sending.wait(slot);
                 return None;
             }
             Resolution::Unreachable => None,
         };
-        let socket = self.sockets.at_mut(index)?;
-        let (slot, _) = socket.sending.pop()?;
+        socket.sending.remove(slot);
         let ports = udp::Header {
             source_port: socket.port,
             destination_port: datagram.remote.port(),

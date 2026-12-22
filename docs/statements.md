@@ -453,10 +453,13 @@ in it.
   caller's buffers. The crate has no mutable global. Nothing one stack does shows in another's values,
   and its timing is touched only through the processor they share.
 - **Bounded tables.** Every table and queue has a fixed size and a stated answer when full. A SYN
-  costs one half-open record, which lives at most 7 seconds, and never a connection. A connection its
-  program has closed ends within 180 seconds, or 60 more in TIME-WAIT, whatever its peer sends.
-- **Handles.** A handle names one socket of one stack. Once the socket is closed, the handle is
-  refused and no later socket answers to it.
+  costs one half-open record, which lives at most 7 seconds, and never a connection. A handshake is
+  lost when 128 others begin within its round trip, so a flood of that rate stops new connections
+  and touches no open one. A connection its program has closed ends within 180 seconds, or 60 more
+  in TIME-WAIT, whatever its peer sends.
+- **Handles.** A handle names one socket of the stack that gave it, and the caller keeps the handles
+  of two stacks apart. Once the socket is closed, the handle is refused and no later socket answers
+  to it.
 - **Blind attacks.** A reset ends a connection only with the exact next number. A SYN, or an
   acknowledgement outside the window of plausible ones, draws a limited challenge and changes
   nothing. An ICMP error must quote a number in flight, and ends only an unanswered SYN.

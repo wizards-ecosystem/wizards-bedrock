@@ -145,24 +145,36 @@ struct Echo {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Limit {
+    // Each limit draws its own budgets, or a peer could read one by using up the other.
+    purpose: u8,
     second: u64,
     spent: u64,
 }
 
 impl Limit {
-    const UNSPENT: Self = Self {
-        second: 0,
-        spent: 0,
-    };
+    const REFUSALS: Self = Self::new(0);
+    const ECHO_REPLIES: Self = Self::new(1);
+
+    const fn new(purpose: u8) -> Self {
+        Self {
+            purpose,
+            second: 0,
+            spent: 0,
+        }
+    }
 
     // The budget varies each second by a keyed amount, so that a peer counting its own answers
     // learns little about how many others drew.
     fn admit(&mut self, now: u64, keys: &IsnGenerator, least: u64) -> bool {
         let second = now / SECOND_NS;
         if second != self.second {
-            *self = Self { second, spent: 0 };
+            *self = Self {
+                second,
+                spent: 0,
+                ..*self
+            };
         }
-        let mut message = [0; 9];
+        let mut message = [self.purpose; 9];
         message[..8].copy_from_slice(&second.to_le_bytes());
         let admitted = self.spent < least + keys.hash(&message) % least;
         if admitted {
@@ -209,8 +221,8 @@ impl Stack {
         neighbors: Neighbors::EMPTY,
         answers: Queue::EMPTY,
         echoes: Queue::EMPTY,
-        refusals: Limit::UNSPENT,
-        echo_replies: Limit::UNSPENT,
+        refusals: Limit::REFUSALS,
+        echo_replies: Limit::ECHO_REPLIES,
         due: [NEVER; SOURCES],
         cursor: 0,
         counters: Counters::ZERO,
@@ -230,8 +242,8 @@ impl Stack {
         self.neighbors = Neighbors::EMPTY;
         self.answers = Queue::EMPTY;
         self.echoes = Queue::EMPTY;
-        self.refusals = Limit::UNSPENT;
-        self.echo_replies = Limit::UNSPENT;
+        self.refusals = Limit::REFUSALS;
+        self.echo_replies = Limit::ECHO_REPLIES;
         self.due = [NEVER; SOURCES];
         self.counters = Counters::ZERO;
         Ok(())
@@ -380,10 +392,14 @@ impl Stack {
         self.sockets.insert(Socket::new(port)).ok_or(Error::Full)
     }
 
+    // Ends the handle. Datagrams already accepted for sending still go, and hold the port until then.
     pub fn unbind(&mut self, socket: Handle<Socket>) -> Result<(), Error> {
         let index = self.sockets.index_of(socket).ok_or(Error::Stale)?;
-        self.sockets.remove(index);
-        self.due[FIRST_SOCKET + index] = NEVER;
+        if let Some(socket) = self.sockets.at_mut(index) {
+            socket.unbound = true;
+        }
+        self.sockets.disown(index);
+        self.due[FIRST_SOCKET + index] = 0;
         Ok(())
     }
 
@@ -410,10 +426,13 @@ impl Stack {
         if length > DATAGRAM_BYTES {
             return Err(Error::TooLong);
         }
-        let slot = socket
+        let (slot, lost) = socket
             .sending
             .push(Datagram { remote, length })
             .ok_or(Error::Full)?;
+        if lost {
+            self.counters.discard(Discard::Unreachable);
+        }
         storage::sending(storage, index, slot)[..length].copy_from_slice(data);
         self.due[FIRST_SOCKET + index] = 0;
         self.counters.copied(length);

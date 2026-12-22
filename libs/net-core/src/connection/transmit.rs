@@ -41,6 +41,11 @@ impl Connection {
         self.next_action().map(|(at, _)| at)
     }
 
+    // All that is due is the end of TIME-WAIT, which sends nothing.
+    pub(crate) fn is_expiring(&self, now: u64) -> bool {
+        matches!(self.next_action(), Some((at, Action::Expire)) if at <= now)
+    }
+
     // Call until it answers `None`.
     pub fn transmit<'a>(
         &mut self,

@@ -23,7 +23,7 @@ const MAXIMUM_SCALE: u8 = 14;
 // Without timestamps an old duplicate is only refused by falling outside the window.
 const MAXIMUM_RECEIVE_WINDOW: u32 = 0xffff << 4;
 
-const TIME_WAIT_NS: u64 = 60 * SECOND_NS;
+pub(crate) const TIME_WAIT_NS: u64 = 60 * SECOND_NS;
 const ACKNOWLEDGMENT_DELAY_NS: u64 = SECOND_NS / 25;
 const GIVE_UP_AFTER_NS: u64 = 180 * SECOND_NS;
 const EXPIRIES_BEFORE_GIVING_UP: u8 = 3;

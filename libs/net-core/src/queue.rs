@@ -31,10 +31,6 @@ impl<T: Copy, const N: usize> Queue<T, N> {
         Some(slot)
     }
 
-    pub(crate) fn front(&self) -> Option<T> {
-        self.entries[self.head]
-    }
-
     pub(crate) fn pop(&mut self) -> Option<(usize, T)> {
         let slot = self.head;
         let value = self.entries[slot].take()?;
