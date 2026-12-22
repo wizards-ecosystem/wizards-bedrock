@@ -5,7 +5,8 @@ use witness_rt::Entry;
 
 use crate::boot_program::{BootGrants, BootProgram, Child, Failure, STACK_PAGES};
 use crate::handoff;
-use crate::worlds::{CHILD_FRAMES, create_world, retire_world, usage};
+use crate::worlds::create_world;
+pub(super) use crate::worlds::{CHILD_FRAMES, retire_world, usage};
 use crate::{block_driver, boot_directory};
 
 const SMALL_FRAMES: u32 = 512;

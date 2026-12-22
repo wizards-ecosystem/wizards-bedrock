@@ -6,8 +6,7 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::supervisor::{with_world, with_world_threads};
-use crate::worlds::{CHILD_FRAMES, retire_world, usage};
+use crate::supervisor::{CHILD_FRAMES, retire_world, usage, with_world, with_world_threads};
 
 const PROCESSES: usize = 4;
 const COPIES: usize = 16;
