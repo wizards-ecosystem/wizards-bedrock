@@ -425,6 +425,19 @@ in it.
 - **Wake.** When one side sleeps on a ring and the other publishes or releases, either the sleeper
   sees the new index before it sleeps or the other side sees the sleeper's word and raises its event.
 
+## Network service
+
+- **Tenant arrivals.** The driver gives a frame only to the tenant whose Ethernet address is its
+  destination, or to every tenant when that is the broadcast address. A full ring loses and counts
+  frames of its own tenant only and delays no other.
+- **One card owner.** Only the driver's world holds the loan. The stack's world reaches the card
+  through the shared rings alone, and the driver holds no handle to their memory.
+- **Driver sleep.** An arrival, or a frame the stack published while the card has room, is either
+  seen before the driver sleeps or ends that sleep.
+- **Failure of a side.** Nothing the stack writes or withholds makes the driver touch memory outside
+  the rings and its own. The death of either process leaves the other's memory intact: the driver
+  ends when it next uses a dead stack's memory or event, and a stack outlives its driver.
+
 ## Extensions
 
 - **Form.** Each program has one encoding: decoding an accepted program and encoding it again gives

@@ -14,7 +14,7 @@ The repository is one Cargo workspace with five kinds of crate.
 | `kernel/` | `x86_64-unknown-none` | `#![deny(unsafe_code)]` | the kernel binary: policy, drivers, scheduler, ABI, filesystems |
 | `libs/*` | host and kernel | `#![forbid(unsafe_code)]` | hardware-free `no_std` encodings and arithmetic, tested on the host |
 | `xtask/` | host | `#![forbid(unsafe_code)]` | build, image, QEMU and VMware runners, the gate |
-| `witness/` | `x86_64-unknown-none`, ring 3 | allowed in `witness/rt` only | the ring 3 witness, the box programs and their runtime |
+| `witness/` | `x86_64-unknown-none`, ring 3 | allowed in `witness/rt` only | the ring 3 witness, the box and network programs and their runtime |
 
 `wost` is the only kernel crate that writes `unsafe`. Its exports are safe functions and types, and
 each one must leave no way for any safe caller, including a wrong one, to reach undefined behaviour.
@@ -63,8 +63,8 @@ until the first use has asked for it.
 Closing a connection ends its handle at once. What was written still goes out, but unread bytes, or
 bytes that arrive later, reset it. A closed connection that has not ended after 180 seconds is
 reset, whatever its peer answers, or after 240 in TIME-WAIT. Unbinding a socket ends its handle too,
-and its port is free once its accepted datagrams have gone. No program or kernel crate depends on
-`net-core`.
+and its port is free once its accepted datagrams have gone. The network program uses the Ethernet
+and ARP formats of `net-core`, and no kernel crate depends on it.
 
 The kernel uses `deny` rather than `forbid` because `wost::entry!` expands
 `#[allow(unsafe_code)]` boot glue into the binary crate. That glue, `kernel/linker.ld` and
@@ -1491,7 +1491,8 @@ The text carries no authority. An order listener on a network is Phase 13 work.
 A second driver world drives the fenced VirtIO network device with one queue pair, or the 82574L
 where the machine has no VirtIO one. Its worker thread is pinned to the queue's processor and takes
 over the ring, so it serves both the channel and the queues. The two drivers share that loop and
-differ in how they post, collect and send a frame. The 82574L's pads a frame to 60 bytes. On a
+the setup of the card (`nic.rs`) and differ in how they post, collect and send a frame. The
+82574L's pads a frame to 60 bytes. On a
 machine with neither device the boxes run without a network. The manager passes frames between it
 and the boxes, and no box has a channel to another. Every guest has the same Ethernet address,
 because a clone keeps the one its image booted with. The manager gives each box its own address on
@@ -1539,6 +1540,57 @@ A program reaches a ring through `SharedMemory` in `witness/rt`, with aligned 32
 stores and bulk copies written in `asm`. It covers addresses from 2 GiB to 3 GiB only. No image,
 first stack or kernel placement lies there, so no caller can alias a Rust object with it, and two
 mappings of one page are sound.
+
+### The network service
+
+`witness/ring3` builds `bedrock-network` from `src/network_service.rs`. It runs a card for several
+tenants, each with its own Ethernet and IPv4 address. No run command starts it yet. The image
+builder checks its form on every build.
+
+The supervisor runs in the root world. It takes the fenced VirtIO card, or the 82574L where there is
+none, and starts two worlds. The driver's world has the loan of the card. The other world runs the
+stack's side, and the card is never lent to it. Today a small peer stands there
+(`network_peer.rs`): it answers ARP for each tenant and returns frames of the witness EtherType to
+their sender.
+
+One message from the supervisor tells each side the tenants, and carries one end of the channel
+that joins the two (`network_setup.rs`). Integers are little endian and addresses are in network
+order.
+
+| Offset | Contents |
+|---|---|
+| 0 | version, 1 (`u32`) |
+| 4 | tenants, 1 to 8 (`u32`) |
+| 8 | eight rows of 12 bytes: Ethernet address (6), zero (2), IPv4 address (4) |
+
+The two then greet each other on that channel (`network_link.rs`). Both greetings are the version
+and the tenant count, and each side refuses another count than its own. The stack's carries the
+shared object and a handle to its event. The driver maps the object, closes the handle, answers with
+its own event and raises the stack's. Both then close the channel.
+
+The object belongs to the stack's world and has one mapper. It holds one ring from the stack to the
+card and one ring of arrivals for each tenant. Each ring has 128 slots of 1536 bytes and starts at a
+page of its own, 49 pages after the last. Every message is one Ethernet frame, of kind 1.
+
+The driver's pinned thread (`network_driver.rs`) works in passes. It copies each arrival into the
+ring of the tenant whose address it bears, or into every tenant's for a broadcast. Any other frame
+is dropped. A frame for a full ring is dropped and counted in that ring's header. The driver then
+moves frames from the stack's ring to the card while the card has room, rings the doorbell once and
+raises the stack's event at most once. It does not check source addresses, which are the stack's
+to choose.
+
+A pass that moved nothing ends in one sleep. `RingWait` returns for the card's interrupt or for the
+process's event, since a `NetworkInterrupt` and an `EventRead` both stay pending on the ring. Each
+names the last count its own completion gave. Before the sleep the driver arms the card, sets its
+word in the stack's ring and looks at both again. Whatever comes after that look moves a count, so
+the wait returns. With no room on the card it waits for the card alone and leaves the stack's ring
+as it is. The first sleep may return at once and cost an empty pass.
+
+A side that finds a bad index, length or message kind ends itself. When the stack's world dies its
+object is revoked. The driver then faults on the next touch, or its raise answers `DEAD`, and it
+ends. When the driver dies the stack keeps its object and its raise answers `DEAD`, which it ignores.
+The supervisor waits for both processes. Once either ends it retires both worlds and ends with a
+failure. It does not start them again.
 
 ### The form of an extension
 

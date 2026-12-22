@@ -3,7 +3,7 @@ use elf64::{Elf, SegmentKind};
 use native_abi::address::LOADER;
 
 use crate::cargo;
-use crate::paths::{LOADER_BINARY, Paths};
+use crate::paths::{BOXES_BINARY, LOADER_BINARY, NETWORK_BINARY, Paths, WITNESS_PACKAGE};
 
 const PAGE_BYTES: u64 = 4096;
 
@@ -24,8 +24,10 @@ pub(super) fn build(paths: &Paths, program: &str) -> Result<Payloads> {
         let path = paths.witness_elf(binary);
         std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
     };
+    for binary in [WITNESS_PACKAGE, BOXES_BINARY, NETWORK_BINARY] {
+        check(&read(binary)?).with_context(|| format!("{binary} breaks the image contract"))?;
+    }
     let witness = read(program)?;
-    check(&witness).with_context(|| format!("{program} breaks the image contract"))?;
     let loader = flatten(&read(LOADER_BINARY)?).context("packing the flat ring 3 loader")?;
     Ok(Payloads { witness, loader })
 }

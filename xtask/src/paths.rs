@@ -9,6 +9,7 @@ pub(crate) const KERNEL_PACKAGE: &str = "wizard-kernel";
 pub(crate) const WITNESS_PACKAGE: &str = "ring3-witness";
 pub(crate) const LOADER_BINARY: &str = "bedrock-loader";
 pub(crate) const BOXES_BINARY: &str = "bedrock-boxes";
+pub(crate) const NETWORK_BINARY: &str = "bedrock-network";
 // Every package that builds only for the bare-metal target.
 pub(crate) const TARGET_PACKAGES: &[&str] =
     &["wost", KERNEL_PACKAGE, "witness-rt", WITNESS_PACKAGE];

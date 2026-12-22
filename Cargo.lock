@@ -510,6 +510,8 @@ dependencies = [
  "elf64",
  "linux-boot",
  "native-abi",
+ "net-core",
+ "packet-ring",
  "tmpfs",
  "virtio",
  "witness-rt",

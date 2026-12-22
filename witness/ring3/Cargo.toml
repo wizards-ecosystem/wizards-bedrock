@@ -28,6 +28,12 @@ path = "src/boxes.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "bedrock-network"
+path = "src/network_service.rs"
+test = false
+bench = false
+
 [dependencies]
 e1000e.workspace = true
 bedrock-sha256.workspace = true
@@ -37,6 +43,8 @@ checkpoint.workspace = true
 elf64.workspace = true
 linux-boot.workspace = true
 native-abi.workspace = true
+net-core.workspace = true
+packet-ring.workspace = true
 tmpfs.workspace = true
 virtio.workspace = true
 witness-rt.workspace = true
