@@ -1810,6 +1810,14 @@ number and is added here, as one entry or as an amending id on the entry it chan
   extensions, so KVM's signature remains at leaf `0x40000000`. The ordinary and release images
   still refuse that platform. A separate KVM launch requests host VMX and exercises one guest exit;
   it cannot substitute for the TCG phase gate or VMware qualification.
+- **D-931** `world-check` judges a clone by the processor time its thread used, not by elapsed time,
+  and prints both. The check keeps dozens of fresh copies runnable on four processors while it
+  clones, so elapsed time also counts the turns those copies take and whatever the host steals. A
+  slower clone still fails, since its own work is what is counted. Resume keeps its elapsed bar,
+  because most of it is the device's time.
+- **D-932** Amend D-905 to admit QEMU/KVM in the measurement image that `world-check --kvm` builds.
+  TCG's time says nothing about a real processor. The machine, its isolation checks and the
+  witness are the ones TCG runs, and ordinary and release images still refuse the platform.
 - **D-906** Extend D-905's opt-in witness through `VMRESUME`: after the first `VMCALL` exit, check
   its guest RIP and instruction length, advance RIP, then require a second `VMCALL` exit from the
   same VMCS. Each entry installs a current host stack and return RIP. This remains a VMX mechanism

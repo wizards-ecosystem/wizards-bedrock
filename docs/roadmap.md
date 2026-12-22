@@ -185,7 +185,8 @@ chosen later.
 Bedrock qualified through Phase 10 on December 14, 2026. Phase 11 captures a
 cooperative leaf's continuations, drained rings and private memory handles.
 `cargo xtask world-check` measures sixteen concurrent clones and resume from
-the store on both supported NVMe block sizes.
+the store on both supported NVMe block sizes. The clone bar is processor time, and
+`--kvm` measures on the host's processor.
 
 Phase 12 has the guest engine and an opt-in witness, not a Linux box. The witness runs a small
 64-bit guest through port access, interrupts, a freeze and four clones. To qualify that path, run

@@ -44,7 +44,7 @@ impl Sample {
     fn qualifies(&self) -> bool {
         self.clones
             .iter()
-            .all(|clone| (1..1_000_000).contains(&clone.elapsed))
+            .all(|clone| (1..1_000_000).contains(&clone.ran))
             && (1..10_000_000).contains(&self.resume)
     }
 }
@@ -61,7 +61,7 @@ pub(crate) fn qualify_on_kvm(run: &RunDirectory) -> Result<()> {
 fn judge(samples: &[Sample; 2]) -> Result<()> {
     ensure!(
         samples.iter().all(Sample::qualifies),
-        "each world clone must take under 1 ms and each NVMe resume under 10 ms"
+        "each world clone must use under 1 ms of its processor and each NVMe resume under 10 ms"
     );
     Ok(())
 }

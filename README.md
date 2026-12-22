@@ -45,6 +45,7 @@ cargo xtask run                boot the shipped image in QEMU, serial on stdio
 cargo xtask test-boot          boot the self-test kernel and read its verdict
 cargo xtask store-check        recover a loader by digest on 512-byte and 4 KiB NVMe
 cargo xtask qualify-drivers    run all six driver checks serially and retain every failure
+cargo xtask world-check        clone a world sixteen times and resume one from NVMe (add --kvm)
 cargo xtask recovery-check     require each durable VirtIO restart in less than 50 ms
 cargo xtask block-bench        compare four VirtIO block queues at batch 32
 cargo xtask nvme-bench         compare four NVMe queues on both block sizes
@@ -117,7 +118,7 @@ and read/write access to `/dev/kvm`. The command checks KVM access and locates Q
 firmware before building the image. On Workstation, generate `vm/vmx-smoke/` with
 `cargo xtask vmware --vmx-smoke`, boot its machine with nested virtualization available, then run
 `cargo xtask qualify-vmware --vmx-smoke` from the same revision. Generate in a clean checkout:
-generation recreates the VM directory. A pass requires both guest modes, a fresh transcript for
+generation recreates the VM directory. A pass requires the guest and its clones, a fresh transcript for
 that image, and a matching rebuild. It is not a Linux boot or release qualification.
 
 ## Layout
