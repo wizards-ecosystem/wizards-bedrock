@@ -293,7 +293,30 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
     ("Rehome.tla", "Rehome.small.cfg", None),
 ];
 
-pub(crate) fn verify(paths: &Paths) -> Result<()> {
+// Every `of`th configuration from `first`, so machines can share the work.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Part {
+    first: usize,
+    of: usize,
+}
+
+impl Default for Part {
+    fn default() -> Self {
+        Self { first: 0, of: 1 }
+    }
+}
+
+impl Part {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
+        text.split_once('/')
+            .and_then(|(at, of)| Some((at.parse::<usize>().ok()?, of.parse::<usize>().ok()?)))
+            .filter(|(at, of)| (1..=*of).contains(at) && *of <= RUNS.len())
+            .map(|(at, of)| Self { first: at - 1, of })
+            .with_context(|| format!("`{text}` is not a part such as 2/8"))
+    }
+}
+
+pub(crate) fn verify(paths: &Paths, part: Part) -> Result<()> {
     crate::vendor::verify_listing(&paths.tla_checksums())?;
     let run = reserve_directory(&paths.target_dir().join("model-check"))?;
     println!(
@@ -301,7 +324,7 @@ pub(crate) fn verify(paths: &Paths) -> Result<()> {
         run.display()
     );
     let mut failures = Vec::new();
-    for &(model, config, violated) in RUNS {
+    for &(model, config, violated) in RUNS.iter().skip(part.first).step_by(part.of) {
         println!("[xtask] model-check: TLC over {MODELS}/{model} with {config}");
         let scratch = run.join(config);
         fs::create_dir(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
@@ -351,6 +374,6 @@ pub(crate) fn verify(paths: &Paths) -> Result<()> {
         "TLC did not classify these configurations as expected: {}",
         failures.join(", ")
     );
-    println!("[xtask] model-check passed with every deliberate mutation caught");
+    println!("[xtask] model-check classified every configuration it ran");
     Ok(())
 }

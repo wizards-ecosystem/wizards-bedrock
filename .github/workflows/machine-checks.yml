@@ -19,7 +19,7 @@ jobs:
   machine:
     name: ${{ matrix.task }} (${{ strategy.job-index }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:

@@ -1948,7 +1948,8 @@ peer closed. A write can answer busy only if the peer began a move during the wr
 write-once, `Rehome.small.cfg` and `Rehome.third.cfg`. Both configurations completed the liveness
 checks for peer closure and termination of every move and write. The small case covers two worlds
 and one move per end. The third-world case covers one move by A across three worlds while B stays
-put. TLC checks liveness after completing the state graph. Each invocation keeps
+put. TLC checks liveness after completing the state graph. `--part=K/N` runs
+every Nth configuration from the Kth, so machines can share the work. Each invocation keeps
 transcripts and checkpoints under its own `target/model-check` directory.
 
 Both wider searches stopped without a verdict on December 14, 2026.

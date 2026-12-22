@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::cargo::Profile;
 use crate::image::{Kernel, PinMode};
+use crate::model::Part;
 
 pub const HELP: &str = "\
 cargo xtask: build orchestrator for The Wizard's Bedrock
@@ -65,6 +66,7 @@ OPTIONS:
     --kvm             world-check: measure on the host processor through /dev/kvm
     --per-cpu-pins    ipc-bench: use one world pin publication slot per processor
     --quiescent-pins  ipc-bench: reclaim after observing processor quiescence
+    --part=K/N        model-check: run every Nth configuration, starting at the Kth
     --timings         e1000e-check: report guest publication and wake timings
     --message-format=<FMT>
                       check only: forwarded to cargo
@@ -134,7 +136,9 @@ pub enum Task {
     DegradedCheck(Profile),
     VerifyVendor,
     SupplyChain,
-    ModelCheck,
+    ModelCheck {
+        part: Part,
+    },
     Verify,
     Debug,
     Ci,
@@ -161,6 +165,7 @@ struct Options {
     all: bool,
     shipped: bool,
     vmx_smoke: bool,
+    part: Option<Part>,
     kvm: bool,
     four_cpus: bool,
     pins: Option<PinMode>,
@@ -235,9 +240,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
                 options.passthrough = Some(args.by_ref().collect());
                 break;
             }
-            _ => match flag.strip_prefix("--message-format=") {
-                Some(format) => options.message_format = Some(format.to_string()),
-                None => bail!("unknown option `{flag}`"),
+            _ => match flag.split_once('=') {
+                Some(("--message-format", format)) => {
+                    options.message_format = Some(format.to_string());
+                }
+                Some(("--part", part)) => options.part = Some(Part::parse(part)?),
+                _ => bail!("unknown option `{flag}`"),
             },
         }
     }
@@ -282,6 +290,9 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     }
     if options.message_format.is_some() && name != "check" {
         bail!("`--message-format` does not apply to `{name}`");
+    }
+    if options.part.is_some() && name != "model-check" {
+        bail!("`--part` does not apply to `{name}`");
     }
     if options.passthrough.is_some() && !matches!(name, "run" | "ipc-bench") {
         bail!("`--` passthrough does not apply to `{name}`");
@@ -340,7 +351,9 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "degraded-check" => Task::DegradedCheck(profile),
         "supply-chain" => Task::SupplyChain,
         "verify-vendor" => Task::VerifyVendor,
-        "model-check" => Task::ModelCheck,
+        "model-check" => Task::ModelCheck {
+            part: options.part.unwrap_or_default(),
+        },
         "verify" => Task::Verify,
         "debug" => Task::Debug,
         "ci" => Task::Ci,

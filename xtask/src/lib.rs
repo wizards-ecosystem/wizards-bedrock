@@ -107,7 +107,7 @@ pub fn run(task: Task) -> Result<()> {
         Task::DegradedCheck(profile) => tasks::degraded_check(&paths, profile),
         Task::VerifyVendor => vendor::verify(&paths),
         Task::SupplyChain => supply_chain::verify(&paths),
-        Task::ModelCheck => model::verify(&paths),
+        Task::ModelCheck { part } => model::verify(&paths, part),
         Task::Verify => verify::verify(&paths),
         Task::Debug => debugger::run(&paths),
         Task::Ci => tasks::ci(&paths),
