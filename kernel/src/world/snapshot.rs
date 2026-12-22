@@ -7,7 +7,7 @@ use wost::arch::current::cpu::CounterAccess;
 use wost::mm::pool;
 use wost::mm::slab::Blank;
 
-use super::archive::{Archive, Read, Receipt, Size, Write};
+use super::archive::{Archive, Digest, Read, Receipt, Size, Write};
 use super::{Recording, Request, Time, World, recording, registry};
 use crate::arena::{Local, Pages, Pool};
 use crate::channel::{self, Endpoint, Peer};
@@ -251,6 +251,19 @@ pub(crate) fn diff(
                 .get(index)?
                 .diff(owner, b.processes.get(index)?, address)
         })
+    })
+}
+
+pub(crate) const DIGEST_BYTES: usize = 32;
+
+pub(crate) fn digest(owner: &World, local: Local<Snapshot>) -> Result<[u8; DIGEST_BYTES], u32> {
+    with_snapshot(owner, local, |backing| {
+        let Backing::Resident(image) = backing else {
+            return Err(status::DENIED);
+        };
+        let mut digest = Digest::new();
+        image.save(&mut digest)?;
+        Ok(digest.finish())
     })
 }
 

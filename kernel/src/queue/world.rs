@@ -14,7 +14,7 @@ use crate::memory::Kind;
 use crate::object::ObjectRef;
 use crate::policy::{Allowed, Site};
 use crate::world::recording::{self, Direction, Log};
-use crate::world::snapshot::{self, Snapshot};
+use crate::world::snapshot::{self, DIGEST_BYTES, Snapshot};
 use crate::world::{KillRefusal, Killer, Recording, Refusal, Request, Time};
 
 const RIGHTS: Rights = Rights::DUPLICATE
@@ -238,19 +238,49 @@ fn clone(
     restored
 }
 
-pub(super) fn diff(process: Process<'_, '_>, submission: Submission) -> Completion {
+fn inspectable(process: &mut Process<'_, '_>, handle: u64) -> Result<Local<Snapshot>, u32> {
+    match process.table.resolve(process.context, handle) {
+        Ok((ObjectRef::Snapshot(local), rights)) if rights.contains(Rights::INSPECT) => Ok(local),
+        Ok(_) => Err(status::DENIED),
+        Err(error) => Err(unresolved(error)),
+    }
+}
+
+pub(super) fn digest(
+    queue: &Queue,
+    mut process: Process<'_, '_>,
+    submission: Submission,
+) -> Completion {
     let token = submission.token;
     if crate::world::root() != Some(process.here.world) {
         return refuse(token, status::DENIED);
     }
-    let mut inspect = |handle| match process.table.resolve(process.context, handle) {
-        Ok((ObjectRef::Snapshot(local), rights)) if rights.contains(Rights::INSPECT) => Ok(local),
-        Ok(_) => Err(status::DENIED),
-        Err(error) => Err(unresolved(error)),
+    let (Some(buffer), Ok(at)) = (
+        queue.buffer(submission.buffer),
+        usize::try_from(submission.at),
+    ) else {
+        return refuse(token, status::BAD_BUFFER);
     };
+    if (submission.length as usize) < DIGEST_BYTES {
+        return refuse(token, status::BAD_BUFFER);
+    }
+    let digest = inspectable(&mut process, submission.handle)
+        .and_then(|local| snapshot::digest(process.world, local));
+    match digest {
+        Ok(digest) if buffer.write(at, &digest) => answer(token, DIGEST_BYTES as u64),
+        Ok(_) => refuse(token, status::BAD_BUFFER),
+        Err(reason) => refuse(token, reason),
+    }
+}
+
+pub(super) fn diff(mut process: Process<'_, '_>, submission: Submission) -> Completion {
+    let token = submission.token;
+    if crate::world::root() != Some(process.here.world) {
+        return refuse(token, status::DENIED);
+    }
     let result = (|| {
-        let left = inspect(submission.handle)?;
-        let right = inspect(submission.second)?;
+        let left = inspectable(&mut process, submission.handle)?;
+        let right = inspectable(&mut process, submission.second)?;
         let index = u32::try_from(submission.argument).map_err(|_| status::NOT_FOUND)?;
         snapshot::diff(process.world, left, right, index, submission.offset)
     })();

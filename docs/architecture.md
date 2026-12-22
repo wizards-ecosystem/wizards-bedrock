@@ -1083,6 +1083,7 @@ that read and the call ends the wait at once.
 | 65 | `ExtensionAttach` | makes the extension `second` (`WRITE`) of the caller's world the rights policy of the world `handle` (`KILL`), a descendant of the caller's that never had a process. Completes with 0. Answers `DENIED` for any other world, one that has a policy or one that began a spawn, `DEAD` for a world that is gone or dying and `BUSY` while another operation holds the world's record |
 | 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). With flag bit 0 `REPLAY` it instead replays the log whose `Start` the object already holds at byte 0, and `second` is zero. Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover and for a `Start` of another snapshot or ABI, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
 | 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument`, or in a replay hands over the bytes written before it, and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the root cannot have reached, `DEAD` once the log has ended at `second`, with the last record's number in `value` and in `extra` why a replay stopped (`replay::check`, 0 for no fault), and `NO_ROOM` without a free pending slot |
+| 69 | `WorldDigest` | root writes the SHA-256 of the resident snapshot `handle` (`INSPECT`) into `buffer` at `at` and receives 32. A `length` below 32, or a range outside the buffer, answers `BAD_BUFFER`, and a stored snapshot or one with a guest `DENIED` |
 | 70 | `WorldMetrics` | writes the 80-byte record of `native_abi::metrics` for the world `handle` (`INSPECT`), or the caller's for 0, into `buffer` at `at`; completes with the record's size. A `length` below it, or a range outside the buffer, answers `BAD_BUFFER`, and a world that is not live `DEAD` |
 | 71 | `TraceRead` | copies whole 32-byte records of processor `argument` from the trace `handle` (`READ`), from position `second` on, into `length` bytes of `buffer` at `at`. Completes with the next position, and in `extra` how many records before it were overwritten unread; the rest of the distance was copied. Answers `NOT_FOUND` for a processor number of 16 or more, `DENIED` for a position past the newest record and `BAD_BUFFER` for less room than one record |
 
@@ -1385,6 +1386,34 @@ differs, if it does. A replay needs the frames its recording had: a refusal for 
 the log does not hold stops it. `Checkpoint` still parks a replay until the root resumes it, as it
 did the recording. A program that was killed while it spun without entering the kernel spins in the
 replay too, until the root kills it.
+
+### World digest
+
+`WorldDigest` hashes a resident snapshot, so two worlds parked at the same point can be compared
+without mapping either. It hashes the stream `WorldSave` would write, except the accessed bits of
+each working set: the processor and the reclaimer change those without the program. The stream has
+one meaning, so equal digests are equal snapshots in all that it holds:
+
+- the ABI versions, the frame grant, limits and clock policy, and the time served;
+- each process's continuation and event count, its table mixer, and the kind, rights, generation
+  and position of every handle;
+- the ring cursor, the drained ring's payload and buffer 0, which hold every completion still
+  unread;
+- every mapping with its access, backing and bytes, and the objects its handles name.
+
+It does not hold what a snapshot does not hold: messages queued on an endpoint and whether its peer
+is open, where the kernel would next place a mapping, and how far the world's generator has run. A
+difference in one of those shows only once it reaches a record or a later digest. The identities of
+the snapshot and of the clone are left out, since they name the copy and not its state. A snapshot
+with a guest is refused, since the stream has no form for one.
+
+The walk holds the snapshot by a counted reference and no spin lock, and reads each page in pieces
+of 512 bytes, so the thread stays preemptible for as long as a large world takes, as in
+`WorldSave`.
+
+A log holds no digest. A digest needs a parked world and a capture, which the root asks for from
+outside, so there is no point in the stream that a replay could check one at by itself. The root
+compares the digests of two captures taken at the same `Checkpoint`.
 
 ### Guests
 

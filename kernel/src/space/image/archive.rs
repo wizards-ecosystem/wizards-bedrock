@@ -39,7 +39,7 @@ impl Image {
         }
         for page in words(working_pages(records)) {
             let word = working_word(&self.accessed, page).ok_or(status::DEAD)?;
-            out.u64(word)?;
+            out.accessed(word)?;
         }
         let held = self.held.get(0).map_or(&[][..], |held| &held.0);
         out.u8(u8::try_from(held.iter().flatten().count()).map_err(|_| status::LIMIT)?)?;

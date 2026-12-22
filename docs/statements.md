@@ -166,6 +166,10 @@ against them. A statement changes only together with the code it governs.
   both resident images. Compare every byte at its mapped object offset once.
   Report the exact count and least differing index, or the page length as the
   index if and only if all bytes match.
+- **Digest.** The digest of a resident snapshot is a function of the save stream without its
+  accessed words. That stream decodes one way, so a digest changes with any served time,
+  continuation, handle, ring or mapped byte it holds. A guest and a stored snapshot are refused, and
+  nothing is written unless the whole snapshot was hashed.
 
 - **Store resume.** A receipt names exactly the bytes of one published snapshot.
   Loading it requires the same volume owner, length, digest and ABI versions.

@@ -612,6 +612,7 @@ impl Queue {
             Opcode::WorldRecord => world::record(process, submission),
             Opcode::LogAdvance => return log::advance(self, process, submission),
             Opcode::WorldDiff => world::diff(process, submission),
+            Opcode::WorldDigest => world::digest(self, process, submission),
             Opcode::WorldInspect => world::inspect(process, submission),
             Opcode::ProcessSpawn => process::spawn(self, process, submission),
             Opcode::Wait => return process::wait(self, process, submission),
@@ -1250,6 +1251,7 @@ impl Fields {
             | Opcode::WriteConsole
             | Opcode::ImageOpen
             | Opcode::ExtensionLoad
+            | Opcode::WorldDigest
             | Opcode::WorldMetrics => Self {
                 handle: true,
                 length: true,

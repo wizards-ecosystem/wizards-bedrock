@@ -26,6 +26,11 @@ pub(crate) trait Write {
     fn u64(&mut self, value: u64) -> Result<(), u32> {
         self.bytes(&value.to_le_bytes())
     }
+
+    // Which of up to 64 working pages the processor saw used.
+    fn accessed(&mut self, word: u64) -> Result<(), u32> {
+        self.u64(word)
+    }
 }
 
 pub(crate) trait Read {
@@ -73,6 +78,45 @@ impl Write for Size {
             .ok_or(status::LIMIT)?;
         Ok(())
     }
+}
+
+// The save stream without what the program cannot see or cause: accessed bits come and go with the
+// processor and the reclaimer.
+pub(super) struct Digest(Hasher);
+
+impl Digest {
+    pub(super) fn new() -> Self {
+        Self(hasher())
+    }
+
+    pub(super) fn finish(self) -> [u8; 32] {
+        self.0.finish()
+    }
+}
+
+impl Write for Digest {
+    fn bytes(&mut self, data: &[u8]) -> Result<(), u32> {
+        self.0.update(data).map_err(|_| status::LIMIT)
+    }
+
+    fn page(&mut self, mut read: impl FnMut(usize, &mut [u8]) -> bool) -> Result<(), u32> {
+        let mut bytes = [0; 512];
+        for offset in (0..PAGE_BYTES).step_by(bytes.len()) {
+            if !read(offset, &mut bytes) {
+                return Err(status::BAD_BUFFER);
+            }
+            Write::bytes(self, &bytes)?;
+        }
+        Ok(())
+    }
+
+    fn accessed(&mut self, _: u64) -> Result<(), u32> {
+        Ok(())
+    }
+}
+
+fn hasher() -> Hasher {
+    Hasher::with_accelerator(wost::arch::current::sha256::accelerator())
 }
 
 const _: () = assert!(
@@ -231,7 +275,7 @@ impl Archive {
     }
 
     fn digest(&self) -> Result<[u8; 32], u32> {
-        let mut hash = Hasher::with_accelerator(wost::arch::current::sha256::accelerator());
+        let mut hash = hasher();
         while hash.bytes() < self.bytes {
             let len = (self.bytes - hash.bytes()).min(CHUNK as u64);
             let bytes = self.prefix(hash.bytes(), len as usize)?;
