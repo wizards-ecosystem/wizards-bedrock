@@ -3358,7 +3358,8 @@ carries the feature's marker.
 `cargo xtask replay-check` is outside the gate. It boots the shipped kernel once with a third ring 3
 program, `bedrock-replay` (`witness/ring3/src/replay_service.rs`), in place of the witness. Its
 supervisor (`replay_supervisor.rs`) records two programs of `replay_programs.rs` and replays each
-log 100 times from the snapshot it was recorded from, and a third that goes on past its checkpoints:
+log 100 times from the snapshot it was recorded from, a third that goes on past its checkpoints and
+a fourth that calls out of its world:
 
 - The steady program races a message against a timer eight times and draws random bytes after each.
   It folds every answer, time and byte into one word, writes that word to a page it maps at an
@@ -3378,6 +3379,12 @@ log 100 times from the snapshot it was recorded from, and a third that goes on p
   at most a quarter of the whole. The increment is imported over the import of the first. Each
   import must have the digest of its original, and the log must replay from it as from the original.
   An increment offered with no base, with another one or with one bit changed must be refused.
+- The calling program draws 12 KiB and makes a `Call` out of its world, 32 times. Its log has room
+  for one turn and 16 KiB more, so it wraps at least four times. The supervisor
+  (`replay_follower.rs`) reads what was written before it answers a call, which gives the room back,
+  and hands it to a replay that has started already, in parts of 1 to 1500 bytes cut without regard
+  to records, into a second object of the same size. That replay must reach the same digest, read
+  the whole log and end as recorded.
 
 Then one byte of the steady log is changed at a time: in the value of a completion, in the value a
 call returned and in a sequence number. Each replay must stop before its checkpoint and name that
@@ -3386,10 +3393,10 @@ supplies those bytes and does not compare them, and its digest must be another o
 the digest covers memory.
 
 The task counts the kernel's `exit` records: 101 equal ones from each of the first two programs,
-seven from the third, and the supervisor's agreement. A supervisor that finds a claim broken exits
-with a `native_abi::witness::replayed` status that names it, and the task prints that. The log
-memory holds the whole stream beside the room the kernel keeps for a turn, so this check covers
-neither a log that wraps nor one handed over in parts.
+seven from the third, two from the calling one, and the supervisor's agreement. A supervisor that
+finds a claim broken exits with a `native_abi::witness::replayed` status that names it, and the task
+prints that. No part of the check runs on two machines: an import here is read by the kernel that
+wrote it.
 
 `cargo xtask durable-check` is outside the gate. It boots the shipped kernel with a fourth program,
 `bedrock-durable` (`witness/ring3/src/durable_service.rs`), on one machine without a network card.

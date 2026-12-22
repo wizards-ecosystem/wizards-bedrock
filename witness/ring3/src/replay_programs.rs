@@ -1,7 +1,7 @@
-use native_abi::message::{BYTE_CAPACITY, BYTES_AT};
+use native_abi::message::{BYTE_CAPACITY, BYTES, BYTES_AT};
 use native_abi::ring::{Completion, Opcode, Submission, flags, status};
 use native_abi::witness::{self, replayed};
-use native_abi::{PAGE_BYTES, timepage};
+use native_abi::{Call, PAGE_BYTES, timepage};
 use witness_rt::{Data, Entry};
 
 use crate::boot_program::{Failure, Session};
@@ -124,6 +124,45 @@ fn place(session: &mut Session, heard: &mut Heard, pages: u32) -> Result<u64, Fa
         }
     }
     Ok(memory)
+}
+
+const LONG_DRAWS: usize = 4;
+const LONG_DRAW_BYTES: usize = 3072;
+
+// Draws many bytes and then calls its peer, again and again, so that its log soon passes the end of
+// its memory while it waits for each answer.
+pub(super) fn ask(entry: &Entry) -> Result<u64, Failure> {
+    let (mut session, mut data, link) = begin(entry)?;
+    let mut heard = Heard(0);
+    for _ in 0..replayed::CALLS {
+        for _ in 0..LONG_DRAWS {
+            session.submit(Submission::simple(Opcode::Random, 0, 0).bytes(
+                0,
+                0,
+                LONG_DRAW_BYTES as u32,
+            ))?;
+            let mut drawn = [0; 512];
+            for at in (0..LONG_DRAW_BYTES).step_by(drawn.len()) {
+                data.read(at, &mut drawn);
+                heard.bytes(&drawn);
+            }
+        }
+        let mut word = [0; replayed::MESSAGE_BYTES];
+        describe(&mut data, BYTES, word.len());
+        data.write(BYTE_CAPACITY, &(word.len() as u32).to_le_bytes());
+        data.write(BYTES_AT, &heard.0.to_le_bytes());
+        let answered = witness_rt::call_with(Call::Call, [link, 0, 0, u64::MAX, 0]);
+        if answered != u64::from(status::OK) {
+            return Err(Failure::Child);
+        }
+        data.read(BYTES_AT, &mut word);
+        heard.bytes(&word);
+        heard.word(witness_rt::time_word(entry, timepage::NOW_NS));
+    }
+    if witness_rt::checkpoint() != 0 {
+        return Err(Failure::Child);
+    }
+    Ok(replayed::Report::Called(heard.0).encode())
 }
 
 const SLOT_BYTES: usize = 64;

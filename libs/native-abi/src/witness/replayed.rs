@@ -4,6 +4,9 @@ pub const ROUNDS: usize = 8;
 // replayed from its first snapshot, from one of each checkpoint and from three imported ones.
 pub const STOPS: usize = 2;
 pub const WANDERINGS: usize = 2 + STOPS + 3;
+// How often the calling program asks its peer something, and how often it runs.
+pub const CALLS: usize = 32;
+pub const CALLINGS: usize = 2;
 pub const MESSAGE_BYTES: usize = 8;
 // What the recorded program asks the ring to echo, so its completion can be found in the log.
 pub const ECHOED: u64 = 0x5EED_ECC0;
@@ -41,6 +44,10 @@ pub enum Report {
     Swollen,
     // An altered increment, or one without its base, was imported.
     Forged,
+    // As `Steady`, from the program that calls out of its world.
+    Called(u64),
+    // A replay that followed a log as it was written reached another state or ending.
+    Behind,
 }
 
 const TAG: u64 = 0xb1;
@@ -64,6 +71,8 @@ impl Report {
             Self::Foreign => (13, 0),
             Self::Swollen => (14, 0),
             Self::Forged => (15, 0),
+            Self::Called(state) => (16, state & VALUE),
+            Self::Behind => (17, 0),
         };
         TAG << 56 | kind << 48 | value
     }
@@ -89,6 +98,8 @@ impl Report {
             13 => Self::Foreign,
             14 => Self::Swollen,
             15 => Self::Forged,
+            16 => Self::Called(value),
+            17 => Self::Behind,
             _ => return None,
         })
     }

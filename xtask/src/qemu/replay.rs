@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
 use boot_record::{Exit, Record};
-use native_abi::witness::replayed::{REPLAYS, Report, WANDERINGS};
+use native_abi::witness::replayed::{CALLINGS, REPLAYS, Report, WANDERINGS};
 use native_abi::witness::{LOADER_AGREED, SUPERVISOR_AGREED};
 
 use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Remapping, serial};
@@ -35,7 +35,7 @@ pub(crate) fn check(paths: &Paths) -> Result<()> {
         Processors::Four,
         BlockFixture::ReadOnly,
     )?;
-    println!("[xtask] recording three programs and replaying two of them {REPLAYS} times");
+    println!("[xtask] recording four programs and replaying two of them {REPLAYS} times");
     let mut machine = Machine::launch(command, Control::Qmp)?;
     observe(&mut machine)
 }
@@ -44,7 +44,7 @@ pub(crate) fn check(paths: &Paths) -> Result<()> {
 fn observe(machine: &mut Machine) -> Result<()> {
     let deadline = Instant::now() + DEADLINE;
     let mut records = serial::Records::new(REQUIRED);
-    let (mut steady, mut failing, mut wandered) = (Vec::new(), Vec::new(), Vec::new());
+    let [mut steady, mut failing, mut wandered, mut called] = [const { Vec::new() }; 4];
     loop {
         let line = match machine.next(deadline)? {
             Event::Line(line) => line,
@@ -72,6 +72,7 @@ fn observe(machine: &mut Machine) -> Result<()> {
             Some(Report::Steady(state)) => steady.push(state),
             Some(Report::Failing(draw)) => failing.push(draw),
             Some(Report::Wandered(state)) => wandered.push(state),
+            Some(Report::Called(state)) => called.push(state),
             Some(Report::DigestDiffers(replay)) => {
                 bail!("replay {replay} reached the checkpoint with another digest")
             }
@@ -104,6 +105,9 @@ fn observe(machine: &mut Machine) -> Result<()> {
             Some(Report::Forged) => {
                 bail!("an altered increment, or one without its base, was imported")
             }
+            Some(Report::Behind) => {
+                bail!("a replay that followed a log as it was written reached another state")
+            }
             None => {}
         }
     }
@@ -111,6 +115,7 @@ fn observe(machine: &mut Machine) -> Result<()> {
     require_repeats("steady", &steady, REPLAYS as usize + 1)?;
     require_repeats("failing", &failing, REPLAYS as usize + 1)?;
     require_repeats("wandering", &wandered, WANDERINGS)?;
+    require_repeats("calling", &called, CALLINGS)?;
     println!("[xtask] every replay ended as recorded and every altered record was found");
     Ok(())
 }

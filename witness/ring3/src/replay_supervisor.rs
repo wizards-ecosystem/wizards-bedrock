@@ -4,7 +4,7 @@ use native_abi::message::{BYTES, BYTES_AT};
 use native_abi::replay::{Event, HEADER_BYTES, PAIR_BYTES, RECORD_BYTES, Record, check};
 use native_abi::ring::{Opcode, Submission};
 use native_abi::wait;
-use native_abi::witness::behaviour::{FLAKY, STEADY, WANDERING};
+use native_abi::witness::behaviour::{CALLING, FLAKY, STEADY, WANDERING};
 use native_abi::witness::replayed::{ECHOED, REPLAYS, ROUNDS, Report};
 use native_abi::witness::{self, replayed};
 use witness_rt::{Entry, SharedMemory};
@@ -12,6 +12,7 @@ use witness_rt::{Entry, SharedMemory};
 use crate::boot_program::{BootProgram, Failure, STACK_PAGES};
 use crate::describe;
 use crate::recording::{FROZEN_FRAMES, digest, parked_digest};
+use crate::replay_follower::follow;
 use crate::replay_onward::go_on;
 use crate::replaying::{self, Log, Shape, end, parked, replay_from, start};
 
@@ -26,11 +27,12 @@ pub(super) type Stop = replaying::Stop<Report>;
 
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
-    let [steady, flaky, wandering] = [STEADY, FLAKY, WANDERING].map(|argument| Shape {
-        frames: FROZEN_FRAMES,
-        argument,
-        stack_pages: STACK_PAGES,
-    });
+    let [steady, flaky, wandering, calling] =
+        [STEADY, FLAKY, WANDERING, CALLING].map(|argument| Shape {
+            frames: FROZEN_FRAMES,
+            argument,
+            stack_pages: STACK_PAGES,
+        });
     let mut log = Log::open(&mut program, 0, SPARE_PAGES)?;
     let checked = parked(&mut program, steady, |program, snapshot| {
         repeat_digest(program, snapshot, &mut log)
@@ -44,7 +46,8 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         parked(&mut program, wandering, |program, snapshot| {
             go_on(program, snapshot, &mut log)
         })
-    });
+    })
+    .and_then(|()| parked(&mut program, calling, follow));
     match checked {
         Ok(()) => Ok(witness::SUPERVISOR_AGREED),
         Err(Stop::Found(report)) => Ok(report.encode()),

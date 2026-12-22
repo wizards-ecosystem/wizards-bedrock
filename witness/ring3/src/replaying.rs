@@ -8,7 +8,7 @@ use crate::recording::{Finish, finish, freeze};
 use crate::worlds::{create_world, retire_world};
 
 // The room the kernel keeps for its largest turn. A stream that is not to wrap needs pages beyond.
-const TURN_PAGES: u32 = LOG_BYTES.div_ceil(PAGE_BYTES) as u32;
+pub(super) const TURN_PAGES: u32 = LOG_BYTES.div_ceil(PAGE_BYTES) as u32;
 
 pub(super) enum Stop<R> {
     Failed(Failure),

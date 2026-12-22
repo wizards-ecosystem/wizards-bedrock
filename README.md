@@ -53,7 +53,7 @@ cargo xtask e1000e-check       compare fenced and kernel 82574L on four CPUs in 
 cargo xtask net-check          exchange Ethernet batches across a fenced driver reconnect
 cargo xtask echo-check         echo TCP through two tenants' stacks beside a hostile one, on both cards
 cargo xtask crash-log-check    panic, reset the machine and require the next boot to report it
-cargo xtask replay-check       record three programs and replay each from its log
+cargo xtask replay-check       record four programs and replay each from its log
 cargo xtask durable-check      kill a TCP server's world mid-stream and go on from its copied log
 cargo xtask net-bench          compare four-processor VirtIO networking on Linux TAP
 cargo xtask vmware             generate vm/self-test/ (or --shipped, --boxes for a Linux box)
