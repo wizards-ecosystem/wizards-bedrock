@@ -1,6 +1,6 @@
 use native_abi::ring::status;
 use native_abi::{Call, PAGE_BYTES, Rights};
-use net_core::stack::{FRAME_BYTES, Interface, STORAGE_BYTES, Storage};
+use net_core::stack::{Discard, FRAME_BYTES, Interface, STORAGE_BYTES, Storage};
 use packet_ring::{Consumer, Producer};
 use socket_abi::TEXT_BYTES;
 use witness_rt::{Data, Entry, Ring};
@@ -262,6 +262,9 @@ impl Service {
             let Some(arrivals) = &mut port.arrivals else {
                 continue;
             };
+            let strays =
+                |tenant: &Tenant| tenant.sockets.stack.counters().discarded(Discard::Stray);
+            let before = strays(port.tenant);
             port.receiving.begin();
             while !port.receiving.is_spent()
                 && let Some(message) = arrivals.pop(&mut frame).map_err(broken)?
@@ -275,6 +278,7 @@ impl Service {
                 let frame = &frame[..message.length];
                 port.tenant.sockets.stack.receive(now, frame, port.storage);
             }
+            self.copies.strays += strays(port.tenant) - before;
             port.receiving.rest();
             asleep |= arrivals.release();
         }

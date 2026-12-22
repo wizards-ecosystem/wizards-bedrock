@@ -130,16 +130,18 @@ impl Tally {
     }
 }
 
-// Every copy the stack makes between shared memory and its own. `Stack::counters` has the rest.
+// Every copy the stack makes between shared memory and its own, and the frames that reached a tenant
+// but bore another's hardware address. `Stack::counters` has the rest.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Copies {
     pub(super) frames_in: Tally,
     pub(super) frames_out: Tally,
     pub(super) from_programs: Tally,
     pub(super) to_programs: Tally,
+    pub(super) strays: u64,
 }
 
-pub(super) const COPIES_BYTES: usize = 64;
+pub(super) const COPIES_BYTES: usize = 72;
 
 impl Copies {
     pub(super) fn encode(&self) -> [u8; COPIES_BYTES] {
@@ -151,7 +153,8 @@ impl Copies {
         ];
         let words = tallies
             .iter()
-            .flat_map(|tally| [tally.messages, tally.bytes]);
+            .flat_map(|tally| [tally.messages, tally.bytes])
+            .chain([self.strays]);
         let mut bytes = [0; COPIES_BYTES];
         for (out, word) in bytes.as_chunks_mut().0.iter_mut().zip(words) {
             *out = word.to_le_bytes();
@@ -170,6 +173,7 @@ impl Copies {
             frames_out: tally(1),
             from_programs: tally(2),
             to_programs: tally(3),
+            strays: u64::from_le_bytes(words[8]),
         }
     }
 }

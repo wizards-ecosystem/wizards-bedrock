@@ -28,9 +28,9 @@ pub enum Breach {
     Kind,
     // A known request that is too short.
     Form,
-    // A ring index far beyond the ring.
+    // A ring index far beyond the ring, whose slots all hold requests that would only be refused.
     Index,
-    // A message longer than its slot.
+    // Such a request whose length is more than its slot holds.
     Length,
 }
 
@@ -39,8 +39,9 @@ impl Breach {
 }
 
 // What the supervisor counts from the start of the service to a program's end. The calls are
-// entries into the kernel; the rest are the stack's copies and their bytes, and the frames that the
-// packet filter of the second tenant refused.
+// entries into the kernel; the rest are the stack's copies and their bytes, the frames that reached
+// a tenant but bore another's hardware address, and those that the packet filters of the first and the
+// second tenant refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Count {
     DriverCalls,
@@ -54,11 +55,13 @@ pub enum Count {
     TextBytesFromPrograms,
     TextsToPrograms,
     TextBytesToPrograms,
-    Refused,
+    Strays,
+    RefusedToFirst,
+    RefusedToSecond,
 }
 
 impl Count {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::DriverCalls,
         Self::StackCalls,
         Self::EchoCalls,
@@ -70,7 +73,9 @@ impl Count {
         Self::TextBytesFromPrograms,
         Self::TextsToPrograms,
         Self::TextBytesToPrograms,
-        Self::Refused,
+        Self::Strays,
+        Self::RefusedToFirst,
+        Self::RefusedToSecond,
     ];
 }
 

@@ -184,3 +184,22 @@ fn a_flood_of_openings_leaves_room_for_a_real_one() {
     let status = client.stack.connection(near).unwrap().status();
     assert_eq!(status.state, State::Established, "and the client knows");
 }
+
+#[test]
+fn a_reset_reaches_a_neighbour_whose_address_has_expired() {
+    let (mut client, mut server) = (Host::start(1), Host::start(2));
+    let mut now = 0;
+    let listener = server.stack.listen(PORT).unwrap();
+    let remote = SocketAddrV4::new(interface(2).address, PORT);
+    let near = client.stack.connect(now, remote).unwrap();
+    client.write(now, near, b"question");
+    run(&mut now, SECOND_NS, &mut client, &mut server);
+    let far = server.stack.accept(listener).unwrap().unwrap();
+    server.write(now, far, b"answer");
+    run(&mut now, 100 * SECOND_NS, &mut client, &mut server);
+
+    server.stack.abort(far).unwrap();
+    exchange(now, &mut client, &mut server);
+    let status = client.stack.connection(near).unwrap().status();
+    assert_eq!(status.state, State::Closed, "the reset arrives");
+}

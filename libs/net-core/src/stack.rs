@@ -82,6 +82,9 @@ impl From<connection::Error> for Error {
 pub enum Discard {
     NotStarted,
     Malformed,
+    // Sent to another hardware address, so the link gave it to the wrong stack.
+    Stray,
+    // Broadcast or sent to this hardware address, but for another host.
     NotOurs,
     Unsupported,
     Fragment,
@@ -535,7 +538,8 @@ impl Stack {
         }
     }
 
-    // The reset is lost when the neighbour is not known. The peer's next segment brings another.
+    // The reset is lost when no address of the neighbour is known, not even one that has expired. The
+    // peer's next segment brings another.
     fn reset(&mut self, index: usize) {
         let Some(connection) = self.connections.at_mut(index) else {
             return;

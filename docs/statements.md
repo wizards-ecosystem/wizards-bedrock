@@ -623,8 +623,10 @@ in it.
   acknowledgement outside the window of plausible ones, draws a limited challenge and changes
   nothing. An ICMP error must quote a number in flight, and ends only an unanswered SYN.
 - **Neighbours.** A reply is believed only for an address the stack has asked for. A request sent to
-  us never replaces an address that was asked for, and what it taught is checked on first use. Any
-  host on the link can still answer a question first, as ARP allows.
+  us never replaces an address that was asked for, and what it taught is checked on first use. An
+  answer older than 60 seconds is asked for again on its next use, and serves until the answer comes
+  or three requests a second apart have had none. Any host on the link can still answer a question
+  first, as ARP allows.
 - **Waking.** After `transmit` has answered that nothing is left, `next_deadline` lies later than the
   time given, and no source has anything to send before it.
 - **Deviations.** Fragments are dropped, not reassembled. TIME-WAIT is 60 seconds and may be cut short

@@ -12,7 +12,8 @@ const UNREACHABLE_NS: u64 = 5 * SECOND_NS;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
-    // The hint is what the neighbour said of itself, used until it answers.
+    // The hint is the address of an expired answer, or what the neighbour said of itself. It is used
+    // until the neighbour answers or the asking ends.
     Asking {
         hint: Option<MacAddress>,
         act_at: u64,
@@ -79,6 +80,7 @@ impl Neighbors {
                 return hint.map_or(Resolution::Waiting, Resolution::Known);
             }
             Some(State::Heard { hardware, until }) if now < until => Some(hardware),
+            Some(State::Answered { hardware, .. }) => Some(hardware),
             _ => None,
         };
         let asking = self

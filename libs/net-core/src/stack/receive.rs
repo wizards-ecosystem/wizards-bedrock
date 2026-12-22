@@ -38,16 +38,17 @@ impl Stack {
             ethernet::Error::UnsupportedType(_) => Discard::Unsupported,
             _ => Discard::Malformed,
         })?;
+        let ours = link.destination == interface.hardware;
+        if !ours && link.destination != MacAddress::BROADCAST {
+            return Err(Discard::Stray);
+        }
         if link.source.is_multicast() {
             return Err(Discard::Source);
         }
-        let ours = link.destination == interface.hardware;
         match link.ether_type {
-            EtherType::Arp if ours || link.destination == MacAddress::BROADCAST => {
-                self.process_arp(interface, packet)
-            }
+            EtherType::Arp => self.process_arp(interface, packet),
             EtherType::Ipv4 if ours => self.process_ipv4(interface, link.source, packet, storage),
-            _ => Err(Discard::NotOurs),
+            EtherType::Ipv4 => Err(Discard::NotOurs),
         }
     }
 

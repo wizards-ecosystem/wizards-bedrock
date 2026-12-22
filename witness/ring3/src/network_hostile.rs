@@ -29,6 +29,7 @@ const SPARE: Area = Area::ALL[1];
 const GENERATIONS: u64 = 4;
 const PRODUCED_AT: usize = 0;
 const SLOTS_AT: usize = 128;
+const HEADER_BYTES: usize = 4;
 const CHUNK: usize = 1024;
 // How long the memory of an ended session may take to go.
 const GRACE_NS: u64 = 5_000_000_000;
@@ -168,14 +169,22 @@ impl Hostile {
                 return Ok(false);
             }
         }
-        let forged = Claim {
-            word: !claim.word,
-            ..claim
-        };
-        if self.adopt(SPARE, forged)? != Err(Refusal::Claim)
-            || self.adopt(HOST, claim)?.is_err()
-            || self.adopt(SPARE, claim)? != Err(Refusal::Claim)
-        {
+        let forged = [
+            Claim {
+                word: !claim.word,
+                ..claim
+            },
+            Claim {
+                generation: claim.generation.wrapping_add(1),
+                ..claim
+            },
+        ];
+        for forged in forged {
+            if self.adopt(SPARE, forged)? != Err(Refusal::Claim) {
+                return Ok(false);
+            }
+        }
+        if self.adopt(HOST, claim)?.is_err() || self.adopt(SPARE, claim)? != Err(Refusal::Claim) {
             return Ok(false);
         }
         // One place past the table as well.
@@ -248,12 +257,11 @@ impl Hostile {
                     .push(kind, &bytes[..CLAIM_BYTES - 1])
                     .map_err(broken)?;
             }
-            Breach::Index => produced = u32::MAX,
-            Breach::Length => {
-                for at in (SLOTS_AT..REQUESTS.layout.bytes()).step_by(size_of::<u32>()) {
-                    object.store(REQUESTS.at + at, u32::MAX);
-                }
+            Breach::Index => {
+                fill_requests(object, CLAIM_BYTES);
+                produced = u32::MAX;
             }
+            Breach::Length => fill_requests(object, MESSAGE_BYTES + 1),
         }
         // The last touch of the session, whose memory may be gone right after it.
         object.store(REQUESTS.at + PRODUCED_AT, produced);
@@ -269,5 +277,21 @@ impl Hostile {
             Err(failure) => Err(failure),
             Ok(_) => Err(Failure::Child),
         }
+    }
+}
+
+// Puts into every slot a claim that names no connection, which the stack only refuses, with this
+// length in its header.
+fn fill_requests(object: &mut SharedMemory, length: usize) {
+    let claim = Claim {
+        index: 0,
+        generation: 0,
+        word: 0,
+    };
+    let (kind, bytes) = Request::Adopt { area: SPARE, claim }.encode();
+    let header = length as u32 | u32::from(kind) << 16;
+    for at in (SLOTS_AT..REQUESTS.layout.bytes()).step_by(HEADER_BYTES + MESSAGE_BYTES) {
+        object.store(REQUESTS.at + at, header);
+        object.write(REQUESTS.at + at + HEADER_BYTES, &bytes);
     }
 }

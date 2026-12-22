@@ -47,8 +47,6 @@ const METERED: Place = Place {
     tenant: 0,
     session: 1,
 };
-// The tenant whose filter refuses what the check sends to a port without a listener.
-const SILENT: usize = 1;
 
 const fn row(
     number: u8,
@@ -92,7 +90,8 @@ const _: () = assert!(
 );
 
 // Runs until every program has ended, or the driver or the stack has, since neither can serve
-// without the other. Answers the exit status of the one of these two that ended.
+// without the other. Answers `SUPERVISOR_AGREED` in the first case, and else the exit status of the
+// one of these two that ended.
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
     // Each filter's code takes one page.
@@ -357,7 +356,7 @@ fn end(
         ),
     )?;
     let copies = Copies::decode(&bytes);
-    let refused = service.filters.refused(SILENT).unwrap_or(0);
+    let refused = |tenant| service.filters.refused(tenant).unwrap_or(0).into();
     for (count, value) in [
         (Count::DriverCalls, calls(program, service.driver)?),
         (Count::StackCalls, calls(program, service.stack)?),
@@ -370,7 +369,9 @@ fn end(
         (Count::TextBytesFromPrograms, copies.from_programs.bytes),
         (Count::TextsToPrograms, copies.to_programs.messages),
         (Count::TextBytesToPrograms, copies.to_programs.bytes),
-        (Count::Refused, refused.into()),
+        (Count::Strays, copies.strays),
+        (Count::RefusedToFirst, refused(0)),
+        (Count::RefusedToSecond, refused(1)),
     ] {
         tell(program, Report::Count(count, value))?;
     }

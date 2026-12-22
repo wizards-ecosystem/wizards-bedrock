@@ -26,10 +26,10 @@ use crate::image::{self, Kernel};
 use crate::paths::{NETWORK_BINARY, Paths, RunDirectory};
 
 const TENANTS: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 0, 2, 65), Ipv4Addr::new(10, 0, 2, 66)];
-// Its filter passes the echo port alone, so another port stays silent instead of refusing.
-const SILENT: Ipv4Addr = TENANTS[1];
 const HOSTILE: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 67);
 const CLOSED_PORT: u16 = 9;
+// The first filter passes ports 7 to 9 and the second port 7 alone. Behind a filter a port is silent.
+const FILTERED_PORTS: [u16; 2] = [10, CLOSED_PORT];
 
 // For one machine, from its launch to its last connection.
 const DEADLINE: Duration = Duration::from_secs(300);
@@ -80,8 +80,8 @@ const _: () = assert!(
     "the listener does not move while the newcomers connect"
 );
 
-// Beside one other, a busy tenant keeps half of the card and nearly half of the stack's turns, so its
-// traffic takes about twice as long. The rest allows for longer waits per window and for emulation.
+// Shows that a flood does not starve another tenant, not how the two share. What one leaves idle the
+// other may use, so a tight bound would fail a correct service.
 const MOST_SLOWDOWN: u32 = 8;
 
 type Scenario = fn(&[Tenant], Instant) -> Result<()>;
@@ -94,12 +94,14 @@ const SCENARIOS: [(&str, Scenario); 6] = [
     ("more connections than areas", crowds),
 ];
 
-// The guest's address and the host's ends of the two ports forwarded to it.
+// The guest's address and the host's ends of the ports forwarded to it.
 #[derive(Clone, Copy)]
 struct Tenant {
     guest: Ipv4Addr,
     echo: SocketAddr,
-    closed: SocketAddr,
+    // Without a listener, on the tenant whose filter passes such a port.
+    closed: Option<SocketAddr>,
+    filtered: SocketAddr,
 }
 
 // The two ports of the tenant that attacks the service, and how each of its programs breaks the
@@ -168,9 +170,16 @@ impl Guest {
     // The counts that follow the end of one program.
     fn expect_program(&self, end: End) -> Result<Sample> {
         self.expect(&[end])?;
-        self.samples
+        let sample = self
+            .samples
             .recv_timeout(left(self.deadline))
-            .map_err(|_| anyhow!("no counts came after {end:?}"))
+            .map_err(|_| anyhow!("no counts came after {end:?}"))?;
+        let strays = sample.of(Count::Strays);
+        ensure!(
+            strays == 0,
+            "{strays} frames reached a tenant with another's hardware address"
+        );
+        Ok(sample)
     }
 }
 
@@ -199,9 +208,9 @@ pub(crate) fn check(paths: &Paths) -> Result<()> {
 fn exercise(run: &RunDirectory, nic: Nic, flooder: Breach, breaker: Breach) -> Result<()> {
     let mut backend = "user,id=wizardnet,ipv6=off,restrict=on".to_owned();
     for (guest, ports) in [
-        (TENANTS[0], [ECHO_PORT, CLOSED_PORT]),
-        (TENANTS[1], [ECHO_PORT, CLOSED_PORT]),
-        (HOSTILE, [FLOOD_PORT, BREACH_PORT]),
+        (TENANTS[0], &[ECHO_PORT, CLOSED_PORT, FILTERED_PORTS[0]][..]),
+        (TENANTS[1], &[ECHO_PORT, FILTERED_PORTS[1]]),
+        (HOSTILE, &[FLOOD_PORT, BREACH_PORT]),
     ] {
         for port in ports {
             // QEMU binds a free host port for zero, so two checks at once cannot collide.
@@ -220,11 +229,15 @@ fn exercise(run: &RunDirectory, nic: Nic, flooder: Breach, breaker: Breach) -> R
     let deadline = Instant::now() + DEADLINE;
     let forwards = machine.qmp()?.human("info usernet")?;
     let mut tenants = Vec::new();
-    for guest in TENANTS {
+    for (guest, filtered) in TENANTS.into_iter().zip(FILTERED_PORTS) {
+        let closed = (filtered != CLOSED_PORT).then_some(CLOSED_PORT);
         tenants.push(Tenant {
             guest,
             echo: forwarded(&forwards, guest, ECHO_PORT)?,
-            closed: forwarded(&forwards, guest, CLOSED_PORT)?,
+            closed: closed
+                .map(|port| forwarded(&forwards, guest, port))
+                .transpose()?,
+            filtered: forwarded(&forwards, guest, filtered)?,
         });
     }
     let hostile = Hostile {
@@ -381,10 +394,17 @@ fn converse(tenants: &[Tenant], hostile: &Hostile, guest: &Guest) -> Result<()> 
     let attacked = timed("a hostile tenant", || {
         beside_hostile(tenants, hostile, guest)
     })?;
-    ensure!(
-        attacked.since(moved).of(Count::Refused) != 0,
-        "the filter of {SILENT} refused no frame"
-    );
+    let refused = attacked.since(moved);
+    for (tenant, count) in tenants
+        .iter()
+        .zip([Count::RefusedToFirst, Count::RefusedToSecond])
+    {
+        ensure!(
+            refused.of(count) != 0,
+            "the filter of {} refused no frame",
+            tenant.guest
+        );
+    }
     timed("counts", || count(tenants, guest))?;
     guest.expect(&[End::Supervisor, End::Loader])
 }
@@ -485,11 +505,11 @@ fn beside_hostile(tenants: &[Tenant], hostile: &Hostile, guest: &Guest) -> Resul
     );
     ensure!(
         flooded >= LONG_BYTES / 4,
-        "the flood stood still, so nothing was shared"
+        "the flood stood still, so it starved nobody"
     );
     ensure!(
         beside <= alone * MOST_SLOWDOWN,
-        "a hostile tenant took more than its share"
+        "the flood starved another tenant"
     );
 
     let (breach, sent) = (hostile.breach, orders(hostile.breaker));
@@ -647,18 +667,20 @@ fn resets(tenants: &[Tenant], deadline: Instant) -> Result<()> {
     Ok(())
 }
 
-// QEMU accepts for the guest, so a refusal shows as an end before any byte.
+// QEMU accepts for the guest, so a refusal shows as an end before any byte. A filter gives no
+// answer, so its port shows nothing at all.
 fn refusals(tenants: &[Tenant], deadline: Instant) -> Result<()> {
     for tenant in tenants {
-        let silent = tenant.guest == SILENT;
-        let patience = if silent { SILENCE } else { REFUSAL };
-        let peer = Peer::connect(tenant.closed, deadline.min(Instant::now() + patience))?;
+        if let Some(closed) = tenant.closed {
+            let peer = Peer::connect(closed, deadline.min(Instant::now() + REFUSAL))?;
+            peer.expect_any_end()
+                .with_context(|| format!("a port of {} without a listener", tenant.guest))?;
+        }
+        let peer = Peer::connect(tenant.filtered, deadline.min(Instant::now() + SILENCE))?;
         let read = peer.read(&mut [0]);
-        let answered = is_ended(&read);
-        let waited = read.as_ref().is_err_and(is_late);
         ensure!(
-            if silent { waited } else { answered },
-            "{} port {CLOSED_PORT} answered a connection with {read:?}",
+            read.as_ref().is_err_and(is_late),
+            "a port behind the filter of {} answered with {read:?}",
             tenant.guest
         );
     }
