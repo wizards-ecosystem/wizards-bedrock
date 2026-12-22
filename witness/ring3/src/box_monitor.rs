@@ -441,6 +441,7 @@ impl Monitor {
         let delta = self.session.rekey_delta();
         self.channel ^= delta;
         self.ram.0 ^= delta;
+        while self.platform.drain_serial(&mut self.console) != 0 {}
         self.printed = 0;
         let mut generation = [0; GENERATION_ID_BYTES];
         random(&mut self.session, &self.data, &mut generation)?;
