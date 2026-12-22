@@ -496,8 +496,19 @@ in it.
 - **Separate tenants.** A session acts on the one tenant the supervisor opened it for. No message
   names a tenant, and an area, a claim and a listener are looked up only among that tenant's.
 - **Claims.** Each accepted connection is adopted at most once, by the first session of its tenant that
-  presents its index, generation and random word. A wrong one of these draws the same answer. A claim
-  nobody adopted ends 10 seconds after its offer, or with its listener.
+  presents its index, generation and random word. A wrong one of these draws the same answer. A
+  connection nobody adopted ends 10 seconds after the stack accepted it, or with its listener.
+- **Handoff.** Moving a listener's endpoint loses no claim if its giver lives until it is taken. One
+  that the endpoint cannot take while it moves is offered again until its connection ends. The
+  connections a program has adopted stay with it.
+- **Fair sharing.** While two tenants both have frames to send, the lengths of their frames, each
+  counted as at least 256 bytes, differ by at most 36 KiB over any stretch of time. In each pass of the
+  stack a tenant's arrivals, each of its sessions and its frames take at most 32 KiB and one message
+  or frame each, so every tenant's next turn comes after a bounded amount of work.
+- **Source addresses.** Every frame that leaves for a tenant is written by that tenant's stack and
+  bears its addresses. No program supplies a frame.
+- **Dead tenant.** Once the stack has retired a tenant and sent what was left, it holds no session,
+  listener or connection of it, and no frame to its address is answered.
 - **Order of a stream.** An area carries one connection at a time, and the program can use it again only
   after the stack has taken everything sent on it before the close. Bytes, and the end that follows
   them, arrive in the order they were sent.

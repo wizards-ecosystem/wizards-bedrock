@@ -12,6 +12,7 @@ use witness_rt::SharedMemory;
 use crate::boot_program::Failure;
 use crate::network_link::{self, Shared, broken, consumer, producer};
 use crate::network_poll::poll_packet;
+use crate::network_share::{REQUEST, Share};
 use crate::network_sockets::{Sockets, System, Turn, stale};
 use crate::packet::send_packet;
 
@@ -59,6 +60,9 @@ pub(super) struct Attachment {
     requests: Consumer<Shared>,
     events: Producer<Shared>,
     slots: [Slot; AREAS],
+    share: Share,
+    // The area a turn starts with: the first one that the last turn had no credit for.
+    first: usize,
     pub(super) wake: bool,
 }
 
@@ -98,6 +102,8 @@ impl Attachment {
                 drained: false,
                 blocked: false,
             }),
+            share: Share::default(),
+            first: 0,
             wake: false,
         })
     }
@@ -131,7 +137,7 @@ impl Attachment {
         Ok(())
     }
 
-    // Moves all that can move now, and answers whether anything did.
+    // One turn: moves what can move now and the credit allows, and answers whether anything did.
     pub(super) fn serve(
         &mut self,
         sockets: &mut Sockets,
@@ -142,10 +148,13 @@ impl Attachment {
         }
         let mut moved = false;
         let mut bytes = [0; MESSAGE_BYTES];
-        while self.events.has_room().map_err(broken)?
+        self.share.begin();
+        while !self.share.is_spent()
+            && self.events.has_room().map_err(broken)?
             && let Some(message) = self.requests.pop(&mut bytes).map_err(broken)?
         {
             moved = true;
+            self.share.charge(REQUEST);
             let request =
                 Request::decode(message.kind, &bytes[..message.length]).map_err(malformed)?;
             if let Some(event) = self.answer(request, sockets, turn)? {
@@ -153,15 +162,22 @@ impl Attachment {
             }
         }
         self.wake |= self.requests.release();
-        for area in Area::ALL {
+        let first = self.first;
+        for index in (first..AREAS).chain(0..first) {
+            if self.share.is_spent() {
+                self.first = index;
+                break;
+            }
+            let area = Area::ALL[index];
             let room = self.events.has_room().map_err(broken)?;
-            let slot = &mut self.slots[area.index()];
+            let slot = &mut self.slots[index];
             let Some(stream) = &mut slot.stream else {
                 continue;
             };
             moved |= stream.send(
                 &mut slot.outbound,
                 &mut slot.drained,
+                &mut self.share,
                 &mut sockets.stack,
                 turn,
             )?;
@@ -170,6 +186,7 @@ impl Attachment {
                 moved |= stream.receive(
                     &mut slot.inbound,
                     &mut slot.blocked,
+                    &mut self.share,
                     &mut sockets.stack,
                     turn,
                 )?;
@@ -182,6 +199,7 @@ impl Attachment {
                 moved = true;
             }
         }
+        self.share.rest();
         self.wake |= self.events.publish();
         Ok(moved)
     }
@@ -293,12 +311,13 @@ impl Stream {
         &mut self,
         ring: &mut Consumer<Shared>,
         drained: &mut bool,
+        share: &mut Share,
         stack: &mut Stack,
         turn: &mut Turn<'_>,
     ) -> Result<bool, Failure> {
         let mut moved = false;
         *drained = false;
-        loop {
+        while !share.is_spent() {
             let status = self.status(stack)?;
             let ended = status.end.is_some();
             if !ended && !self.finished && status.writable < TEXT_BYTES {
@@ -309,6 +328,7 @@ impl Stream {
                 return Ok(moved);
             };
             moved = true;
+            share.charge(message.length);
             match Text::decode(message.kind, message.length).map_err(malformed)? {
                 Text::Bytes if !self.finished => {
                     turn.copies.from_programs.add(message.length);
@@ -326,6 +346,7 @@ impl Stream {
                 _ => return Err(Failure::Child),
             }
         }
+        Ok(moved)
     }
 
     // Gives the program what has arrived, then how it ended.
@@ -333,12 +354,13 @@ impl Stream {
         &mut self,
         ring: &mut Producer<Shared>,
         blocked: &mut bool,
+        share: &mut Share,
         stack: &mut Stack,
         turn: &mut Turn<'_>,
     ) -> Result<bool, Failure> {
         let mut moved = false;
         *blocked = false;
-        loop {
+        while !share.is_spent() {
             let status = self.status(stack)?;
             let failed = status.end.is_some_and(|end| end != End::Finished);
             let text = if status.readable > 0 {
@@ -365,8 +387,10 @@ impl Stream {
             }
             ring.push(text.encode(), &turn.text[..length])
                 .map_err(broken)?;
+            share.charge(length);
             moved = true;
         }
+        Ok(moved)
     }
 }
 

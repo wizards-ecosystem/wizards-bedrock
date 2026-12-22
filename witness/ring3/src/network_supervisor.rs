@@ -8,26 +8,36 @@ use net_core::wire::ipv4::Ipv4Address;
 use witness_rt::Entry;
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES};
+use crate::network_client::PAIRED;
 use crate::network_filter::{self, Offered, Program};
 use crate::network_link;
 use crate::network_setup::{self, COPIES_BYTES, Copies, ENDPOINT, Order, Place, Tally};
-use crate::network_stack::{self, HANDLES};
+use crate::network_stack::{self, HANDLES, SESSIONS};
 use crate::nic::{self, E1000e, Virtio};
 use crate::packet::{read_packet, send_packet};
 use crate::worlds::{CHILD_FRAMES, create_world, create_world_holding, retire_world};
-use crate::{E1000E_DRIVER, ECHO, STACK, VIRTIO_DRIVER};
+use crate::{E1000E_DRIVER, ECHO, FIRST_ECHO, NEXT_ECHO, STACK, VIRTIO_DRIVER};
 
-// A tenant and the program that serves on its address, in a world of its own.
+// A tenant and the programs that serve on its address, each in a world and a session of its own. Two
+// programs of one tenant start with a channel between them.
 struct Row {
     tenant: Interface,
-    program: u64,
+    programs: [Option<u64>; SESSIONS],
     // The first and last TCP port that frames may reach. Without them every frame may.
     ports: Option<(u16, u16)>,
 }
 
-const TOPOLOGY: [Row; 2] = [row(1, 65, ECHO, None), row(2, 66, ECHO, Some((7, 7)))];
+const TOPOLOGY: [Row; 2] = [
+    row(1, 65, [Some(FIRST_ECHO), Some(NEXT_ECHO)], None),
+    row(2, 66, [Some(ECHO), None], Some((7, 7))),
+];
 
-const fn row(number: u8, host: u8, program: u64, ports: Option<(u16, u16)>) -> Row {
+const fn row(
+    number: u8,
+    host: u8,
+    programs: [Option<u64>; SESSIONS],
+    ports: Option<(u16, u16)>,
+) -> Row {
     Row {
         tenant: Interface {
             hardware: MacAddress([0x02, 0x42, 0x4e, 0x45, 0, number]),
@@ -35,7 +45,7 @@ const fn row(number: u8, host: u8, program: u64, ports: Option<(u16, u16)>) -> R
             prefix_length: 24,
             gateway: Some(Ipv4Address::new(10, 0, 2, 2)),
         },
-        program,
+        programs,
         ports,
     }
 }
@@ -57,7 +67,7 @@ const FILTERS: [Option<Program>; TOPOLOGY.len()] = {
 };
 
 // The driver, the stack and each program.
-const PROCESSES: usize = 2 + TOPOLOGY.len();
+const PROCESSES: usize = 2 + TOPOLOGY.len() * SESSIONS;
 const _: () = assert!(
     PROCESSES <= native_abi::ring::SUBMISSIONS as usize,
     "one ring cannot wait for every process at once"
@@ -84,10 +94,10 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         let (world, _) = create_world_holding(program, frames, 1, HANDLES, 0)?;
         retiring(program, world, |program| {
             let stack = join(program, channel, world)?;
-            let mut programs = [const { None }; TOPOLOGY.len()];
+            let mut programs = [const { [const { None }; SESSIONS] }; TOPOLOGY.len()];
             let ended = supervise(program, driver, &stack, &filters, &mut programs);
             let mut retired = Ok(());
-            for running in programs.into_iter().flatten() {
+            for running in programs.into_iter().flatten().flatten() {
                 retired = retired.and(retire_world(program, running.world));
             }
             let ended = ended?;
@@ -120,6 +130,9 @@ struct Running {
     process: u64,
 }
 
+// Every program that runs, by tenant and session.
+type Programs = [[Option<Running>; SESSIONS]; TOPOLOGY.len()];
+
 fn join(program: &mut BootProgram, driver: u64, world: u64) -> Result<Stack, Failure> {
     let (process, control) = program.spawn_connected(Child {
         world,
@@ -137,13 +150,13 @@ fn join(program: &mut BootProgram, driver: u64, world: u64) -> Result<Stack, Fai
 }
 
 // Starts each program once the stack runs, and ends with the driver or the stack. A program that
-// ends takes only its session and its world with it.
+// ends takes only its session and its world with it, and the last one of a tenant the tenant.
 fn supervise(
     program: &mut BootProgram,
     driver: u64,
     stack: &Stack,
     filters: &Offered,
-    programs: &mut [Option<Running>; TOPOLOGY.len()],
+    programs: &mut Programs,
 ) -> Result<u64, Failure> {
     let mut event = None;
     let started = start_all(program, stack, filters, &mut event, programs);
@@ -151,7 +164,7 @@ fn supervise(
     loop {
         let mut processes = [Some(driver); PROCESSES];
         processes[1] = Some(stack.process);
-        for (process, running) in processes[2..].iter_mut().zip(&*programs) {
+        for (process, running) in processes[2..].iter_mut().zip(programs.as_flattened()) {
             *process = running.as_ref().map(|running| running.process);
         }
         let index = wait_for_one(program, processes)?;
@@ -159,14 +172,17 @@ fn supervise(
             0 => (driver, "network: the driver ended\n"),
             1 => (stack.process, "network: the stack ended\n"),
             _ => {
-                let tenant = index - 2;
-                if let Some(running) = programs[tenant].take() {
+                let (tenant, session) = ((index - 2) / SESSIONS, (index - 2) % SESSIONS);
+                if let Some(running) = programs[tenant][session].take() {
                     let ended = program.wait(running.process);
                     let retired = retire_world(program, running.world);
                     let ended = ended?;
                     retired?;
                     if let Some(event) = event {
-                        while_stack_lives(end(program, stack, filters, event, tenant, ended))?;
+                        let place = Place { tenant, session };
+                        let last = programs[tenant].iter().all(Option::is_none);
+                        let ended = end(program, stack, filters, event, place, last, ended);
+                        while_stack_lives(ended)?;
                     }
                 }
                 continue;
@@ -193,7 +209,7 @@ fn start_all(
     stack: &Stack,
     filters: &Offered,
     event: &mut Option<u64>,
-    programs: &mut [Option<Running>; TOPOLOGY.len()],
+    programs: &mut Programs,
 ) -> Result<(), Failure> {
     let (session, data) = (&mut program.session, &mut program.data);
     let ([], [opened]) = read_packet(session, data, stack.control)?;
@@ -206,7 +222,18 @@ fn start_all(
             )?;
             continue;
         }
-        start(program, stack, opened, tenant, row, running)?;
+        let mut ends = [None; SESSIONS];
+        if row.programs.iter().all(Option::is_some) {
+            let pair = program.handle(Opcode::ChannelCreate, 0)?;
+            ends = [Some(pair.value), Some(pair.extra)];
+        }
+        for (session, role) in row.programs.into_iter().enumerate() {
+            if let Some(role) = role {
+                let place = Place { tenant, session };
+                let running = &mut running[session];
+                start(program, stack, opened, place, role, ends[session], running)?;
+            }
+        }
     }
     Ok(())
 }
@@ -216,14 +243,15 @@ fn start(
     program: &mut BootProgram,
     stack: &Stack,
     event: u64,
-    tenant: usize,
-    row: &Row,
+    place: Place,
+    role: u64,
+    other: Option<u64>,
     running: &mut Option<Running>,
 ) -> Result<(), Failure> {
     let world = create_world(program, CHILD_FRAMES, 1)?;
     let spawned = program.spawn_connected(Child {
         world,
-        argument: row.program,
+        argument: role,
         stack_pages: STACK_PAGES,
         grants: None,
     });
@@ -235,8 +263,14 @@ fn start(
         }
     };
     *running = Some(Running { world, process });
-    let order = Order::Open(Place { tenant, session: 0 });
+    let order = Order::Open(place);
     let (session, data) = (&mut program.session, &mut program.data);
+    // Refused only when the program has already ended, which a wait will tell.
+    if let Some(other) = other
+        && send_packet(session, data, channel, &PAIRED, &[(other, ENDPOINT)]).is_err()
+    {
+        session.simple(Opcode::Close, other)?;
+    }
     let handles = [(channel, ENDPOINT)];
     send_packet(session, data, stack.control, &order.encode(), &handles)?;
     network_link::raise(event)
@@ -249,17 +283,26 @@ fn end(
     stack: &Stack,
     filters: &Offered,
     event: u64,
-    tenant: usize,
+    place: Place,
+    last: bool,
     (kind, detail): (u64, u64),
 ) -> Result<(), Failure> {
-    let order = Order::End(Place { tenant, session: 0 });
+    let order = Order::End(place);
     let (session, data) = (&mut program.session, &mut program.data);
     send_packet(session, data, stack.control, &order.encode(), &[])?;
     network_link::raise(event)?;
     let (bytes, []) = read_packet::<COPIES_BYTES, 0>(session, data, stack.control)?;
+    if last {
+        let order = Order::Retire(place.tenant);
+        send_packet(session, data, stack.control, &order.encode(), &[])?;
+        network_link::raise(event)?;
+    }
+    let Place { tenant, session } = place;
     show(
         program,
-        format_args!("network: program {tenant} ended with {kind} {detail:#x}\n"),
+        format_args!(
+            "network: program {session} of tenant {tenant} ended with {kind} {detail:#x}\n"
+        ),
     )?;
     let copies = Copies::decode(&bytes);
     for (name, Tally { messages, bytes }) in [

@@ -79,17 +79,21 @@ pub(super) enum Order {
     Open(Place),
     // The program is gone. The stack answers with its counts.
     End(Place),
+    // Every program of the tenant is gone, and no other comes.
+    Retire(usize),
 }
 
 pub(super) const ORDER_BYTES: usize = 12;
 const OPEN: u32 = 1;
 const END: u32 = 2;
+const RETIRE: u32 = 3;
 
 impl Order {
     pub(super) fn encode(self) -> [u8; ORDER_BYTES] {
         let (kind, place) = match self {
             Self::Open(place) => (OPEN, place),
             Self::End(place) => (END, place),
+            Self::Retire(tenant) => (RETIRE, Place { tenant, session: 0 }),
         };
         let mut bytes = [0; ORDER_BYTES];
         bytes[..4].copy_from_slice(&kind.to_le_bytes());
@@ -106,6 +110,7 @@ impl Order {
         match word(bytes, 0) {
             OPEN => Some(Self::Open(place)),
             END => Some(Self::End(place)),
+            RETIRE => Some(Self::Retire(place.tenant)),
             _ => None,
         }
     }

@@ -1,5 +1,5 @@
 use native_abi::Rights;
-use native_abi::ring::Opcode;
+use native_abi::ring::{Opcode, status};
 use packet_ring::{Consumer, Producer};
 use socket_abi::{
     AREAS, Area, CLAIM_BYTES, Claim, EVENTS, Event, GREETING, MESSAGE_BYTES, REQUESTS, Refusal,
@@ -12,6 +12,11 @@ use crate::network_link::{self, Shared, broken, consumer, producer};
 use crate::network_poll::poll_packet;
 use crate::network_session::{malformed, map_object};
 use crate::packet::{read_packet, send_packet};
+
+// The bytes that come with the end of the channel between two programs of a tenant, and with the
+// listener one gives the other. The taker answers with the same.
+pub(super) const PAIRED: [u8; 4] = *b"pair";
+const HANDOFF: [u8; 4] = *b"port";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -52,9 +57,23 @@ pub(super) struct Client {
 impl Client {
     // Takes the session whose channel the program started with.
     pub(super) fn open(entry: &Entry) -> Result<Self, Failure> {
+        let session = Session::open(entry)?;
+        let data = Data::take(entry).ok_or(Failure::Entry)?;
+        Self::greet(session, data, entry.bootstrap_handle())
+    }
+
+    // Takes first the channel that joins the program to the other one of its tenant.
+    pub(super) fn open_paired(entry: &Entry) -> Result<(Self, u64), Failure> {
         let mut session = Session::open(entry)?;
         let mut data = Data::take(entry).ok_or(Failure::Entry)?;
         let channel = entry.bootstrap_handle();
+        let (PAIRED, [other]) = read_packet(&mut session, &mut data, channel)? else {
+            return Err(Failure::Child);
+        };
+        Ok((Self::greet(session, data, channel)?, other))
+    }
+
+    fn greet(mut session: Session, mut data: Data, channel: u64) -> Result<Self, Failure> {
         let (greeting, [memory, stack]) = read_packet(&mut session, &mut data, channel)?;
         if greeting != GREETING {
             return Err(Failure::Child);
@@ -94,6 +113,40 @@ impl Client {
             return Err(Failure::Child);
         }
         Ok(Ok(endpoint))
+    }
+
+    // Moves a listener to the program at the other end of `to`, with every claim nobody has read.
+    // Answers false when that program is gone, and then the listener stays here.
+    pub(super) fn give_listener(&mut self, listener: u64, to: u64) -> Result<bool, Failure> {
+        let endpoint = [(listener, Rights::TRANSFER.union(Rights::READ))];
+        match send_packet(&mut self.session, &mut self.data, to, &HANDOFF, &endpoint) {
+            Err(Failure::Refused(_, status::PEER_CLOSED)) => Ok(false),
+            sent => sent.map(|()| true),
+        }
+    }
+
+    // Waits until the successor has the listener or is gone. What a dying world has in transit dies
+    // with it, so the giver may not end before.
+    pub(super) fn wait_until_taken(&mut self, to: u64) -> Result<(), Failure> {
+        match read_packet(&mut self.session, &mut self.data, to) {
+            Ok((HANDOFF, [])) | Err(Failure::Refused(_, status::PEER_CLOSED)) => Ok(()),
+            Ok(_) => Err(Failure::Child),
+            Err(failure) => Err(failure),
+        }
+    }
+
+    // Waits for the listener of the program at the other end of `from`.
+    pub(super) fn take_listener(&mut self, from: u64) -> Result<u64, Failure> {
+        let (HANDOFF, [listener]) = read_packet(&mut self.session, &mut self.data, from)? else {
+            return Err(Failure::Child);
+        };
+        send_packet(&mut self.session, &mut self.data, from, &HANDOFF, &[])?;
+        Ok(listener)
+    }
+
+    // Whether every connection has ended here, with all that was written in the stack.
+    pub(super) fn is_vacant(&self) -> bool {
+        self.slots.iter().all(|slot| slot.state == State::Free)
     }
 
     // Takes a connection that waits, if there is one and an area is free for it.

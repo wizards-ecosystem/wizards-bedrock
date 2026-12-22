@@ -13,6 +13,8 @@ pub(super) const LISTENERS: usize = 3;
 // What a listener's endpoint holds unread, so a claim of a program that reads always fits.
 const CLAIMS: usize = 16;
 const CLAIM_LIFE_NS: u64 = 10_000_000_000;
+// How long a listener whose endpoint took no claim is left alone.
+const RETRY_NS: u64 = 10_000_000;
 
 const WORDS: usize = 32;
 const WORD_BYTES: usize = size_of::<u64>();
@@ -62,19 +64,22 @@ pub(super) struct Turn<'a> {
     pub(super) text: &'a mut [u8; TEXT_BYTES],
 }
 
-// A connection its listener's holder was told of and nobody has adopted.
+// An accepted connection that nobody has adopted.
 #[derive(Clone, Copy)]
 struct Waiting {
     connection: Handle<Connection>,
     word: u64,
     listener: usize,
     expires: u64,
+    // Its claim is in the endpoint, or its holder has read it.
+    offered: bool,
 }
 
 #[derive(Clone, Copy)]
 struct Listening {
     listener: Handle<Listener>,
     endpoint: u64,
+    retry_at: u64,
 }
 
 // The sockets of one tenant that belong to no session.
@@ -113,7 +118,11 @@ impl Sockets {
         };
         match give_endpoint(port, channel, system) {
             Ok(endpoint) => {
-                self.listening[slot] = Some(Listening { listener, endpoint });
+                self.listening[slot] = Some(Listening {
+                    listener,
+                    endpoint,
+                    retry_at: 0,
+                });
                 Ok(Ok(()))
             }
             Err(_) => {
@@ -152,7 +161,10 @@ impl Sockets {
 
     // Resets every connection of the listener that no session has adopted.
     fn stop(&mut self, slot: usize, system: &mut System) -> Result<(), Failure> {
-        let Some(Listening { listener, endpoint }) = self.listening[slot].take() else {
+        let Some(Listening {
+            listener, endpoint, ..
+        }) = self.listening[slot].take()
+        else {
             return Ok(());
         };
         self.stack.stop_listening(listener).map_err(stale)?;
@@ -171,6 +183,15 @@ impl Sockets {
         Ok(dropped)
     }
 
+    // Ends every listener and connection. The resets are left to send.
+    pub(super) fn retire(&mut self, system: &mut System) -> Result<(), Failure> {
+        for slot in 0..LISTENERS {
+            self.stop(slot, system)?;
+        }
+        self.stack.reset_connections();
+        Ok(())
+    }
+
     // Whatever is wrong with the claim, the answer is the same.
     pub(super) fn adopt(&mut self, claim: Claim) -> Option<Handle<Connection>> {
         self.waiting
@@ -185,28 +206,53 @@ impl Sockets {
         self.drop_waiting(|waiting| waiting.expires <= now)
     }
 
-    pub(super) fn next_expiry(&self) -> u64 {
+    // When a claim ends or is due to be offered again.
+    pub(super) fn next_deadline(&self) -> u64 {
         let waiting = self.waiting.iter().flatten();
-        waiting.map(|it| it.expires).min().unwrap_or(u64::MAX)
+        let deadlines = waiting.map(|it| match self.listening[it.listener] {
+            Some(listening) if !it.offered => it.expires.min(listening.retry_at),
+            _ => it.expires,
+        });
+        deadlines.min().unwrap_or(u64::MAX)
     }
 
-    // Sends a claim for each connection that waits, and answers whether there was one.
+    // Sends a claim for each connection that waits, and answers whether an endpoint took one.
     pub(super) fn offer(&mut self, now: u64, system: &mut System) -> Result<bool, Failure> {
         let mut offered = false;
         for slot in 0..LISTENERS {
-            let Some(Listening { listener, endpoint }) = self.listening[slot] else {
+            let Some(Listening {
+                listener,
+                endpoint,
+                retry_at,
+            }) = self.listening[slot]
+            else {
                 continue;
             };
             let waiting = self.waiting.iter().flatten();
-            let mut waiting = waiting.filter(|it| it.listener == slot).count();
-            while waiting < CLAIMS
-                && let Some(connection) = self.stack.accept(listener).map_err(stale)?
-            {
-                let word = u64::from_le_bytes(system.random()?);
+            for _ in waiting.filter(|it| it.listener == slot).count()..CLAIMS {
+                let Some(connection) = self.stack.accept(listener).map_err(stale)? else {
+                    break;
+                };
+                self.waiting[connection.index()] = Some(Waiting {
+                    connection,
+                    word: u64::from_le_bytes(system.random()?),
+                    listener: slot,
+                    expires: now.saturating_add(CLAIM_LIFE_NS),
+                    offered: false,
+                });
+            }
+            if now < retry_at {
+                continue;
+            }
+            for index in 0..CONNECTIONS {
+                let waiting = self.waiting[index].filter(|it| it.listener == slot && !it.offered);
+                let Some(waiting) = waiting else {
+                    continue;
+                };
                 let claim = Claim {
-                    index: connection.index() as u32,
-                    generation: connection.generation(),
-                    word,
+                    index: index as u32,
+                    generation: waiting.connection.generation(),
+                    word: waiting.word,
                 };
                 let sent = send_packet(
                     &mut system.session,
@@ -215,22 +261,27 @@ impl Sockets {
                     &claim.encode(),
                     &[],
                 );
-                if sent.is_ok() {
-                    self.waiting[connection.index()] = Some(Waiting {
-                        connection,
-                        word,
-                        listener: slot,
-                        expires: now.saturating_add(CLAIM_LIFE_NS),
-                    });
-                    waiting += 1;
-                    offered = true;
-                    continue;
-                }
-                self.stack.abort(connection).map_err(stale)?;
-                // Full when its holder has left expired claims unread, and busy while it moves.
-                if !matches!(sent, Err(Failure::Refused(_, status::FULL | status::BUSY))) {
-                    self.stop(slot, system)?;
-                    break;
+                match sent {
+                    Ok(()) => {
+                        self.waiting[index] = Some(Waiting {
+                            offered: true,
+                            ..waiting
+                        });
+                        offered = true;
+                    }
+                    // Full of expired claims that its holder has not read, or moving all the time.
+                    Err(Failure::Refused(_, status::FULL | status::BUSY)) => {
+                        self.listening[slot] = Some(Listening {
+                            listener,
+                            endpoint,
+                            retry_at: now.saturating_add(RETRY_NS),
+                        });
+                        break;
+                    }
+                    Err(_) => {
+                        self.stop(slot, system)?;
+                        break;
+                    }
                 }
             }
         }

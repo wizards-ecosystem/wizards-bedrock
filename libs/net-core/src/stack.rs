@@ -379,6 +379,13 @@ impl Stack {
         Ok(())
     }
 
+    // Those whose program has closed them too, so nothing is left for a peer to answer.
+    pub fn reset_connections(&mut self) {
+        for index in 0..CONNECTIONS {
+            self.reset(index);
+        }
+    }
+
     // Without a port, one is chosen.
     pub fn bind(&mut self, port: Option<u16>) -> Result<Handle<Socket>, Error> {
         let port = match port {

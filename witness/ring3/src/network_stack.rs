@@ -10,13 +10,14 @@ use crate::network_link::{self, FRAME, MESSAGE_BYTES, Shared, StackSide, broken}
 use crate::network_poll::poll_packet;
 use crate::network_session::{Attachment, SPAN};
 use crate::network_setup::{self, Copies, ORDER_BYTES, Order, Place, TENANTS};
+use crate::network_share::Share;
 use crate::network_sockets::{LISTENERS, Sockets, System, Turn, stale};
 use crate::packet::send_packet;
 
 pub(super) const STACK_PAGES: u32 = 64;
 pub(super) const HANDLES: u32 = 64;
 // Two, so that a successor can open its own while its predecessor still serves.
-const SESSIONS: usize = 2;
+pub(super) const SESSIONS: usize = 2;
 // Each session has its channel and the program's event, and each listener its endpoint. Beside them
 // are the two channels of the supervisor and the driver, the driver's event and what one call makes.
 const _: () = assert!(
@@ -58,22 +59,31 @@ impl Tenant {
         system: &mut System,
         mut step: impl FnMut(&mut Attachment, &mut Sockets, &mut System) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        for slot in &mut self.sessions {
-            if let Some(attachment) = slot
+        for index in 0..SESSIONS {
+            if let Some(attachment) = &mut self.sessions[index]
                 && step(attachment, &mut self.sockets, system).is_err()
-                && let Some(broken) = slot.take()
             {
-                broken.end(&mut self.sockets.stack, system)?;
+                self.end(index, system)?;
             }
         }
         Ok(())
+    }
+
+    fn end(&mut self, session: usize, system: &mut System) -> Result<(), Failure> {
+        match self.sessions.get_mut(session).and_then(Option::take) {
+            Some(attachment) => attachment.end(&mut self.sockets.stack, system),
+            None => Ok(()),
+        }
     }
 }
 
 struct Port {
     tenant: &'static mut Tenant,
     storage: &'static mut Storage,
-    arrivals: Consumer<Shared>,
+    // `None` once the tenant is dead. The port goes when it has nothing left to send.
+    arrivals: Option<Consumer<Shared>>,
+    receiving: Share,
+    sending: Share,
 }
 
 struct Service {
@@ -82,8 +92,8 @@ struct Service {
     driver: u64,
     outgoing: Producer<Shared>,
     ports: [Option<Port>; TENANTS],
-    // The tenant that sends first in the next pass.
-    first: usize,
+    // The tenant whose turn to send is next, or was cut short by a full ring.
+    sender: usize,
     copies: Copies,
 }
 
@@ -119,7 +129,9 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             *port = Some(Port {
                 tenant,
                 storage,
-                arrivals,
+                arrivals: Some(arrivals),
+                receiving: Share::default(),
+                sending: Share::default(),
             });
         }
     }
@@ -129,7 +141,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         driver,
         outgoing,
         ports,
-        first: 0,
+        sender: 0,
         copies: Copies::default(),
     }
     .serve()
@@ -170,7 +182,7 @@ impl Service {
             for port in self.ports.iter_mut().flatten() {
                 busy |= port.advance(now, &mut self.system, &mut self.copies, &mut text)?;
             }
-            self.send(now)?;
+            busy |= self.send(now)?;
             if busy {
                 continue;
             }
@@ -202,29 +214,35 @@ impl Service {
             poll_packet::<ORDER_BYTES, 1>(&mut system.session, &mut system.data, *control)?
         {
             let order = Order::decode(&bytes).ok_or(Failure::Child)?;
-            let (Order::Open(place) | Order::End(place)) = order;
-            let tenant = ports.get_mut(place.tenant).and_then(Option::as_mut);
-            let Some(Port { tenant, .. }) = tenant else {
-                return Err(Failure::Child);
+            let tenant = match order {
+                Order::Open(place) | Order::End(place) => place.tenant,
+                Order::Retire(tenant) => tenant,
             };
-            let slot = tenant.sessions.get_mut(place.session);
-            let slot = slot.ok_or(Failure::Child)?;
+            let port = ports.get_mut(tenant).and_then(Option::as_mut);
+            let port = port.filter(|port| port.arrivals.is_some());
+            let port = port.ok_or(Failure::Child)?;
             match order {
-                Order::Open(_) if slot.is_some() => return Err(Failure::Child),
                 Order::Open(place) => {
+                    let slot = port.tenant.sessions.get_mut(place.session);
+                    let slot = slot.filter(|slot| slot.is_none()).ok_or(Failure::Child)?;
                     // The program finds its channel closed when the stack cannot have it.
                     match Attachment::open(system, channel, base(place)) {
                         Ok(attachment) => *slot = Some(attachment),
                         Err(_) => system.close(channel)?,
                     }
                 }
-                Order::End(_) => {
-                    if let Some(attachment) = slot.take() {
-                        attachment.end(&mut tenant.sockets.stack, system)?;
-                    }
-                    tenant.sockets.sweep(system)?;
+                Order::End(place) => {
+                    port.tenant.end(place.session, system)?;
+                    port.tenant.sockets.sweep(system)?;
                     let bytes = copies.encode();
                     send_packet(&mut system.session, &mut system.data, *control, &bytes, &[])?;
+                }
+                Order::Retire(_) => {
+                    port.arrivals = None;
+                    for session in 0..SESSIONS {
+                        port.tenant.end(session, system)?;
+                    }
+                    port.tenant.sockets.retire(system)?;
                 }
             }
         }
@@ -241,41 +259,63 @@ impl Service {
         let mut busy = false;
         let mut asleep = false;
         for port in self.ports.iter_mut().flatten() {
-            while let Some(message) = port.arrivals.pop(&mut frame).map_err(broken)? {
+            let Some(arrivals) = &mut port.arrivals else {
+                continue;
+            };
+            port.receiving.begin();
+            while !port.receiving.is_spent()
+                && let Some(message) = arrivals.pop(&mut frame).map_err(broken)?
+            {
                 if message.kind != FRAME {
                     return Err(Failure::Child);
                 }
                 busy = true;
+                port.receiving.charge(message.length);
                 self.copies.frames_in.add(message.length);
                 let frame = &frame[..message.length];
                 port.tenant.sockets.stack.receive(now, frame, port.storage);
             }
-            asleep |= port.arrivals.release();
+            port.receiving.rest();
+            asleep |= arrivals.release();
         }
         self.raise_driver(asleep).map(|()| busy)
     }
 
-    // Each tenant sends until it has nothing more or the ring is full.
-    fn send(&mut self, now: u64) -> Result<(), Failure> {
+    // One turn for each tenant, or as many as the ring has room for. Answers whether a tenant may
+    // have more to send now.
+    fn send(&mut self, now: u64) -> Result<bool, Failure> {
         let mut frame = [0; FRAME_BYTES];
-        let (before, from) = self.ports.split_at_mut(self.first);
-        for port in from.iter_mut().chain(before).flatten() {
-            while self.outgoing.has_room().map_err(broken)?
-                && let Some(length) =
-                    port.tenant
-                        .sockets
-                        .stack
-                        .transmit(now, port.storage, &mut frame)
-            {
-                self.copies.frames_out.add(length);
-                self.outgoing
-                    .push(FRAME, &frame[..length])
-                    .map_err(broken)?;
+        let mut busy = false;
+        'pass: for _ in 0..TENANTS {
+            let place = &mut self.ports[self.sender];
+            if let Some(port) = place {
+                port.sending.begin();
+                let mut done = false;
+                while !done && !port.sending.is_spent() {
+                    if !self.outgoing.has_room().map_err(broken)? {
+                        break 'pass;
+                    }
+                    let stack = &mut port.tenant.sockets.stack;
+                    let Some(length) = stack.transmit(now, port.storage, &mut frame) else {
+                        port.sending.rest();
+                        done = true;
+                        continue;
+                    };
+                    port.sending.charge(length);
+                    self.copies.frames_out.add(length);
+                    self.outgoing
+                        .push(FRAME, &frame[..length])
+                        .map_err(broken)?;
+                }
+                busy |= !done;
+                if done && port.arrivals.is_none() {
+                    *place = None;
+                }
             }
+            self.sender = (self.sender + 1) % TENANTS;
         }
-        self.first = (self.first + 1) % self.ports.iter().flatten().count().max(1);
         let asleep = self.outgoing.publish();
-        self.raise_driver(asleep)
+        self.raise_driver(asleep).map(|()| busy)
     }
 
     fn raise_driver(&self, asleep: bool) -> Result<(), Failure> {
@@ -299,7 +339,9 @@ impl Service {
             idle = self.outgoing.prepare_sleep().map_err(broken)?;
         }
         for port in self.ports.iter_mut().flatten() {
-            idle &= port.arrivals.prepare_sleep().map_err(broken)?;
+            if let Some(arrivals) = &mut port.arrivals {
+                idle &= arrivals.prepare_sleep().map_err(broken)?;
+            }
             port.tenant
                 .each_session(&mut self.system, |attachment, _, _| {
                     // A session that ends here leaves resets to send.
@@ -308,7 +350,7 @@ impl Service {
                     slept.map(|_| ())
                 })?;
             let sockets = &port.tenant.sockets;
-            deadline = deadline.min(sockets.next_expiry());
+            deadline = deadline.min(sockets.next_deadline());
             if !full {
                 deadline = deadline.min(sockets.stack.next_deadline().unwrap_or(u64::MAX));
             }
@@ -319,7 +361,9 @@ impl Service {
     fn end_sleep(&mut self) {
         self.outgoing.end_sleep();
         for port in self.ports.iter_mut().flatten() {
-            port.arrivals.end_sleep();
+            if let Some(arrivals) = &mut port.arrivals {
+                arrivals.end_sleep();
+            }
             for attachment in port.tenant.sessions.iter_mut().flatten() {
                 attachment.end_sleep();
             }

@@ -14,6 +14,7 @@ mod network_link;
 mod network_poll;
 mod network_session;
 mod network_setup;
+mod network_share;
 mod network_sockets;
 mod network_stack;
 mod network_supervisor;
@@ -35,6 +36,8 @@ const VIRTIO_DRIVER: u64 = 0x4e45_5401;
 const E1000E_DRIVER: u64 = 0x4e45_5402;
 const STACK: u64 = 0x4e45_5403;
 const ECHO: u64 = 0x4e45_5404;
+const FIRST_ECHO: u64 = 0x4e45_5405;
+const NEXT_ECHO: u64 = 0x4e45_5406;
 
 fn start(entry: &Entry) -> u64 {
     let result = match entry.argument() {
@@ -42,6 +45,8 @@ fn start(entry: &Entry) -> u64 {
         VIRTIO_DRIVER | E1000E_DRIVER => network_driver::run(entry),
         STACK => network_stack::run(entry),
         ECHO => network_echo::run(entry),
+        FIRST_ECHO => network_echo::run_first(entry),
+        NEXT_ECHO => network_echo::run_next(entry),
         _ => Err(Failure::Entry),
     };
     result.unwrap_or_else(Failure::exit_status)
