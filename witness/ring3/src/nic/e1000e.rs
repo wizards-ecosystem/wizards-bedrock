@@ -5,27 +5,30 @@ use e1000e::{
 use native_abi::Call;
 use native_abi::ring::{Opcode, flags};
 
-use super::{Nic, QUEUE};
+use super::{Awaited, Nic, QUEUE};
 use crate::boot_program::Failure;
+use crate::gate::call;
 use crate::queue_pages::QueuePages;
-use crate::{E1000E_NETWORK, call};
 
 const NO_TAIL: u64 = u64::MAX;
 
-pub(super) struct E1000e {
+pub(crate) struct E1000e {
     queue: u64,
     incoming: Receive,
     outgoing: Transmit,
-    sequence: u64,
+    // Frames given to the card and not seen sent yet, and the tail that covers them.
+    sending: usize,
+    tail: u32,
 }
 
 impl E1000e {
-    fn notify(&self, receive: u64, transmit: u64) -> Result<u64, Failure> {
+    fn notify(&self, receive: u64, transmit: u64) -> Result<(), Failure> {
         call(
             Call::E1000eNotify,
             Opcode::E1000eQueue,
             [self.queue, receive, transmit, 0, 0],
         )
+        .map(|_| ())
     }
 
     fn post(&mut self, count: usize) -> Result<(), Failure> {
@@ -33,13 +36,11 @@ impl E1000e {
             .incoming
             .post(&mut QueuePages(QUEUE), count)
             .map_err(broken)?;
-        self.sequence = self.notify(tail.into(), NO_TAIL)?;
-        Ok(())
+        self.notify(tail.into(), NO_TAIL)
     }
 }
 
 impl Nic for E1000e {
-    const ROLE: u64 = E1000E_NETWORK;
     const MEMORY: u64 = flags::E1000E_QUEUE;
     const PAGES: usize = PAGES;
     const PAIRS: usize = BUFFER_PAGES;
@@ -53,7 +54,8 @@ impl Nic for E1000e {
             queue,
             incoming: Receive::new(buffers(1)).map_err(broken)?,
             outgoing: Transmit::new(buffers(0)).map_err(broken)?,
-            sequence: 0,
+            sending: 0,
+            tail: 0,
         };
         nic.post(DESCRIPTORS - 1)?;
         Ok(nic)
@@ -83,6 +85,13 @@ impl Nic for E1000e {
         Ok(used != 0)
     }
 
+    fn room(&mut self) -> Result<usize, Failure> {
+        while self.outgoing.complete(&QueuePages(QUEUE)).map_err(broken)? {
+            self.sending -= 1;
+        }
+        Ok(DESCRIPTORS - 1 - self.sending)
+    }
+
     fn transmit(&mut self, frame: &[u8]) -> Result<(), Failure> {
         let mut padded = [0; MIN_FRAME_BYTES];
         let frame = match padded.get_mut(..frame.len()) {
@@ -92,24 +101,21 @@ impl Nic for E1000e {
             }
             None => frame,
         };
-        let tail = self
+        self.tail = self
             .outgoing
             .post(&mut QueuePages(QUEUE), &[frame])
             .map_err(broken)?;
-        self.notify(NO_TAIL, tail.into()).map(|_| ())
-    }
-
-    fn transmitted(&mut self) -> Result<bool, Failure> {
-        self.outgoing.complete(&QueuePages(QUEUE)).map_err(broken)
-    }
-
-    fn wait(&mut self, deadline: u64) -> Result<(), Failure> {
-        self.sequence = call(
-            Call::E1000eWait,
-            Opcode::E1000eQueue,
-            [self.queue, self.sequence, deadline, 0, 0],
-        )?;
+        self.sending += 1;
         Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Failure> {
+        self.notify(NO_TAIL, self.tail.into())
+    }
+
+    // The card interrupts for every descriptor it writes back, after the write.
+    fn arm(&mut self, _: Awaited) -> Result<bool, Failure> {
+        Ok(false)
     }
 }
 

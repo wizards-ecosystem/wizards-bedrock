@@ -19,6 +19,7 @@ mod packet;
 mod private_page;
 mod queue_pages;
 mod recorded;
+mod spawn;
 mod stored_image;
 mod supervisor;
 mod terminal;

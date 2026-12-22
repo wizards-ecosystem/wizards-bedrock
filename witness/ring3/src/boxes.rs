@@ -9,13 +9,15 @@ mod box_media;
 mod box_monitor;
 mod box_network;
 mod event;
+mod gate;
 mod mailbox;
+mod nic;
 mod packet;
 mod queue_pages;
+mod spawn;
 mod worlds;
 
 use native_abi::Call;
-use native_abi::ring::Opcode;
 use native_abi::witness::behaviour::SUPERVISOR;
 use native_abi::witness::boxes::Report;
 use witness_rt::Entry;
@@ -54,13 +56,4 @@ fn serve_network(role: u64) -> u64 {
 
 fn uptime() -> u64 {
     witness_rt::call(Call::Uptime, 0)
-}
-
-// A call that answers a count, or a negative status that `opcode` names in the failure.
-fn call(call: Call, opcode: Opcode, arguments: [u64; 5]) -> Result<u64, Failure> {
-    let answer = witness_rt::call_with(call, arguments).cast_signed();
-    if answer < 0 {
-        return Err(Failure::Refused(opcode, answer.unsigned_abs() as u32));
-    }
-    Ok(answer.cast_unsigned())
 }

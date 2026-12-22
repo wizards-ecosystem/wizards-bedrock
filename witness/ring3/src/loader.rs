@@ -3,6 +3,7 @@
 #![deny(unsafe_code)]
 
 mod boot_program;
+mod spawn;
 
 use native_abi::{wait, witness};
 use witness_rt::Entry;

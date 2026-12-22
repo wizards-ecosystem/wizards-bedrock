@@ -15,9 +15,10 @@ use virtio::net::MAX_FRAME;
 use witness_rt::{Data, Entry};
 
 use crate::boot_program::{Failure, Session};
+use crate::gate::call;
 use crate::mailbox::{self, CHECKPOINT, CONSOLE, FRAME, MAIL_BYTES, POWERED_OFF, Patience};
 use crate::packet::read_packet;
-use crate::{MILLISECOND, call, uptime};
+use crate::{MILLISECOND, uptime};
 
 pub(super) const RAM_BYTES: u64 = 128 << 20;
 pub(super) const STACK_PAGES: u32 = 16;

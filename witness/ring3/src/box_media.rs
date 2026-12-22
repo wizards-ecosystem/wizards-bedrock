@@ -6,10 +6,11 @@ use virtio::block::queue::{Operation, PAGES, PAIRS, Queue, REQUESTS};
 use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session, View};
+use crate::gate::call;
 use crate::packet::{offer_packet, read_packet, send_packet};
 use crate::queue_pages::QueuePages;
 use crate::worlds::{CHILD_FRAMES, create_world, retire_world};
-use crate::{MEDIA, MILLISECOND, call, uptime};
+use crate::{MEDIA, MILLISECOND, uptime};
 
 const QUEUE: u64 = 0x4000_0000;
 const STAGING: u64 = 0x4400_0000;

@@ -66,12 +66,6 @@ impl BootProgram {
         })
     }
 
-    pub(super) fn spawn(&mut self, child: Child) -> Result<u64, Failure> {
-        let (process, endpoint) = self.spawn_connected(child)?;
-        self.handle(Opcode::Close, endpoint)?;
-        Ok(process)
-    }
-
     pub(super) fn spawn_connected(&mut self, child: Child) -> Result<(u64, u64), Failure> {
         self.spawn_with_initializer(child, child.world != 0, &[])
     }
