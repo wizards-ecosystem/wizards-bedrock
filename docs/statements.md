@@ -467,6 +467,11 @@ in it.
   the rings and its own. The death of either process leaves the other's memory intact: the driver
   ends when it next uses a dead stack's memory or event, and a stack outlives its driver.
 
+## Sockets
+
+- **Form.** Each request and each claim has one encoding. The decoder refuses every other kind, length
+  and value, and no input makes it panic.
+
 ## Extensions
 
 - **Form.** Each program has one encoding: decoding an accepted program and encoding it again gives

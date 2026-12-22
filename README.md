@@ -189,6 +189,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `ring-proto` | ring index arithmetic and shared layout |
 | `service-tree` | hierarchical CPU and device service across worlds |
 | `slab-layout` | heap size classes |
+| `socket-abi` | the layout of a socket session between a program and the network stack, its requests, events and claims |
 | `stack-layout` | guarded stack geometry |
 | `store-publication` | the image store's publication order, allocation, manifest pages and index |
 | `timebase` | ticks to nanoseconds by multiply and shift |

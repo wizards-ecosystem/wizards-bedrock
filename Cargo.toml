@@ -48,6 +48,7 @@ members = [
     "libs/ring-proto",
     "libs/service-tree",
     "libs/slab-layout",
+    "libs/socket-abi",
     "libs/stack-layout",
     "libs/store-publication",
     "libs/timebase",
@@ -117,6 +118,7 @@ default-members = [
     "libs/ring-proto",
     "libs/service-tree",
     "libs/slab-layout",
+    "libs/socket-abi",
     "libs/stack-layout",
     "libs/store-publication",
     "libs/timebase",
@@ -190,6 +192,7 @@ register-bits = { path = "libs/register-bits" }
 ring-proto = { path = "libs/ring-proto" }
 service-tree = { path = "libs/service-tree" }
 slab-layout = { path = "libs/slab-layout" }
+socket-abi = { path = "libs/socket-abi" }
 stack-layout = { path = "libs/stack-layout" }
 store-publication = { path = "libs/store-publication" }
 timebase = { path = "libs/timebase" }
