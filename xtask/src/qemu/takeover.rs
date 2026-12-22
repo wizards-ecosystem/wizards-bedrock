@@ -287,8 +287,14 @@ impl Check<'_> {
         let (primary, term) = (self.holder()?, self.term()?);
         let standby = self.follower(term).context("no machine follows")?;
         let Planned { loss, point, .. } = planned;
+        let delivery = if planned.is_service_shared {
+            "to every machine"
+        } else {
+            "as a switch would"
+        };
         self.course = format!(
-            "at loss {}, {} {}, with machine {} as primary and {} as standby",
+            "at loss {}, {} {}, with machine {} as primary and {} as standby, the service's \
+             frames carried {delivery}",
             self.toll.count() + 1,
             loss.name(),
             point.describe(),
