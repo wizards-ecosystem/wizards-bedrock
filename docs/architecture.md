@@ -1481,6 +1481,45 @@ emitter that keeps its own stack of open blocks meets each end with its matching
 assembler infers the effects and the exact cost and runs the same rules before it writes the header,
 so a program it finishes is one the checker accepts.
 
+### The machine code of an extension
+
+`libs/extension-code` turns a `Checked` program into x86-64 machine code. `emit` writes it to the
+front of a caller's array in one forward pass, does no optimization and returns the length. The code
+is position independent and is entered at its first byte as
+`extern "sysv64" fn(context: *const u64, frame: *const u8, frame_length: u64) -> u64`. No program
+gives more than `MAX_CODE_BYTES`, and an array too small for the code is refused.
+
+| Register | Holds |
+|---|---|
+| `r8` to `r15` | registers 0 to 7 of the form |
+| `rdi`, `rsi`, `rdx` | the context, the frame and its length; nothing writes them |
+| `rax`, `rcx` | values inside one instruction of the form; `rax` returns the verdict |
+| `rsp` | 8 counters, one for each nesting depth, and one word that aligns the stack |
+
+The entry saves `r12` to `r15`, reserves 72 bytes and jumps over the two exits to the body. One exit
+loads the hook's closed verdict and falls into the other, which restores the registers and returns.
+The code uses 112 bytes of stack, its return address included, and never writes below `rsp`. It
+leaves `rbx`, `rbp`, the direction flag and the vector and x87 state alone. The kernel does not
+enable indirect branch tracking, so there is no `endbr64` at the entry.
+
+Every branch is direct with a 32-bit displacement. Branches to an exit and the end of a repeat go
+back to a known place. A forward branch waits in a stack of open blocks that mirrors the form's,
+and is patched once, when its block closes. A repeat counts down in the stack word of its depth,
+which no instruction of the form can name.
+
+A load adds the offset to the base and leaves through the closed exit on a carry. It then compares
+the sum with the frame's length, and the end of the read with the length, and leaves when either is
+outside. After each comparison it masks the offset with that comparison's carry. The processor may
+run past a mispredicted branch, but the offset it then uses is inside the frame or is 0. No bound
+comes from a subtraction, so a frame shorter than the read cannot wrap one. A shift by 64 or more
+clears its result with the same kind of mask. `decide` compares the word with the hook's set and
+takes the closed exit when it is outside.
+
+`encoder.rs` has one function for each form of machine instruction, over a register type without
+`rsp`. The emitter counts the machine instructions it writes for the entry, the exits and each
+instruction of the form, and refuses the program when a count is over the cost in the table above.
+The code of one instruction has no loop inside it, so that count bounds what it executes.
+
 ### Entry block and time page
 
 A program starts at its ELF entry with `RSP` 16-byte aligned on a 64-byte entry block: version

@@ -21,7 +21,7 @@ pub const MAX_PROGRAM_BYTES: usize =
     header::HEADER_BYTES + MAX_INSTRUCTIONS * instruction::INSTRUCTION_BYTES;
 pub const MAX_NESTING: usize = 8;
 pub const REGISTERS: usize = 8;
-const MAX_INSTRUCTIONS: usize = 448;
+pub const MAX_INSTRUCTIONS: usize = 448;
 
 pub const ENTRY_COST: u32 = 8;
 pub const EXIT_COST: u32 = 10;

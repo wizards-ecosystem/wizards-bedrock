@@ -161,6 +161,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `eevdf` | virtual-deadline scheduling arithmetic |
 | `elf64` | ELF64 headers, loadable segments and static position-independent images with relative relocations |
 | `entropy` | ChaCha20, BLAKE2s and the seeded random generator state |
+| `extension-code` | the x86-64 machine code of a checked kernel extension |
 | `extension-form` | the typed binary form of a kernel extension, its checker and its assembler |
 | `fat32` | a read-only FAT32 reader over any sector source |
 | `frame-space` | the physical frame bitmap |

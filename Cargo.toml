@@ -18,6 +18,7 @@ members = [
     "libs/eevdf",
     "libs/elf64",
     "libs/entropy",
+    "libs/extension-code",
     "libs/extension-form",
     "libs/fat32",
     "libs/frame-space",
@@ -85,6 +86,7 @@ default-members = [
     "libs/eevdf",
     "libs/elf64",
     "libs/entropy",
+    "libs/extension-code",
     "libs/extension-form",
     "libs/fat32",
     "libs/frame-space",
@@ -155,6 +157,7 @@ e1000e-queue = { path = "libs/e1000e-queue" }
 eevdf = { path = "libs/eevdf" }
 elf64 = { path = "libs/elf64" }
 entropy = { path = "libs/entropy" }
+extension-code = { path = "libs/extension-code" }
 extension-form = { path = "libs/extension-form" }
 fat32 = { path = "libs/fat32" }
 frame-space = { path = "libs/frame-space" }

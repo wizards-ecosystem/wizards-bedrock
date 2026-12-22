@@ -404,6 +404,19 @@ in it.
   supplies one.
 - **Proof of checking.** A `Checked` value exists only for bytes the checker accepted for the hook
   the caller named, and those bytes cannot change while it exists.
+- **Machine code.** The code emitted for a checked program returns the verdict the form defines, or
+  the hook's closed verdict where the form says so. It reads only the hook's context words, the
+  bytes of the frame inside its length and its own stack, and writes only that stack and registers
+  the calling convention lets it change or it restores. It has no indirect branch but its return, and
+  every other branch lands on an instruction of the same code. It executes at most the program's
+  declared cost, because the emitter refuses an instruction whose code is longer than its cost.
+- **Caller of the code.** The caller enters at the first byte, under the `sysv64` convention with 112
+  bytes of stack, in memory that holds exactly the emitted bytes. The context pointer names every
+  word of the hook. For a hook with the effect frame, the frame pointer names `frame_length` readable
+  bytes, fewer than 2^63.
+- **Speculation of a load.** Past a mispredicted branch of a load, the processor reads only inside
+  the frame or up to 8 bytes from its start. A frame can be shorter than that, so for a hook with
+  the effect frame the caller's pointer names memory where reading those 8 bytes is harmless.
 
 ## Storage
 
