@@ -306,7 +306,7 @@ fn serve_ring(context: &mut thread::ThreadContext) -> u64 {
     ring.reap_up_to(ring.completion_head());
     let before = ring.served_count();
     // Due work completes before admission, so it never costs a new submission its slot.
-    ring.expire(ring.decision_ns());
+    ring.expire(|| ring.decision_ns());
     ring.serve(context, here, table);
     ring.served_since(before) as u64
 }

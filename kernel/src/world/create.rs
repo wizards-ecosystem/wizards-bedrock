@@ -88,8 +88,8 @@ pub(crate) fn create(
     create_keyed(context, parent, request, None)
 }
 
-// Every world draws its own key but a replay, which takes the one its log names. No one can meet
-// that key twice: a replay holds no live endpoint, device or shared memory.
+// Every world draws its own key but a replay, which takes the one its log names. The key only
+// scatters handle values and addresses inside the world, so a second world with it opens nothing.
 pub(super) fn create_keyed(
     context: &mut ThreadContext,
     parent: NodeRef,

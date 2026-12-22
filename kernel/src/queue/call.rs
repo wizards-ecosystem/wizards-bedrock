@@ -732,11 +732,11 @@ impl Queue {
             Ok(admitted) => admitted,
             Err(code) => return code,
         };
-        if let Some(replay) = self.outside(to) {
-            let room = stage.room;
-            drop(stage);
-            drop(held);
-            return self.call_outside(context, replay, exchange, (buffer, room));
+        if let Some(answer) = self.call_outside(&mut process, to, exchange, (buffer, stage.room)) {
+            return answer;
+        }
+        if !self.may_send() {
+            return status::CANCELLED;
         }
         let cell = call.cell.load();
         assert!(
@@ -765,22 +765,18 @@ impl Queue {
             }
             None => None,
         };
-        let mut until =
-            (exchange.deadline != NEVER).then(|| self.clock().to_host_ns(exchange.deadline));
+        let mut deadline = exchange.deadline;
         let decided = || call.cell.load().state().is_outcome();
         loop {
-            if self.replay().is_none() {
-                record.wait_call(context, until, decided, handed.take());
+            if self.may_sleep() {
+                record.wait_call(context, self.until(deadline), decided, handed.take());
             }
             self.turn(context);
             if decided() {
                 break;
             }
             let dying = world::current_is_dying();
-            let due = until.is_some_and(|deadline| {
-                !crate::time::is_calibrated() || self.decision_ns() >= deadline
-            });
-            if !dying && !due {
+            if !dying && !self.is_past(deadline) {
                 continue;
             }
             let event = if dying {
@@ -791,7 +787,7 @@ impl Queue {
             // A peer that is copying its reply in finishes in one pinned step; that outcome stands.
             match give_up(self, call, event) {
                 Some(code) => return code,
-                None => until = None,
+                None => deadline = NEVER,
             }
         }
         let Some((_, held)) = table.hold() else {
@@ -807,32 +803,41 @@ impl Queue {
         outcome(self, &mut process, call).0
     }
 
+    // A deadline in the world's time as host time, which holds only until the next record or wait.
+    fn until(&self, deadline: u64) -> Option<u64> {
+        (deadline != NEVER).then(|| self.clock().to_host_ns(deadline))
+    }
+
+    fn is_past(&self, deadline: u64) -> bool {
+        self.until(deadline)
+            .is_some_and(|deadline| !crate::time::is_calibrated() || self.decision_ns() >= deadline)
+    }
+
     // A call whose peer is the log: nothing is sent, and the outcome is the one the log holds next.
+    // `None` where the call has a peer to go to, which it gets when a taken over log ends inside it.
     fn call_outside(
         &self,
-        context: &mut ThreadContext,
-        replay: Replaying,
+        process: &mut Process<'_, '_>,
+        to: Local<Endpoint>,
         exchange: Exchange,
         (buffer, room): (u32, Room),
-    ) -> u32 {
-        let until =
-            (exchange.deadline != NEVER).then(|| self.clock().to_host_ns(exchange.deadline));
-        loop {
-            let is_due = until.is_some_and(|deadline| self.decision_ns() >= deadline);
-            if let Some(supplied) = replay
-                .supplied()
-                .filter(|supplied| supplied.status != status::TIMED_OUT || is_due)
-            {
+    ) -> Option<u32> {
+        while let Some(replay) = self.outside(to) {
+            if let Some(supplied) = replay.supplied().filter(|supplied| {
+                supplied.status != status::TIMED_OUT || self.is_past(exchange.deadline)
+            }) {
                 let Some(named) = self.buffer(buffer) else {
-                    return status::BAD_BUFFER;
+                    return Some(status::BAD_BUFFER);
                 };
-                return replay::answer_call(replay, supplied, room, (&named, exchange.at));
+                let named = (&named, exchange.at);
+                return Some(replay::answer_call(replay, supplied, room, named));
             }
             if world::current_is_dying() {
-                return status::CANCELLED;
+                return Some(status::CANCELLED);
             }
-            self.turn(context);
+            self.turn(process.context);
         }
+        None
     }
 
     // Reads the endpoint's head message into the descriptor, or waits for one until the deadline,
@@ -850,8 +855,6 @@ impl Queue {
         if exchange.deadline != NEVER && !crate::time::is_calibrated() {
             return status::UNAVAILABLE;
         }
-        let until =
-            (exchange.deadline != NEVER).then(|| self.clock().to_host_ns(exchange.deadline));
         let submission = Submission {
             buffer,
             at: exchange.at,
@@ -892,9 +895,7 @@ impl Queue {
             if world::current_is_dying() {
                 return status::CANCELLED;
             }
-            if until.is_some_and(|deadline| {
-                !crate::time::is_calibrated() || self.decision_ns() >= deadline
-            }) {
+            if self.is_past(exchange.deadline) {
                 return status::TIMED_OUT;
             }
             let endpoint = match endpoint(&mut process, exchange.endpoint, Rights::READ) {
@@ -909,7 +910,7 @@ impl Queue {
                     slot: 0,
                     id: 0,
                 };
-                if !replay.supplies(endpoint) {
+                if replay.outside() != Some(endpoint) {
                     match channel::arm(&world, endpoint, reader) {
                         Ok(()) => {
                             channel::unarm(&world, endpoint, reader);
@@ -922,8 +923,11 @@ impl Queue {
                 self.turn(context);
                 continue;
             }
+            if let Some(recording) = self.recording {
+                recording.commit();
+            }
             let mut full = false;
-            let sleeper = thread::wait_armed(context, until, |sleeper| {
+            let sleeper = thread::wait_armed(context, self.until(exchange.deadline), |sleeper| {
                 match channel::arm(&world, endpoint, Reader::Thread(sleeper)) {
                     Ok(()) => true,
                     Err(ArmRefusal::Readable) => false,
@@ -954,6 +958,9 @@ impl Queue {
         let Ok(buffer) = u32::try_from(exchange.buffer) else {
             return status::BAD_BUFFER;
         };
+        if !self.may_send() {
+            return status::CANCELLED;
+        }
         let Some((world, held)) = table.hold() else {
             return status::DEAD;
         };

@@ -102,6 +102,19 @@ pub(crate) struct Recording {
     direction: Direction,
 }
 
+// Where the next record comes from. A recording is `Live` from the start.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    // The root, which hands over more as it goes.
+    Fed,
+    // As `Fed`, while one operation prepares the takeover.
+    Claimed,
+    // The root, which hands over nothing more. The first need of a record past the last one is `Live`.
+    Final,
+    // The world, which writes it.
+    Live,
+}
+
 // A byte ring over a sealable object of the root, which no other world can be given or map.
 // Positions count bytes from the start of the stream and never wrap. In a replay the root writes and
 // the kernel reads, and each position keeps its owner.
@@ -114,7 +127,8 @@ pub(crate) struct Log {
     writer: SpinLock<Leaf, Writer>,
     // The kernel's: whole records up to here are the root's to read, or room it may fill again.
     published: AtomicU64,
-    // The root's: bytes up to here are the kernel's to write again, or to replay.
+    // The root's: bytes up to here are the kernel's to write again, or to replay. Moves only under
+    // the writer's lock, so none are handed over once the log is final.
     acknowledged: AtomicU64,
     ended: AtomicBool,
     closed: AtomicBool,
@@ -132,6 +146,7 @@ pub(crate) struct Log {
 #[derive(Clone, Copy, Debug)]
 struct Writer {
     world: Option<NodeRef>,
+    stage: Stage,
     position: u64,
     sequence: NonZeroU64,
     // Room for a whole turn is reserved; without it a record of a dying world is dropped.
@@ -202,9 +217,9 @@ pub(crate) fn create(
         }
     };
     // The root wrote the first record before it asked, and hands over the rest as it goes.
-    let handed = match direction {
-        Direction::Record => 0,
-        Direction::Replay => format::START_BYTES as u64,
+    let (handed, stage) = match direction {
+        Direction::Record => (0, Stage::Live),
+        Direction::Replay => (format::START_BYTES as u64, Stage::Fed),
     };
     Ok(owner.logs.insert(&mut earmark, || Log {
         memory,
@@ -212,6 +227,7 @@ pub(crate) fn create(
         reader,
         writer: SpinLock::new(Writer {
             world: None,
+            stage,
             position: 0,
             sequence: NonZeroU64::MIN,
             open: false,
@@ -254,22 +270,24 @@ impl Log {
 
     // `false`, with nothing changed, for a position the root could not have reached.
     pub(crate) fn acknowledge(&self, position: u64) -> bool {
-        let published = self.published.load(Ordering::Acquire);
-        let furthest = match self.next {
-            None => published,
-            Some(_) => published.saturating_add(self.capacity),
+        let is_reachable = {
+            let writer = self.writer.lock_leaf();
+            let published = self.published.load(Ordering::Acquire);
+            let previous = self.acknowledged.load(Ordering::Acquire);
+            let furthest = match writer.stage {
+                Stage::Fed | Stage::Claimed => published.saturating_add(self.capacity),
+                Stage::Final | Stage::Live => published.max(previous),
+            };
+            let is_reachable = (previous..=furthest).contains(&position);
+            if is_reachable {
+                self.acknowledged.store(position, Ordering::Release);
+            }
+            is_reachable
         };
-        let moved =
-            self.acknowledged
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
-                    (previous..=furthest)
-                        .contains(&position)
-                        .then_some(position)
-                });
-        if moved.is_ok() {
+        if is_reachable {
             self.room.wake_all();
         }
-        moved.is_ok()
+        is_reachable
     }
 
     // The writer's position once it is not `after`, `DEAD` once it never will be, else `None`.
@@ -359,8 +377,10 @@ impl Recording {
     // room for all the world can be told before it next waits, and moves its clock. `false` in a
     // dying world, which reaches ring 3 no more.
     pub(crate) fn turn(self, context: &mut ThreadContext, clock: &WorldClock) -> bool {
-        if let Some(replay) = self.replaying() {
-            return replay.turn(context, clock);
+        if let Some(replay) = self.replaying()
+            && let Some(is_served) = replay.turn(context, clock)
+        {
+            return is_served;
         }
         let Some(log) = hold(self.owner, self.log) else {
             return false;
@@ -407,14 +427,31 @@ impl Recording {
         }
     }
 
+    // Before a message, an answer or a close leaves the world: whoever sees it finds in the log all
+    // it can depend on. `false` in a dying world, whose last inputs were not logged.
+    pub(crate) fn may_send(self) -> bool {
+        self.commit();
+        !current_is_dying()
+    }
+
+    // `false` in a replay, whose log says what the wait ended with. A world that sleeps owes the root
+    // no record.
+    pub(crate) fn may_sleep(self) -> bool {
+        if self.replaying().is_some() {
+            return false;
+        }
+        self.commit();
+        true
+    }
+
     // The process ended and its thread is gone, so this is the last record.
     pub(crate) fn end(self, kind: u64, detail: u64) {
         let Some(log) = hold(self.owner, self.log) else {
             return;
         };
-        match self.direction {
-            Direction::Record => log.append(Kind::End, &format::pair(kind, detail), None),
-            Direction::Replay => log.conclude(kind, detail),
+        match self.replaying() {
+            None => log.append(Kind::End, &format::pair(kind, detail), None),
+            Some(_) => log.conclude(kind, detail),
         }
         log.writer.lock_leaf().open = false;
         let Writer {

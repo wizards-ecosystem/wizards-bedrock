@@ -497,7 +497,7 @@ impl Image {
         let is_connected = start.is_some_and(|start| start.is_connected);
         if endpoint.is_some() || is_connected {
             let table = first.ok_or(status::DENIED)?;
-            let (index, _) = self
+            let (index, rights) = self
                 .processes
                 .get(0)?
                 .reconnect_slot()
@@ -516,7 +516,7 @@ impl Image {
                 }
                 // Nothing is at its other end: the log answers for the peer the recording had.
                 (None, Some(replay)) => channel::alone(&mut earmark, &world)
-                    .filter(|&endpoint| replay.stand_for(endpoint).is_some()),
+                    .filter(|&endpoint| replay.stand_for(endpoint, rights).is_some()),
                 (None, None) => None,
             }
             .ok_or(status::DEAD)?;

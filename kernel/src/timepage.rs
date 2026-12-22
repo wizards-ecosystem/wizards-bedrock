@@ -175,6 +175,12 @@ impl WorldClock {
         };
     }
 
+    // Runs from the last served time on, which a replay reaches at a host time of its own. A deadline
+    // kept as host time from before this is wrong.
+    pub(crate) fn go_on(&self) {
+        self.resume_at(self.now_ns());
+    }
+
     fn resume_at(&self, elapsed: u64) {
         let Epoch(steps) = Epoch::resume(time::now_ns(), self.precision_ns(), elapsed);
         self.epoch.store(steps, Ordering::Release);

@@ -86,9 +86,9 @@ struct Pending {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PendingKind {
-    // Host time, the clock the scheduler wakes on.
+    // The world's time, since a replay that goes on live moves its clock against the host's.
     Timer {
-        deadline_ns: u64,
+        due_ns: u64,
     },
     FileWork(WorkPhase),
     ReadInput,
@@ -162,11 +162,11 @@ impl PendingKind {
         matches!(self, Self::FileWork(WorkPhase::Queued))
     }
 
-    const fn deadline(self) -> Option<u64> {
+    // Host time, the clock the scheduler wakes on.
+    fn deadline(self, clock: &WorldClock) -> Option<u64> {
         match self {
-            Self::Timer { deadline_ns } | Self::VirtioBlockInterrupt { deadline_ns, .. } => {
-                Some(deadline_ns)
-            }
+            Self::Timer { due_ns } => Some(clock.to_host_ns(due_ns)),
+            Self::VirtioBlockInterrupt { deadline_ns, .. } => Some(deadline_ns),
             Self::ChannelCall { deadline_ns, .. } if deadline_ns != call::NEVER => {
                 Some(deadline_ns)
             }
@@ -569,6 +569,9 @@ impl Queue {
         if self.recording.is_some() && !recording::admits_operation(&submission) {
             return Some(refuse(token, status::DENIED));
         }
+        if matches!(submission.opcode, Opcode::ChannelWrite | Opcode::Close) && !self.may_send() {
+            return Some(refuse(token, status::CANCELLED));
+        }
         Some(match submission.opcode {
             Opcode::Echo => answer(token, submission.argument),
             Opcode::Uptime => answer(token, self.clock().now_ns()),
@@ -611,6 +614,7 @@ impl Queue {
             | Opcode::WorldProcess => world::snapshot(process, submission),
             Opcode::WorldRecord => world::record(process, submission),
             Opcode::LogAdvance => return log::advance(self, process, submission),
+            Opcode::LogTakeOver => log::take_over(process, submission),
             Opcode::WorldDiff => world::diff(process, submission),
             Opcode::WorldDigest => world::digest(self, process, submission),
             Opcode::WorldInspect => world::inspect(process, submission),
@@ -828,11 +832,11 @@ impl Queue {
     fn defer(&self, submission: Submission) -> Option<u64> {
         // The clock is read before the leaf guard is taken, because a leaf guard encloses no call.
         let clock = self.clock();
-        let deadline_ns = clock.to_host_ns(clock.now_ns().saturating_add(submission.argument));
+        let due_ns = clock.now_ns().saturating_add(submission.argument);
         self.pending
             .lock_leaf()
-            .insert(submission.token, PendingKind::Timer { deadline_ns })
-            .map(|_| deadline_ns)
+            .insert(submission.token, PendingKind::Timer { due_ns })
+            .map(|_| due_ns)
     }
 
     fn begin_settlement(&self, wanted: impl Fn(Pending) -> bool) -> Option<(usize, Pending)> {
@@ -908,15 +912,22 @@ impl Queue {
         answer(submission.token, u64::from(entry.token))
     }
 
-    pub(crate) fn expire(&self, now_ns: u64) -> usize {
+    // `now` is asked before each settlement, since a completion can be the last record of a replay
+    // that then goes on live with its clock moved.
+    pub(crate) fn expire(&self, now: impl Fn() -> u64) -> usize {
         let clock_live = crate::time::is_calibrated();
+        let clock = self.clock();
         let mut due = 0;
-        while let Some((index, entry)) = self.begin_settlement(|entry| {
-            entry
-                .kind
-                .deadline()
-                .is_some_and(|deadline| !clock_live || deadline <= now_ns)
-        }) {
+        loop {
+            let now_ns = now();
+            let Some((index, entry)) = self.begin_settlement(|entry| {
+                entry
+                    .kind
+                    .deadline(clock)
+                    .is_some_and(|deadline| !clock_live || deadline <= now_ns)
+            }) else {
+                break;
+            };
             if let PendingKind::ChannelCall { .. } = entry.kind {
                 match call::end(self, index, entry, CallEvent::Timeout) {
                     Some(completion) => self.settle_with(index, entry, completion),
@@ -928,11 +939,11 @@ impl Queue {
                 due += 1;
                 continue;
             }
-            let deadline = entry.kind.deadline().unwrap_or(now_ns);
+            let deadline = entry.kind.deadline(clock).unwrap_or(now_ns);
             let (status, value) = match (clock_live, entry.kind) {
                 (false, _) => (status::UNAVAILABLE, 0),
                 (true, PendingKind::VirtioBlockInterrupt { .. }) => (status::TIMED_OUT, 0),
-                (true, _) => (status::OK, self.clock().to_world_ns(deadline)),
+                (true, _) => (status::OK, clock.to_world_ns(deadline)),
             };
             self.settle_pending(index, entry, status, value);
             due += 1;
@@ -986,12 +997,13 @@ impl Queue {
     }
 
     pub(crate) fn earliest_deadline(&self) -> Option<u64> {
+        let clock = self.clock();
         self.pending
             .lock_leaf()
             .slots
             .iter()
             .flatten()
-            .filter_map(|entry| entry.kind.deadline())
+            .filter_map(|entry| entry.kind.deadline(clock))
             .min()
     }
 
@@ -1006,7 +1018,7 @@ impl Queue {
         let before = self.served_count();
         loop {
             let readied = self.readied.load(Ordering::Acquire);
-            self.expire(self.decision_ns());
+            self.expire(|| self.decision_ns());
             self.serve_ready(context, here, table);
             self.waiters.pass_on();
             if self.served_count() != before
@@ -1016,8 +1028,7 @@ impl Queue {
             {
                 return self.served_since(before);
             }
-            // A replay never sleeps here: its log says what the wait ended with.
-            if self.replay().is_none() {
+            if self.may_sleep() {
                 self.waiters
                     .wait_until(context, self.earliest_deadline(), || {
                         self.served_count() != before
@@ -1039,8 +1050,11 @@ impl Queue {
         loop {
             let input_ready = crate::input::ready(here);
             let supplied = self.supplied_read();
+            let logged = self.replay().and_then(Replaying::outside);
             let Some((index, entry)) = self.begin_settlement(|entry| match entry.kind {
-                PendingKind::ChannelRead { ready, .. } => ready || supplied == Some(entry.id),
+                PendingKind::ChannelRead {
+                    ready, endpoint, ..
+                } => supplied == Some(entry.id) || (ready && logged != Some(endpoint)),
                 PendingKind::ChannelCall { ready, .. } | PendingKind::LogAdvance { ready, .. } => {
                     ready
                 }
@@ -1212,7 +1226,8 @@ impl Fields {
             Opcode::VirtioNetworkAttach
             | Opcode::WorldClone
             | Opcode::NetworkInterrupt
-            | Opcode::ExtensionAttach => Self {
+            | Opcode::ExtensionAttach
+            | Opcode::LogTakeOver => Self {
                 handle: true,
                 second: true,
                 ..none

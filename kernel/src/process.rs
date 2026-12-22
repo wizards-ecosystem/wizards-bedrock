@@ -425,7 +425,6 @@ impl ProcessRef {
     ) -> Result<u64, u32> {
         let (world, process) = self.hold().ok_or(status::DEAD)?;
         let clock = registry::clock(self.world).ok_or(status::DEAD)?;
-        let deadline = clock.to_host_ns(world_deadline);
         loop {
             if process.is_ending() || registry::state(self.world) != Some(WorldState::Live) {
                 return Err(status::DEAD);
@@ -440,15 +439,15 @@ impl ProcessRef {
             if !crate::time::is_calibrated() {
                 return Err(status::UNAVAILABLE);
             }
-            if clock.decision_ns() >= deadline {
+            if clock.decision_ns() >= clock.to_host_ns(world_deadline) {
                 return Err(status::TIMED_OUT);
             }
-            // A replay never sleeps here: its log says what the wait ended with. Otherwise recheck
-            // before linking under the wait-list lock, closing the observation-to-park race.
-            if world.recording().and_then(Recording::replaying).is_none() {
+            // Rechecked before linking under the wait-list lock, closing the observation-to-park race.
+            if world.recording().is_none_or(Recording::may_sleep) {
+                let deadline = Some(clock.to_host_ns(world_deadline));
                 process
                     .waiters
-                    .wait_until(context, Some(deadline), || process.event_count() != after);
+                    .wait_until(context, deadline, || process.event_count() != after);
                 process.waiters.pass_on();
             }
             if let Some(recording) = world.recording() {

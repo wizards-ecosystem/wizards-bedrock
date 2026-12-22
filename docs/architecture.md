@@ -1083,8 +1083,9 @@ that read and the call ends the wait at once.
 | 63 | `EventRead` | completes with the calling process's event count once it differs from `argument`, at once when it already does. It has no deadline and accepts cancellation. Answers `LIMIT` at the last count and `NO_ROOM` without a free pending slot |
 | 64 | `ExtensionLoad` | checks and emits the rights program of `length` bytes at `at` in buffer 0, and charges its pages to the caller's own code quota `handle` (`MODIFY WRITE`). Completes with an extension handle `TRANSFER WRITE`. Answers `DENIED` for a program the checker refuses, `NO_QUOTA`, `LIMIT` past 8 live extensions of the world, `BUSY` while another load of the world runs, and `UNAVAILABLE` before the random generator is seeded |
 | 65 | `ExtensionAttach` | makes the extension `second` (`WRITE`) of the caller's world the rights policy of the world `handle` (`KILL`), a descendant of the caller's that never had a process. Completes with 0. Answers `DENIED` for any other world, one that has a policy or one that began a spawn, `DEAD` for a world that is gone or dying and `BUSY` while another operation holds the world's record |
+| 66 | `LogTakeOver` | makes what the replay log `handle` (`WRITE`) was handed all that it will be, after which its world goes on live and writes the same log. The endpoint `second` leaves the caller's table and gives the world's outside endpoint its peer; it is zero for a world recorded without one. Completes with the position where the world's own records start. Answers `DENIED` for the log of a recording and where the endpoint is missing, extra or short of rights, `BUSY` for a second takeover, while another prepares and while the world is frozen, `DEAD` once the log ended, was closed or stopped, and `NO_MEMORY`. A refusal leaves the endpoint with the caller and the replay as it was |
 | 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). With flag bit 0 `REPLAY` it instead replays the log whose `Start` the object already holds at byte 0, and `second` is zero. Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover and for a `Start` of another snapshot or ABI, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
-| 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument`, or in a replay hands over the bytes written before it, and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the root cannot have reached, `DEAD` once the log has ended at `second`, with the last record's number in `value` and in `extra` why a replay stopped (`replay::check`, 0 for no fault), and `NO_ROOM` without a free pending slot |
+| 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument`, or in a replay hands over the bytes written before it, and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the root cannot have reached, which after `LogTakeOver` is one past the kernel's, `DEAD` once the log has ended at `second`, with the last record's number in `value` and in `extra` why a replay stopped (`replay::check`, 0 for no fault), and `NO_ROOM` without a free pending slot |
 | 69 | `WorldDigest` | root writes the SHA-256 of the resident snapshot `handle` (`INSPECT`) into `buffer` at `at` and receives 32. A `length` below 32, or a range outside the buffer, answers `BAD_BUFFER`, and a stored snapshot or one with a guest `DENIED` |
 | 70 | `WorldMetrics` | writes the 80-byte record of `native_abi::metrics` for the world `handle` (`INSPECT`), or the caller's for 0, into `buffer` at `at`; completes with the record's size. A `length` below it, or a range outside the buffer, answers `BAD_BUFFER`, and a world that is not live `DEAD` |
 | 71 | `TraceRead` | copies whole 32-byte records of processor `argument` from the trace `handle` (`READ`), from position `second` on, into `length` bytes of `buffer` at `at`. Completes with the next position, and in `extra` how many records before it were overwritten unread; the rest of the distance was copied. Answers `NOT_FOUND` for a processor number of 16 or more, `DENIED` for a position past the newest record and `BAD_BUFFER` for less room than one record |
@@ -1323,9 +1324,17 @@ Before a call is served, and again after each wait, the thread hands over what i
 until the log has room for the most a call can be told before it next waits, and for the `End`. That
 bound is `native_abi::replay::TURN_BYTES`. So an append allocates nothing and cannot run out of
 room. A kill ends the wait, and the world's teardown writes `End` in the room kept for it. The
-records of a call become the root's together, before the thread returns to ring 3. A leaf lock
+records of a call become the root's before the thread returns to ring 3. A leaf lock
 guards the writer's position and sequence and encloses no copy; only the world's one thread writes,
 and the reaper once that thread is gone.
+
+**Before anything leaves.** The records become the root's earlier where someone outside could learn
+of them. The thread hands over all it wrote before a `ChannelWrite`, a `Close`, a call or a reply
+takes effect, and before a wait in which it may sleep. So a message that depends on an input is
+never seen outside before that input is in the log the root can read. A dying world logs no more
+inputs, so it sends nothing either: those operations answer `CANCELLED`, which no program sees. One
+effect can still be seen first: taking a message makes room in the queue, and taking a call marks it
+as taken, before the record of the read is the root's.
 
 The log's handle cannot be copied or moved. Closing it, or the end of the root process that holds
 it, ends the recorded world first, so no world runs on unlogged. A pending `LogAdvance` then answers
@@ -1354,8 +1363,8 @@ records at their positions, modulo the object's size, and hands them over with `
 the object's size past the kernel's position. The kernel's position says what it consumed, and so
 which bytes the root may fill again. A thread waits only at the start of a turn, until the records up
 to the next `Time`, `Return` or `End` are there, and before it exits or retires on a fault, until its
-`End` is there. A log that stops short leaves it waiting, and a kill or a close of the log ends the
-wait.
+`End` is there. A log that stops short leaves it waiting, and a kill, a close of the log or a
+takeover ends the wait.
 
 **Reading.** The root can write the object while the kernel reads it. The scan for the end of a turn
 looks only at headers and decides only when to go on. Then each record is copied once into the log's
@@ -1387,6 +1396,71 @@ differs, if it does. A replay needs the frames its recording had: a refusal for 
 the log does not hold stops it. `Checkpoint` still parks a replay until the root resumes it, as it
 did the recording. A program that was killed while it spun without entering the kernel spins in the
 replay too, until the root kills it.
+
+### Takeover
+
+`LogTakeOver` turns a replay into the world it replays. The root says that it hands over nothing
+more and names an endpoint whose peer is the world's new correspondent. The replay uses every record
+it was given, and at its first need of one that is not there it goes on live and writes that record
+itself, into the same log with the next sequence number. The stream stays one log from `Start` to
+`End`, and a later replay of it from the same snapshot reaches the same states.
+
+**The switch.** The log is `Fed`, `Claimed` while one takeover prepares, `Final`, then `Live`. The
+operation moves it to `Final` under the writer's lock, and the root's position moves under the same
+lock, so no byte is handed over after the end was read. The replay's own thread makes the last step,
+when its position equals the root's and no check failed. It is the only thread that uses the log,
+and it asks after each record and each wait. A thread that waited for more of the log is woken. At
+the switch the kernel's position equals the root's, so all of the log's memory is room, which holds
+the rest of any turn and the `End`.
+
+**Positions.** The operation completes with the position H where the handed records end. The memory
+before H may be written over from the moment the kernel's position reaches H, so a root that needs
+those records keeps its own copy. From H on the root's position gives back room, as for a recording.
+
+**The endpoint.** The world's outside endpoint keeps its handle, generation and rights. It takes
+over the queue and the peer of the endpoint the root gave, which must have the rights the world's
+handle has. The link is made when the root asks, so messages can queue at once, but the world reads
+the log and not the queue until the switch. If the world has closed its endpoint by then, the peer
+finds the channel closed. A reply right that the replay minted, or that the lost peer held, names no
+caller and answers `PEER_CLOSED`. A program that read `PEER_CLOSED` from its log can find the
+channel open again.
+
+**Clock and random bytes.** World time goes on from the last time the log served and never goes
+back. The time the world was gone is not seen by it. Timers and deadlines are kept in world time, so
+each has what was left of it. Random bytes come from this machine's generator and not from the world
+key, so they are not those the lost world drew after its last record.
+
+A log can end after any record. What the replay does there:
+
+| The log ends | The world |
+|---|---|
+| Before the `Time` of a call, or of a wait that ended | the call is served live, with a `Time` from the clock that goes on |
+| After a `Time` | the rest of the call runs live in the same turn: due timers settle, reads are tried, submissions are served |
+| Between two completions, or after `Pending` | what the log completed stays completed, and what it left pending is settled live |
+| Inside a draw of `Random` | the bytes the log holds are kept and the rest come from the generator |
+| After a `ChannelWrite`, before its `Completion` | the message is sent to the new peer, whether or not the old one got it |
+| After a read, before its `Completion` | the read takes the next message of the new peer |
+| Inside a `Call`, before its `Return` | the call is sent to the new peer and waits for what is left of its deadline |
+| Inside a `Receive` or `EventWait` | it waits live, for what is left of its deadline |
+| Inside a `ReplyReceive` | before the `Reply` the reply answers `PEER_CLOSED` and its right is spent, since its caller is gone; after it the receive goes on live |
+| Before a `Return` | the call returns what it computed |
+| After a `Return`, or before an ending | the program runs on, and its next call or its ending is the first record it writes |
+| At an `End` | the world ends as the log says, and nothing goes on |
+| Inside a record | the replay stops with the check `FORMAT`; the root hands over whole records |
+
+A read that waits in a replay is not armed on its endpoint and stays marked ready. The first look at
+the pending work after the switch tries it, and arms it if there is nothing to read. The thread
+sleeps only after that look, so no message that queued before the switch is missed.
+
+**What the new peer must do.** An output whose completion the log does not hold leaves again, so the
+peer drops a repeated one. A message that the lost world took but did not log is not in the log, so
+the peer sends it again. The records before an output are always the root's first, so a root that
+keeps its copy of the log before it lets an output go further loses no input that the output depends
+on. The kernel does not know of the lost world: the root sees to it that only one of the two is
+heard.
+
+**Endings.** A world killed after the log is used up gets its `End` written, also if it had not yet
+gone on live. One killed before that ends as a replay the root kills early, with no `End`.
 
 ### World digest
 

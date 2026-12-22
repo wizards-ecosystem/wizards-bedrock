@@ -143,6 +143,12 @@ fn behave(entry: &Entry) -> u64 {
             Err(failure) => failure.exit_status(),
         };
     }
+    if entry.argument() == witness::behaviour::CONVERSING {
+        return match recorded::converse(entry) {
+            Ok(()) => AGREED,
+            Err(failure) => failure.exit_status(),
+        };
+    }
     if entry.argument() == witness::behaviour::METERED {
         return match metrics::run(entry) {
             Ok(()) => AGREED,

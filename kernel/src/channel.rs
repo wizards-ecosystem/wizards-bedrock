@@ -829,9 +829,56 @@ fn dispose(world: &World, carried: Carried, doomed: &mut Option<Local<Endpoint>>
 // from the earmark, then retires the old one; `None` when the other world is no longer live. The
 // old record stays frozen from the copy to the forward, inside one pin, so the copy is final.
 pub(crate) fn rehome(earmark: &mut Earmark, world: &World, from: Peer) -> Option<Local<Endpoint>> {
-    let Some(mut bytes) = earmark.take(FrameKind::ArenaData) else {
-        panic!("a re-home outran its earmark");
-    };
+    let bytes = home_frame(earmark);
+    rehome_into(world, from, bytes, |bytes, inbox, link| {
+        Endpoint::place(earmark, world, bytes, inbox, link)
+    })
+}
+
+// As `rehome`, into `to`, an endpoint of this world that never had a peer or a message, which keeps
+// its handle. Where the world closed `to` already, `from` closes with it.
+pub(crate) fn connect(
+    earmark: &mut Earmark,
+    world: &World,
+    from: Peer,
+    to: Local<Endpoint>,
+) -> bool {
+    if world.endpoints.acquire(to).is_err() {
+        if let Some(source) = registry::pin(from.world, Admission::Live) {
+            release_pinned(&source, from.endpoint);
+        }
+        return true;
+    }
+    let mut spare = None;
+    let moved = rehome_into(world, from, home_frame(earmark), |bytes, inbox, link| {
+        let hold = held(world, to);
+        let mut state = hold.state.lock_leaf();
+        assert!(
+            state.link == Link::PeerClosed && state.inbox.count() == 0,
+            "an endpoint with a past took another one's place"
+        );
+        spare = Some(core::mem::replace(&mut state.bytes, bytes));
+        state.inbox = inbox;
+        state.link = link;
+        to
+    });
+    drop(spare);
+    release_pinned(world, to);
+    moved.is_some()
+}
+
+fn home_frame(earmark: &mut Earmark) -> ArenaFrame {
+    earmark
+        .take(FrameKind::ArenaData)
+        .unwrap_or_else(|| panic!("a re-home outran its earmark"))
+}
+
+fn rehome_into(
+    world: &World,
+    from: Peer,
+    mut bytes: ArenaFrame,
+    place: impl FnOnce(ArenaFrame, Inbox, Link) -> Local<Endpoint>,
+) -> Option<Local<Endpoint>> {
     let source = registry::pin(from.world, Admission::Live)?;
     let (inbox, link) = {
         let hold = held(&source, from.endpoint);
@@ -850,7 +897,7 @@ pub(crate) fn rehome(earmark: &mut Earmark, world: &World, from: Peer) -> Option
         (state.inbox.clone(), state.link)
     };
     let refused = admit_copy(world, &mut bytes);
-    let moved = Endpoint::place(earmark, world, bytes, inbox, link);
+    let moved = place(bytes, inbox, link);
     let me = Peer {
         world: world.node(),
         endpoint: moved,

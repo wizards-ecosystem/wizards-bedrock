@@ -356,9 +356,11 @@ fn settle(queue: &Queue, mut process: Process<'_, '_>, index: usize, entry: Pend
             slot: index,
             id: entry.id,
         };
-        // Unclaimed before arming, so a write that readies it is never overwritten.
-        queue.rearm(index, entry);
-        if queue.outside(endpoint).is_some() {
+        // Unclaimed before arming, so a write that readies it is never overwritten. A log arms no
+        // read, so its reads stay ready for the first look after a replay went on live.
+        let is_logged = queue.outside(endpoint).is_some();
+        queue.rearm(index, entry, is_logged);
+        if is_logged {
             return Outcome::Armed;
         }
         let armed = channel::arm(process.world, endpoint, reader);
@@ -656,7 +658,7 @@ impl Queue {
         }
     }
 
-    fn rearm(&self, index: usize, entry: Pending) {
+    fn rearm(&self, index: usize, entry: Pending, is_ready: bool) {
         let mut pending = self.pending.lock_leaf();
         let Some(Some(current)) = pending.slots.get_mut(index) else {
             panic!("an armed read lost its pending entry");
@@ -664,7 +666,7 @@ impl Queue {
         assert!(current.id == entry.id, "an armed read's slot was reused");
         current.settling = false;
         if let PendingKind::ChannelRead { ready, .. } = &mut current.kind {
-            *ready = false;
+            *ready = is_ready;
         }
     }
 

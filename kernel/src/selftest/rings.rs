@@ -524,10 +524,10 @@ pub(super) fn an_operation_completes_after_its_deadline_and_only_once(
         return false;
     }
 
-    let early = queue.expire(deadline - 1) == 0 && queue.in_flight() == 3;
-    let due = queue.expire(crate::time::now_ns()) == 1;
+    let early = queue.expire(|| deadline - 1) == 0 && queue.in_flight() == 3;
+    let due = queue.expire(crate::time::now_ns) == 1;
     let timer = queue.read_completion(0);
-    let once = queue.expire(crate::time::now_ns()) == 0
+    let once = queue.expire(crate::time::now_ns) == 0
         && timer.token == 0x7117
         && timer.status == status::OK
         && timer.value >= submitted_at.saturating_add(DELAY_NS);

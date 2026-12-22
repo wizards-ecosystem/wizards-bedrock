@@ -9,13 +9,15 @@ use wost::arch::current::cpu::CounterAccess;
 
 use super::{PendingKind, Process, Queue, answer, memory, refuse, unresolved};
 use crate::arena::Local;
+use crate::channel::Endpoint;
 use crate::handle::HandleError;
 use crate::memory::Kind;
 use crate::object::ObjectRef;
 use crate::policy::{Allowed, Site};
+use crate::thread::ThreadContext;
 use crate::world::recording::{self, Direction, Log};
 use crate::world::snapshot::{self, DIGEST_BYTES, Snapshot};
-use crate::world::{KillRefusal, Killer, Recording, Refusal, Request, Time};
+use crate::world::{KillRefusal, Killer, Recording, Refusal, Request, Time, World};
 
 const RIGHTS: Rights = Rights::DUPLICATE
     .union(Rights::TRANSFER)
@@ -205,7 +207,19 @@ fn clone(
     if second == 0 {
         return snapshot::instantiate(process.context, process.world, snapshot, None, recording);
     }
-    let named = [(second, snapshot::reconnect_rights(process.world, snapshot)?)];
+    let rights = snapshot::reconnect_rights(process.world, snapshot)?;
+    give(process, (second, rights), |context, world, endpoint| {
+        snapshot::instantiate(context, world, snapshot, Some(endpoint), recording)
+    })
+}
+
+// The endpoint `named` leaves the caller's table only if `place` takes it.
+pub(super) fn give<R>(
+    process: &mut Process<'_, '_>,
+    named: (u64, Rights),
+    place: impl FnOnce(&mut ThreadContext, &World, Local<Endpoint>) -> Result<R, u32>,
+) -> Result<R, u32> {
+    let named = [named];
     let mut moved = [None];
     process
         .table
@@ -219,25 +233,18 @@ fn clone(
             HandleError::Denied => status::DENIED,
             error => unresolved(error),
         })?;
-    let restored = match moved {
+    let placed = match moved {
         [Some((ObjectRef::Endpoint(endpoint), _))] => {
-            let endpoint = Some(endpoint);
-            snapshot::instantiate(
-                process.context,
-                process.world,
-                snapshot,
-                endpoint,
-                recording,
-            )
+            place(process.context, process.world, endpoint)
         }
         _ => Err(status::DENIED),
     };
-    if restored.is_ok() {
+    if placed.is_ok() {
         process.table.erase(process.context, &named);
     } else {
         process.table.restore(process.context, &named);
     }
-    restored
+    placed
 }
 
 fn inspectable(process: &mut Process<'_, '_>, handle: u64) -> Result<Local<Snapshot>, u32> {

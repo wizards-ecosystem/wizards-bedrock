@@ -4,7 +4,8 @@ use native_abi::limits::MESSAGE_BYTES;
 use native_abi::message::BYTES;
 use native_abi::replay::{Event, HEADER_BYTES, INBOUND_HEADER, LOG_BYTES, Record, Start};
 use native_abi::ring::{self, COMPLETION_BYTES, Opcode, Submission, flags, status};
-use native_abi::witness::{self, behaviour::RECORDED};
+use native_abi::witness;
+use native_abi::witness::behaviour::{CONVERSING, RECORDED};
 use native_abi::{Call, PAGE_BYTES, Rights, entry, timepage, wait};
 use witness_rt::{Data, Entry};
 
@@ -21,21 +22,144 @@ const DRAW_BYTES: usize = 32;
 const TIMER_NS: u64 = 2_000_000;
 const LONGEST: usize = HEADER_BYTES + COMPLETION_BYTES + INBOUND_HEADER + MESSAGE_BYTES as usize;
 
+// The last round the first run answers before it is killed, and the last of the conversation.
+const LOST_AFTER: u64 = 2;
+const ROUNDS: u64 = 4;
+// Room for the whole conversation, so its log never wraps and nothing needs to be given back.
+const SPARE_PAGES: u32 = 4;
+const ANSWER_BYTES: usize = 16;
+
 pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
+    parked(program, RECORDED, record_and_replay)?;
+    parked(program, CONVERSING, lose_and_take_over)
+}
+
+fn parked(
+    program: &mut BootProgram,
+    argument: u64,
+    check: fn(&mut BootProgram, u64) -> Result<(), Failure>,
+) -> Result<(), Failure> {
     with_world(program, FROZEN_FRAMES, |program, world| {
         let parked = program.spawn(Child {
             world,
-            argument: RECORDED,
+            argument,
             stack_pages: STACK_PAGES,
             grants: None,
         })?;
         freeze(program, world, 1)?;
         let snapshot = program.handle(Opcode::WorldSnapshot, world)?.value;
-        let recorded = record_and_replay(program, snapshot);
+        let checked = check(program, snapshot);
         program.handle(Opcode::Close, snapshot)?;
         program.handle(Opcode::Close, parked)?;
-        recorded
+        checked
     })
+}
+
+// The world is killed in the middle of a conversation. A replay of what its log held after the last
+// answer goes on with a new peer, which asks the next question and never repeats one.
+fn lose_and_take_over(program: &mut BootProgram, snapshot: u64) -> Result<(), Failure> {
+    let memory = program.session.memory(LOG_PAGES + SPARE_PAGES)?;
+    let old = program.handle(Opcode::ChannelCreate, 0)?;
+    let lost = program.session.submit(Submission {
+        second: old.extra,
+        ..Submission::about(Opcode::WorldRecord, 0, snapshot, memory)
+    })?;
+    for round in 1..=LOST_AFTER {
+        handoff::send(
+            &mut program.session,
+            &mut program.data,
+            old.value,
+            round,
+            &[],
+        )?;
+        if read_answer(program, old.value)? != answer_to(round) {
+            return Err(Failure::Child);
+        }
+    }
+    let handed = advance(&mut program.session, lost.extra, 0, 0)?;
+    retire_world(program, lost.value)?;
+    program.handle(Opcode::Close, lost.extra)?;
+    program.handle(Opcode::Close, old.value)?;
+
+    let new = program.handle(Opcode::ChannelCreate, 0)?;
+    let started = program.session.submit(Submission {
+        flags: flags::REPLAY,
+        ..Submission::about(Opcode::WorldRecord, 0, snapshot, memory)
+    })?;
+    let (world, log) = (started.value, started.extra);
+    let process = program.handle(Opcode::WorldProcess, world)?.value;
+    advance(&mut program.session, log, handed, 0)?;
+    let take_over = Submission {
+        second: new.extra,
+        ..Submission::about(Opcode::LogTakeOver, 0, log, 0)
+    };
+    if program.session.submit(take_over)?.value != handed
+        || !matches!(
+            program.session.submit(take_over),
+            Err(Failure::Refused(Opcode::LogTakeOver, status::BUSY))
+        )
+    {
+        return Err(Failure::Child);
+    }
+    for round in LOST_AFTER + 1..=ROUNDS {
+        handoff::send(
+            &mut program.session,
+            &mut program.data,
+            new.value,
+            round,
+            &[],
+        )?;
+        let mut answer = read_answer(program, new.value)?;
+        // The log may end before it says that the last answer was sent, which then comes again.
+        if round == LOST_AFTER + 1 && answer == answer_to(LOST_AFTER) {
+            answer = read_answer(program, new.value)?;
+        }
+        if answer != answer_to(round) {
+            return Err(Failure::Child);
+        }
+    }
+    let log_end = finish(&mut program.session, log, handed)?;
+    if program.wait(process)? != (wait::EXITED, witness::AGREED)
+        || log_end.check != 0
+        || log_end.bytes <= handed
+    {
+        return Err(Failure::Child);
+    }
+    retire_world(program, world)?;
+    for handle in [log, new.value, memory] {
+        program.handle(Opcode::Close, handle)?;
+    }
+    Ok(())
+}
+
+fn read_answer(program: &mut BootProgram, from: u64) -> Result<[u8; ANSWER_BYTES], Failure> {
+    let (answer, []) = read_packet(&mut program.session, &mut program.data, from)?;
+    Ok(answer)
+}
+
+// The round and the sum of every round so far, which a lost or repeated question changes.
+fn answer_to(round: u64) -> [u8; ANSWER_BYTES] {
+    (u128::from(round) | u128::from(round * (round + 1) / 2) << 64).to_le_bytes()
+}
+
+pub(super) fn converse(entry: &Entry) -> Result<(), Failure> {
+    let mut session = Session::open(entry)?;
+    let mut data = Data::take(entry).ok_or(Failure::Entry)?;
+    let bootstrap = entry.bootstrap_handle();
+    if witness_rt::checkpoint() == 0 {
+        return Err(Failure::Child);
+    }
+    let link = bootstrap ^ session.rekey_delta();
+    let mut sum = 0u64;
+    loop {
+        let (round, []) = handoff::read(&mut session, &mut data, link)?;
+        sum += round;
+        let answer = (u128::from(round) | u128::from(sum) << 64).to_le_bytes();
+        send_packet(&mut session, &mut data, link, &answer, &[])?;
+        if round == ROUNDS {
+            return Ok(());
+        }
+    }
 }
 
 fn record_and_replay(program: &mut BootProgram, snapshot: u64) -> Result<(), Failure> {

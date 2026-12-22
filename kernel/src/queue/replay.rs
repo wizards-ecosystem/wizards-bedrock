@@ -20,7 +20,16 @@ impl Queue {
 
     // The replay whose log stands for the other end of this endpoint.
     pub(super) fn outside(&self, endpoint: Local<Endpoint>) -> Option<Replaying> {
-        self.replay().filter(|replay| replay.supplies(endpoint))
+        self.replay()
+            .filter(|replay| replay.outside() == Some(endpoint))
+    }
+
+    pub(super) fn may_sleep(&self) -> bool {
+        self.recording.is_none_or(Recording::may_sleep)
+    }
+
+    pub(super) fn may_send(&self) -> bool {
+        self.recording.is_none_or(Recording::may_send)
     }
 }
 

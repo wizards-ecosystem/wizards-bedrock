@@ -358,7 +358,7 @@ pub(crate) fn spawning(node: NodeRef) -> Result<Spawning, SpawnRefusal> {
     Ok(spawning)
 }
 
-// As `spawning`, for the clone that gives a recorded world its one process.
+// As `spawning`, for the clone that gives a recorded world its one process or a replay its new peer.
 fn restoring(node: NodeRef) -> Result<Spawning, SpawnRefusal> {
     let world = registry::hold(node).ok_or(SpawnRefusal::Dead)?;
     {

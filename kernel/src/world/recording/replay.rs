@@ -6,16 +6,18 @@ use native_abi::replay::{
     self, Event, HEADER_BYTES, INBOUND_HEADER, Kind, LOG_BYTES, RECORD_BYTES, Record, Start, check,
 };
 use native_abi::ring::status;
-use native_abi::{Call, wait};
+use native_abi::{Call, Rights, wait};
 use wost::mm;
+use wost::mm::pool;
 use wost::sync::{Leaf, SpinLock};
 
-use super::{COPY_CHUNK, Direction, Held, Inbound, Recording, hold};
+use super::{COPY_CHUNK, Direction, Held, Inbound, Recording, Stage, Writer, hold};
 use crate::arena::Local;
-use crate::channel::Endpoint;
+use crate::channel::{self, Endpoint, Peer};
+use crate::process::SpawnRefusal;
 use crate::thread::ThreadContext;
 use crate::timepage::WorldClock;
-use crate::world::{World, current_is_dying};
+use crate::world::{World, current_is_dying, registry, restoring};
 
 // The next record, copied out of the root's memory once: the root can still write that memory, so
 // every check and every use is of this copy.
@@ -23,8 +25,8 @@ pub(super) struct Next {
     bytes: [u8; RECORD_BYTES],
     // 0 while no record is held.
     length: usize,
-    // The one endpoint whose peer the log stands for.
-    outside: Option<Local<Endpoint>>,
+    // The one endpoint whose peer the log stands for, and the rights of its handle.
+    outside: Option<(Local<Endpoint>, Rights)>,
 }
 
 impl Next {
@@ -68,8 +70,15 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 pub(crate) struct Replaying(Recording);
 
 impl Recording {
+    // Asked again after each record and each wait, since a taken over replay ends with its last one.
     pub(crate) fn replaying(self) -> Option<Replaying> {
-        (self.direction == Direction::Replay).then_some(Replaying(self))
+        match self.direction {
+            Direction::Record => None,
+            Direction::Replay => match hold(self.owner, self.log) {
+                Some(log) if log.went_live() => None,
+                _ => Some(Replaying(self)),
+            },
+        }
     }
 
     // The clone a replay starts from, read before its world exists; `None` for a recording.
@@ -98,6 +107,7 @@ impl Recording {
     pub(crate) fn await_ending(self, context: &mut ThreadContext) {
         if let Some(log) = self.replaying().and_then(Replaying::log)
             && log.await_turn(context)
+            && !log.went_live()
             && log.is_cut()
         {
             log.kill();
@@ -119,33 +129,38 @@ impl Replaying {
         Some(())
     }
 
-    pub(in crate::world) fn stand_for(self, endpoint: Local<Endpoint>) -> Option<()> {
-        self.log()?.next.as_ref()?.lock_leaf().outside = Some(endpoint);
+    pub(in crate::world) fn stand_for(
+        self,
+        endpoint: Local<Endpoint>,
+        rights: Rights,
+    ) -> Option<()> {
+        self.log()?.next.as_ref()?.lock_leaf().outside = Some((endpoint, rights));
         Some(())
     }
 
-    pub(crate) fn supplies(self, endpoint: Local<Endpoint>) -> bool {
-        self.log().is_some_and(|log| {
-            log.next
-                .as_ref()
-                .is_some_and(|next| next.lock_leaf().outside == Some(endpoint))
-        })
+    pub(crate) fn outside(self) -> Option<Local<Endpoint>> {
+        let (endpoint, _) = self.log()?.next.as_ref()?.lock_leaf().outside?;
+        Some(endpoint)
     }
 
     // As `Recording::turn`: the log says what time it is, and a thread that had to wait does not.
-    pub(super) fn turn(self, context: &mut ThreadContext, clock: &WorldClock) -> bool {
+    // `None` when the log was taken over and holds no further time.
+    pub(super) fn turn(self, context: &mut ThreadContext, clock: &WorldClock) -> Option<bool> {
         let Some(log) = self.log() else {
-            return false;
+            return Some(false);
         };
         self.0.publish(&log);
         if !log.await_turn(context) {
-            return false;
+            return Some(false);
+        }
+        if log.went_live() {
+            return None;
         }
         let served = log.look(|event| match event {
             Event::Time(now_ns) => Some(now_ns),
             _ => None,
         });
-        match served {
+        Some(match served {
             Some(now_ns) if clock.serve(now_ns) => {
                 log.pass();
                 true
@@ -158,7 +173,7 @@ impl Replaying {
                 log.refuse(check::KIND);
                 false
             }
-        }
+        })
     }
 
     // What the kernel is about to tell the world must be what the log says it was told.
@@ -274,6 +289,102 @@ impl Replaying {
 }
 
 impl Held {
+    // Whether the world writes the log. A taken over one turns the moment its last record is used, and
+    // then all of the log's memory is room, so the turn it is in has what it may still append.
+    fn went_live(&self) -> bool {
+        let Writer {
+            world,
+            stage,
+            position,
+            ..
+        } = self.writer();
+        match stage {
+            Stage::Live => return true,
+            Stage::Fed | Stage::Claimed => return false,
+            Stage::Final => {}
+        }
+        if position != self.acknowledged.load(Ordering::Acquire)
+            || self.check.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        if let Some(clock) = world.and_then(registry::clock) {
+            clock.go_on();
+        }
+        let mut writer = self.writer.lock_leaf();
+        writer.stage = Stage::Live;
+        writer.open = true;
+        true
+    }
+
+    // Names what the world needs from the root before it can go on, for one caller at a time.
+    pub(crate) fn claim(
+        &self,
+        is_connected: bool,
+    ) -> Result<Option<(Local<Endpoint>, Rights)>, u32> {
+        let next = self.next.as_ref().ok_or(status::DENIED)?;
+        if self.closed.load(Ordering::Acquire)
+            || self.ended.load(Ordering::Acquire)
+            || self.check.load(Ordering::Acquire) != 0
+        {
+            return Err(status::DEAD);
+        }
+        let outside = next.lock_leaf().outside;
+        if outside.is_some() != is_connected {
+            return Err(status::DENIED);
+        }
+        let mut writer = self.writer.lock_leaf();
+        if writer.stage != Stage::Fed {
+            return Err(status::BUSY);
+        }
+        writer.stage = Stage::Claimed;
+        Ok(outside)
+    }
+
+    pub(crate) fn unclaim(&self) {
+        self.writer.lock_leaf().stage = Stage::Fed;
+    }
+
+    // Gives the world's outside endpoint the peer of `from`, an endpoint of `owner`. The log answers
+    // for it until its last record.
+    pub(crate) fn connect(
+        &self,
+        context: &mut ThreadContext,
+        owner: &World,
+        from: Local<Endpoint>,
+        outside: Local<Endpoint>,
+    ) -> Result<(), u32> {
+        let node = self.writer().world.ok_or(status::DEAD)?;
+        let world = restoring(node).map_err(|refusal| match refusal {
+            SpawnRefusal::Busy => status::BUSY,
+            _ => status::DEAD,
+        })?;
+        let mut earmark =
+            pool::earmark(context, world.arena(), 1).map_err(|_| status::NO_MEMORY)?;
+        let from = Peer {
+            world: owner.node(),
+            endpoint: from,
+        };
+        channel::connect(&mut earmark, &world, from, outside)
+            .then_some(())
+            .ok_or(status::DEAD)
+    }
+
+    // The root hands over nothing past the position this returns; what follows it is the world's.
+    pub(crate) fn finish(&self) -> u64 {
+        let end = {
+            let mut writer = self.writer.lock_leaf();
+            writer.stage = Stage::Final;
+            self.acknowledged.load(Ordering::Acquire)
+        };
+        self.room.wake_all();
+        end
+    }
+
+    fn is_final(&self) -> bool {
+        self.writer().stage == Stage::Final
+    }
+
     fn read(&self, at: u64, into: &mut [u8]) {
         let Some(memory) = self.owner.memories.hold(self.memory) else {
             panic!("a log outlived its memory");
@@ -319,7 +430,7 @@ impl Held {
         true
     }
 
-    // `false` in a dying world, or once the root closed the log.
+    // `false` in a dying world, or once the root closed the log. A final log may end inside the turn.
     fn await_turn(&self, context: &mut ThreadContext) -> bool {
         let is_closed = || self.closed.load(Ordering::Acquire);
         loop {
@@ -327,11 +438,11 @@ impl Held {
                 return false;
             }
             let seen = self.acknowledged.load(Ordering::Acquire);
-            if self.has_turn(seen) {
+            if self.is_final() || self.has_turn(seen) {
                 return true;
             }
             self.room.wait_unless(context, || {
-                self.acknowledged.load(Ordering::Acquire) != seen || is_closed()
+                self.acknowledged.load(Ordering::Acquire) != seen || is_closed() || self.is_final()
             });
         }
     }
@@ -493,9 +604,9 @@ impl Held {
 
     // A replay the root killed first ends early and agrees with what it read.
     pub(super) fn conclude(&self, kind: u64, detail: u64) {
-        if self.check.load(Ordering::Acquire) != 0
-            || !self.has_turn(self.acknowledged.load(Ordering::Acquire))
-        {
+        let is_followed = self.has_turn(self.acknowledged.load(Ordering::Acquire))
+            || (self.is_final() && kind != wait::KILLED);
+        if self.check.load(Ordering::Acquire) != 0 || !is_followed {
             return;
         }
         match self.look(|event| Some(event == Event::End { kind, detail })) {
