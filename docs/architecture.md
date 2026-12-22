@@ -1092,6 +1092,8 @@ that read and the call ends the wait at once.
 | 69 | `WorldDigest` | root writes the SHA-256 of the resident snapshot `handle` (`INSPECT`) into `buffer` at `at` and receives 32. A `length` below 32, or a range outside the buffer, answers `BAD_BUFFER`, and a stored snapshot or one with a guest `DENIED` |
 | 70 | `WorldMetrics` | writes the 80-byte record of `native_abi::metrics` for the world `handle` (`INSPECT`), or the caller's for 0, into `buffer` at `at`; completes with the record's size. A `length` below it, or a range outside the buffer, answers `BAD_BUFFER`, and a world that is not live `DEAD` |
 | 71 | `TraceRead` | copies whole 32-byte records of processor `argument` from the trace `handle` (`READ`), from position `second` on, into `length` bytes of `buffer` at `at`. Completes with the next position, and in `extra` how many records before it were overwritten unread; the rest of the distance was copied. Answers `NOT_FOUND` for a processor number of 16 or more, `DENIED` for a position past the newest record and `BAD_BUFFER` for less room than one record |
+| 72 | `WorldExport` | root writes the resident snapshot `handle` (`SPAWN INSPECT`) as one stream to the start of its own sealable memory object `argument` (`WRITE`), whole or, with a resident snapshot in `second` (`INSPECT`), as an increment over that base. Completes with the stream's length. Answers `TOO_SMALL` with the length in `extra` where the object is shorter, and `DENIED` for a stored snapshot or one with a guest. A refusal can leave part of a stream behind |
+| 73 | `WorldImport` | root makes a snapshot, `SPAWN INSPECT`, from the first `offset` bytes of the memory object `argument` (`READ`). `second` is the base of an increment (`SPAWN INSPECT`), else 0, and `handle` the caller's own code quota (`MODIFY`). Completes with the snapshot's handle and in `extra` its process count. Answers `DENIED` where the stream names another base or none, `NO_QUOTA` where the quota does not cover its code and `BAD_BUFFER` for a stream that is damaged or of other versions. A refusal keeps nothing |
 
 The receipt pins the digest, stored length and expanded length. The archive binds the native entry and ring versions,
 resource limits, clock policy and elapsed time to the saved process set. Each process carries its
@@ -1376,10 +1378,11 @@ reads it first and answers `DENIED`, before a world exists, unless it is a valid
 number 1 or with bit 1 set and a number below 2^63, whose ring, entry and time page versions are
 this kernel's, whose snapshot identity is the one named by `handle`, and whose time is on the
 snapshot's grid and not before its capture. A snapshot draws its identity when it is captured or
-loaded, so a log replays only from the snapshot object it was recorded from, in the boot that holds
-it. The clone takes the key, the identity and the time from the record. If the recorded clone was
-given an endpoint, the replay has one in the same slot whose peer is closed: nothing sent on it can
-arrive anywhere, and the kernel knows it as the one endpoint the log answers for.
+loaded from the volume, and an import keeps the one it was exported with, so a log replays only from
+the snapshot it was recorded from or an import of it. The clone takes the key, the identity and the
+time from the record. If the recorded clone was given an endpoint, the replay has one in the same
+slot whose peer is closed: nothing sent on it can arrive anywhere, and the kernel knows it as the
+one endpoint the log answers for.
 
 A replay that begins at a later `Start` is not a new clone to its program. `Checkpoint` answers 0,
 the ring page keeps the translation it was captured with, the time page has the identity of the
@@ -1495,6 +1498,41 @@ world that was taken over can be followed from its later snapshots as any record
 
 **Endings.** A world killed after the log is used up gets its `End` written, also if it had not yet
 gone on live. One killed before that ends as a replay the root kills early, with no `End`.
+
+### Exported snapshots
+
+A snapshot can leave the machine through memory (`kernel/src/world/snapshot/transfer.rs`).
+`WorldExport` writes a stream and `WorldImport` makes a snapshot from one, here or on another
+machine that runs the same ABI versions. Both keep the identity that was drawn at the capture, so
+the log of a recorded world replays on any machine that imported the snapshot its `Start` names.
+
+| Bytes | Content |
+|---|---|
+| 0 to 47 | `native_abi::snapshot::Header`: `WZSN`, the format version, the ring and entry versions (`u32` each), the identity of the base, zero for a whole snapshot, and the identity of the snapshot |
+| 48 on | the stream `WorldSave` archives, accessed bits included, each page behind a tag |
+| last 32 | the SHA-256 of all before it |
+
+A page is all zeros (tag 0), its 4096 bytes (1), or the page that the base has at the same address
+of the same process (2). A page that lies outside the first mapping record of its object is never
+taken from the base, and neither are the ring page and buffer 0. There is no dictionary: the stream
+is written once from start to end and read the same way, so neither side needs memory for it but the
+object.
+
+**Hostile streams.** The root can write the object while the kernel reads it, and the bytes come
+from another machine. Every value is copied once, and the copy alone is hashed, checked and used.
+The loader is the one that reads a stored image. It bounds each count, extent, handle, ring cursor
+and bitmap before use, and a page of the base is found by the lookup `WorldDiff` uses. All of it is
+charged as it is read, so a stream that claims more than the root's arena covers ends in
+`NO_MEMORY`. The snapshot gets its handle only after the last byte was read and the digest agreed;
+until then a refusal drops everything. The digest finds damage and not forgery: whoever writes the
+stream can name any identity, so the root checks where a stream came from.
+
+A stream can hold code. Its executable pages are sealed against the quota the caller names, so an
+import makes no more code than `MemorySeal` would with the same handle.
+
+Both operations hold the snapshots and the object by counted references and no spin lock, and move
+512 bytes at a time, so the thread stays preemptible. Before each page they look whether the calling
+process is dying, and then give up with `CANCELLED`, which no program sees.
 
 ### World digest
 
@@ -3330,12 +3368,16 @@ log 100 times from the snapshot it was recorded from, and a third that goes on p
 - The flaky program copies a drawn number of bytes to a drawn place in a slot and fails when they do
   not fit, about one run in four. The supervisor records runs until one fails. Every replay of that
   log must fail with the same draw.
-- The wandering program stops at two checkpoints and is captured at each. After each it reads a
-  message, reserves and maps memory, opens and closes handles and draws, and all it is told ends in
-  its status. Its log replays from its first record, and from each later `Start` on the snapshot
-  that this names (`replay_onward.rs`). Each replay must reach every checkpoint left in the state it
-  was recorded in and end as recorded. A replay that meets a later `Start` with one bit of its time
-  changed must stop at that record.
+- The wandering program fills 64 pages, stops at two checkpoints and is captured at each. After each
+  it reads a message, reserves and maps memory, opens and closes handles and draws, and all it is
+  told ends in its status. Its log replays from its first record, and from each later `Start` on the
+  snapshot that this names (`replay_onward.rs`). Each replay must reach every checkpoint left in the
+  state it was recorded in and end as recorded. A replay that meets a later `Start` with one bit of
+  its time changed must stop at that record.
+- Both of its later snapshots are exported whole, and the second also as an increment, which must be
+  at most a quarter of the whole. The increment is imported over the import of the first. Each
+  import must have the digest of its original, and the log must replay from it as from the original.
+  An increment offered with no base, with another one or with one bit changed must be refused.
 
 Then one byte of the steady log is changed at a time: in the value of a completion, in the value a
 call returned and in a sequence number. Each replay must stop before its checkpoint and name that
@@ -3344,7 +3386,7 @@ supplies those bytes and does not compare them, and its digest must be another o
 the digest covers memory.
 
 The task counts the kernel's `exit` records: 101 equal ones from each of the first two programs,
-four from the third, and the supervisor's agreement. A supervisor that finds a claim broken exits
+seven from the third, and the supervisor's agreement. A supervisor that finds a claim broken exits
 with a `native_abi::witness::replayed` status that names it, and the task prints that. The log
 memory holds the whole stream beside the room the kernel keeps for a turn, so this check covers
 neither a log that wraps nor one handed over in parts.

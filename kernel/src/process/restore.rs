@@ -5,10 +5,12 @@ use native_abi::ring::status;
 use wost::arch::current::interrupt::UserRegisters;
 use wost::arch::current::task;
 use wost::mm::pool;
+use wost::mm::slab::Hold;
 
 use super::{Objects, ObservationRef, Process, ProcessRef, spawn};
 use crate::handle::{Table, TableImage, TableRef};
 use crate::interrupts::UserIsolation;
+use crate::memory::MemoryObject;
 use crate::queue::{QueueRef, RingImage};
 use crate::space::Image;
 use crate::thread::{self, Start, ThreadContext};
@@ -89,6 +91,14 @@ impl Frozen {
         self.space.diff(owner, &other.space, address)
     }
 
+    pub(crate) fn sealed_page(
+        &self,
+        owner: &World,
+        address: u64,
+    ) -> Result<(Hold<MemoryObject>, u64), u32> {
+        self.space.sealed_page(owner, address)
+    }
+
     pub(crate) fn save(&self, out: &mut impl Write, preceding: Option<&Self>) -> Result<(), u32> {
         out.u64(self.continuation.entry)?;
         out.u64(self.continuation.stack)?;
@@ -113,6 +123,9 @@ impl Frozen {
             base: input.u64()?,
         };
         let event = input.u64()?;
+        if event > ProcessRef::LAST_EVENT {
+            return Err(status::BAD_BUFFER);
+        }
         let table = TableImage::load(context, owner, input, handles)?;
         let ring = RingImage::load(context, owner, input)?;
         let space = Image::load(

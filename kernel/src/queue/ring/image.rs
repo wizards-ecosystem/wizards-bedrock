@@ -93,7 +93,7 @@ impl RingImage {
     pub(crate) fn save(&self, out: &mut impl Write) -> Result<(), u32> {
         out.u32(self.protocol.cursor())?;
         for frame in [&self.pages, &self.data] {
-            out.page(|at, bytes| frame.read_at(at, bytes))?;
+            out.page(None, |at, bytes| frame.read_at(at, bytes))?;
         }
         Ok(())
     }
@@ -115,7 +115,7 @@ impl RingImage {
             let mut frame = earmark
                 .take(FrameKind::ArenaData)
                 .ok_or(status::NO_MEMORY)?;
-            input.page_into_zeroed(&mut frame)?;
+            input.page_into_zeroed(None, &mut frame)?;
             Ok::<_, u32>(frame)
         };
         Self::validated(read()?, read()?, protocol)

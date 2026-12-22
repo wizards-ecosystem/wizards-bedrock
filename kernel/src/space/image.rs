@@ -4,7 +4,7 @@ use native_abi::ring::status;
 use world_tree::NodeRef;
 use wost::arch::current::paging::{AddressSpace, MapError, UserAccess};
 use wost::mm::pool::{self, Earmark};
-use wost::mm::slab::Blank;
+use wost::mm::slab::{Blank, Hold};
 use x86_paging::{Flags, PAGE_SIZE, UserTableFootprint};
 
 use super::{CopyState, Mapping, Page, PrivatePage, Source, Space, Target, copy_object, release};
@@ -140,28 +140,34 @@ impl Image {
         Some((memory, record.extent, source))
     }
 
+    // The object that holds the page at `address`, sealed, and the page's offset in it.
+    pub(crate) fn sealed_page(
+        &self,
+        owner: &World,
+        address: u64,
+    ) -> Result<(Hold<MemoryObject>, u64), u32> {
+        if self.owner != owner.node() {
+            return Err(status::DENIED);
+        }
+        let (memory, extent, source) = self.page(address).ok_or(status::BAD_BUFFER)?;
+        let object = owner.memories.hold(memory).ok_or(status::DEAD)?;
+        if object.state() == ObjectState::Writable {
+            return Err(status::DENIED);
+        }
+        let offset = source
+            .offset(address, extent, object.pages())
+            .ok_or(status::BAD_BUFFER)?;
+        Ok((object, offset))
+    }
+
     pub(crate) fn diff(
         &self,
         owner: &World,
         other: &Self,
         address: u64,
     ) -> Result<(usize, usize), u32> {
-        if self.owner != owner.node() || other.owner != owner.node() {
-            return Err(status::DENIED);
-        }
-        let (left, left_extent, left_source) = self.page(address).ok_or(status::BAD_BUFFER)?;
-        let (right, right_extent, right_source) = other.page(address).ok_or(status::BAD_BUFFER)?;
-        let left = owner.memories.hold(left).ok_or(status::DEAD)?;
-        let right = owner.memories.hold(right).ok_or(status::DEAD)?;
-        if left.state() == ObjectState::Writable || right.state() == ObjectState::Writable {
-            return Err(status::DENIED);
-        }
-        let start = left_source
-            .offset(address, left_extent, left.pages())
-            .ok_or(status::BAD_BUFFER)?;
-        let base = right_source
-            .offset(address, right_extent, right.pages())
-            .ok_or(status::BAD_BUFFER)?;
+        let (left, start) = self.sealed_page(owner, address)?;
+        let (right, base) = other.sealed_page(owner, address)?;
         let mut diff = snapshot::PageDiff::new();
         let mut a = [0; COPY_CHUNK];
         let mut b = [0; COPY_CHUNK];

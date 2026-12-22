@@ -116,7 +116,10 @@ pub(super) fn digest_of(
 }
 
 // A refusal with the words it came with, which `Session::submit` leaves out.
-fn answered(session: &mut Session, submission: Submission) -> Result<Completion, Failure> {
+pub(super) fn answered(
+    session: &mut Session,
+    submission: Submission,
+) -> Result<Completion, Failure> {
     let first = session.publish(&[submission])?;
     session.enter_and_wait(first);
     let mut answers = [Completion {

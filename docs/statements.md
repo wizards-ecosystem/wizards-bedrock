@@ -208,6 +208,16 @@ against them. A statement changes only together with the code it governs.
   Failure exposes no partial world. The table mixer crosses the store. World keys,
   generator state and process references stay out of the archive.
 
+- **Export.** The stream of a snapshot holds all that its archive holds and no world key, generator
+  state or kernel address. It is written from an image nothing can change, into an object of the
+  root that cannot be sealed or freed meanwhile.
+- **Import.** A snapshot made from a stream is one that the checks of a stored image admit, so a
+  world cloned from it holds no right or mapping that a captured one could not. Each byte is
+  read once, the digest covers what was read, and no handle to the snapshot exists before the digest
+  agreed. An increment is joined only to a base with the identity it names. The code it brings is
+  charged to a quota whose handle the caller holds. An import of an export has the digest of the
+  snapshot that was exported. The digest does not say who wrote the stream.
+
 - **Freeze.** A live leaf freezes only with at least one parked thread, every charged
   thread parked and no spawn in progress. Each parks once per resume generation after
   its ring has drained. Refusal at barrier admission clears that checkpoint's saved

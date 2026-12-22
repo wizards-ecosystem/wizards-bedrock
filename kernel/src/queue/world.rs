@@ -7,6 +7,7 @@ use native_abi::world::{BYTES, VERSION, flags, offset};
 use world_tree::{Limits, NodeRef};
 use wost::arch::current::cpu::CounterAccess;
 
+use super::memory::Held;
 use super::{PendingKind, Process, Queue, answer, memory, refuse, unresolved};
 use crate::arena::Local;
 use crate::channel::Endpoint;
@@ -51,7 +52,7 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
                 })
         }
         Opcode::WorldClone | Opcode::WorldSave | Opcode::WorldLoad => {
-            let local = match spawnable(&mut process, submission.handle) {
+            let local = match named(&mut process, submission.handle, Rights::SPAWN) {
                 Ok(local) => local,
                 Err(code) => return refuse(token, code),
             };
@@ -67,6 +68,13 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
                 restored.map(|(node, identity)| (ObjectRef::World(node), RIGHTS, identity))
             }
         }
+        Opcode::WorldImport => import(&mut process, submission).map(|(local, count)| {
+            (
+                ObjectRef::Snapshot(local),
+                Rights::SPAWN.union(Rights::INSPECT),
+                u64::from(count),
+            )
+        }),
         Opcode::WorldProcess => {
             let Ok(index) = u32::try_from(submission.argument) else {
                 return refuse(token, status::NOT_FOUND);
@@ -111,11 +119,79 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
     }
 }
 
-fn spawnable(process: &mut Process<'_, '_>, handle: u64) -> Result<Local<Snapshot>, u32> {
+fn named(
+    process: &mut Process<'_, '_>,
+    handle: u64,
+    wanted: Rights,
+) -> Result<Local<Snapshot>, u32> {
     match process.table.resolve(process.context, handle) {
-        Ok((ObjectRef::Snapshot(local), rights)) if rights.contains(Rights::SPAWN) => Ok(local),
+        Ok((ObjectRef::Snapshot(local), rights)) if rights.contains(wanted) => Ok(local),
         Ok(_) => Err(status::DENIED),
         Err(error) => Err(unresolved(error)),
+    }
+}
+
+// The stream can hold code, so its executable pages need a handle of the quota they are charged to,
+// as sealing them would.
+fn import(
+    process: &mut Process<'_, '_>,
+    submission: Submission,
+) -> Result<(Local<Snapshot>, u32), u32> {
+    memory::code_quota(process, submission.handle, Rights::MODIFY)?;
+    let from = memory::resolve(process, submission.argument, Rights::READ)?;
+    let base = base(
+        process,
+        submission.second,
+        Rights::SPAWN.union(Rights::INSPECT),
+    )?;
+    let from = Held::take(process.world, from).ok_or(status::BAD_HANDLE)?;
+    snapshot::import(
+        process.context,
+        process.world,
+        base,
+        &from,
+        submission.offset,
+    )
+}
+
+fn base(
+    process: &mut Process<'_, '_>,
+    handle: u64,
+    wanted: Rights,
+) -> Result<Option<Local<Snapshot>>, u32> {
+    (handle != 0)
+        .then(|| named(process, handle, wanted))
+        .transpose()
+}
+
+pub(super) fn export(mut process: Process<'_, '_>, submission: Submission) -> Completion {
+    let token = submission.token;
+    if crate::world::root() != Some(process.here.world) {
+        return refuse(token, status::DENIED);
+    }
+    let resolved = (|| {
+        let wanted = Rights::SPAWN.union(Rights::INSPECT);
+        let snapshot = named(&mut process, submission.handle, wanted)?;
+        let base = base(&mut process, submission.second, Rights::INSPECT)?;
+        let into = memory::resolve(&mut process, submission.argument, Rights::WRITE)?;
+        memory::pin(process.world, into, Kind::Sealable)?;
+        Ok((snapshot, base, into))
+    })();
+    let (snapshot, base, into) = match resolved {
+        Ok(resolved) => resolved,
+        Err(code) => return refuse(token, code),
+    };
+    let written = match process.world.memories.hold(into) {
+        Some(into) => snapshot::export(process.world, snapshot, base, &into),
+        None => Err((status::DEAD, 0)),
+    };
+    crate::memory::unpin(process.world, into);
+    match written {
+        Ok(length) => answer(token, length),
+        Err((code, extra)) => Completion {
+            extra,
+            ..refuse(token, code)
+        },
     }
 }
 
@@ -146,7 +222,7 @@ pub(super) fn record(mut process: Process<'_, '_>, submission: Submission) -> Co
         Err(code) => return refuse(token, code),
     };
     let recording = Some(Recording::new(process.here.world, log, direction));
-    let cloned = spawnable(&mut process, submission.handle)
+    let cloned = named(&mut process, submission.handle, Rights::SPAWN)
         .and_then(|snapshot| clone(&mut process, snapshot, submission.second, recording));
     let node = match cloned {
         Ok((node, _)) => node,
@@ -247,14 +323,6 @@ pub(super) fn give<R>(
     placed
 }
 
-fn inspectable(process: &mut Process<'_, '_>, handle: u64) -> Result<Local<Snapshot>, u32> {
-    match process.table.resolve(process.context, handle) {
-        Ok((ObjectRef::Snapshot(local), rights)) if rights.contains(Rights::INSPECT) => Ok(local),
-        Ok(_) => Err(status::DENIED),
-        Err(error) => Err(unresolved(error)),
-    }
-}
-
 pub(super) fn digest(
     queue: &Queue,
     mut process: Process<'_, '_>,
@@ -273,7 +341,7 @@ pub(super) fn digest(
     if (submission.length as usize) < DIGEST_BYTES {
         return refuse(token, status::BAD_BUFFER);
     }
-    let digest = inspectable(&mut process, submission.handle)
+    let digest = named(&mut process, submission.handle, Rights::INSPECT)
         .and_then(|local| snapshot::digest(process.world, local));
     match digest {
         Ok(digest) if buffer.write(at, &digest) => answer(token, DIGEST_BYTES as u64),
@@ -288,8 +356,8 @@ pub(super) fn diff(mut process: Process<'_, '_>, submission: Submission) -> Comp
         return refuse(token, status::DENIED);
     }
     let result = (|| {
-        let left = inspectable(&mut process, submission.handle)?;
-        let right = inspectable(&mut process, submission.second)?;
+        let left = named(&mut process, submission.handle, Rights::INSPECT)?;
+        let right = named(&mut process, submission.second, Rights::INSPECT)?;
         let index = u32::try_from(submission.argument).map_err(|_| status::NOT_FOUND)?;
         snapshot::diff(process.world, left, right, index, submission.offset)
     })();

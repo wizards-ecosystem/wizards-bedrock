@@ -13,7 +13,15 @@ use crate::thread::ThreadContext;
 
 pub(crate) trait Write {
     fn bytes(&mut self, data: &[u8]) -> Result<(), u32>;
-    fn page(&mut self, read: impl FnMut(usize, &mut [u8]) -> bool) -> Result<(), u32>;
+    // `place` is where the program sees the page, if a mapping record of it says so.
+    fn page(
+        &mut self,
+        place: Option<u64>,
+        read: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Result<(), u32>;
+
+    // Before what is written of the process with this index.
+    fn process(&mut self, _: u32) {}
 
     fn u8(&mut self, value: u8) -> Result<(), u32> {
         self.bytes(&[value])
@@ -35,7 +43,13 @@ pub(crate) trait Write {
 
 pub(crate) trait Read {
     fn bytes(&mut self, data: &mut [u8]) -> Result<(), u32>;
-    fn page_into_zeroed(&mut self, frame: &mut pool::ArenaFrame) -> Result<(), u32>;
+    fn page_into_zeroed(
+        &mut self,
+        place: Option<u64>,
+        frame: &mut pool::ArenaFrame,
+    ) -> Result<(), u32>;
+
+    fn process(&mut self, _: u32) {}
 
     fn u8(&mut self) -> Result<u8, u32> {
         let mut byte = [0];
@@ -71,7 +85,7 @@ impl Write for Size {
         Ok(())
     }
 
-    fn page(&mut self, _: impl FnMut(usize, &mut [u8]) -> bool) -> Result<(), u32> {
+    fn page(&mut self, _: Option<u64>, _: impl FnMut(usize, &mut [u8]) -> bool) -> Result<(), u32> {
         self.0 = self
             .0
             .checked_add((size_of::<u32>() + PAGE_BYTES) as u64)
@@ -99,7 +113,11 @@ impl Write for Digest {
         self.0.update(data).map_err(|_| status::LIMIT)
     }
 
-    fn page(&mut self, mut read: impl FnMut(usize, &mut [u8]) -> bool) -> Result<(), u32> {
+    fn page(
+        &mut self,
+        _: Option<u64>,
+        mut read: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Result<(), u32> {
         let mut bytes = [0; 512];
         for offset in (0..PAGE_BYTES).step_by(bytes.len()) {
             if !read(offset, &mut bytes) {
@@ -115,7 +133,7 @@ impl Write for Digest {
     }
 }
 
-fn hasher() -> Hasher {
+pub(super) fn hasher() -> Hasher {
     Hasher::with_accelerator(wost::arch::current::sha256::accelerator())
 }
 
@@ -340,7 +358,11 @@ impl Write for Archive {
         Ok(())
     }
 
-    fn page(&mut self, mut read: impl FnMut(usize, &mut [u8]) -> bool) -> Result<(), u32> {
+    fn page(
+        &mut self,
+        _: Option<u64>,
+        mut read: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Result<(), u32> {
         let header = self.cursor;
         Write::u32(self, 0)?;
         let at = self.cursor;
@@ -378,7 +400,11 @@ impl Read for Archive {
         Ok(())
     }
 
-    fn page_into_zeroed(&mut self, frame: &mut pool::ArenaFrame) -> Result<(), u32> {
+    fn page_into_zeroed(
+        &mut self,
+        _: Option<u64>,
+        frame: &mut pool::ArenaFrame,
+    ) -> Result<(), u32> {
         let tag = Read::u32(self)?;
         let source = self
             .offsets

@@ -1,6 +1,7 @@
 use native_abi::Rights;
 use native_abi::replay::Start;
 use native_abi::ring::status;
+use native_abi::snapshot::IDENTITY_BYTES;
 use world_tree::archive::{self, Format, Header};
 use world_tree::{Installation, Limits, NodeRef, WorldState};
 use wost::arch::current::cpu::CounterAccess;
@@ -11,8 +12,11 @@ use super::archive::{Archive, Digest, Read, Receipt, Size, Write};
 use super::{Recording, Request, Time, World, recording, registry};
 use crate::arena::{Local, Pages, Pool};
 use crate::channel::{self, Endpoint, Peer};
+use crate::memory::MemoryObject;
 use crate::process::{Frozen, Observation, ObservationRef};
 use crate::thread::{ThreadContext, Unstarted};
+
+mod transfer;
 
 #[derive(Debug)]
 struct Slot<T>(Option<T>);
@@ -99,11 +103,11 @@ struct Image {
     elapsed: u64,
     processes: Set<Frozen>,
     // Drawn at capture, so a log names the one image its replays start from.
-    identity: [u8; 16],
+    identity: [u8; IDENTITY_BYTES],
 }
 
-fn draw_identity() -> Result<[u8; 16], u32> {
-    let mut identity = [0; 16];
+fn draw_identity() -> Result<[u8; IDENTITY_BYTES], u32> {
+    let mut identity = [0; IDENTITY_BYTES];
     crate::random::fill(&mut identity).map_err(|_| status::UNAVAILABLE)?;
     Ok(identity)
 }
@@ -296,6 +300,61 @@ pub(crate) fn save(
     Ok((snapshot, bytes))
 }
 
+// Writes the snapshot, or what differs from `base`, to the start of `into`, which the caller keeps a
+// writer on. A stream that does not fit is refused with its length.
+pub(crate) fn export(
+    owner: &World,
+    local: Local<Snapshot>,
+    base: Option<Local<Snapshot>>,
+    into: &MemoryObject,
+) -> Result<u64, (u32, u64)> {
+    with_resident(owner, Some(local), |image| {
+        with_resident(owner, base, |base| {
+            let image = image.ok_or(status::DENIED)?;
+            Ok(image.export(owner, base, into))
+        })
+    })
+    .map_err(|code| (code, 0))?
+    .map_err(|refusal| match refusal {
+        transfer::Refusal::Status(code) => (code, 0),
+        transfer::Refusal::TooSmall(length) => (status::TOO_SMALL, length),
+    })
+}
+
+// Makes a snapshot from the first `end` bytes of `from`. Completes with its process count.
+pub(crate) fn import(
+    context: &mut ThreadContext,
+    owner: &World,
+    base: Option<Local<Snapshot>>,
+    from: &MemoryObject,
+    end: u64,
+) -> Result<(Local<Snapshot>, u32), u32> {
+    let mut earmark =
+        Pool::<Snapshot, 8>::earmark(context, owner.arena(), 1).map_err(|_| status::NO_MEMORY)?;
+    let image = with_resident(owner, base, |base| {
+        Image::import(context, owner, base, from, end)
+    })?;
+    let count = image.processes.installation.installed();
+    let snapshot = owner
+        .snapshots
+        .insert(&mut earmark, || Snapshot(Backing::Resident(image)));
+    Ok((snapshot, count))
+}
+
+fn with_resident<T>(
+    owner: &World,
+    local: Option<Local<Snapshot>>,
+    operation: impl FnOnce(Option<&Image>) -> Result<T, u32>,
+) -> Result<T, u32> {
+    let Some(local) = local else {
+        return operation(None);
+    };
+    with_snapshot(owner, local, |backing| match backing {
+        Backing::Resident(image) => operation(Some(image)),
+        Backing::Stored(_) => Err(status::DENIED),
+    })
+}
+
 pub(crate) fn load(
     context: &mut ThreadContext,
     owner: &World,
@@ -306,7 +365,7 @@ pub(crate) fn load(
             return Err(status::DENIED);
         };
         let mut archive = Archive::recover(context, owner, receipt)?;
-        let image = Image::load(context, owner, &mut archive)?;
+        let image = Image::load(context, owner, &mut archive, draw_identity()?)?;
         archive.finished()?;
         drop(archive);
         image.instantiate(context, owner, None, None)
@@ -348,6 +407,7 @@ impl Image {
         };
         out.bytes(&FORMAT.encode(header).ok_or(status::BAD_BUFFER)?)?;
         for index in 0..header.processes {
+            out.process(index);
             self.processes
                 .get(index)?
                 .save(out, self.processes.preceding(index)?)?;
@@ -359,6 +419,7 @@ impl Image {
         context: &mut ThreadContext,
         owner: &World,
         input: &mut impl Read,
+        identity: [u8; IDENTITY_BYTES],
     ) -> Result<Self, u32> {
         let mut bytes = [0; archive::BYTES];
         input.bytes(&mut bytes)?;
@@ -391,13 +452,14 @@ impl Image {
             code_pages: 0,
         };
         let processes = Set::build(context, owner, count, limits, |context, index, set| {
+            input.process(index);
             Frozen::load(context, owner, input, limits.handles, set.preceding(index)?)
         })?;
         Ok(Self {
             request,
             elapsed,
             processes,
-            identity: draw_identity()?,
+            identity,
         })
     }
 

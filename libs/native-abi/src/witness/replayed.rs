@@ -1,9 +1,9 @@
 pub const REPLAYS: u32 = 100;
 pub const ROUNDS: usize = 8;
-// The checkpoints that the wandering program goes on from, and how often it runs: recorded, replayed
-// from its first snapshot and from one of each checkpoint.
+// The checkpoints that the wandering program goes on from, and how often it runs: recorded, and
+// replayed from its first snapshot, from one of each checkpoint and from three imported ones.
 pub const STOPS: usize = 2;
-pub const WANDERINGS: usize = 2 + STOPS;
+pub const WANDERINGS: usize = 2 + STOPS + 3;
 pub const MESSAGE_BYTES: usize = 8;
 // What the recorded program asks the ring to echo, so its completion can be found in the log.
 pub const ECHOED: u64 = 0x5EED_ECC0;
@@ -35,6 +35,12 @@ pub enum Report {
     Lost(u32),
     // A replay did not stop at an altered record that says its world goes on.
     Misled,
+    // An imported snapshot is not the one that was exported.
+    Foreign,
+    // An increment is not much smaller than the whole snapshot.
+    Swollen,
+    // An altered increment, or one without its base, was imported.
+    Forged,
 }
 
 const TAG: u64 = 0xb1;
@@ -55,6 +61,9 @@ impl Report {
             Self::Wandered(state) => (10, state & VALUE),
             Self::Lost(replay) => (11, replay as u64),
             Self::Misled => (12, 0),
+            Self::Foreign => (13, 0),
+            Self::Swollen => (14, 0),
+            Self::Forged => (15, 0),
         };
         TAG << 56 | kind << 48 | value
     }
@@ -77,6 +86,9 @@ impl Report {
             10 => Self::Wandered(value),
             11 => Self::Lost(index),
             12 => Self::Misled,
+            13 => Self::Foreign,
+            14 => Self::Swollen,
+            15 => Self::Forged,
             _ => return None,
         })
     }

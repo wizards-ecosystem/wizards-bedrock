@@ -183,6 +183,8 @@ pub enum Opcode {
     WorldDigest,
     WorldMetrics,
     TraceRead,
+    WorldExport,
+    WorldImport,
     Unknown(u32),
 }
 
@@ -254,6 +256,8 @@ impl Opcode {
             69 => Self::WorldDigest,
             70 => Self::WorldMetrics,
             71 => Self::TraceRead,
+            72 => Self::WorldExport,
+            73 => Self::WorldImport,
             other => Self::Unknown(other),
         }
     }
@@ -325,6 +329,8 @@ impl Opcode {
             Self::WorldDigest => 69,
             Self::WorldMetrics => 70,
             Self::TraceRead => 71,
+            Self::WorldExport => 72,
+            Self::WorldImport => 73,
             Self::Unknown(other) => other,
         }
     }

@@ -611,7 +611,9 @@ impl Queue {
             | Opcode::WorldClone
             | Opcode::WorldSave
             | Opcode::WorldLoad
+            | Opcode::WorldImport
             | Opcode::WorldProcess => world::snapshot(process, submission),
+            Opcode::WorldExport => world::export(process, submission),
             Opcode::WorldRecord => world::record(process, submission),
             Opcode::LogAdvance => return log::advance(self, process, submission),
             Opcode::LogTakeOver => log::take_over(process, submission),
@@ -1317,13 +1319,13 @@ impl Fields {
                 flags: flags::REPLAY,
                 ..none
             },
-            Opcode::LogAdvance => Self {
+            Opcode::LogAdvance | Opcode::WorldExport => Self {
                 handle: true,
                 second: true,
                 argument: true,
                 ..none
             },
-            Opcode::WorldDiff => Self {
+            Opcode::WorldDiff | Opcode::WorldImport => Self {
                 handle: true,
                 second: true,
                 offset: true,

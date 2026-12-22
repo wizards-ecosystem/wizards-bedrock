@@ -57,7 +57,7 @@ impl Image {
                 out.u8(SEALED_READ)?;
                 let object = owner.memories.hold(memory).ok_or(status::DEAD)?;
                 out.u32(object.pages())?;
-                write_object(&object, out)?;
+                write_object(&object, out, |_| None)?;
             }
         }
         Ok(())
@@ -143,7 +143,13 @@ impl Image {
                     if pages == 0 {
                         return Err(status::BAD_BUFFER);
                     }
-                    read_object(context, owner, input, pages, ObjectState::SealedRead)?
+                    read_object(
+                        context,
+                        owner,
+                        input,
+                        (pages, ObjectState::SealedRead),
+                        |_| None,
+                    )?
                 }
                 _ => return Err(status::BAD_BUFFER),
             };
@@ -267,7 +273,7 @@ impl Saved {
                 out.u32(first)?;
                 let object = owner.memories.hold(memory).ok_or(status::DEAD)?;
                 out.u32(object.pages())?;
-                write_object(&object, out)
+                write_object(&object, out, |page| place(self.extent, first, page))
             }
             Backing::Alias { position, first } => {
                 out.u8(ALIAS)?;
@@ -277,7 +283,7 @@ impl Saved {
             Backing::Private(memory) => {
                 out.u8(PRIVATE)?;
                 let object = owner.memories.hold(memory).ok_or(status::DEAD)?;
-                write_object(&object, out)
+                write_object(&object, out, |page| place(self.extent, 0, page))
             }
             Backing::Shared(Page::Ring) => out.u8(RING),
             Backing::Shared(Page::Data) => out.u8(DATA),
@@ -320,7 +326,9 @@ impl Saved {
                 let first = input.u32()?;
                 let pages = input.u32()?;
                 check_mapping(extent, access, first, pages, state)?;
-                let memory = read_object(context, owner, input, pages, state)?;
+                let memory = read_object(context, owner, input, (pages, state), |page| {
+                    place(extent, first, page)
+                })?;
                 Backing::Object {
                     memory,
                     first,
@@ -350,9 +358,15 @@ impl Saved {
                 check_mapping(extent, access, first, object.pages(), state)?;
                 Backing::Alias { position, first }
             }
-            PRIVATE if access == UserAccess::Write && extent.pages() == 1 => Backing::Private(
-                read_object(context, owner, input, 1, ObjectState::SealedRead)?,
-            ),
+            PRIVATE if access == UserAccess::Write && extent.pages() == 1 => {
+                Backing::Private(read_object(
+                    context,
+                    owner,
+                    input,
+                    (1, ObjectState::SealedRead),
+                    |page| place(extent, 0, page),
+                )?)
+            }
             RING => Backing::Shared(Page::Ring),
             DATA => Backing::Shared(Page::Data),
             TIME => Backing::Shared(Page::Time),
@@ -368,10 +382,22 @@ impl Saved {
     }
 }
 
-fn write_object(object: &MemoryObject, out: &mut impl Write) -> Result<(), u32> {
+// Where `extent`, which begins at page `first` of an object, has the object's page `page`.
+fn place(extent: Extent, first: u32, page: u32) -> Option<u64> {
+    let into = u64::from(page.checked_sub(first)?);
+    (into < extent.pages()).then(|| (extent.first() + into) * PAGE_SIZE)
+}
+
+fn write_object(
+    object: &MemoryObject,
+    out: &mut impl Write,
+    placed: impl Fn(u32) -> Option<u64>,
+) -> Result<(), u32> {
     for page in 0..object.pages() {
         let start = u64::from(page) * PAGE_SIZE;
-        out.page(|offset, bytes| object.read(start + offset as u64, bytes))?;
+        out.page(placed(page), |offset, bytes| {
+            object.read(start + offset as u64, bytes)
+        })?;
     }
     Ok(())
 }
@@ -380,13 +406,13 @@ fn read_object(
     context: &mut ThreadContext,
     owner: &World,
     input: &mut impl Read,
-    pages: u32,
-    state: ObjectState,
+    (pages, state): (u32, ObjectState),
+    placed: impl Fn(u32) -> Option<u64>,
 ) -> Result<Local<MemoryObject>, u32> {
     let mut earmark = reserve(context, owner, pages)?;
     let mut object = MemoryObject::new(&mut earmark, Kind::Sealable, pages, 0);
     for page in 0..pages {
-        input.page_into_zeroed(object.writable_page(page))?;
+        input.page_into_zeroed(placed(page), object.writable_page(page))?;
     }
     let (seal, payer) = if Origin::Object(state).seal() == ObjectState::SealedExec {
         (

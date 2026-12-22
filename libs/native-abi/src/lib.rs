@@ -11,6 +11,7 @@ pub mod policy;
 pub mod replay;
 mod rights;
 pub mod ring;
+pub mod snapshot;
 pub mod timepage;
 
 pub use rights::Rights;

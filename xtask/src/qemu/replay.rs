@@ -97,6 +97,13 @@ fn observe(machine: &mut Machine) -> Result<()> {
             Some(Report::Misled) => {
                 bail!("a replay passed an altered record of a snapshot its world goes on from")
             }
+            Some(Report::Foreign) => bail!("an imported snapshot differs from the exported one"),
+            Some(Report::Swollen) => {
+                bail!("an increment is not much smaller than the whole snapshot")
+            }
+            Some(Report::Forged) => {
+                bail!("an altered increment, or one without its base, was imported")
+            }
             None => {}
         }
     }

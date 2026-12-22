@@ -748,14 +748,14 @@ fn resolve_held(
 }
 
 // A strong reference for the operation's length, so a close racing it leaves the last release here.
-struct Held<'world> {
+pub(super) struct Held<'world> {
     world: &'world World,
     local: Local<MemoryObject>,
     hold: Option<Hold<MemoryObject>>,
 }
 
 impl<'world> Held<'world> {
-    fn take(world: &'world World, local: Local<MemoryObject>) -> Option<Self> {
+    pub(super) fn take(world: &'world World, local: Local<MemoryObject>) -> Option<Self> {
         world.memories.acquire(local).ok()?;
         let held = Self {
             world,
