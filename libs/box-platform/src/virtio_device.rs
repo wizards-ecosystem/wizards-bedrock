@@ -106,7 +106,7 @@ pub struct Token {
     device: u8,
     queue: u16,
     head: u16,
-    epoch: u32,
+    epoch: u64,
     prefix: u32,
     capacity: u32,
     status: Option<u64>,
@@ -159,7 +159,7 @@ pub(crate) struct VirtioDevice {
     driver_features: u64,
     queue_select: u16,
     queues: [Queue; MAX_QUEUES],
-    epoch: u32,
+    epoch: u64,
 }
 
 impl VirtioDevice {
