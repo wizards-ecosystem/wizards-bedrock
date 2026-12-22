@@ -3,7 +3,7 @@ use core::num::NonZeroU64;
 use native_abi::limits::MESSAGE_BYTES;
 use native_abi::message::BYTES;
 use native_abi::replay::{Event, HEADER_BYTES, INBOUND_HEADER, LOG_BYTES, Record, Start};
-use native_abi::ring::{self, COMPLETION_BYTES, Opcode, Submission, status};
+use native_abi::ring::{self, COMPLETION_BYTES, Completion, Opcode, Submission, flags, status};
 use native_abi::witness::{self, behaviour::RECORDED};
 use native_abi::{Call, PAGE_BYTES, Rights, entry, timepage, wait};
 use witness_rt::{Data, Entry};
@@ -31,23 +31,88 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         })?;
         freeze(program, world, 1)?;
         let snapshot = program.handle(Opcode::WorldSnapshot, world)?.value;
-        let recorded = record(program, snapshot);
+        let recorded = record_and_replay(program, snapshot);
         program.handle(Opcode::Close, snapshot)?;
         program.handle(Opcode::Close, parked)?;
         recorded
     })
 }
 
-fn record(program: &mut BootProgram, snapshot: u64) -> Result<(), Failure> {
+fn record_and_replay(program: &mut BootProgram, snapshot: u64) -> Result<(), Failure> {
     let memory = program.session.memory(LOG_PAGES)?;
     program.session.map(0, memory, LOG_BASE, LOG_PAGES, 0)?;
+    let recorded = record(program, snapshot, memory)?;
+    replay(program, snapshot, memory, &recorded)?;
+    program.session.submit(Submission {
+        argument: LOG_BASE,
+        length: LOG_PAGES,
+        ..Submission::simple(Opcode::Unmap, 0, 0)
+    })?;
+    program.handle(Opcode::Close, memory)?;
+    Ok(())
+}
+
+// The whole log at once, which fits its memory without wrapping: the clone must end as the recorded
+// one did, and agree with every record.
+fn replay(
+    program: &mut BootProgram,
+    snapshot: u64,
+    memory: u64,
+    recorded: &Seen,
+) -> Result<(), Failure> {
+    let started = program.session.submit(Submission {
+        flags: flags::REPLAY,
+        ..Submission::about(Opcode::WorldRecord, 0, snapshot, memory)
+    })?;
+    let (world, log) = (started.value, started.extra);
+    let process = program.handle(Opcode::WorldProcess, world)?.value;
+    let mut after = 0;
+    let verdict = loop {
+        let answer = answered(
+            &mut program.session,
+            Submission {
+                second: after,
+                ..Submission::about(Opcode::LogAdvance, 0, log, recorded.bytes)
+            },
+        )?;
+        match answer.status {
+            status::OK if answer.value > after => after = answer.value,
+            status::DEAD => break (answer.value, answer.extra),
+            _ => return Err(Failure::Child),
+        }
+    };
+    let ended = program.wait(process)?;
+    if verdict != (recorded.records, 0) || after != recorded.bytes || recorded.ending != Some(ended)
+    {
+        return Err(Failure::Child);
+    }
+    retire_world(program, world)?;
+    program.handle(Opcode::Close, log)?;
+    Ok(())
+}
+
+// A refusal with the words it came with, which `Session::submit` leaves out.
+fn answered(session: &mut Session, submission: Submission) -> Result<Completion, Failure> {
+    let first = session.publish(&[submission])?;
+    session.enter_and_wait(first);
+    let mut answers = [Completion {
+        token: 0,
+        status: 0,
+        value: 0,
+        extra: 0,
+    }];
+    session.collect(first, &mut answers)?;
+    let [answer] = answers;
+    Ok(answer)
+}
+
+fn record(program: &mut BootProgram, snapshot: u64, memory: u64) -> Result<Seen, Failure> {
     let link = program.handle(Opcode::ChannelCreate, 0)?;
     let started = program.session.submit(Submission {
         second: link.extra,
         ..Submission::about(Opcode::WorldRecord, 0, snapshot, memory)
     })?;
     let (world, log) = (started.value, started.extra);
-    program.handle(Opcode::Close, memory)?;
     if !matches!(
         advance(&mut program.session, log, u64::MAX, 0),
         Err(Failure::Refused(Opcode::LogAdvance, status::DENIED))
@@ -93,12 +158,7 @@ fn record(program: &mut BootProgram, snapshot: u64) -> Result<(), Failure> {
     retire_world(program, world)?;
     program.handle(Opcode::Close, log)?;
     program.handle(Opcode::Close, link.value)?;
-    program.session.submit(Submission {
-        argument: LOG_BASE,
-        length: LOG_PAGES,
-        ..Submission::simple(Opcode::Unmap, 0, 0)
-    })?;
-    Ok(())
+    Ok(seen)
 }
 
 fn advance(session: &mut Session, log: u64, position: u64, after: u64) -> Result<u64, Failure> {
@@ -136,6 +196,7 @@ fn follow(session: &mut Session, log: u64, seen: &mut Seen) -> Result<(), Failur
             }
             position += read as u64;
         }
+        seen.bytes = position;
     }
 }
 
@@ -153,6 +214,7 @@ fn copy_out(position: u64, into: &mut [u8]) {
 #[derive(Default)]
 struct Seen {
     records: u64,
+    bytes: u64,
     time: Option<u64>,
     draw: Option<[u8; DRAW_BYTES]>,
     greeted: bool,
