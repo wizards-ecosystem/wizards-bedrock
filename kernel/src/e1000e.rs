@@ -47,14 +47,17 @@ struct Connection {
     target: NodeRef,
     process: Option<(ProcessRef, Hold<Process>)>,
     generation: u64,
+    opened: bool,
     cpu: usize,
     loan: DmaLoan,
 }
 
 impl Connection {
     fn authorizes(&self, process: ProcessRef, generation: u64) -> Result<(), u32> {
+        if generation != self.generation {
+            return Err(status::DEAD);
+        }
         if process.world() != self.target
-            || generation != self.generation
             || self
                 .process
                 .as_ref()
@@ -137,6 +140,7 @@ pub(crate) fn attach(
         target,
         process: None,
         generation,
+        opened: false,
         cpu,
         loan,
     });
@@ -145,17 +149,37 @@ pub(crate) fn attach(
     Ok(generation)
 }
 
+pub(crate) fn open_pair(target: NodeRef, generation: u64, shard: usize) -> Result<(), u32> {
+    let mut driver = DRIVER.lock();
+    let active = driver
+        .active
+        .as_mut()
+        .filter(|active| active.generation == generation)
+        .ok_or(status::DEAD)?;
+    if active.target != target {
+        return Err(status::DENIED);
+    }
+    if shard != 0 {
+        return Err(status::BAD_HANDLE);
+    }
+    if core::mem::replace(&mut active.opened, true) {
+        return Err(status::BUSY);
+    }
+    Ok(())
+}
+
 pub(crate) fn addresses(
     process: ProcessRef,
     generation: u64,
-    pair: usize,
+    pair: u64,
 ) -> Result<(u64, u64), u32> {
     let mut driver = DRIVER.lock();
     let active = driver.active.as_mut().ok_or(status::DEAD)?;
     active.authorizes(process, generation)?;
-    if pair >= BUFFER_PAGES {
-        return Err(status::BAD_HANDLE);
-    }
+    let pair = usize::try_from(pair)
+        .ok()
+        .filter(|pair| *pair < BUFFER_PAGES)
+        .ok_or(status::BAD_HANDLE)?;
     let pages = active.loan.segments();
     let tx = pages[TX_BUFFERS + pair].address().ok_or(status::IO)?;
     let rx = pages[RX_BUFFERS + pair].address().ok_or(status::IO)?;

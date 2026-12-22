@@ -11,7 +11,8 @@ use wost::arch::current::{cpu, usercopy};
 
 use crate::handle::TableRef;
 use crate::process::ProcessRef;
-use crate::queue::{Exchange, Queue, QueueRef};
+use crate::queue::{self, Exchange, Queue, QueueRef};
+use crate::virtio_pci::driver::{BLOCK, SEQUENCE_MASK};
 use crate::{guest, info, thread, warn};
 
 pub(crate) const ENTRY_STACK_BYTES: u64 = (entry::BYTES as u64 + 15) & !15;
@@ -111,29 +112,17 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
                 .and_then(|process| crate::world::registry::clock(process.world()))
                 .map_or(ENOSYS, crate::timepage::WorldClock::now_ns),
         ),
-        Call::BlockNotify | Call::NetworkNotify => {
-            use crate::virtio_pci::driver::{BLOCK, NETWORK};
-            let service = if call == Call::BlockNotify {
-                &BLOCK
-            } else {
-                &NETWORK
-            };
+        Call::BlockNotify => {
             let answer = caller_process().and_then(|process| {
-                service
+                BLOCK
                     .notify(process, registers.rdi(), registers.rsi() as usize)
-                    .map(|sequence| sequence & crate::virtio_pci::driver::SEQUENCE_MASK)
+                    .map(|sequence| sequence & SEQUENCE_MASK)
             });
             registers.set_return(status_or_value(answer));
         }
-        Call::BlockWait | Call::NetworkWait => {
-            use crate::virtio_pci::driver::{BLOCK, NETWORK};
-            let service = if call == Call::BlockWait {
-                &BLOCK
-            } else {
-                &NETWORK
-            };
+        Call::BlockWait => {
             let answer = caller_process().and_then(|process| {
-                service.wait(
+                BLOCK.wait(
                     context,
                     process,
                     registers.rdi(),
@@ -142,6 +131,15 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
                     registers.r10(),
                 )
             });
+            registers.set_return(status_or_value(answer));
+        }
+        Call::NetworkNotify => {
+            let answer = queue::notify_network(context, registers.rdi(), registers.rsi());
+            registers.set_return(status_or_value(answer));
+        }
+        Call::NetworkWait => {
+            let answer =
+                queue::wait_network(context, registers.rdi(), registers.rsi(), registers.rdx());
             registers.set_return(status_or_value(answer));
         }
         Call::NvmeReadBatch => {
@@ -156,9 +154,8 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
             registers.set_return(status_or_value(answer));
         }
         Call::E1000eNotify => {
-            let answer = caller_process().and_then(|process| {
-                crate::e1000e::notify(process, registers.rdi(), registers.rsi(), registers.rdx())
-            });
+            let answer =
+                queue::e1000e_notify(context, registers.rdi(), registers.rsi(), registers.rdx());
             registers.set_return(status_or_value(answer));
         }
         Call::EventWait => {
@@ -171,33 +168,23 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
                 caller_process().and_then(ProcessRef::event_signal),
             ));
         }
-        Call::EventRaise => registers.set_return(status_or_value(crate::queue::raise_event(
+        Call::EventRaise => registers.set_return(status_or_value(queue::raise_event(
             context,
             registers.rdi(),
         ))),
         Call::E1000eExchange => {
-            let answer = caller_process().and_then(|process| {
-                crate::e1000e::exchange(
-                    context,
-                    process,
-                    registers.rdi(),
-                    registers.rsi(),
-                    registers.rdx(),
-                    registers.r10(),
-                )
-            });
+            let answer = queue::e1000e_exchange(
+                context,
+                registers.rdi(),
+                registers.rsi(),
+                registers.rdx(),
+                registers.r10(),
+            );
             registers.set_return(status_or_value(answer));
         }
         Call::E1000eWait => {
-            let answer = caller_process().and_then(|process| {
-                crate::e1000e::wait(
-                    context,
-                    process,
-                    registers.rdi(),
-                    registers.rsi(),
-                    registers.rdx(),
-                )
-            });
+            let answer =
+                queue::e1000e_wait(context, registers.rdi(), registers.rsi(), registers.rdx());
             registers.set_return(status_or_value(answer));
         }
         Call::ThreadBase => {

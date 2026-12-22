@@ -8,7 +8,7 @@ use crate::queue_pages::QueuePages;
 use crate::{VIRTIO_NETWORK, call};
 
 pub(super) struct Virtio {
-    generation: u64,
+    queue: u64,
     incoming: Queue,
     outgoing: Queue,
     sequence: u64,
@@ -19,7 +19,7 @@ impl Virtio {
         call(
             Call::NetworkNotify,
             Opcode::VirtioNetworkQueue,
-            [self.generation, direction as u64, 0, 0, 0],
+            [self.queue, direction as u64, 0, 0, 0],
         )
     }
 
@@ -41,10 +41,10 @@ impl Nic for Virtio {
     const ADDRESSES: Opcode = Opcode::VirtioNetworkQueue;
     const SHARD: u64 = flags::NETWORK_SHARD;
 
-    fn open(generation: u64, pair: impl Fn(usize) -> [u64; 2]) -> Result<Self, Failure> {
+    fn open(queue: u64, pair: impl Fn(usize) -> [u64; 2]) -> Result<Self, Failure> {
         let addresses = core::array::from_fn(pair);
         let mut nic = Self {
-            generation,
+            queue,
             incoming: Queue::new(Direction::Receive, addresses),
             outgoing: Queue::new(Direction::Transmit, addresses),
             sequence: 0,
@@ -86,11 +86,10 @@ impl Nic for Virtio {
     }
 
     fn wait(&mut self, deadline: u64) -> Result<(), Failure> {
-        let queue = Direction::Receive as u64;
         self.sequence = call(
             Call::NetworkWait,
             Opcode::VirtioNetworkQueue,
-            [self.generation, queue, self.sequence, deadline, 0],
+            [self.queue, self.sequence, deadline, 0, 0],
         )?;
         Ok(())
     }

@@ -13,6 +13,7 @@ use self::virtio::Virtio;
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::mailbox::{self, FRAME, MAIL_BYTES, Patience};
 use crate::packet::{offer_packet, read_packet};
+use crate::queue_pages::{Loan, open_pair, send_pair};
 use crate::worlds::{CHILD_FRAMES, create_world};
 use crate::{MILLISECOND, uptime};
 
@@ -34,7 +35,7 @@ trait Nic: Sized {
     const ADDRESSES: Opcode;
     const SHARD: u64;
 
-    fn open(generation: u64, pair: impl Fn(usize) -> [u64; 2]) -> Result<Self, Failure>;
+    fn open(queue: u64, pair: impl Fn(usize) -> [u64; 2]) -> Result<Self, Failure>;
     // Delivers the frames that have arrived; answers whether there were any.
     fn receive(
         &mut self,
@@ -50,7 +51,7 @@ struct Handover {
     ring: AtomicU64,
     buffer: AtomicU64,
     channel: AtomicU64,
-    generation: AtomicU64,
+    queue: AtomicU64,
     addresses: [[AtomicU64; 2]; MOST_PAIRS],
     ended: AtomicU64,
 }
@@ -59,7 +60,7 @@ static HANDOVER: Handover = Handover {
     ring: AtomicU64::new(0),
     buffer: AtomicU64::new(0),
     channel: AtomicU64::new(0),
-    generation: AtomicU64::new(0),
+    queue: AtomicU64::new(0),
     addresses: [const { [const { AtomicU64::new(0) }; 2] }; MOST_PAIRS],
     ended: AtomicU64::new(RUNNING),
 };
@@ -96,12 +97,14 @@ fn start<N: Nic>(program: &mut BootProgram) -> Result<Option<u64>, Failure> {
     })?;
     program.handle(Opcode::Close, process)?;
     let rights = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
-    offer_packet(
-        program,
-        channel,
-        &attached.value.to_le_bytes(),
-        [(memory, rights)],
-    )?;
+    offer_packet(program, channel, &[], [(memory, rights)])?;
+    let loan = Loan {
+        world,
+        card: N::SHARD,
+        generation: attached.value,
+    };
+    let queue = open_pair(program, loan, 0)?;
+    send_pair(program, channel, queue)?;
     Ok(Some(channel))
 }
 
@@ -117,14 +120,12 @@ fn hand_over<N: Nic>(entry: &Entry) -> Result<u64, Failure> {
     let mut session = Session::open(entry)?;
     let mut data = Data::take(entry).ok_or(Failure::Entry)?;
     let channel = entry.bootstrap_handle();
-    let (generation, [memory]) = read_packet(&mut session, &mut data, channel)?;
-    let generation = u64::from_le_bytes(generation);
+    let ([], [memory]) = read_packet(&mut session, &mut data, channel)?;
+    let ([], [queue]) = read_packet(&mut session, &mut data, channel)?;
     session.map(0, memory, QUEUE, N::PAGES as u32, flags::MAP_WRITE)?;
     for (pair, slots) in HANDOVER.addresses[..N::PAIRS].iter().enumerate() {
-        let answer = session.submit(Submission {
-            offset: pair as u64,
-            ..Submission::simple(N::ADDRESSES, 0, generation)
-        })?;
+        let answer =
+            session.submit(Submission::about(N::ADDRESSES, 0, queue, 0).offset(pair as u64))?;
         slots[0].store(answer.value, Ordering::Relaxed);
         slots[1].store(answer.extra, Ordering::Relaxed);
     }
@@ -133,9 +134,9 @@ fn hand_over<N: Nic>(entry: &Entry) -> Result<u64, Failure> {
     session.simple(Opcode::Close, stack)?;
     HANDOVER.buffer.store(entry.buffer(), Ordering::Relaxed);
     HANDOVER.channel.store(channel, Ordering::Relaxed);
-    HANDOVER.generation.store(generation, Ordering::Relaxed);
+    HANDOVER.queue.store(queue, Ordering::Relaxed);
     session.submit(Submission {
-        handle: generation,
+        handle: queue,
         offset: STACK_BASE + u64::from(STACK_PAGES) * PAGE_BYTES as u64,
         second: N::ROLE,
         flags: N::SHARD,
@@ -170,7 +171,7 @@ fn serve<N: Nic>() -> Result<Infallible, Failure> {
     let mut session = Session::over(Ring::mapped(HANDOVER.ring.load(Ordering::Acquire)));
     let mut data = Data::mapped(HANDOVER.buffer.load(Ordering::Relaxed));
     let channel = HANDOVER.channel.load(Ordering::Relaxed);
-    let mut nic = N::open(HANDOVER.generation.load(Ordering::Relaxed), |pair| {
+    let mut nic = N::open(HANDOVER.queue.load(Ordering::Relaxed), |pair| {
         let [outbound, inbound]: &[AtomicU64; 2] = &HANDOVER.addresses[pair];
         [
             outbound.load(Ordering::Relaxed),

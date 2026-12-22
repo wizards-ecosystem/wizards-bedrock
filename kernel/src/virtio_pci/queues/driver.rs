@@ -95,6 +95,8 @@ struct Active {
     owner: NodeRef,
     connection: Connection,
     count: usize,
+    // The network pairs a handle was issued for.
+    opened: [bool; MAX_PROCESSORS],
     doorbells: Doorbells,
     loan: DmaLoan,
 }
@@ -106,16 +108,18 @@ struct Connection {
     world: NodeRef,
     process: Option<ProcessRef>,
     generation: u64,
+    // What a caller that names another generation is answered.
+    stale: u32,
     processors: [usize; MAX_PROCESSORS],
     queues_per_shard: usize,
 }
 
 impl Connection {
     fn check(&self, process: ProcessRef, generation: u64) -> Result<(), u32> {
-        if self.world != process.world()
-            || self.generation != generation
-            || self.process.is_some_and(|bound| bound != process)
-        {
+        if self.generation != generation {
+            return Err(self.stale);
+        }
+        if self.world != process.world() || self.process.is_some_and(|bound| bound != process) {
             return Err(status::DENIED);
         }
         if registry::state(process.world()) != Some(WorldState::Live) {
@@ -286,6 +290,7 @@ impl Service {
             owner,
             connection,
             count,
+            opened: [false; MAX_PROCESSORS],
             doorbells,
             loan,
         });
@@ -297,6 +302,30 @@ impl Service {
             info!("{}", Record::Fact(Fact::VirtioBlockShards));
         }
         Ok((generation, count))
+    }
+
+    pub(crate) fn open_pair(
+        &self,
+        world: NodeRef,
+        generation: u64,
+        shard: usize,
+    ) -> Result<(), u32> {
+        let mut driver = self.state.lock();
+        let active = driver
+            .active
+            .as_mut()
+            .filter(|active| active.connection.generation == generation)
+            .ok_or(status::DEAD)?;
+        if active.connection.world != world {
+            return Err(status::DENIED);
+        }
+        if shard >= active.count {
+            return Err(status::BAD_HANDLE);
+        }
+        if core::mem::replace(&mut active.opened[shard], true) {
+            return Err(status::BUSY);
+        }
+        Ok(())
     }
 
     pub(crate) fn addresses(
@@ -770,6 +799,11 @@ impl Device {
         let mut connection = Connection {
             world,
             generation,
+            // A block driver passes the number itself; a network queue handle outlives its loan.
+            stale: match self.profile {
+                Profile::Block { .. } => status::DENIED,
+                Profile::Network => status::DEAD,
+            },
             process: None,
             processors: [0; MAX_PROCESSORS],
             queues_per_shard: self.profile.queues(),

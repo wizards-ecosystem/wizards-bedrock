@@ -1,7 +1,7 @@
 use crate::PAGE_BYTES;
 
 // Bumped whenever a reader-visible layout changes.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 // One page; buffer 0, the data page, is a second page mapped on its own.
 pub const BYTES: usize = PAGE_BYTES;
@@ -106,8 +106,10 @@ pub mod flags {
     pub const DIRECTORY_RESUME: u64 = 1;
     // WorldInspect reports subtree CPU nanoseconds and file reads in 512-byte units.
     pub const WORLD_SERVICE: u64 = 1;
-    // ThreadCreate takes the bound device generation in handle and its shard in length.
+    // `ThreadCreate` takes the bound NVMe generation in `handle` and its shard in `length`.
     pub const NVME_SHARD: u64 = 2;
+    // The card of a network queue: for `ThreadCreate`, whose `handle` is the queue, and
+    // `NetworkQueueOpen`.
     pub const NETWORK_SHARD: u64 = 1;
     pub const E1000E_SHARD: u64 = 1 << 2;
 }
@@ -167,6 +169,7 @@ pub enum Opcode {
     E1000eQueue,
     ImageOpen,
     ImageRead,
+    NetworkQueueOpen,
     EventOpen,
     EventRead,
     Unknown(u32),
@@ -228,6 +231,7 @@ impl Opcode {
             57 => Self::GuestCreate,
             58 => Self::DeviceGrant,
             59 => Self::DeviceMessage,
+            60 => Self::NetworkQueueOpen,
             62 => Self::EventOpen,
             63 => Self::EventRead,
             other => Self::Unknown(other),
@@ -289,6 +293,7 @@ impl Opcode {
             Self::GuestCreate => 57,
             Self::DeviceGrant => 58,
             Self::DeviceMessage => 59,
+            Self::NetworkQueueOpen => 60,
             Self::EventOpen => 62,
             Self::EventRead => 63,
             Self::Unknown(other) => other,

@@ -13,7 +13,7 @@ use crate::{E1000E_NETWORK, call};
 const NO_TAIL: u64 = u64::MAX;
 
 pub(super) struct E1000e {
-    generation: u64,
+    queue: u64,
     incoming: Receive,
     outgoing: Transmit,
     sequence: u64,
@@ -24,7 +24,7 @@ impl E1000e {
         call(
             Call::E1000eNotify,
             Opcode::E1000eQueue,
-            [self.generation, receive, transmit, 0, 0],
+            [self.queue, receive, transmit, 0, 0],
         )
     }
 
@@ -47,10 +47,10 @@ impl Nic for E1000e {
     const ADDRESSES: Opcode = Opcode::E1000eQueue;
     const SHARD: u64 = flags::E1000E_SHARD;
 
-    fn open(generation: u64, pair: impl Fn(usize) -> [u64; 2]) -> Result<Self, Failure> {
+    fn open(queue: u64, pair: impl Fn(usize) -> [u64; 2]) -> Result<Self, Failure> {
         let buffers = |side: usize| core::array::from_fn(|index| pair(index)[side]);
         let mut nic = Self {
-            generation,
+            queue,
             incoming: Receive::new(buffers(1)).map_err(broken)?,
             outgoing: Transmit::new(buffers(0)).map_err(broken)?,
             sequence: 0,
@@ -107,7 +107,7 @@ impl Nic for E1000e {
         self.sequence = call(
             Call::E1000eWait,
             Opcode::E1000eQueue,
-            [self.generation, self.sequence, deadline, 0, 0],
+            [self.queue, self.sequence, deadline, 0, 0],
         )?;
         Ok(())
     }

@@ -21,16 +21,12 @@ pub(super) fn attach(
     })
 }
 
-pub(super) fn queue(
-    service: &driver::Service,
-    process: Process<'_, '_>,
-    submission: Submission,
-) -> Completion {
+pub(super) fn queue(process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
     let Some(caller) = caller(&process) else {
         return refuse(token, status::DENIED);
     };
-    match service.addresses(
+    match driver::BLOCK.addresses(
         caller,
         process.here,
         submission.argument,
@@ -111,6 +107,6 @@ pub(super) fn complete_interrupt(
     }
 }
 
-fn caller(process: &Process<'_, '_>) -> Option<ProcessRef> {
+pub(super) fn caller(process: &Process<'_, '_>) -> Option<ProcessRef> {
     thread::current_process().filter(|caller| caller.world() == process.here.world)
 }

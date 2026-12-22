@@ -12,7 +12,9 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::queue_pages::QueuePages;
+use crate::network::open_once;
+use crate::packet::read_packet;
+use crate::queue_pages::{Loan, QueuePages, send_pair};
 use crate::supervisor::with_world_threads;
 use crate::worlds::CHILD_FRAMES;
 
@@ -23,7 +25,7 @@ const CONTROL_TIMEOUT_NS: u64 = 30_000_000_000;
 
 static TX_PAGES: [AtomicU64; BUFFER_PAGES] = [const { AtomicU64::new(0) }; BUFFER_PAGES];
 static RX_PAGES: [AtomicU64; BUFFER_PAGES] = [const { AtomicU64::new(0) }; BUFFER_PAGES];
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+static QUEUE: AtomicU64 = AtomicU64::new(0);
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn exercise(program: &mut BootProgram) -> Result<u64, Failure> {
@@ -58,14 +60,14 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<u64, Failure> {
                     grants: None,
                 })?;
                 let rights = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
-                handoff::offer(program, channel, generation, [(memory, rights)])?;
-                handoff::send(
-                    &mut program.session,
-                    &mut program.data,
-                    channel,
-                    cpu as u64,
-                    &[],
-                )?;
+                handoff::offer(program, channel, cpu as u64, [(memory, rights)])?;
+                let loan = Loan {
+                    world,
+                    card: flags::E1000E_SHARD,
+                    generation,
+                };
+                let queue = open_once(program, loan, previous, 0)?;
+                send_pair(program, channel, queue)?;
                 let (sample, []) = handoff::read(&mut program.session, &mut program.data, channel)?;
                 if !decode_sample(sample).is_some_and(|(measured, _)| measured == cpu) {
                     return Err(Failure::Child);
@@ -91,26 +93,22 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut session = Session::open(entry)?;
     let mut data = Data::take(entry).ok_or(Failure::Entry)?;
     let channel = entry.bootstrap_handle();
-    let (generation, [memory]) = handoff::read(&mut session, &mut data, channel)?;
-    let (cpu, []) = handoff::read(&mut session, &mut data, channel)?;
-    if cpu >= GENERATIONS as u64 || generation == 0 {
+    let (cpu, [memory]) = handoff::read(&mut session, &mut data, channel)?;
+    let ([], [queue]) = read_packet(&mut session, &mut data, channel)?;
+    if cpu >= GENERATIONS as u64 {
         return Err(Failure::Child);
     }
     session.map(0, memory, MAPPED, PAGES as u32, flags::MAP_WRITE)?;
     for pair in (0..BUFFER_PAGES).step_by(8) {
-        let requests: [Submission; 8] = core::array::from_fn(|index| Submission {
-            offset: (pair + index) as u64,
-            ..Submission::simple(Opcode::E1000eQueue, 0, generation)
+        let requests: [Submission; 8] = core::array::from_fn(|index| {
+            Submission::about(Opcode::E1000eQueue, 0, queue, 0).offset((pair + index) as u64)
         });
         for (index, answer) in session.submit_batch(requests)?.into_iter().enumerate() {
             TX_PAGES[pair + index].store(answer.value, Ordering::Relaxed);
             RX_PAGES[pair + index].store(answer.extra, Ordering::Relaxed);
         }
     }
-    if raw_notify(generation - 1, u64::MAX, 0) != -i64::from(status::DENIED) {
-        return Err(Failure::Child);
-    }
-    GENERATION.store(generation, Ordering::Release);
+    QUEUE.store(queue, Ordering::Release);
     let stack = session
         .submit(Submission::simple(
             Opcode::MemoryCreate,
@@ -120,7 +118,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         .value;
     session.map(0, stack, STACK_BASE, STACK_PAGES, flags::MAP_WRITE)?;
     session.submit(Submission {
-        handle: generation,
+        handle: queue,
         offset: STACK_BASE + u64::from(STACK_PAGES) * PAGE_BYTES as u64,
         second: WORKER + cpu,
         flags: flags::E1000E_SHARD,
@@ -150,15 +148,15 @@ pub(super) fn thread(cpu: usize) -> u64 {
 }
 
 fn measure(cpu: usize) -> Result<u64, Failure> {
-    let generation = GENERATION.load(Ordering::Acquire);
-    if raw_notify(generation, u64::MAX, e1000e::DESCRIPTORS as u64) != -i64::from(status::DENIED) {
+    let queue = QUEUE.load(Ordering::Acquire);
+    if raw_notify(queue, u64::MAX, e1000e::DESCRIPTORS as u64) != -i64::from(status::DENIED) {
         return Err(Failure::Child);
     }
     let tx = core::array::from_fn(|index| TX_PAGES[index].load(Ordering::Relaxed));
     let rx = core::array::from_fn(|index| RX_PAGES[index].load(Ordering::Relaxed));
     let mut pair = Pair::new(tx, rx).map_err(|_| Failure::Child)?;
     let mut pages = QueuePages(MAPPED);
-    let mut signal = Signal { generation };
+    let mut signal = Signal { queue };
     let first = FENCED_START + cpu * BATCHES_PER_CPU;
     let mut exchange = |batch| {
         let frames: [_; BATCH] = core::array::from_fn(|index| frame(batch, index, false));
@@ -185,7 +183,7 @@ fn measure(cpu: usize) -> Result<u64, Failure> {
         let tail = pair
             .post_receive(&mut pages, 1)
             .map_err(|_| Failure::Child)?;
-        answer(raw_notify(generation, u64::from(tail), u64::MAX))?;
+        answer(raw_notify(queue, u64::from(tail), u64::MAX))?;
     }
     Ok(sample)
 }
@@ -195,7 +193,7 @@ fn uptime() -> u64 {
 }
 
 struct Signal {
-    generation: u64,
+    queue: u64,
 }
 
 impl CompletionSignal for Signal {
@@ -206,7 +204,7 @@ impl CompletionSignal for Signal {
             witness_rt::call_with(
                 Call::E1000eExchange,
                 [
-                    self.generation,
+                    self.queue,
                     receive.into(),
                     transmit.into(),
                     IO_TIMEOUT_NS,
@@ -222,7 +220,7 @@ impl CompletionSignal for Signal {
             witness_rt::call_with(
                 Call::E1000eWait,
                 [
-                    self.generation,
+                    self.queue,
                     sequence,
                     uptime().saturating_add(IO_TIMEOUT_NS),
                     0,
@@ -234,8 +232,8 @@ impl CompletionSignal for Signal {
     }
 }
 
-fn raw_notify(generation: u64, receive: u64, transmit: u64) -> i64 {
-    witness_rt::call_with(Call::E1000eNotify, [generation, receive, transmit, 0, 0]).cast_signed()
+fn raw_notify(queue: u64, receive: u64, transmit: u64) -> i64 {
+    witness_rt::call_with(Call::E1000eNotify, [queue, receive, transmit, 0, 0]).cast_signed()
 }
 
 fn answer(result: i64) -> Result<u64, Failure> {

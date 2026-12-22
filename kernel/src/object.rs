@@ -6,7 +6,7 @@ use crate::channel::{self, Endpoint};
 use crate::guest::{self, Guest};
 use crate::memory::{self, Foreign, MemoryObject};
 use crate::process::{self, Observation, ProcessRef};
-use crate::queue::{self, Caller};
+use crate::queue::{self, Caller, NetworkQueue};
 use crate::space::{self, Staged};
 use crate::world::World;
 
@@ -27,13 +27,14 @@ pub(crate) enum ObjectType {
     StoredImage,
     Snapshot,
     Guest,
-    Event = 16,
+    NetworkQueue,
+    Event,
 }
 
 impl ObjectType {
     pub(crate) const fn per_type_rights(self) -> Rights {
         match self {
-            Self::Endpoint => Rights::READ.union(Rights::WRITE),
+            Self::Endpoint | Self::NetworkQueue => Rights::READ.union(Rights::WRITE),
             Self::File | Self::Input | Self::ImageStore | Self::StoredImage => Rights::READ,
             Self::Directory => Rights::TRAVERSE.union(Rights::ENUMERATE),
             Self::Memory => Rights::READ
@@ -67,6 +68,7 @@ impl ObjectType {
             12 => Self::StoredImage,
             13 => Self::Snapshot,
             14 => Self::Guest,
+            15 => Self::NetworkQueue,
             16 => Self::Event,
             _ => return None,
         })
@@ -110,6 +112,8 @@ pub(crate) enum ObjectRef {
     Snapshot(Local<crate::world::snapshot::Snapshot>),
     // It never leaves its world, and has one handle.
     Guest(Local<Guest>),
+    // Weak: one receive and transmit pair of a network card, for one loan. It has one handle.
+    NetworkQueue(NetworkQueue),
     // Weak: one process's event count, which any world may be given to raise.
     Event(ProcessRef),
     // An object whose world died in transit, or that may not enter its holder's world: every use
@@ -135,6 +139,7 @@ impl ObjectRef {
             Self::StoredImage(_) => ObjectType::StoredImage,
             Self::Snapshot(_) => ObjectType::Snapshot,
             Self::Guest(_) => ObjectType::Guest,
+            Self::NetworkQueue(_) => ObjectType::NetworkQueue,
             Self::Event(_) => ObjectType::Event,
             Self::Dead(kind) => *kind,
         }
@@ -158,6 +163,7 @@ impl ObjectRef {
             | Self::StoredImage(_)
             | Self::Snapshot(_)
             | Self::Guest(_)
+            | Self::NetworkQueue(_)
             | Self::Event(_)
             | Self::Dead(_) => None,
         }
@@ -181,6 +187,7 @@ impl ObjectRef {
             | Self::StoredImage(_)
             | Self::Snapshot(_)
             | Self::Guest(_)
+            | Self::NetworkQueue(_)
             | Self::Event(_)
             | Self::Dead(_) => None,
         }
@@ -220,6 +227,10 @@ impl ObjectRef {
             Self::ImageStore => (17, [0; 3]),
             Self::Snapshot(image) => (19, [image.to_bits(), 0, 0]),
             Self::Guest(guest) => (20, [guest.to_bits(), 0, 0]),
+            Self::NetworkQueue(queue) => {
+                let [pair, generation] = queue.to_words();
+                (21, [pair, generation, 0])
+            }
             Self::Event(process) => {
                 let [world, place] = process.to_words();
                 (22, [world, place, 0])
@@ -293,6 +304,7 @@ impl ObjectRef {
             18 => Self::StoredImage(bytes[8..].try_into().ok()?),
             19 => Self::Snapshot(Local::from_bits(first)),
             20 => Self::Guest(Local::from_bits(first)),
+            21 => Self::NetworkQueue(NetworkQueue::from_words([first, second])),
             22 => Self::Event(ProcessRef::from_words([first, second])),
             _ => return None,
         };
@@ -328,7 +340,11 @@ impl ObjectRef {
             | Self::StoredImage(_)
             | Self::Event(_)
             | Self::Dead(_) => true,
-            Self::Reply(_) | Self::Input | Self::Snapshot(_) | Self::Guest(_) => false,
+            Self::Reply(_)
+            | Self::Input
+            | Self::Snapshot(_)
+            | Self::Guest(_)
+            | Self::NetworkQueue(_) => false,
         }
     }
 
@@ -351,6 +367,7 @@ impl ObjectRef {
             | Self::Console
             | Self::ImageStore
             | Self::StoredImage(_)
+            | Self::NetworkQueue(_)
             | Self::Event(_)
             | Self::Dead(_) => {}
         }

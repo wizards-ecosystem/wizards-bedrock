@@ -1,6 +1,45 @@
-use native_abi::PAGE_BYTES;
+use native_abi::ring::{Opcode, Submission};
+use native_abi::{PAGE_BYTES, Rights};
 use virtio::split::{self, Memory};
 use witness_rt::Data;
+
+use crate::boot_program::{BootProgram, Failure};
+use crate::packet::send_packet;
+
+// The loan a network pair belongs to: `card` is the flag that names the card.
+#[derive(Clone, Copy)]
+pub(super) struct Loan {
+    pub(super) world: u64,
+    pub(super) card: u64,
+    pub(super) generation: u64,
+}
+
+pub(super) fn open_pair(program: &mut BootProgram, loan: Loan, shard: u32) -> Result<u64, Failure> {
+    Ok(program
+        .session
+        .submit(Submission {
+            length: shard,
+            flags: loan.card,
+            ..Submission::about(Opcode::NetworkQueueOpen, 0, loan.world, loan.generation)
+        })?
+        .value)
+}
+
+// Moves a pair's one handle to the driver at the other end of `channel`.
+pub(super) fn send_pair(
+    program: &mut BootProgram,
+    channel: u64,
+    queue: u64,
+) -> Result<(), Failure> {
+    let rights = Rights::READ.union(Rights::WRITE);
+    send_packet(
+        &mut program.session,
+        &mut program.data,
+        channel,
+        &[],
+        &[(queue, rights)],
+    )
+}
 
 // The pages of one queue, mapped writable from this address.
 pub(super) struct QueuePages(pub(super) u64);

@@ -689,7 +689,7 @@ per-type rights are `READ` (8), `WRITE` (9), `EXECUTE` (10), `MAP` (11), `TRAVER
 `ENUMERATE` (13) and `MODIFY` (14). An undefined bit is refused, never masked. The object types are
 an `Endpoint`, a `File`, a `Directory`, a memory object, a world, a reply right, a staged space, a
 process observation, a code quota, the console, its input, the image store, a stored image, a
-snapshot, a guest and a process event (`kernel/src/object.rs`).
+snapshot, a guest, a network queue and a process event (`kernel/src/object.rs`).
 
 Each process's table is an object in its world's table pool (`kernel/src/handle.rs`). Its capacity
 is the world's handles limit (64 for the root world), and its entry pages, 32 entries each, are
@@ -698,8 +698,9 @@ sit behind one object lock (`rank::Object`, taken with a thread context). Held a
 share one atomic word; a retired slot stays counted, so the quota never promises a slot that no
 longer exists. An entry names its object by `ObjectRef`: a `Local` endpoint or memory object in
 the same world, a shareable memory object of another world by its world and place, a world by its
-node, a reply right by its caller, a process event by its process, or a `File` or `Directory`
-value. The foreign memory object, the world and the event are weak names. A local object is counted:
+node, a reply right by its caller, a network queue by its card, shard and loan generation, a process
+event by its process, or a `File` or `Directory` value. The foreign memory object, the world, the
+network queue and the event are weak names. A local object is counted:
 a handle holds one strong reference, a `Duplicate` takes another, and `Close` or the table's teardown
 releases it, so the object goes with its last reference. An entry is free, live, retired, or moving
 while a channel write holds it (`libs/handle-space`): a moving entry resolves for nothing, and the
@@ -826,7 +827,7 @@ worlds.
 
 ### The ring
 
-Each program has one ring, version 7, and buffer 0. Each maps one page at the address
+Each program has one ring, version 8, and buffer 0. Each maps one page at the address
 in the entry block (`kernel/src/queue.rs`, layout in
 `native_abi::ring`). The queue is an object in its world's queue pool, and both pages are arena
 data frames of that world, mapped without ownership and kept alive by the mapping. The kernel
@@ -884,7 +885,7 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 20 | `WorldInspect` | `handle` names a world (`INSPECT`) or is 0 for the caller's; completes with reserved and used frames. With `WORLD_SERVICE` (bit 0), the root alone can read subtree CPU nanoseconds rounded down to its clock precision and `extra` holds submitted NVMe reads from file service and driver batches in 512-byte units |
 | 21 | `ProcessSpawn` | spawns a process from the 64-byte spawn descriptor in buffer `buffer` at `at` (8-byte aligned, `native_abi::spawn`) into the caller's world or a descendant (`SPAWN`); consumes the staged space and moves the bootstrap endpoint (both `TRANSFER`). Completes with a process handle `DUPLICATE TRANSFER WAIT INSPECT`; `DENIED` for a bad start or stack, `NO_QUOTA`, `NO_MEMORY`, `LIMIT`, `DEAD` |
 | 22 | `Wait` | needs `WAIT` on a process handle; completes when the process has ended with the detail as value and the kind (1 exited, 2 faulted, 3 killed) as `extra`; `LIMIT` past 4 pending waits |
-| 23 | `ThreadCreate` | starts a thread of the calling process at `argument` with its stack top in `offset` and `second` in `rdi`, and no entry block. The entry must lie in an executable record of a sealed executable object and the top, 16-byte aligned, just above a writable object record, in the caller's space (`DENIED` otherwise); `LIMIT` past the world's threads limit, `BUSY` while another thread's operation has the space, `DEAD` once the process is ending. For a bound driver the flag `NETWORK_SHARD` (1), `NVME_SHARD` (2) or `E1000E_SHARD` (4) places the thread on the processor for generation `handle` and shard `length` (zero for the 82574L) |
+| 23 | `ThreadCreate` | starts a thread of the calling process at `argument` with its stack top in `offset` and `second` in `rdi`, and no entry block. The entry must lie in an executable record of a sealed executable object and the top, 16-byte aligned, just above a writable object record, in the caller's space (`DENIED` otherwise); `LIMIT` past the world's threads limit, `BUSY` while another thread's operation has the space, `DEAD` once the process is ending. For a bound driver the flag `NETWORK_SHARD` (1) or `E1000E_SHARD` (4) places the thread on the processor of the network queue `handle`, which needs `READ`, and `NVME_SHARD` (2) on the one for generation `handle` and shard `length` |
 | 29 | `ReadDirectory` | needs `ENUMERATE` on a directory handle. Reads one page into a 512-byte region of buffer 0 and returns the number of bytes produced. With flag bit 0, resumes from the cookie at the start of that region |
 | 30 | `WriteConsole` | needs `WRITE` on a framebuffer console handle. Copies up to 256 bytes of UTF-8 from buffer 0 at `at` and completes with the byte count once rendered |
 | 31 | `ReadInput` | needs a keyboard handle with `READ` and without `TRANSFER`. Completes with one Unicode scalar from a translated keypress. Waits on an empty text queue and accepts cancellation |
@@ -893,10 +894,10 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 34 | `VirtioBlockNotify` | rings the bound shard and returns the prior interrupt sequence |
 | 35 | `VirtioBlockInterrupt` | waits for a new interrupt sequence on the bound shard |
 | 36 | `VirtioNetworkAttach` | like block attach, for receive/transmit pairs |
-| 37 | `VirtioNetworkQueue` | obtains a DMA address pair for the bound network shard |
+| 37 | `VirtioNetworkQueue` | obtains the DMA address pair at `offset` of the VirtIO network queue `handle`, which needs `READ`, and binds its loan to the calling process. Answers `DEAD` once the loan has ended |
 | 40 | `NvmeAttach` | the root lends `second` to `handle` on queue `length` for native blocks `[argument, offset)` and receives the generation and native block size |
 | 45 | `E1000eAttach` | the root lends `second` to `handle` with completion processor index `length` and receives the generation |
-| 46 | `E1000eQueue` | binds generation `argument` and obtains the DMA pair at `offset` |
+| 46 | `E1000eQueue` | as `VirtioNetworkQueue`, for an 82574L queue |
 | 47 | `ImageOpen` | requires `READ` on the store, takes exactly 32 SHA-256 bytes and returns a `READ DUPLICATE TRANSFER` image handle or `NOT_FOUND` |
 | 48 | `ImageRead` | requires `READ` on an image and reads up to 512 bytes at `offset` into the selected buffer, returning the byte count or zero at EOF |
 | 49 | `WorldFreeze` | root holder of `FREEZE` closes a live leaf to spawns once all its threads park. Returns the count or `BUSY` |
@@ -910,6 +911,7 @@ kernel narrows it with `try_from` and refuses or saturates.
 | 57 | `GuestCreate` | makes the caller's world's one guest with `argument` bytes of RAM, whole pages up to 64 GiB. Returns a `READ WRITE EXECUTE` handle. Answers `LIMIT` past that size or for a second guest and `UNAVAILABLE` where the processor cannot run one |
 | 58 | `DeviceGrant` | the root gives the spare PCI device to the child world `handle`, which needs `KILL`. Returns the generation, and the vendor and device numbers in `extra`. Answers `BUSY` while another world has it and `UNAVAILABLE` without one |
 | 59 | `DeviceMessage` | completes once the device granted under generation `argument` has sent a message that no run of its guest has taken. Answers `DENIED` outside the grant |
+| 60 | `NetworkQueueOpen` | the root opens pair `length` of the loan its child world `handle`, which needs `KILL`, has under generation `argument`. Flag `NETWORK_SHARD` (1) names the VirtIO card and `E1000E_SHARD` (4) the 82574L, exactly one. Completes with a network queue handle `TRANSFER READ WRITE`. Answers `DEAD` for a generation that is not live, `DENIED` for a world without that loan, `BAD_HANDLE` past its pairs and `BUSY` once the pair was opened |
 | 62 | `EventOpen` | completes with a handle `DUPLICATE TRANSFER WRITE` to the calling process's own event |
 | 63 | `EventRead` | completes with the calling process's event count once it differs from `argument`, at once when it already does. It has no deadline and accepts cancellation. Answers `LIMIT` at the last count and `NO_ROOM` without a free pending slot |
 
@@ -976,12 +978,12 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 8 | `Uptime` | reads the caller's world clock in nanoseconds |
 | 9 | `BlockNotify` | rings the bound VirtIO block shard in `rsi` under generation `rdi` and returns the 63-bit interrupt sequence before the notification |
 | 10 | `BlockWait` | waits on the same generation and shard for a sequence other than `rdx` until the absolute world deadline in `r10` and returns the observed sequence |
-| 11 | `NetworkNotify` | like `BlockNotify` with the receive or transmit queue in `rsi` |
-| 12 | `NetworkWait` | like `BlockWait` for the network queue |
+| 11 | `NetworkNotify` | rings the VirtIO network queue `rdi`: its receive side for 0 in `rsi`, which needs `READ`, or its transmit side for 1, which needs `WRITE`. Returns the 63-bit interrupt sequence before the notification |
+| 12 | `NetworkWait` | waits on the VirtIO network queue `rdi` (`READ`) for a sequence other than `rsi` until the absolute world deadline in `rdx` and returns the observed sequence |
 | 13 | `NvmeReadBatch` | reads 32 native blocks under generation `rdi` on lane `rsi` from LBA `rdx` and returns the native block size |
-| 16 | `E1000eNotify` | publishes receive and transmit tails in `rsi` and `rdx` for generation `rdi`. All ones skips a tail |
-| 17 | `E1000eWait` | waits on generation `rdi` after sequence `rsi` until deadline `rdx` |
-| 18 | `E1000eExchange` | publishes both tails in `rsi` and `rdx` for generation `rdi`, waits for both last descriptors and returns the interrupt sequence. The relative timeout in `r10` must be positive and at most five seconds |
+| 16 | `E1000eNotify` | publishes receive and transmit tails in `rsi` and `rdx` for the 82574L queue `rdi`. All ones skips a tail. A receive tail needs `READ` and a transmit tail `WRITE` |
+| 17 | `E1000eWait` | waits on the 82574L queue `rdi` (`READ`) after sequence `rsi` until deadline `rdx` |
+| 18 | `E1000eExchange` | publishes both tails in `rsi` and `rdx` for the 82574L queue `rdi` (`READ WRITE`), waits for both last descriptors and returns the interrupt sequence. The relative timeout in `r10` must be positive and at most five seconds |
 | 19 | `EventWait` | returns the process event count if different from `rdi`, otherwise waits until the absolute world deadline in `rsi`. Zero in `rdi` always observes without waiting |
 | 20 | `EventSignal` | advances the count, wakes all process event waiters and pending `EventRead` operations and returns the new count. Exhaustion returns `LIMIT` without wrapping |
 | 21 | `Checkpoint` | a non-root process parks its sole thread until resumed. Requires a drained ring and no registered buffers. Returns zero on resume, the new identity in a clone or a negative ring status |
@@ -992,8 +994,9 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 26 | `GuestAttach` | gives guest `rdi` (`EXECUTE`) the device granted under generation `rsi` and writes 112 bytes of facts about it to user address `rdx`. Answers `BUSY` once the guest has started or a guest has the device, `LIMIT` for a guest with more than 3 GiB of RAM, `NO_MEMORY` when the arena cannot hold all of that RAM, `DENIED` outside the grant and `IO` when the device or its isolation refuses |
 | 27 | `EventRaise` | advances the count of the process event `rdi` (`WRITE`) names and wakes its waiters as `EventSignal` does. Returns 0, never the count. Answers `DEAD` once that process is ending or gone and `LIMIT` at the last count |
 
-Device calls authorize the caller against the queue lease and its generation. A waiter
-rechecks that lease when it wakes. Device, event and guest calls return the negated ring status
+Device calls authorize the caller against the queue lease and its generation. A network call finds
+the generation in its queue handle, so it also resolves that handle, once per call under the table's
+lock. A waiter rechecks the lease when it wakes. Device, event and guest calls return the negated ring status
 on refusal.
 
 Each process owns one event count starting at one. A coordinator observes the count
@@ -1876,12 +1879,26 @@ processor. Every queue has 32 descriptors. The device reads descriptors, availab
 transmit payloads, and writes used rings and receive payloads. The root creates a
 `NETWORK_QUEUE` loan with 36 pages per pair and attaches it with `VirtioNetworkAttach` (36).
 The kernel activates multiple pairs through a control queue that uses kernel-owned DMA pages.
-The bound process obtains each shard's eighteen DMA address pairs with `VirtioNetworkQueue`
-(37), then creates a thread on the shard's processor with `ThreadCreate` and
-`NETWORK_SHARD`. For shard `n`, `NetworkNotify` and `NetworkWait` use queue numbers
-`2n` (receive) and `2n + 1` (transmit). Both doorbells share a single producer claim for
+The root opens each pair of the loan with `NetworkQueueOpen` (60) and moves its handle to the driver
+through a channel. The driver obtains the pair's eighteen DMA address pairs with
+`VirtioNetworkQueue` (37), then creates a thread on the shard's processor with `ThreadCreate` and
+`NETWORK_SHARD`. `NetworkNotify` rings the pair's receive or transmit doorbell and `NetworkWait`
+waits for its interrupts. Both doorbells share a single producer claim for
 the generation. Retirement withdraws the doorbells, clears producer claims, and drains the
 DMA domain before reconnect can use the client's pages.
+
+A network queue handle names one receive and transmit pair of either card under one loan generation
+(`kernel/src/queue/network.rs`). It is the only name a driver has for its pair. `READ` covers the
+receive side: the DMA addresses, the receive doorbell or tail, the waits and the thread placement.
+`WRITE` covers the transmit doorbell or tail. The handle never carries `DUPLICATE` and a pair opens
+once in a generation, so one handle names a pair. Closing it does not make the pair free to open
+again: only the end of the loan does. The handle keeps no loan alive, and every use after the loan
+ends answers `DEAD`, also once the card is lent again.
+
+A handle can move through any channel, but a loan stays with one world and one process. The first
+process of that world to ask for an address is bound to every pair of the loan. A use from another
+process or world answers `DENIED`, so two pairs of one loan cannot serve two worlds. A process with
+such a handle in its table cannot be captured in a snapshot.
 
 Verus checks the 82574L cursor and descriptor results in `e1000e-queue`.
 The driver supplies the status and result bytes, orders DMA access and
@@ -1890,10 +1907,10 @@ publishes the tail after writing every descriptor in the batch.
 The Intel 82574L path claims BAR0 and the MSI-X table while bus mastering is fenced. It
 uses one receive and one transmit ring with 64 legacy descriptors each. A 66-page
 client loan holds the two bidirectional descriptor pages, 32 read-only transmit pages
-and 32 write-only receive pages in one requester domain. The first successful
-`E1000eQueue` (46) binds the process for the generation created by the root's
-`E1000eAttach` (45). The attach selects the processor for the remapped completion
-vector. The bound process can start a thread on that processor using its generation.
+and 32 write-only receive pages in one requester domain. The root's `E1000eAttach` (45) selects the
+processor for the remapped completion vector. The root opens the card's one pair with
+`NetworkQueueOpen`, and the first successful `E1000eQueue` (46) binds the process. The bound process
+can start a thread on that processor using its queue handle.
 Only the bound process on the selected processor can publish receive and transmit
 tails through `E1000eNotify` or wait for completion through `E1000eWait`. The combined
 `E1000eExchange` gives both rings one shared polling window after publishing the tails.

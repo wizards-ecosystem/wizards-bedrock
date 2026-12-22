@@ -9,7 +9,8 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::queue_pages::QueuePages;
+use crate::packet::read_packet;
+use crate::queue_pages::{Loan, QueuePages, open_pair, send_pair};
 use crate::supervisor::with_world_threads;
 use crate::worlds::CHILD_FRAMES;
 
@@ -21,16 +22,17 @@ const FAILED: u64 = u64::MAX;
 
 static WORKERS: [Worker; LANES] = [const {
     Worker {
+        queue: AtomicU64::new(0),
         addresses: [const { AtomicU64::new(0) }; PAIRS * 2],
         finished: AtomicU64::new(0),
     }
 }; LANES];
-static GENERATION: AtomicU64 = AtomicU64::new(0);
 static FIRST: AtomicUsize = AtomicUsize::new(0);
 static READY: AtomicUsize = AtomicUsize::new(0);
 static START: AtomicBool = AtomicBool::new(false);
 
 struct Worker {
+    queue: AtomicU64,
     addresses: [AtomicU64; PAIRS * 2],
     finished: AtomicU64,
 }
@@ -73,14 +75,16 @@ pub(super) fn exercise(program: &mut BootProgram, bench: bool) -> Result<u64, Fa
                     grants: None,
                 })?;
                 let rights = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
-                handoff::offer(program, channel, generation, [(memory, rights)])?;
-                handoff::send(
-                    &mut program.session,
-                    &mut program.data,
-                    channel,
-                    first as u64,
-                    &[],
-                )?;
+                handoff::offer(program, channel, first as u64, [(memory, rights)])?;
+                let loan = Loan {
+                    world,
+                    card: flags::NETWORK_SHARD,
+                    generation,
+                };
+                for shard in 0..lanes {
+                    let queue = open_once(program, loan, previous, shard as u32)?;
+                    send_pair(program, channel, queue)?;
+                }
                 if first == network::FENCED_START {
                     let (sample, []) =
                         handoff::read(&mut program.session, &mut program.data, channel)?;
@@ -104,16 +108,35 @@ pub(super) fn exercise(program: &mut BootProgram, bench: bool) -> Result<u64, Fa
     Ok(verdict)
 }
 
+// A pair opens once in a generation, and only in the live one.
+pub(super) fn open_once(
+    program: &mut BootProgram,
+    loan: Loan,
+    previous: u64,
+    shard: u32,
+) -> Result<u64, Failure> {
+    let queue = open_pair(program, loan, shard)?;
+    let retired = Loan {
+        generation: previous,
+        ..loan
+    };
+    for (loan, expected) in [(loan, status::BUSY), (retired, status::DEAD)] {
+        match open_pair(program, loan, shard) {
+            Err(Failure::Refused(Opcode::NetworkQueueOpen, code)) if code == expected => {}
+            _ => return Err(Failure::Child),
+        }
+    }
+    Ok(queue)
+}
+
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut session = Session::open(entry)?;
     let mut data = Data::take(entry).ok_or(Failure::Entry)?;
     let channel = entry.bootstrap_handle();
-    let (generation, [memory]) = handoff::read(&mut session, &mut data, channel)?;
-    let (first, []) = handoff::read(&mut session, &mut data, channel)?;
+    let (first, [memory]) = handoff::read(&mut session, &mut data, channel)?;
     if !(first < ROUNDS as u64
         || first == network::FENCED_START as u64
         || first == network::RECONNECT as u64)
-        || generation == 0
     {
         return Err(Failure::Child);
     }
@@ -121,11 +144,10 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let lanes = if first < ROUNDS { 1 } else { LANES };
     session.map(0, memory, MAPPED, (PAGES * lanes) as u32, flags::MAP_WRITE)?;
 
-    for (shard, lane) in WORKERS.iter().take(lanes).enumerate() {
-        let requests: [Submission; PAIRS] = core::array::from_fn(|pair| Submission {
-            offset: pair as u64,
-            length: shard as u32,
-            ..Submission::simple(Opcode::VirtioNetworkQueue, 0, generation)
+    for lane in WORKERS.iter().take(lanes) {
+        let ([], [queue]) = read_packet(&mut session, &mut data, channel)?;
+        let requests: [Submission; PAIRS] = core::array::from_fn(|pair| {
+            Submission::about(Opcode::VirtioNetworkQueue, 0, queue, 0).offset(pair as u64)
         });
         for (slots, answer) in lane
             .addresses
@@ -135,14 +157,9 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             slots[0].store(answer.value, Ordering::Relaxed);
             slots[1].store(answer.extra, Ordering::Relaxed);
         }
+        lane.queue.store(queue, Ordering::Relaxed);
     }
-    if witness_rt::call_with(Call::NetworkNotify, [generation - 1, 0, 0, 0, 0]).cast_signed()
-        != -i64::from(status::DENIED)
-    {
-        return Err(Failure::Child);
-    }
-    FIRST.store(first, Ordering::Relaxed);
-    GENERATION.store(generation, Ordering::Release);
+    FIRST.store(first, Ordering::Release);
     let stack = session
         .submit(Submission::simple(
             Opcode::MemoryCreate,
@@ -157,12 +174,11 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         STACK_PAGES * lanes as u32,
         flags::MAP_WRITE,
     )?;
-    for shard in 0..lanes {
+    for (shard, lane) in WORKERS.iter().take(lanes).enumerate() {
         session.submit(Submission {
-            handle: generation,
+            handle: lane.queue.load(Ordering::Relaxed),
             offset: STACK_BASE + (shard + 1) as u64 * u64::from(STACK_PAGES) * PAGE_BYTES as u64,
             second: network::WORKER + shard as u64,
-            length: shard as u32,
             flags: flags::NETWORK_SHARD,
             ..Submission::simple(Opcode::ThreadCreate, 0, crate::thread_entry())
         })?;
@@ -200,8 +216,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
 
 pub(super) fn thread(shard: usize) -> u64 {
     let lane = &WORKERS[shard];
-    let generation = GENERATION.load(Ordering::Acquire);
-    let first = FIRST.load(Ordering::Relaxed);
+    let first = FIRST.load(Ordering::Acquire);
     let addresses = core::array::from_fn(|pair| {
         [
             lane.addresses[2 * pair].load(Ordering::Relaxed),
@@ -211,7 +226,7 @@ pub(super) fn thread(shard: usize) -> u64 {
     let mut pair = Pair::new(addresses);
     let mut pages = QueuePages(MAPPED + (shard * PAGES * PAGE_BYTES) as u64);
     let mut signal = Signal {
-        generation,
+        queue: lane.queue.load(Ordering::Relaxed),
         shard,
         deadline: 0,
     };
@@ -290,37 +305,22 @@ fn exchange_failure(reason: ExchangeError<Failure>) -> Failure {
 }
 
 struct Signal {
-    generation: u64,
+    queue: u64,
     shard: usize,
     deadline: u64,
-}
-
-impl Signal {
-    fn queue(&self, direction: Direction) -> u64 {
-        (2 * self.shard + direction as usize) as u64
-    }
 }
 
 impl CompletionSignal for Signal {
     type Error = Failure;
 
     fn notify(&mut self, direction: Direction) -> Result<u64, Failure> {
-        call(
-            Call::NetworkNotify,
-            [self.generation, self.queue(direction), 0, 0, 0],
-        )
+        call(Call::NetworkNotify, [self.queue, direction as u64, 0, 0, 0])
     }
 
-    fn wait(&mut self, direction: Direction, sequence: u64) -> Result<u64, Failure> {
+    fn wait(&mut self, _: Direction, sequence: u64) -> Result<u64, Failure> {
         call(
             Call::NetworkWait,
-            [
-                self.generation,
-                self.queue(direction),
-                sequence,
-                self.deadline,
-                0,
-            ],
+            [self.queue, sequence, self.deadline, 0, 0],
         )
     }
 }

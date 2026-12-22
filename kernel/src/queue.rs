@@ -31,9 +31,9 @@ use crate::world::{QueuePool, World, registry};
 mod call;
 mod channel;
 mod device;
-mod e1000e;
 mod event;
 mod memory;
+mod network;
 mod process;
 mod ring;
 #[cfg(feature = "selftest")]
@@ -48,6 +48,11 @@ pub(crate) use selftest::TestQueue;
 
 pub(crate) use call::{CallCell, CallSlot, Caller, abandon, close_call};
 pub(crate) use event::raise as raise_event;
+use network::Nic;
+pub(crate) use network::{
+    NetworkQueue, e1000e_exchange, e1000e_notify, e1000e_wait, notify as notify_network,
+    wait as wait_network,
+};
 pub(crate) use ring::RingImage;
 use ring::write_u32;
 pub(crate) use work::{FileQueue, charge_read, request_reports, start_worker, worker_is_ready};
@@ -519,12 +524,8 @@ impl Queue {
             Opcode::VirtioNetworkAttach => {
                 virtio::attach(&crate::virtio_pci::driver::NETWORK, process, submission)
             }
-            Opcode::VirtioBlockQueue => {
-                virtio::queue(&crate::virtio_pci::driver::BLOCK, process, submission)
-            }
-            Opcode::VirtioNetworkQueue => {
-                virtio::queue(&crate::virtio_pci::driver::NETWORK, process, submission)
-            }
+            Opcode::VirtioBlockQueue => virtio::queue(process, submission),
+            Opcode::VirtioNetworkQueue => network::addresses(Nic::Virtio, process, submission),
             Opcode::VirtioBlockNotify => virtio::notify(process, submission),
             Opcode::VirtioBlockInterrupt => return virtio::wait(self, process, submission),
             Opcode::NvmeAttach => device::attach(process, submission, |grant| {
@@ -545,10 +546,11 @@ impl Queue {
                 )
                 .map(|generation| (generation, 0))
             }),
-            Opcode::E1000eQueue => e1000e::queue(process, submission),
+            Opcode::E1000eQueue => network::addresses(Nic::E1000e, process, submission),
             Opcode::GuestCreate => Self::create_guest(process, submission),
             Opcode::DeviceGrant => device::grant(process, submission),
             Opcode::DeviceMessage => return device::message(self, process, submission),
+            Opcode::NetworkQueueOpen => network::open(process, submission),
             Opcode::EventOpen => event::open(process, submission),
             Opcode::EventRead => return event::read(self, submission),
             Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
@@ -595,12 +597,17 @@ impl Queue {
         let Some(owner) = thread::current_process() else {
             return refuse(token, status::DEAD);
         };
-        let cpu = if submission.flags == flags::NETWORK_SHARD {
-            match crate::virtio_pci::driver::NETWORK.processor(
-                owner,
+        let cpu = if let Some(nic) = Nic::from_flags(submission.flags)
+            && submission.length == 0
+        {
+            let queue = network::resolve(
+                process.context,
+                process.table,
                 submission.handle,
-                submission.length as usize,
-            ) {
+                nic,
+                Rights::READ,
+            );
+            match queue.and_then(|queue| queue.processor(owner)) {
                 Ok(cpu) => Some(cpu),
                 Err(code) => return refuse(token, code),
             }
@@ -610,11 +617,6 @@ impl Queue {
                 submission.handle,
                 submission.length as usize,
             ) {
-                Ok(cpu) => Some(cpu),
-                Err(code) => return refuse(token, code),
-            }
-        } else if submission.flags == flags::E1000E_SHARD && submission.length == 0 {
-            match crate::e1000e::processor(owner, submission.handle) {
                 Ok(cpu) => Some(cpu),
                 Err(code) => return refuse(token, code),
             }
@@ -1013,15 +1015,22 @@ impl Fields {
                 argument: true,
                 ..none
             },
-            Opcode::VirtioBlockQueue | Opcode::VirtioNetworkQueue => Self {
+            Opcode::VirtioBlockQueue => Self {
                 argument: true,
                 length: true,
                 offset: true,
                 ..none
             },
-            Opcode::E1000eQueue => Self {
-                argument: true,
+            Opcode::VirtioNetworkQueue | Opcode::E1000eQueue => Self {
+                handle: true,
                 offset: true,
+                ..none
+            },
+            Opcode::NetworkQueueOpen => Self {
+                handle: true,
+                argument: true,
+                length: true,
+                flags: flags::NETWORK_SHARD | flags::E1000E_SHARD,
                 ..none
             },
             Opcode::VirtioBlockNotify => Self {

@@ -68,7 +68,10 @@ pub(super) fn message(
 }
 
 // Only the root world hands out devices, and only to a world it may kill.
-fn child(process: &mut Process<'_, '_>, submission: Submission) -> Result<(NodeRef, NodeRef), u32> {
+pub(super) fn child(
+    process: &mut Process<'_, '_>,
+    submission: Submission,
+) -> Result<(NodeRef, NodeRef), u32> {
     let owner = process.here.world;
     if crate::world::root() != Some(owner) {
         return Err(status::DENIED);
