@@ -2140,6 +2140,26 @@ number and is added here, as one entry or as an amending id on the entry it chan
   limit, two connections whose numbers one forged pair of segments moved apart answer each other for
   ever. With one shared count, anyone who knows the addresses could use up the answers that a real
   peer needs.
+- **D-999** A tenant's network state is one `Stack` value with its own address, key, tables and
+  counters, and its buffers are one array the caller passes to each call. One stack whose tables
+  carry a tenant field was the alternative; there a single missed check would show one tenant to
+  another.
+- **D-1000** A connection whose program has closed it is reset after 180 seconds, or 240 in
+  TIME-WAIT, and one in FIN-WAIT-2 or TIME-WAIT gives way when the table is full. The RFC sets no
+  such limit, but a peer that answers every probe could otherwise hold a slot for ever.
+- **D-1001** Closing a connection with unread bytes, or receiving bytes after the close, resets it,
+  because the peer must not take those bytes for delivered.
+- **D-1002** A SYN takes a half-open record and never a connection, and the oldest record goes when
+  128 are held. A handshake is therefore lost when 128 others begin within its round trip. SYN
+  cookies would hold nothing, but they lose the peer's options, so they are left out until a flood
+  is measured.
+- **D-1003** An answer goes to the hardware address its frame came from, and an address learned from
+  a request is confirmed on its first use. A forged source then costs no lookup, and a forged
+  request lasts only until the owner answers.
+- **D-1004** Each answer limit draws its own budget for each second, because with one shared draw a
+  peer could read one limit by using up the other and so find which ports are bound. A datagram
+  whose neighbour is silent holds back no other, and at most 16 addresses are asked for at once, so
+  forged peers cannot push out the real ones.
 
 ## Extensions
 
