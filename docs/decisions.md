@@ -2248,6 +2248,16 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-990** `cargo xtask crash-log-check` is outside the gate. It boots a kernel whose `crash-probe`
   feature panics on purpose, resets the machine with its memory kept, and requires the next boot and
   its ring 3 program to report the same text. No released image can carry the feature.
+- **D-1023** `WorldMetrics` is an operation beside `WorldInspect` and reports only what that does
+  not: `WorldInspect` keeps frames, CPU service and sectors. Growing `WorldInspect` was refused,
+  because it answers in the two words of one completion and its flag form is for the root alone.
+- **D-1024** Counts live in one cache line per processor and arena node, in 2 MiB of zeroed kernel
+  memory. Counters per thread would need a hold of the thread's record at every entry and a fold
+  when a thread ends, during which a walk over the threads can miss or repeat it. A counter in the
+  world's record would be one shared line on every gate call.
+- **D-1025** Applies D-823 to world metrics. A count that other worlds can raise goes to the root
+  alone, and the rest to any holder of `INSPECT`. Interrupts are the only such count, and a flag
+  says whether it is present, so a withheld one never reads as zero.
 
 ## Replay
 
