@@ -43,9 +43,6 @@ impl Queue {
         if inserted.is_none() {
             return Some(refuse(token, status::NO_ROOM));
         }
-        if input::ready(process.here) {
-            process.here.input_ready();
-        }
         None
     }
 }

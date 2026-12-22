@@ -861,6 +861,12 @@ submission is accepted, so the completion ring cannot overflow, and an operation
 handle reserves its table slot then too. Every submission field is a value ring 3 chose, so the
 kernel narrows it with `try_from` and refuses or saturates.
 
+A thread in `RingWait` samples the ring's `readied` count, scans the pending entries for one that is
+due, and sleeps until the earliest deadline it saw unless the count has moved. An operation left
+pending by `RingEnter` advances that count and wakes the ring after its entry is in place. So a
+thread already asleep scans again with the new entry, whether that entry was ready when it was
+inserted or has an earlier deadline than the ones before it.
+
 | Opcode | Name | Effect |
 |---:|---|---|
 | 1 | `Echo` | completes with the argument |

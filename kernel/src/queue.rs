@@ -443,6 +443,10 @@ impl Queue {
                 here,
             };
             let Some(completion) = self.admit(process, submission) else {
+                // Its entry is in place, so a thread already asleep here scans again: the entry may
+                // be ready, or due before anything that thread saw.
+                self.readied.fetch_add(1, Ordering::Release);
+                self.waiters.wake_from_outside();
                 continue;
             };
             self.post(completion);

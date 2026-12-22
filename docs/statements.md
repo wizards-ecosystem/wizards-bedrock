@@ -301,6 +301,12 @@ in it.
   the release of an ending process's record without bound. A raise answers `DEAD` once the process
   is ending or gone.
 
+## Rings
+
+- **Pending operation.** While a thread sleeps in `RingWait`, no pending operation of that ring is
+  ready or past its deadline without a wake that will reach the thread. This holds for an operation
+  another thread submitted after it fell asleep, also when it was ready at admission.
+
 ## Processors
 
 - **Sharing.** On one processor, local work and each runnable child subtree have equal
