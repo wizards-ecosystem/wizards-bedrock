@@ -5,4 +5,11 @@
     deny(clippy::expect_used, clippy::panic, clippy::unwrap_used)
 )]
 
+pub mod isn;
+pub mod ranges;
+pub mod ring;
+pub mod sequence;
 pub mod wire;
+
+#[cfg(test)]
+mod tests;

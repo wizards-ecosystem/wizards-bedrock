@@ -1,6 +1,6 @@
 [package]
 name = "net-core"
-description = "Network protocol wire formats"
+description = "Network protocol wire formats and TCP data structures"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -371,3 +371,17 @@ in it.
   a lookup or a write. A failed lookup releases its reserved handle slot.
 - **Namespace.** An invalid packet or exhausted file, data or open-token budget leaves
   the tmpfs namespace unchanged. Unlink invalidates every open token for that file.
+
+## Network protocol
+
+- **Sequence numbers.** Two numbers have an order only when they are less than 2^31 apart. A
+  connection keeps each of its windows below 2^30 bytes, and admits a peer's number by a window
+  test against its own before it orders it.
+- **Byte ring.** A ring holds a head, a length and a capacity, and takes its storage on each call.
+  Storage of any other length is refused. A read returns only bytes the ring holds, a write lands
+  only in its free space, and a write past the tail moves neither end.
+- **Out of order data.** At most four ranges are held past the next expected byte, disjoint and not
+  touching. A full set drops its farthest range. No byte of a range is acknowledged before the data
+  reaches it without a gap, so the peer sends a dropped range again.
+- **Initial sequence numbers.** A connection starts at a 4 microsecond clock plus SipHash-2-4 of its
+  two addresses and ports under a 128-bit key. The key is given to the generator and never printed.
