@@ -190,16 +190,21 @@ processor time, and each time is judged by its best of five boots.
 
 Phase 12 has the guest engine, the guest object, and a ring 3 monitor and world manager that boot
 and clone Linux boxes from the reference image that `cargo xtask linux-image` builds. A box can own
-a PCI device behind the IOMMU and run it with Linux's own driver, which no hosted run has shown yet.
-`cargo xtask box-check --kvm` passed on December 21, 2026 at `d40312a2`: a stock Linux booted with
-VirtIO network and block, and sixteen clones of it ran without booting. With `--microvm` on the same
-hosted Xeon 6975P-C, one level of virtualization deeper than the microVM, three clones made with no
-other box running took 0.72 to 0.85 ms and the sixteen beside each other ran for 0.83 to 3.5 ms
-each. Sixteen Firecracker 1.19.0 restores of a 128 MiB guest took 2.3 to 4.3 ms.
+a PCI device behind the IOMMU and run it with Linux's own driver.
+`cargo xtask box-check --kvm` passed on December 21, 2026 at `6be1561d`, with VirtIO devices and
+with `--vmware-devices`. A stock Linux booted with network and block, sixteen clones of it ran
+without booting, and two boxes drove one NVMe controller in turn, the second after the first was
+killed. With `--microvm` on the same hosted Xeon 6975P-C, one level of virtualization deeper than
+the microVM, three clones made with no other box running took 0.86 to 1.00 ms and the sixteen
+beside each other ran for 0.86 to 4.4 ms each. Sixteen Firecracker 1.19.0 restores of a 128 MiB
+guest took 2.6 to 4.3 ms.
 `cargo xtask vmx-smoke` runs a small 64-bit guest through port access, interrupts, a freeze and
 four clones. Compiling the image does not exercise VMX. The phase qualifies when
-`cargo xtask box-check --kvm` also passes with `--vmware-devices`, `cargo xtask qualify-vmware
---boxes` accepts a fresh Workstation transcript and a driver world runs a passed-through device.
+`cargo xtask qualify-vmware --boxes` accepts a fresh Workstation transcript. Workstation offers a
+guest engine only while the Windows hypervisor is off.
+
+At `ab2f3913` the self-tests, the four-CPU boot, the boot, degraded, store, recovery and world checks
+and all six driver checks passed on hosted QEMU machines.
 
 At `c4b0202d`, `cargo xtask ci`, the four-CPU release boot and all six driver checks
 passed on QEMU. The release and debug self-tests and the four-CPU boot each passed 46/46.
