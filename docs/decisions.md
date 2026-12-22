@@ -2282,6 +2282,33 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-1011** `ReplyReceive` logs the status of its reply on its own. The world learns only that a
   reply was refused, but whether the reply right is spent depends on the caller outside, and a
   replay that guesses would give out different handles from then on.
+- **D-1026** A replay starts only from the snapshot object its log names. Each image draws a random
+  16-byte identity when it is captured or loaded, and `Start` carries it, so a log replays only
+  while the machine that recorded it still holds that snapshot. A digest of the image could replace
+  the identity later and let a stored image serve. Amends the `Start` record.
+- **D-1027** A replay takes the world key of the recording it repeats, the one exception to every
+  copied world drawing a new key. Handle values depend on the key, and a program may keep, compare
+  and send them. It is safe because a replay holds no live endpoint, device or shared memory, which
+  the code checks.
+- **D-1028** The outside peer of a replay is an endpoint with no peer, already closed, in the
+  reconnect slot the recording used. It is the one endpoint the log answers for.
+- **D-1029** `LogAdvance` serves both directions and each position keeps its owner: the kernel moves
+  what it has read, the root moves what it has handed over. A second operation would have repeated
+  the first.
+- **D-1030** A replay waits for log bytes only at the start of a turn or before it ends, until the
+  next `Time`, `Return` or `End` is there. A live follower therefore lags by one turn.
+- **D-1031** The log says which submissions waited, with `Pending`, and which pending slot each
+  completion came from, in the last word of the completion, which is zero everywhere but in the log.
+- **D-1032** Refusals the world did not decide (`NO_MEMORY`, `BUSY` and the nesting `LIMIT`) are
+  repeated from the log and not executed, since the machine around a replay differs from the one
+  that recorded.
+- **D-1033** A log that ends in a kill may end anywhere. A replay that meets that `End` is killed
+  too, and no fault is reported for it.
+- **D-1034** A dying recorded world logs only its `End`, because the answers a kill produces could
+  not be reproduced.
+- **D-1035** A recorded world cannot make a staged space. The reaper clears a closed one, and when
+  it does so decides whether a later seal answers `BUSY`, which a replay that does not sleep could
+  not repeat. Such a world cannot spawn, so it loses nothing.
 
 ## Build, gate and release
 
