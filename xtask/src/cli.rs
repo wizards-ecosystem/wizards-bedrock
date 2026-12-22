@@ -37,7 +37,8 @@ NOT IN CI:
     world-check --kvm time sixteen world clones and an NVMe resume on both block sizes
     world-probe       run the same functional checks and report times without qualification
     box-check --kvm   boot one Linux box, clone it sixteen times and require every answer;
-                      needs nested VMX and 2 GiB
+                      needs nested VMX and 2 GiB; with --microvm, first time snapshot restores
+                      of a Firecracker microVM on the same machine
     linux-image       build target/linux/ from pinned downloads: vmlinuz, initramfs, root.img
     linux-image-plan <bzImage> <RAM-MiB> [CMDLINE [INITRAMFS]]
                       plan a Linux kernel load and stage its boot parameters
@@ -67,6 +68,7 @@ OPTIONS:
     --four-cpus       test-boot: repeat the self-test boot with four processors
     --kvm             world-check: required, since the bars are for a real processor
                       box-check: required, since a guest needs the host's VMX
+    --microvm         box-check: also time microVM snapshot restores
     --per-cpu-pins    ipc-bench: use one world pin publication slot per processor
     --quiescent-pins  ipc-bench: reclaim after observing processor quiescence
     --part=K/N        model-check: run every Nth configuration, starting at the Kth
@@ -108,7 +110,9 @@ pub enum Task {
     NetCheck,
     StoreCheck,
     WorldCheck,
-    BoxCheck,
+    BoxCheck {
+        microvm: bool,
+    },
     WorldProbe,
     VmxSmoke,
     LinuxImage,
@@ -172,6 +176,7 @@ struct Options {
     four_cpus: bool,
     pins: Option<PinMode>,
     timings: bool,
+    microvm: bool,
     passthrough: Option<Vec<OsString>>,
 }
 
@@ -227,6 +232,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
             "--four-cpus" => options.four_cpus = true,
             "--kvm" => options.kvm = true,
             "--timings" => options.timings = true,
+            "--microvm" => options.microvm = true,
             "--per-cpu-pins" | "--quiescent-pins" => {
                 let pins = if flag == "--per-cpu-pins" {
                     PinMode::PerCpu
@@ -290,6 +296,9 @@ fn require_options_apply(name: &str, options: &Options) -> Result<()> {
     if options.timings && name != "e1000e-check" {
         bail!("`--timings` does not apply to `{name}`");
     }
+    if options.microvm && name != "box-check" {
+        bail!("`--microvm` does not apply to `{name}`");
+    }
     if options.message_format.is_some() && name != "check" {
         bail!("`--message-format` does not apply to `{name}`");
     }
@@ -334,7 +343,9 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "store-check" => Task::StoreCheck,
         "world-check" if options.kvm => Task::WorldCheck,
         "world-check" => bail!("`world-check` times the host's processor; pass `--kvm`"),
-        "box-check" if options.kvm => Task::BoxCheck,
+        "box-check" if options.kvm => Task::BoxCheck {
+            microvm: options.microvm,
+        },
         "box-check" => bail!("`box-check` runs guests on the host's VMX; pass `--kvm`"),
         "world-probe" => Task::WorldProbe,
         "linux-image" => Task::LinuxImage,

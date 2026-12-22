@@ -8,6 +8,7 @@ mod elf;
 mod image;
 mod json;
 mod linux_image;
+mod microvm;
 mod model;
 mod paths;
 mod platform_acpi;
@@ -70,7 +71,7 @@ pub fn run(task: Task) -> Result<()> {
         }
         Task::StoreCheck => tasks::store_check(&paths),
         Task::WorldCheck => exercise(&paths, Kernel::ShippedOnKvm, qemu::store::world::qualify),
-        Task::BoxCheck => qemu::boxes::check(&paths),
+        Task::BoxCheck { microvm } => qemu::boxes::check(&paths, microvm),
         Task::WorldProbe => exercise(&paths, Kernel::Shipped, qemu::store::world::probe),
         Task::LinuxImagePlan {
             image,

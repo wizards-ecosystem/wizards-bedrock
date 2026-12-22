@@ -5,7 +5,7 @@
 - `THIRD-PARTY-NOTICES.md`: the notices for the third-party components the shipped image
   contains.
 - `linux-image.txt`: one `name sha256 url source license` row for every input `cargo xtask
-  linux-image` downloads, with the place its source is published. Nothing here or in a release
+  linux-image` and `box-check --microvm` download, with the place its source is published. Nothing here or in a release
   redistributes those binaries, most of which are under the GPL, and neither may `target/linux/`.
 - `licenses/`: upstream license texts those notices cite.
 

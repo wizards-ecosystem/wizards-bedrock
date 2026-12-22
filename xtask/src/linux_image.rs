@@ -1,8 +1,8 @@
-mod archive;
-mod inputs;
+pub(crate) mod archive;
+pub(crate) mod inputs;
 mod oci;
 mod squashfs;
-mod tree;
+pub(crate) mod tree;
 
 use std::fs::File;
 use std::io::Read;

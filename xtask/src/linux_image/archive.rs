@@ -14,11 +14,20 @@ const CPIO_ALIGNMENT: usize = 4;
 pub(crate) fn gunzip(bytes: &[u8]) -> Result<Vec<u8>> {
     const HEADER: usize = 10;
     const TRAILER: usize = 8;
+    const NAMED: u8 = 1 << 3;
     ensure!(
-        bytes.starts_with(&[0x1f, 0x8b, 8, 0]) && bytes.len() > HEADER + TRAILER,
-        "not a plain gzip member"
+        bytes.starts_with(&[0x1f, 0x8b, 8]) && bytes.len() > HEADER + TRAILER,
+        "not a gzip member"
     );
-    let body = &bytes[HEADER..bytes.len() - TRAILER];
+    let mut body = &bytes[HEADER..bytes.len() - TRAILER];
+    match bytes[3] {
+        0 => {}
+        NAMED => {
+            let name = body.iter().position(|&byte| byte == 0);
+            body = &body[name.context("an endless gzip name")? + 1..];
+        }
+        other => bail!("unsupported gzip flags {other:#x}"),
+    }
     let output = decompress_to_vec(body)
         .map_err(|error| anyhow::anyhow!("inflating a gzip member: {error}"))?;
     let declared = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into()?);

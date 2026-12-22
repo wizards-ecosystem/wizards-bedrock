@@ -14,6 +14,7 @@ use super::{require_kvm, serial};
 use crate::cargo::Profile;
 use crate::image::{self, Kernel};
 use crate::linux_image;
+use crate::microvm;
 use crate::paths::{BOXES_BINARY, Paths, RunDirectory};
 
 pub(super) const MEDIA_NAME: &str = "boxes.img";
@@ -174,11 +175,14 @@ fn network(subject: u16) -> String {
     format!("net 10.0.2.{} {PEER}\n", 20 + subject)
 }
 
-pub(crate) fn check(paths: &Paths) -> Result<()> {
+pub(crate) fn check(paths: &Paths, microvm: bool) -> Result<()> {
     require_kvm()?;
     let mut installation = Installation::locate()?.on_kvm();
     installation.memory_mib = MEMORY_MIB;
     let images = artifacts(paths)?;
+    if microvm {
+        microvm::measure(paths, &images[1])?;
+    }
     let run = RunDirectory::create(paths)?;
     image::build_with_program(
         paths,
