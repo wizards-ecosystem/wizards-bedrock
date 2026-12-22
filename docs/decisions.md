@@ -704,6 +704,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   the boot; an origin held at 0 made such a world read less than its captured time. Counting in
   steps keeps any captured time in range, so a restore has no clock refusal, and one word needs no
   lock where an origin beside a base would.
+- **D-949** Correct the example in D-971. No path loads a world after a restart, since only kernel
+  memory names a saved world. The origin lies before the boot when a world of coarse precision is
+  captured in its first step after boot and restored before that step ends. The signed count also
+  serves the loads across boots that Phase 16 brings.
 - **D-505** The raw time right is a world's counter access, fixed at creation. The root holds it, so
   a grant has a source, and a child holds it only when its creator holds it and asks; a grant from a
   world without it is refused `DENIED`. Spawn binds a space with its world's access, each thread's

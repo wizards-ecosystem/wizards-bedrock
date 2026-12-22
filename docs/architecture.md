@@ -1408,8 +1408,8 @@ sequence lock. A raw world's page is the same.
 World time belongs to a world's clock, a `timepage::WorldClock` in the world's registry entry: host
 time minus the world's origin, the host time at which the world started rounded down to its
 precision, so it starts at 0 and never reveals host uptime. The clock holds the origin as a signed
-count of precision steps (`world_tree::Epoch`), because a world loaded from a volume may have run
-longer than this boot. Verus checks that a restored clock reads exactly the captured time, never
+count of precision steps (`world_tree::Epoch`), because a captured time is rounded up and so can
+exceed the time since boot when the precision is coarse. Verus checks that a restored clock reads exactly the captured time, never
 less afterwards, and that a deadline is the first host time at which the world reaches it. A world's precision is fixed when it is
 made: 1 ms for the root, and for a child its parent's or a coarser one its creator asks for. Every
 precision is the root's times a power of two (`timepage::is_ladder_precision`); `world::create`
