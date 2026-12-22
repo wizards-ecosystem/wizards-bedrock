@@ -2,7 +2,7 @@ use extension_form::{
     Checked, Hook, Instruction as Form, MAX_PROGRAM_BYTES, Operation, check, ingress,
 };
 
-use crate::{EbpfError, MAX_SLOTS, Reason, translate};
+use crate::{EbpfError, Reason, translate};
 
 type Slot = [u8; 8];
 
@@ -190,6 +190,16 @@ fn a_branch_compares_its_own_width_and_each_side_keeps_its_own_registers() {
     assert_eq!(passes(&join, &[0]), Ok(false), "the jump skips the 20");
     assert_eq!(passes(&join, &[1]), Ok(true), "the other side takes it");
     assert_eq!(passes(&join, &[]), Ok(false), "no byte ends the program");
+
+    let at_index = [
+        slot(0xbf, 6, 1, 0, 0),
+        slot(0x30, 0, 0, 0, 0),
+        slot(0x50, 0, 0, 0, 1),
+        EXIT,
+    ];
+    assert_eq!(passes(&at_index, &[1, 9, 0]), Ok(false), "byte 2 is zero");
+    assert_eq!(passes(&at_index, &[1, 0, 5]), Ok(true), "byte 2 is not");
+    assert_eq!(passes(&at_index, &[9]), Ok(false), "byte 10 is outside");
 }
 
 #[test]
@@ -233,20 +243,19 @@ fn a_read_of_nothing_a_backward_jump_and_an_endless_copy_are_refused() {
         "a jump into the second half of a constant"
     );
 
-    // Two ways through each of many steps.
+    // Four choices lead to sixteen copies of what follows them.
     let mut ways = vec![packet, load, constant(7, 0)];
-    while ways.len() + 4 < MAX_SLOTS {
-        ways.extend([slot(0x15, 0, 0, 1, 1), constant(7, 1)]);
-    }
+    ways.extend([slot(0x15, 0, 0, 1, 1), constant(7, 1)].repeat(4));
+    ways.extend([slot(0x0f, 7, 7, 0, 0)].repeat(100));
     ways.push(EXIT);
     assert!(
         matches!(
             passes(&ways, &[1]),
             Err(EbpfError::Refused {
-                reason: Reason::TooDeep | Reason::TooLong,
+                reason: Reason::TooLong,
                 ..
             })
         ),
-        "a program with more paths than any copy can hold"
+        "more copies than a program can hold"
     );
 }

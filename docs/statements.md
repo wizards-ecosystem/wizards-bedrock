@@ -541,8 +541,9 @@ in it.
   every other branch lands on an instruction of the same code. It executes at most the program's
   declared cost, because the emitter refuses an instruction whose code is longer than its cost.
 - **Translation of eBPF.** On every context and every frame shorter than 2^31 bytes, a program
-  translated from eBPF gives the verdict that the eBPF program gives, with the meaning RFC 9669 and the Linux documentation of
-  the packet loads give each instruction. An instruction outside the subset, an unused field that is
+  translated from eBPF gives the verdict that the eBPF program gives, with the meaning RFC 9669 and
+  the Linux documentation of the packet loads give each instruction, except that a load at a
+  negative offset is outside the frame. An instruction outside the subset, an unused field that is
   not zero and a read of a register that the path has not written are refused. On any bytes the
   translator ends after at most 448 slots and 1792 steps, does not recurse, allocate or panic, and
   writes nothing outside the caller's array. No check downstream relies on it.

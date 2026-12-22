@@ -2115,11 +2115,12 @@ instruction of 32 bits.
 | `LD_ABS`, `LD_IND` of 1, 2 or 4 bytes | `load` into r0, for `INGRESS` |
 | `EXIT` | `decide` |
 
-The packet loads are the legacy ones that socket filters use. They read network byte order and end the
-program with 0 when they leave the frame, which is what `load` does for `INGRESS`. As the Linux kernel
-documentation says, they need the context pointer in r6 and lose r1 to r5, so a later read of one of
-those is refused. The offset of `LD_IND` is the signed 32-bit sum of the register and `imm`. A negative
-sum lies outside the frame. Offset 0 is the first byte of the Ethernet header.
+The packet loads are the legacy ones that socket filters use. They read network byte order and end
+the program with 0 when they leave the frame, which is what `load` does for `INGRESS`. As the Linux
+kernel documentation says, they need the context pointer in r6 and lose r1 to r5, so a later read of
+one of those is refused. The offset of `LD_IND` is the signed 32-bit sum of the register and `imm`.
+A negative sum lies outside the frame; Linux gives some of them a second meaning, an offset from the
+network or link header, which is not offered. Offset 0 is the first byte of the Ethernet header.
 
 At its start r1 holds the context pointer and no other register holds anything. The pointer is not a
 number: it may be copied and may be the base of a context load, and any other use is refused. For
