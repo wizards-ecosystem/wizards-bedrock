@@ -7,8 +7,8 @@ use wost::mm::pool;
 use x86_paging::PAGE_SIZE;
 
 use super::{
-    BITS, Backing, Bitmap, Image, Page, Records, Saved, check_mapping, reserve, working_word,
-    working_word_mut,
+    BITS, Backing, Bitmap, HELD, Held, Image, Page, Records, Saved, check_mapping, reserve,
+    working_word, working_word_mut,
 };
 use crate::arena::{Local, Pages};
 use crate::memory::{Kind, MemoryObject, Payer, SealRefusal};
@@ -41,6 +41,24 @@ impl Image {
             let word = working_word(&self.accessed, page).ok_or(status::DEAD)?;
             out.u64(word)?;
         }
+        let held = self.held.get(0).map_or(&[][..], |held| &held.0);
+        out.u8(u8::try_from(held.iter().flatten().count()).map_err(|_| status::LIMIT)?)?;
+        for &(_, memory) in held.iter().flatten() {
+            let mapped = records.0.iter().position(|record| {
+                record.is_some_and(
+                    |r| matches!(r.backing, Backing::Object { memory: m, .. } if m == memory),
+                )
+            });
+            if let Some(position) = mapped {
+                out.u8(ALIAS)?;
+                out.u8(u8::try_from(position).map_err(|_| status::LIMIT)?)?;
+            } else {
+                out.u8(SEALED_READ)?;
+                let object = owner.memories.hold(memory).ok_or(status::DEAD)?;
+                out.u32(object.pages())?;
+                write_object(&object, out)?;
+            }
+        }
         Ok(())
     }
 
@@ -63,6 +81,7 @@ impl Image {
             owner: owner.node(),
             records: Pages::build(&mut frames, 1),
             accessed: Pages::build(&mut frames, 0),
+            held: Pages::EMPTY,
         };
         let records = image.records.get_mut(0).ok_or(status::DEAD)?;
         for i in 0..count {
@@ -83,7 +102,51 @@ impl Image {
                 return Err(status::BAD_BUFFER);
             }
         }
+        image.load_held(context, owner, input)?;
         Ok(image)
+    }
+
+    fn load_held(
+        &mut self,
+        context: &mut ThreadContext,
+        owner: &World,
+        input: &mut impl Read,
+    ) -> Result<(), u32> {
+        let count = usize::from(input.u8()?);
+        if count > HELD {
+            return Err(status::BAD_BUFFER);
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let mut frames = pool::earmark(context, owner.arena(), Pages::<Held>::frames_for(1))
+            .map_err(|_| status::NO_MEMORY)?;
+        self.held = Pages::build(&mut frames, 1);
+        let records = self.records.get(0).ok_or(status::DEAD)?;
+        let held = self.held.get_mut(0).ok_or(status::DEAD)?;
+        for slot in &mut held.0[..count] {
+            let memory = match input.u8()? {
+                ALIAS => {
+                    let position = usize::from(input.u8()?);
+                    let (memory, state) = Saved::alias_object(&records.0, position)?;
+                    if state != ObjectState::SealedRead {
+                        return Err(status::BAD_BUFFER);
+                    }
+                    owner.memories.acquire(memory).map_err(|_| status::LIMIT)?;
+                    memory
+                }
+                SEALED_READ => {
+                    let pages = input.u32()?;
+                    if pages == 0 {
+                        return Err(status::BAD_BUFFER);
+                    }
+                    read_object(context, owner, input, pages, ObjectState::SealedRead)?
+                }
+                _ => return Err(status::BAD_BUFFER),
+            };
+            *slot = Some((memory, memory));
+        }
+        Ok(())
     }
 
     pub(crate) fn shared_addresses(&self) -> Result<[u64; 3], u32> {

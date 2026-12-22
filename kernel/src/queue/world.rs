@@ -6,8 +6,10 @@ use world_tree::{Limits, NodeRef};
 use wost::arch::current::cpu::CounterAccess;
 
 use super::{PendingKind, Process, Queue, answer, refuse, unresolved};
+use crate::arena::Local;
+use crate::handle::HandleError;
 use crate::object::ObjectRef;
-use crate::world::snapshot;
+use crate::world::snapshot::{self, Snapshot};
 use crate::world::{KillRefusal, Killer, Refusal, Request, Time};
 
 const RIGHTS: Rights = Rights::DUPLICATE
@@ -49,13 +51,12 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
                 snapshot::save(process.context, process.world, local)
                     .map(|(saved, bytes)| (ObjectRef::Snapshot(saved), Rights::SPAWN, bytes))
             } else {
-                let restore = if submission.opcode == Opcode::WorldClone {
-                    snapshot::instantiate
+                let restored = if submission.opcode == Opcode::WorldClone {
+                    clone(&mut process, local, submission.second)
                 } else {
-                    snapshot::load
+                    snapshot::load(process.context, process.world, local)
                 };
-                restore(process.context, process.world, local)
-                    .map(|(node, identity)| (ObjectRef::World(node), RIGHTS, identity))
+                restored.map(|(node, identity)| (ObjectRef::World(node), RIGHTS, identity))
             }
         }
         Opcode::WorldProcess => {
@@ -100,6 +101,38 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
             refuse(token, status::BAD_HANDLE)
         }
     }
+}
+
+// `second` is 0 or an endpoint handle that leaves the caller's table only with the new world.
+fn clone(
+    process: &mut Process<'_, '_>,
+    snapshot: Local<Snapshot>,
+    second: u64,
+) -> Result<(NodeRef, u64), u32> {
+    if second == 0 {
+        return snapshot::instantiate(process.context, process.world, snapshot, None);
+    }
+    let named = [(second, snapshot::reconnect_rights(process.world, snapshot)?)];
+    let mut moved = [None];
+    process
+        .table
+        .take(process.context, &named, &mut moved)
+        .map_err(|error| match error {
+            HandleError::Denied => status::DENIED,
+            error => unresolved(error),
+        })?;
+    let restored = match moved {
+        [Some((ObjectRef::Endpoint(endpoint), _))] => {
+            snapshot::instantiate(process.context, process.world, snapshot, Some(endpoint))
+        }
+        _ => Err(status::DENIED),
+    };
+    if restored.is_ok() {
+        process.table.erase(process.context, &named);
+    } else {
+        process.table.restore(process.context, &named);
+    }
+    restored
 }
 
 pub(super) fn diff(process: Process<'_, '_>, submission: Submission) -> Completion {

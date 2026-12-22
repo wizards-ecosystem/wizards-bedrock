@@ -107,6 +107,12 @@ impl WorldClock {
         served
     }
 
+    // Rounded up, so a clone that starts from it reads no time before its origin's last reading.
+    pub(crate) fn captured_ns(&self) -> u64 {
+        self.to_world_ns(time::now_ns())
+            .next_multiple_of(self.precision_ns())
+    }
+
     // The only way a world time becomes host time: rounded up to a served value, `u64::MAX` kept.
     pub(crate) fn to_host_ns(&self, world_ns: u64) -> u64 {
         let precision = self.precision_ns();

@@ -473,9 +473,18 @@ pub(crate) fn recovery_deadline(now: u64) -> Option<u64> {
     (owns_clock() && revoked_at().is_some()).then(|| now.saturating_add(WATCHDOG_NS))
 }
 
-#[cfg(feature = "vmx-smoke")]
 pub(crate) fn counter_hz() -> u64 {
     TSC_HZ.load(Ordering::Relaxed)
+}
+
+pub(crate) fn counter_ticks(ns: u64) -> u64 {
+    published().invert(ns)
+}
+
+// The least reading of the processor's counter at which `now_ns` answers at least this.
+pub(crate) fn counter_at(ns: u64) -> u64 {
+    let ticks = counter_ticks(ns);
+    ORIGIN.load(Ordering::Relaxed).saturating_add(ticks)
 }
 
 pub(crate) fn uptime_ms() -> u64 {

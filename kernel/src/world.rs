@@ -21,6 +21,7 @@ use wost::sync::{Leaf, SpinLock};
 
 use crate::arena::Pool;
 use crate::channel::Endpoint;
+use crate::guest::Guests;
 use crate::handle::Table;
 use crate::memory::{CodeQuota, MemoryObject};
 use crate::process::{Observation, Process, ProcessRef};
@@ -123,6 +124,7 @@ pub(crate) struct World {
     pub(crate) observations: ObservationPool,
     pub(crate) memories: MemoryPool,
     pub(crate) staged: StagedPool,
+    pub(crate) guests: Guests,
 }
 
 pub(crate) type TablePool = Pool<Table, 16>;
@@ -182,6 +184,7 @@ impl World {
             observations: Pool::new(),
             memories: Pool::new(),
             staged: Pool::new(),
+            guests: Guests::new(),
         }
     }
 
@@ -281,6 +284,7 @@ impl World {
         self.observations.close();
         self.memories.close();
         self.staged.close();
+        self.guests.close();
         self.threads.close();
     }
 

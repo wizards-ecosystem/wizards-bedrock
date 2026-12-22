@@ -8,7 +8,7 @@ use crate::Limits;
 pub const BYTES: usize = 65;
 
 #[verus_verify]
-pub(crate) const MAGIC: [u8; 8] = *b"WZWORLD4";
+pub(crate) const MAGIC: [u8; 8] = *b"WZWORLD5";
 
 #[verus_verify]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

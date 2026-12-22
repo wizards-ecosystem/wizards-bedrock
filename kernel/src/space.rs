@@ -18,7 +18,7 @@ mod image;
 mod private;
 pub(crate) mod staged;
 
-pub(crate) use image::Image;
+pub(crate) use image::{HELD, Image};
 use private::PrivatePage;
 pub(crate) use staged::{Absent, Staged};
 

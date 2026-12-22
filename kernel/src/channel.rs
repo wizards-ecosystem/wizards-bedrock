@@ -591,8 +591,8 @@ pub(crate) fn admits(there: &World, here: NodeRef, moved: &Moved) -> bool {
 }
 
 // A memory object leaves its world only when shareable and only from its owner, a world or code
-// quota handle enters only that world or an ancestor, and a staged space or a process handle stays
-// home.
+// quota handle enters only that world or an ancestor, and a staged space, a process or a
+// guest handle stays home.
 fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
     from == there.node()
         || match object {
@@ -601,6 +601,7 @@ fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
             | ObjectRef::Space(_)
             | ObjectRef::Process(_)
             | ObjectRef::Snapshot(_)
+            | ObjectRef::Guest(_)
             | ObjectRef::ImageStore
             | ObjectRef::Console
             | ObjectRef::Input => false,

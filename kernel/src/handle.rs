@@ -8,7 +8,8 @@ use wost::mm::slab::{Blank, Hold, Refusal, Removal};
 use wost::sync::SpinLock;
 
 use crate::arena::{Local, Pages};
-use crate::object::ObjectRef;
+use crate::channel::Endpoint;
+use crate::object::{ObjectRef, ObjectType};
 use crate::rank;
 use crate::thread::ThreadContext;
 use crate::world::{World, registry};
@@ -425,6 +426,22 @@ impl TableRef {
             reserved.left += 1;
         }
         Ok(reserved)
+    }
+
+    // Fills the empty reconnect slot of a table no thread can use yet, under the rights it kept.
+    pub(crate) fn reconnect(
+        self,
+        context: &mut ThreadContext,
+        index: u32,
+        endpoint: Local<Endpoint>,
+    ) {
+        let filled = self.hold().and_then(|(_, table)| {
+            let mut pages = table.entries.lock(context);
+            let (held, _) = entry_mut(&mut pages, index)?.held.as_mut()?;
+            (*held == ObjectRef::Dead(ObjectType::Endpoint))
+                .then(|| *held = ObjectRef::Endpoint(endpoint))
+        });
+        assert!(filled.is_some(), "a restored table lost its reconnect slot");
     }
 
     // The process's reference goes; the table and every reference it holds go with the last one.

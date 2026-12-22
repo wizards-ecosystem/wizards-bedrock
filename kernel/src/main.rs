@@ -19,6 +19,7 @@ mod dev;
 mod devfs;
 mod e1000e;
 mod fs;
+mod guest;
 mod handle;
 mod input;
 mod interrupts;

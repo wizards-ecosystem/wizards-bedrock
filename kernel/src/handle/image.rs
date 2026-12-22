@@ -1,29 +1,40 @@
 use core::sync::atomic::Ordering;
 
-use handle_space::snapshot::{Binding, Restoration, Saved};
+use handle_space::snapshot::{Allowed, Binding, Reference, Restoration, Saved};
 use handle_space::{Entry as Generation, Mixer, Quota, SLOTS};
 use memory_object::ObjectState;
 use native_abi::Rights;
 use native_abi::ring::status;
+use wost::arch::current::vmx::GuestImage;
 use wost::mm::pool::{self, Earmark};
 use wost::mm::slab::Blank;
 
 use super::{Table, TableRef, entry_mut};
-use crate::arena::Pages;
-use crate::memory::Kind;
-use crate::object::ObjectRef;
-use crate::space::Space;
+use crate::arena::{Local, Pages};
+use crate::memory::{Kind, MemoryObject, SEALED_RIGHTS};
+use crate::object::{ObjectRef, ObjectType};
+use crate::space::{HELD, Image, Space};
 use crate::thread::ThreadContext;
 use crate::world::World;
 use crate::world::archive::{Read, Write};
+use crate::{channel, guest};
 
 const SLOTS_PER_BLOCK: u32 = 128;
-const ALLOWED: u32 = Kind::Sealable.rights().bits();
+const ALLOWED: Allowed = Allowed {
+    writable: Kind::Sealable.rights().bits(),
+    sealed: SEALED_RIGHTS.bits(),
+    guest: guest::RIGHTS.bits(),
+    endpoint: channel::RIGHTS.bits(),
+};
 const EMPTY: Saved = Saved {
     tag: 0,
     generation: 0,
-    memory: None,
+    held: None,
 };
+
+const WRITABLE: u8 = 1;
+const SEALED: u8 = 2;
+const ENDPOINT: u8 = 3;
 
 #[derive(Debug)]
 struct Block([Saved; SLOTS_PER_BLOCK as usize]);
@@ -37,6 +48,7 @@ pub(crate) struct TableImage {
     mixer: Mixer,
     capacity: u32,
     blocks: Pages<Block>,
+    guest: Option<GuestImage>,
 }
 
 impl TableImage {
@@ -53,6 +65,7 @@ impl TableImage {
             mixer,
             capacity,
             blocks: Pages::build(&mut earmark, count),
+            guest: None,
         })
     }
 
@@ -72,38 +85,68 @@ impl TableImage {
         Ok(block.0[(index % SLOTS_PER_BLOCK) as usize])
     }
 
+    // The slot a clone fills with an endpoint, and the rights it kept.
+    pub(crate) fn reconnect_slot(&self) -> Option<(u32, Rights)> {
+        (0..self.capacity).find_map(|index| match self.get(index).ok()?.held {
+            Some((Reference::Endpoint, rights)) => Some((index, Rights::from_bits(rights)?)),
+            _ => None,
+        })
+    }
+
     pub(crate) fn capture(
         context: &mut ThreadContext,
         owner: &World,
         from: &World,
         table: &Table,
-        space: &mut Space,
+        (space, saved): (&mut Space, &mut Image),
     ) -> Result<Self, u32> {
         let mut image = Self::build(context, owner, table.mixer, table.capacity)?;
-        let mut entries = table.entries.lock(context);
         let counts = table.counts.load(Ordering::Acquire);
         if Quota::reserved(counts) != 0 {
             return Err(status::BUSY);
         }
         let mut check = Restoration::new(table.capacity, ALLOWED);
         for index in 0..table.capacity {
-            let entry = entry_mut(&mut entries, index).ok_or(status::DEAD)?;
-            let memory = match (entry.generation, entry.held) {
-                (Generation::Moving(_), _) => return Err(status::BUSY),
-                (_, None) => None,
-                (_, Some((ObjectRef::Memory(local), rights))) => {
-                    let object = from.memories.hold(local).ok_or(status::DEAD)?;
-                    if object.kind() != Kind::Sealable || object.state() != ObjectState::Writable {
-                        return Err(status::DENIED);
-                    }
-                    let record = space.memory_record(local).ok_or(status::DENIED)?;
-                    Some((record, rights.bits()))
+            // The world is frozen, so an entry stays what this copy of it says.
+            let (generation, held) = {
+                let mut entries = table.entries.lock(context);
+                let entry = entry_mut(&mut entries, index).ok_or(status::DEAD)?;
+                (entry.generation, entry.held)
+            };
+            if let Generation::Moving(_) = generation {
+                return Err(status::BUSY);
+            }
+            let held = match held {
+                None => None,
+                Some((object, rights)) => {
+                    let reference = match object {
+                        ObjectRef::Memory(local) => {
+                            let object = from.memories.hold(local).ok_or(status::DEAD)?;
+                            match (object.kind(), object.state()) {
+                                (Kind::Sealable, ObjectState::Writable) => Reference::Writable(
+                                    space.memory_record(local).ok_or(status::DENIED)?,
+                                ),
+                                (Kind::Sealable, ObjectState::SealedRead) => Reference::Sealed(
+                                    saved.hold_sealed(context, owner, from, space, local)?,
+                                ),
+                                _ => return Err(status::DENIED),
+                            }
+                        }
+                        ObjectRef::Guest(local) => {
+                            image.guest = Some(guest::freeze(context, owner, from, local)?);
+                            Reference::Guest
+                        }
+                        ObjectRef::Endpoint(_) | ObjectRef::Dead(ObjectType::Endpoint) => {
+                            Reference::Endpoint
+                        }
+                        _ => return Err(status::DENIED),
+                    };
+                    Some((reference, rights.bits()))
                 }
-                _ => return Err(status::DENIED),
             };
             let binding = Binding {
-                entry: entry.generation,
-                memory,
+                entry: generation,
+                held,
             };
             *image.slot(index)? = check.capture(index, binding).ok_or(status::DENIED)?;
         }
@@ -122,8 +165,19 @@ impl TableImage {
             if saved.tag <= 1 {
                 out.u64(saved.generation)?;
             }
-            if let Some((record, rights)) = saved.memory {
-                out.u8(record)?;
+            if let Some((reference, rights)) = saved.held {
+                match reference {
+                    Reference::Writable(record) => {
+                        out.u8(WRITABLE)?;
+                        out.u8(record)?;
+                    }
+                    Reference::Sealed(index) => {
+                        out.u8(SEALED)?;
+                        out.u8(index)?;
+                    }
+                    Reference::Endpoint => out.u8(ENDPOINT)?,
+                    Reference::Guest => return Err(status::DENIED),
+                }
                 out.u32(rights)?;
             }
         }
@@ -145,14 +199,22 @@ impl TableImage {
         let mut check = Restoration::new(capacity, ALLOWED);
         for index in 0..capacity {
             let tag = input.u8()?;
+            let generation = if tag <= 1 { input.u64()? } else { 0 };
+            let held = if tag == 1 {
+                let reference = match input.u8()? {
+                    WRITABLE => Reference::Writable(input.u8()?),
+                    SEALED => Reference::Sealed(input.u8()?),
+                    ENDPOINT => Reference::Endpoint,
+                    _ => return Err(status::BAD_BUFFER),
+                };
+                Some((reference, input.u32()?))
+            } else {
+                None
+            };
             let saved = Saved {
                 tag,
-                generation: if tag <= 1 { input.u64()? } else { 0 },
-                memory: if tag == 1 {
-                    Some((input.u8()?, input.u32()?))
-                } else {
-                    None
-                },
+                generation,
+                held,
             };
             check.install(index, saved).ok_or(status::BAD_BUFFER)?;
             *image.slot(index)? = saved;
@@ -166,39 +228,74 @@ impl TableImage {
 
     pub(crate) fn restore(
         &self,
+        context: &mut ThreadContext,
         earmark: &mut Earmark,
-        world: &World,
-        space: &mut Space,
+        (owner, world): (&World, &World),
+        (space, saved): (&mut Space, &Image),
         mixer: Mixer,
     ) -> Result<TableRef, u32> {
         if self.capacity != world.handles() {
             return Err(status::BAD_BUFFER);
         }
         let mut table = Table::new(earmark, mixer, self.capacity);
-        if let Err(reason) = self.populate(&mut table, world, space) {
+        if let Err(reason) = self.populate(context, &mut table, (owner, world), (space, saved)) {
             table.drain(world);
             return Err(reason);
         }
         Ok(TableRef::insert(earmark, world.node(), world, table))
     }
 
-    fn populate(&self, table: &mut Table, world: &World, space: &mut Space) -> Result<(), u32> {
+    fn populate(
+        &self,
+        context: &mut ThreadContext,
+        table: &mut Table,
+        (owner, world): (&World, &World),
+        (space, saved): (&mut Space, &Image),
+    ) -> Result<(), u32> {
         let mut restoration = Restoration::new(self.capacity, ALLOWED);
+        let mut sealed: [Option<Local<MemoryObject>>; HELD] = [None; HELD];
         let entries = table.entries.get_mut();
         for index in 0..self.capacity {
             let entry = entry_mut(entries, index).ok_or(status::DEAD)?;
             let restored = restoration
                 .install(index, self.get(index)?)
                 .ok_or(status::BAD_BUFFER)?;
-            if let Some((record, rights)) = restored.memory {
+            if let Some((reference, rights)) = restored.held {
                 let rights = Rights::from_bits(rights).ok_or(status::BAD_BUFFER)?;
-                let local = space.record_memory(record).ok_or(status::BAD_BUFFER)?;
-                let memory = world.memories.hold(local).ok_or(status::DEAD)?;
-                if memory.kind() != Kind::Sealable || memory.state() != ObjectState::Writable {
-                    return Err(status::DENIED);
-                }
-                world.memories.acquire(local).map_err(|_| status::LIMIT)?;
-                entry.held = Some((ObjectRef::Memory(local), rights));
+                let object = match reference {
+                    Reference::Writable(record) => {
+                        let local = space.record_memory(record).ok_or(status::BAD_BUFFER)?;
+                        let memory = world.memories.hold(local).ok_or(status::DEAD)?;
+                        if memory.kind() != Kind::Sealable
+                            || memory.state() != ObjectState::Writable
+                        {
+                            return Err(status::DENIED);
+                        }
+                        world.memories.acquire(local).map_err(|_| status::LIMIT)?;
+                        ObjectRef::Memory(local)
+                    }
+                    Reference::Sealed(index) => {
+                        let seat = sealed
+                            .get_mut(usize::from(index))
+                            .ok_or(status::BAD_BUFFER)?;
+                        let local = match *seat {
+                            Some(local) => {
+                                world.memories.acquire(local).map_err(|_| status::LIMIT)?;
+                                local
+                            }
+                            None => {
+                                *seat.insert(saved.restore_sealed(context, owner, world, index)?)
+                            }
+                        };
+                        ObjectRef::Memory(local)
+                    }
+                    Reference::Guest => {
+                        let image = self.guest.as_ref().ok_or(status::BAD_BUFFER)?;
+                        ObjectRef::Guest(guest::restore(context, world, image)?)
+                    }
+                    Reference::Endpoint => ObjectRef::Dead(ObjectType::Endpoint),
+                };
+                entry.held = Some((object, rights));
             }
             entry.generation = restored.entry;
         }

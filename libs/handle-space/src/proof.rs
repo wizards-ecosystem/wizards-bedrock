@@ -6,7 +6,7 @@ use vstd::prelude::*;
 use crate::Entry;
 use crate::snapshot::Restoration;
 #[cfg(verus_only)]
-use crate::snapshot::{Binding, Saved};
+use crate::snapshot::{Allowed, Binding, Reference, Saved};
 use crate::{Mixer, Slot};
 
 verus! {
@@ -175,7 +175,7 @@ pub open spec fn charged_below(bits: u64, limit: usize) -> bool {
 }
 
 pub open spec fn corresponds(saved: Saved, restored: Binding) -> bool {
-    &&& saved.memory == restored.memory
+    &&& saved.held == restored.held
     &&& match restored.entry {
         Entry::Free(g) => saved.tag == 0 && saved.generation == g,
         Entry::Live(g) => saved.tag == 1 && saved.generation == g,
@@ -196,17 +196,27 @@ impl Restoration {
         &&& quota_reserved(self.counts) == 0
     }
 
-    pub open(crate) spec fn starts(self, capacity: u32, allowed: u32) -> bool {
+    pub open(crate) spec fn starts(self, capacity: u32, allowed: Allowed) -> bool {
         &&& self.capacity == capacity && self.allowed == allowed
         &&& self.next == 0 && self.counts == 0 && self.seen == 0
+        &&& !self.guest && !self.endpoint
+    }
+
+    pub open(crate) spec fn admits(self, reference: Reference, rights: u32) -> bool {
+        match reference {
+            Reference::Writable(record) => record < 64 && !claimed(self.seen, record)
+                && rights & self.allowed.writable == rights,
+            Reference::Sealed(index) => index < 64 && rights & self.allowed.sealed == rights,
+            Reference::Guest => !self.guest && rights & self.allowed.guest == rights,
+            Reference::Endpoint => !self.endpoint && rights & self.allowed.endpoint == rights,
+        }
     }
 
     pub open(crate) spec fn accepts(self, index: u32, saved: Saved) -> bool {
         &&& index == self.next && index < self.capacity <= crate::SLOTS
         &&& saved.generation < 0x1000_0000_0000
-        &&& match saved.memory {
-            Some((record, rights)) => saved.tag == 1 && record < 64
-                && !claimed(self.seen, record) && rights & self.allowed == rights,
+        &&& match saved.held {
+            Some((reference, rights)) => saved.tag == 1 && self.admits(reference, rights),
             None => saved.tag == 0 || (saved.tag == 2 && saved.generation == 0),
         }
     }
@@ -221,7 +231,11 @@ impl Restoration {
             + if result.entry is Free { 0int } else { 1int }
         &&& forall|record: u8| record < 64 ==> #[trigger] claimed(next.seen, record)
             == (claimed(self.seen, record)
-                || (result.memory matches Some((primary, _)) && primary == record))
+                || (result.held matches Some((Reference::Writable(primary), _))
+                    && primary == record))
+        &&& next.guest == (self.guest || (result.held matches Some((Reference::Guest, _))))
+        &&& next.endpoint
+            == (self.endpoint || (result.held matches Some((Reference::Endpoint, _))))
     }
 
     pub open(crate) spec fn finished(self) -> Option<u64> {

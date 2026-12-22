@@ -270,7 +270,7 @@ pub(crate) enum SealRefusal {
 enum FramePages {
     Mutable(SpinLock<rank::Object, Pages<Block>>),
     Sealed(Pages<Block>),
-    Executable(Source),
+    Borrowed(Source),
     Cow(SpinLock<rank::Object, CowPages>),
 }
 
@@ -478,7 +478,7 @@ impl FramePages {
         match self {
             Self::Mutable(lock) => lock.get_mut(),
             Self::Sealed(blocks) => blocks,
-            Self::Executable(_) | Self::Cow(_) => {
+            Self::Borrowed(_) | Self::Cow(_) => {
                 panic!("a borrowed or inherited object has no directly mutable frames")
             }
         }
@@ -490,7 +490,7 @@ impl FramePages {
         inspect: impl FnOnce(&Pages<Block>) -> R,
     ) -> R {
         match self {
-            Self::Executable(source) => source.reach().frames.read(context, inspect),
+            Self::Borrowed(source) => source.reach().frames.read(context, inspect),
             Self::Sealed(blocks) => inspect(blocks),
             Self::Mutable(lock) => match context {
                 Some(context) => inspect(&lock.lock(context)),
@@ -539,7 +539,7 @@ impl FramePages {
                     }
                 }
             }
-            Self::Sealed(_) | Self::Executable(_) => None,
+            Self::Sealed(_) | Self::Borrowed(_) => None,
         }
     }
 
@@ -632,15 +632,47 @@ impl MemoryObject {
         }
         let state = StateWord::from_bits(source.state.load(Ordering::Acquire))?
             .inherit_executable(source.pages, debited, source.within(to.colours()))?;
-        Some(Self {
+        Some(source.borrow(Source::acquire(from, memory)?, state, Some(payer)))
+    }
+
+    // A read-only object of `to` over the frames `from` keeps sealed.
+    pub(crate) fn inherit_sealed(from: &World, to: &World, memory: Local<Self>) -> Option<Self> {
+        if from.node() == to.node() || !to.scheduler_path().contains(from.node()) {
+            return None;
+        }
+        let source = from.memories.hold(memory)?;
+        let state = StateWord::from_bits(source.state.load(Ordering::Acquire))?;
+        if source.kind != Kind::Sealable
+            || state.state() != ObjectState::SealedRead
+            || !source.within(to.colours())
+        {
+            return None;
+        }
+        Some(source.borrow(Source::acquire(from, memory)?, state, None))
+    }
+
+    fn borrow(&self, source: Source, state: StateWord, charged: Option<NodeRef>) -> Self {
+        Self {
             state: AtomicU64::new(state.bits()),
             sealed_colours: AtomicU64::new(0),
-            kind: source.kind,
-            pages: source.pages,
-            frames: FramePages::Executable(Source::acquire(from, memory)?),
-            charged: SpinLock::new(Some(payer)),
+            kind: self.kind,
+            pages: self.pages,
+            frames: FramePages::Borrowed(source),
+            charged: SpinLock::new(charged),
             mappers: SpinLock::new(Mappers::new(0, Pages::EMPTY)),
-        })
+        }
+    }
+
+    // The object of `owner` whose frames this read-only object borrows.
+    pub(crate) fn borrowed_from(&self, owner: NodeRef) -> Option<Local<Self>> {
+        match &self.frames {
+            FramePages::Borrowed(Source(source))
+                if source.world == owner && self.state() == ObjectState::SealedRead =>
+            {
+                Some(source.memory)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn writable_page(&mut self, page: u32) -> &mut ArenaFrame {
@@ -1379,7 +1411,7 @@ impl Drop for MemoryObject {
         let blocks = match &mut self.frames {
             FramePages::Mutable(lock) => Some(lock.get_mut()),
             FramePages::Sealed(blocks) => Some(blocks),
-            FramePages::Executable(_) => None,
+            FramePages::Borrowed(_) => None,
             FramePages::Cow(lock) => match lock.get_mut() {
                 CowPages::Shared(backing) => Some(&mut backing.spare),
                 CowPages::Owned(blocks) => Some(blocks),

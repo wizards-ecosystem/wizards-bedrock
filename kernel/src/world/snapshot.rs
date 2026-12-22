@@ -1,3 +1,4 @@
+use native_abi::Rights;
 use native_abi::ring::status;
 use world_tree::archive::{self, Format, Header};
 use world_tree::{Installation, Limits, NodeRef, WorldState};
@@ -8,6 +9,7 @@ use wost::mm::slab::Blank;
 use super::archive::{Archive, Read, Receipt, Size, Write};
 use super::{Request, Time, World, registry};
 use crate::arena::{Local, Pages, Pool};
+use crate::channel::{self, Endpoint, Peer};
 use crate::process::{Frozen, Observation, ObservationRef};
 use crate::thread::{ThreadContext, Unstarted};
 
@@ -173,7 +175,7 @@ pub(crate) fn capture(
     }
     let image = Image {
         request,
-        elapsed: clock.now_ns(),
+        elapsed: clock.captured_ns(),
         processes,
     };
     let mut earmark =
@@ -190,13 +192,30 @@ pub(crate) fn release(world: &World, local: Local<Snapshot>) {
     }
 }
 
+// An endpoint moves into the first process's reconnect slot, and stays the caller's on a refusal.
 pub(crate) fn instantiate(
     context: &mut ThreadContext,
     owner: &World,
     local: Local<Snapshot>,
+    endpoint: Option<Local<Endpoint>>,
 ) -> Result<(NodeRef, u64), u32> {
     with_snapshot(owner, local, |backing| match backing {
-        Backing::Resident(image) => image.instantiate(context, owner),
+        Backing::Resident(image) => image.instantiate(context, owner, endpoint),
+        Backing::Stored(_) => Err(status::DENIED),
+    })
+}
+
+// The rights an endpoint takes in the first process of a clone.
+pub(crate) fn reconnect_rights(owner: &World, local: Local<Snapshot>) -> Result<Rights, u32> {
+    with_snapshot(owner, local, |backing| match backing {
+        Backing::Resident(image) => {
+            let (_, rights) = image
+                .processes
+                .get(0)?
+                .reconnect_slot()
+                .ok_or(status::DENIED)?;
+            Ok(rights)
+        }
         Backing::Stored(_) => Err(status::DENIED),
     })
 }
@@ -225,7 +244,6 @@ pub(crate) fn save(
     owner: &World,
     local: Local<Snapshot>,
 ) -> Result<(Local<Snapshot>, u64), u32> {
-    super::archive::admit_store()?;
     let mut earmark =
         Pool::<Snapshot, 8>::earmark(context, owner.arena(), 1).map_err(|_| status::NO_MEMORY)?;
     let receipt = with_snapshot(owner, local, |backing| {
@@ -234,6 +252,7 @@ pub(crate) fn save(
         };
         let mut size = Size(0);
         image.save(&mut size)?;
+        super::archive::admit_store()?;
         let mut archive = Archive::new(context, owner, size)?;
         image.save(&mut archive)?;
         archive.publish()
@@ -258,7 +277,7 @@ pub(crate) fn load(
         let image = Image::load(context, owner, &mut archive)?;
         archive.finished()?;
         drop(archive);
-        image.instantiate(context, owner)
+        image.instantiate(context, owner, None)
     })
 }
 
@@ -351,6 +370,7 @@ impl Image {
         &self,
         context: &mut ThreadContext,
         owner: &World,
+        endpoint: Option<Local<Endpoint>>,
     ) -> Result<(NodeRef, u64), u32> {
         let node =
             super::create(context, owner.node(), self.request).map_err(|reason| match reason {
@@ -359,9 +379,11 @@ impl Image {
                 super::Refusal::Denied => status::DENIED,
                 super::Refusal::Dead => status::DEAD,
             })?;
-        let identity = self.restore(context, owner, node).inspect_err(|_| {
-            super::kill(node);
-        })?;
+        let identity = self
+            .restore(context, owner, node, endpoint)
+            .inspect_err(|_| {
+                super::kill(node);
+            })?;
         Ok((node, identity))
     }
 
@@ -370,6 +392,7 @@ impl Image {
         context: &mut ThreadContext,
         owner: &World,
         node: NodeRef,
+        endpoint: Option<Local<Endpoint>>,
     ) -> Result<u64, u32> {
         let identity = node.clone_identity().ok_or(status::LIMIT)?;
         let world = super::spawning(node).map_err(|_| status::DEAD)?;
@@ -377,17 +400,37 @@ impl Image {
             .ok_or(status::DEAD)?
             .inherit(self.elapsed, identity);
         let count = self.processes.installation.installed();
+        let mut first = None;
         let observations =
             Set::build(context, &world, count, world.limits, |context, index, _| {
-                let (observation, thread) = self
+                let (observation, thread, table) = self
                     .processes
                     .get(index)?
                     .restore(context, owner, &world, identity)?;
+                first.get_or_insert(table);
                 Ok(Restored {
                     observation,
                     pending: Some(thread),
                 })
             })?;
+        if let Some(endpoint) = endpoint {
+            let table = first.ok_or(status::DENIED)?;
+            let (index, _) = self
+                .processes
+                .get(0)?
+                .reconnect_slot()
+                .ok_or(status::DENIED)?;
+            let mut earmark = Endpoint::frames_for(1)
+                .and_then(|frames| pool::earmark(context, world.arena(), frames).ok())
+                .ok_or(status::NO_MEMORY)?;
+            let from = Peer {
+                world: owner.node(),
+                endpoint,
+            };
+            // The last step that can refuse, so a refusal leaves the endpoint where it was.
+            let moved = channel::rehome(&mut earmark, &world, from).ok_or(status::DEAD)?;
+            table.reconnect(context, index, moved);
+        }
         *world.restored.lock_leaf() = Some(observations);
         for index in 0..count {
             let thread = world

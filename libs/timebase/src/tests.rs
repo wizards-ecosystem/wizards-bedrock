@@ -4,6 +4,11 @@ use super::*;
 fn a_conversion_is_exact_and_survives_publication() {
     let elapsed = Timebase::nanoseconds(2_500_000_000).unwrap();
     assert_eq!(elapsed.convert(2_500_000_000), 1_000_000_000);
+    for ns in [0, 1, 7, 999_999_999, 86_400_000_000_123] {
+        let ticks = elapsed.invert(ns);
+        assert!(elapsed.convert(ticks) >= ns);
+        assert!(ticks == 0 || elapsed.convert(ticks - 1) < ns);
+    }
     assert_eq!(elapsed.elapsed(100, 99), 0);
     assert_eq!(elapsed.elapsed(100, 2_500_000_100), 1_000_000_000);
 

@@ -18,6 +18,7 @@ use wost::sync::{Leaf, SpinLock};
 
 use crate::arena::Local;
 use crate::channel::Endpoint;
+use crate::guest;
 use crate::handle::{HandleError, Table, TableRef};
 use crate::memory::MemoryObject;
 use crate::object::ObjectRef;
@@ -535,7 +536,8 @@ impl Queue {
                 .map(|generation| (generation, 0))
             }),
             Opcode::E1000eQueue => e1000e::queue(process, submission),
-            Opcode::GuestCreate | Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
+            Opcode::GuestCreate => Self::create_guest(process, submission),
+            Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
         })
     }
 
@@ -619,6 +621,24 @@ impl Queue {
             Err(ThreadRefusal::Limit) => refuse(token, status::LIMIT),
             Err(ThreadRefusal::NoMemory) => refuse(token, status::NO_MEMORY),
             Err(ThreadRefusal::Ended) => refuse(token, status::DEAD),
+        }
+    }
+
+    fn create_guest(process: Process<'_, '_>, submission: Submission) -> Completion {
+        let token = submission.token;
+        let Ok(reservation) = process.table_ref.reserve_slot() else {
+            return refuse(token, status::NO_HANDLE_SLOT);
+        };
+        let guest = match guest::create(process.context, process.world, submission.argument) {
+            Ok(local) => ObjectRef::Guest(local),
+            Err(code) => return refuse(token, code),
+        };
+        match reservation.install(process.context, guest, guest::RIGHTS, guest::RIGHTS) {
+            Ok(handle) => answer(token, handle),
+            Err(_) => {
+                guest.release(process.world);
+                refuse(token, status::BAD_HANDLE)
+            }
         }
     }
 
@@ -966,7 +986,7 @@ impl Fields {
             flags: 0,
         };
         Some(match opcode {
-            Opcode::Echo | Opcode::Timer | Opcode::Cancel => Self {
+            Opcode::Echo | Opcode::Timer | Opcode::Cancel | Opcode::GuestCreate => Self {
                 argument: true,
                 ..none
             },
@@ -1007,7 +1027,7 @@ impl Fields {
                 length: true,
                 ..none
             },
-            Opcode::VirtioNetworkAttach => Self {
+            Opcode::VirtioNetworkAttach | Opcode::WorldClone => Self {
                 handle: true,
                 second: true,
                 ..none
@@ -1034,7 +1054,6 @@ impl Fields {
             | Opcode::WorldFreeze
             | Opcode::WorldResume
             | Opcode::WorldSnapshot
-            | Opcode::WorldClone
             | Opcode::WorldSave
             | Opcode::WorldLoad
             | Opcode::Wait
@@ -1144,7 +1163,7 @@ impl Fields {
                 buffer: true,
                 ..none
             },
-            Opcode::GuestCreate | Opcode::Unknown(_) => return None,
+            Opcode::Unknown(_) => return None,
         })
     }
 

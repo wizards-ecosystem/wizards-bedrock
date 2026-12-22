@@ -92,6 +92,19 @@ impl Timebase {
         }
     }
 
+    // The least value `convert` takes to at least `converted`.
+    pub const fn invert(self, converted: u64) -> u64 {
+        if !self.is_calibrated() {
+            return u64::MAX;
+        }
+        let value = ((converted as u128) << self.shift).div_ceil(self.multiplier as u128);
+        if value > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            value as u64
+        }
+    }
+
     pub const fn elapsed(self, origin: u64, now: u64) -> u64 {
         self.convert(now.saturating_sub(origin))
     }

@@ -20,6 +20,17 @@ pub(crate) struct Image {
     owner: NodeRef,
     records: Pages<Records>,
     accessed: Pages<Bitmap>,
+    held: Pages<Held>,
+}
+
+// The read-only objects its handles name: each captured object and the owner's sealed copy.
+#[derive(Debug)]
+struct Held([Option<(Local<MemoryObject>, Local<MemoryObject>)>; HELD]);
+
+pub(crate) const HELD: usize = 64;
+
+impl Blank for Held {
+    const BLANK: Self = Self([None; HELD]);
 }
 
 #[derive(Debug)]
@@ -235,6 +246,7 @@ impl Image {
             owner: owner.node(),
             records: Pages::build(&mut earmark, 1),
             accessed: Pages::build(&mut earmark, blocks),
+            held: Pages::EMPTY,
         };
         let records = image.records.get_mut(0).ok_or(status::DEAD)?;
         let mut page = 0;
@@ -283,8 +295,9 @@ impl Image {
                                 context, from, owner, memory, 1, seal, owner,
                             )?)
                         } else {
-                            let same = preceding
-                                .and_then(|image| image.matching(owner, record.extent, &source));
+                            let same = source
+                                .borrowed_from(owner.node())
+                                .or_else(|| preceding?.matching(owner, record.extent, &source));
                             let saved = if let Some(local) = same {
                                 owner.memories.acquire(local).map_err(|_| status::LIMIT)?;
                                 local
@@ -335,6 +348,68 @@ impl Image {
             });
         }
         Ok(image)
+    }
+
+    // The index of the owner's copy of a read-only object a handle of the captured process names.
+    pub(crate) fn hold_sealed(
+        &mut self,
+        context: &mut ThreadContext,
+        owner: &World,
+        from: &World,
+        space: &mut Space,
+        memory: Local<MemoryObject>,
+    ) -> Result<u8, u32> {
+        if self.held.get(0).is_none() {
+            let mut earmark = pool::earmark(context, owner.arena(), Pages::<Held>::frames_for(1))
+                .map_err(|_| status::NO_MEMORY)?;
+            self.held = Pages::build(&mut earmark, 1);
+        }
+        let held = &mut self.held.get_mut(0).ok_or(status::DEAD)?.0;
+        let index = held
+            .iter()
+            .position(|slot| slot.is_none_or(|(source, _)| source == memory))
+            .ok_or(status::LIMIT)?;
+        if held[index].is_none() {
+            let source = from.memories.hold(memory).ok_or(status::DEAD)?;
+            let mapped = space
+                .memory_record(memory)
+                .and_then(|record| self.records.get(0)?.0.get(usize::from(record))?.as_ref())
+                .and_then(|record| match record.backing {
+                    Backing::Object { memory, .. } => Some(memory),
+                    _ => None,
+                });
+            let saved = if let Some(saved) = mapped.or_else(|| source.borrowed_from(owner.node())) {
+                owner.memories.acquire(saved).map_err(|_| status::LIMIT)?;
+                saved
+            } else {
+                let state = ObjectState::SealedRead;
+                duplicate(context, from, owner, memory, source.pages(), state, owner)?
+            };
+            held[index] = Some((memory, saved));
+        }
+        u8::try_from(index).map_err(|_| status::LIMIT)
+    }
+
+    pub(crate) fn restore_sealed(
+        &self,
+        context: &mut ThreadContext,
+        owner: &World,
+        to: &World,
+        index: u8,
+    ) -> Result<Local<MemoryObject>, u32> {
+        let (_, memory) = self
+            .held
+            .get(0)
+            .and_then(|held| *held.0.get(usize::from(index))?)
+            .ok_or(status::BAD_BUFFER)?;
+        if let Some(object) = MemoryObject::inherit_sealed(owner, to, memory) {
+            let mut earmark =
+                MemoryPool::earmark(context, to.arena(), 1).map_err(|_| status::NO_MEMORY)?;
+            return Ok(to.memories.insert(&mut earmark, || object));
+        }
+        let pages = owner.memories.hold(memory).ok_or(status::DEAD)?.pages();
+        let state = ObjectState::SealedRead;
+        duplicate(context, owner, to, memory, pages, state, owner)
     }
 
     pub(crate) fn restore(
@@ -399,6 +474,11 @@ impl Drop for Image {
                 if let Backing::Object { memory, .. } | Backing::Private(memory) = record.backing {
                     memory::release(&owner, memory);
                 }
+            }
+        }
+        if let Some(held) = self.held.get_mut(0) {
+            for (_, memory) in held.0.iter().flatten() {
+                memory::release(&owner, *memory);
             }
         }
     }

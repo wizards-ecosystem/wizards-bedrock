@@ -119,7 +119,6 @@ impl core::error::Error for UserCopyError {}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Direction {
-    #[cfg(feature = "selftest")]
     FromUser,
     ToUser,
 }
@@ -188,7 +187,6 @@ fn admits(address: u64, len: usize, direction: Direction) -> Result<(), UserCopy
     Ok(())
 }
 
-#[cfg(feature = "selftest")]
 pub fn copy_from_user(from: u64, into: &mut [u8]) -> Result<(), UserCopyError> {
     admits(from, into.len(), Direction::FromUser)?;
     if into.is_empty() {

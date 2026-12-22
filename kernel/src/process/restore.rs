@@ -1,12 +1,13 @@
 use core::sync::atomic::Ordering;
 
+use native_abi::Rights;
 use native_abi::ring::status;
 use wost::arch::current::interrupt::UserRegisters;
 use wost::arch::current::task;
 use wost::mm::pool;
 
 use super::{Objects, ObservationRef, Process, ProcessRef, spawn};
-use crate::handle::{Table, TableImage};
+use crate::handle::{Table, TableImage, TableRef};
 use crate::interrupts::UserIsolation;
 use crate::queue::{QueueRef, RingImage};
 use crate::space::Image;
@@ -71,6 +72,10 @@ pub(crate) struct Frozen {
 }
 
 impl Frozen {
+    pub(crate) fn reconnect_slot(&self) -> Option<(u32, Rights)> {
+        self.table.reconnect_slot()
+    }
+
     pub(crate) fn diff(
         &self,
         owner: &World,
@@ -142,12 +147,11 @@ impl Frozen {
                 if !space.admits_thread(from, continuation.entry, continuation.stack) {
                     return Err(status::DENIED);
                 }
-                let table = TableImage::capture(context, owner, from, &table, space)?;
                 let prior = preceding.map(|process| &process.space);
-                Ok((
-                    table,
-                    Image::capture(context, from, permit, owner, space, prior)?,
-                ))
+                let mut image = Image::capture(context, from, permit, owner, space, prior)?;
+                let handles = (space, &mut image);
+                let table = TableImage::capture(context, owner, from, &table, handles)?;
+                Ok((table, image))
             })
             .ok_or(status::BUSY)??;
         Ok(Self {
@@ -165,7 +169,7 @@ impl Frozen {
         owner: &World,
         world: &World,
         identity: u64,
-    ) -> Result<(ObservationRef, thread::Unstarted), u32> {
+    ) -> Result<(ObservationRef, thread::Unstarted, TableRef), u32> {
         let isolated = match crate::interrupts::user_isolation() {
             UserIsolation::Closed => return Err(status::DENIED),
             UserIsolation::Shared => false,
@@ -204,7 +208,14 @@ impl Frozen {
             }
         }
         drop(mapping_tables);
-        let table = match self.table.restore(&mut earmark, world, &mut space, mixer) {
+        let restored = self.table.restore(
+            context,
+            &mut earmark,
+            (owner, world),
+            (&mut space, &self.space),
+            mixer,
+        );
+        let table = match restored {
             Ok(table) => table,
             Err(reason) => {
                 spawn::dismantle(context, world, space, None);
@@ -269,7 +280,7 @@ impl Frozen {
             },
         );
         match prepared {
-            Ok(thread) => Ok((observation, thread)),
+            Ok(thread) => Ok((observation, thread, table)),
             Err(failure) => {
                 assert!(process.destroy(), "an unstarted clone was borrowed");
                 if let Some(space) = seat {

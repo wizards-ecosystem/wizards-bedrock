@@ -6,12 +6,13 @@ use native_abi::entry::{self, offset};
 use native_abi::error::{EINVAL, ENOSYS};
 use wost::arch::current::interrupt::UserRegisters;
 use wost::arch::current::task;
+use wost::arch::current::vmx::Start;
 use wost::arch::current::{cpu, usercopy};
 
 use crate::handle::TableRef;
 use crate::process::ProcessRef;
 use crate::queue::{Exchange, Queue, QueueRef};
-use crate::{info, thread, warn};
+use crate::{guest, info, thread, warn};
 
 pub(crate) const ENTRY_STACK_BYTES: u64 = (entry::BYTES as u64 + 15) & !15;
 
@@ -204,8 +205,45 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
             };
             registers.set_return(answer);
         }
-        Call::GuestStart | Call::GuestRun | Call::GuestRead | Call::GuestWrite => {
-            registers.set_return(ENOSYS);
+        Call::GuestStart => {
+            let start = Start {
+                rip: registers.rsi(),
+                rsi: registers.rdx(),
+                cr3: registers.r10(),
+                gdt_base: registers.r8(),
+            };
+            let answer = caller_process()
+                .and_then(|process| guest::start(context, process, registers.rdi(), start));
+            registers.set_return(status_or_value(answer));
+        }
+        Call::GuestRun => {
+            let answer = caller_process().and_then(|process| {
+                guest::run(
+                    context,
+                    process,
+                    registers.rdi(),
+                    registers.rsi(),
+                    registers.rdx(),
+                )
+            });
+            registers.set_return(status_or_value(answer));
+        }
+        Call::GuestRead | Call::GuestWrite => {
+            let copy = if call == Call::GuestRead {
+                guest::read
+            } else {
+                guest::write
+            };
+            let answer = caller_process().and_then(|process| {
+                copy(
+                    context,
+                    process,
+                    registers.rdi(),
+                    registers.rsi(),
+                    (registers.rdx(), registers.r10()),
+                )
+            });
+            registers.set_return(status_or_value(answer));
         }
         Call::Unknown(number) => {
             // Answered, so a program can tell a wrong call from a dropped one.

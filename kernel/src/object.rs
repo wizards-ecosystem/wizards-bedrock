@@ -3,6 +3,7 @@ use world_tree::NodeRef;
 
 use crate::arena::Local;
 use crate::channel::{self, Endpoint};
+use crate::guest::{self, Guest};
 use crate::memory::{self, Foreign, MemoryObject};
 use crate::process::{self, Observation};
 use crate::queue::{self, Caller};
@@ -25,6 +26,7 @@ pub(crate) enum ObjectType {
     ImageStore,
     StoredImage,
     Snapshot,
+    Guest,
 }
 
 impl ObjectType {
@@ -43,6 +45,7 @@ impl ObjectType {
             Self::Process => Rights::NONE,
             Self::Snapshot => Rights::SPAWN.union(Rights::INSPECT),
             Self::CodeQuota => Rights::MODIFY,
+            Self::Guest => Rights::READ.union(Rights::WRITE).union(Rights::EXECUTE),
         }
     }
 
@@ -62,6 +65,7 @@ impl ObjectType {
             11 => Self::ImageStore,
             12 => Self::StoredImage,
             13 => Self::Snapshot,
+            14 => Self::Guest,
             _ => return None,
         })
     }
@@ -102,6 +106,8 @@ pub(crate) enum ObjectRef {
     ImageStore,
     StoredImage(image_store::Digest),
     Snapshot(Local<crate::world::snapshot::Snapshot>),
+    // It never leaves its world, and has one handle.
+    Guest(Local<Guest>),
     // An object whose world died in transit, or that may not enter its holder's world: every use
     // answers `DEAD`.
     Dead(ObjectType),
@@ -124,6 +130,7 @@ impl ObjectRef {
             Self::ImageStore => ObjectType::ImageStore,
             Self::StoredImage(_) => ObjectType::StoredImage,
             Self::Snapshot(_) => ObjectType::Snapshot,
+            Self::Guest(_) => ObjectType::Guest,
             Self::Dead(kind) => *kind,
         }
     }
@@ -145,6 +152,7 @@ impl ObjectRef {
             | Self::ImageStore
             | Self::StoredImage(_)
             | Self::Snapshot(_)
+            | Self::Guest(_)
             | Self::Dead(_) => None,
         }
     }
@@ -166,6 +174,7 @@ impl ObjectRef {
             | Self::ImageStore
             | Self::StoredImage(_)
             | Self::Snapshot(_)
+            | Self::Guest(_)
             | Self::Dead(_) => None,
         }
     }
@@ -203,6 +212,7 @@ impl ObjectRef {
             Self::Input => (16, [0; 3]),
             Self::ImageStore => (17, [0; 3]),
             Self::Snapshot(image) => (19, [image.to_bits(), 0, 0]),
+            Self::Guest(guest) => (20, [guest.to_bits(), 0, 0]),
             Self::StoredImage(digest) => {
                 // An immutable image has no world-local reference to release.
                 bytes[0] = 18;
@@ -271,6 +281,7 @@ impl ObjectRef {
             17 => Self::ImageStore,
             18 => Self::StoredImage(bytes[8..].try_into().ok()?),
             19 => Self::Snapshot(Local::from_bits(first)),
+            20 => Self::Guest(Local::from_bits(first)),
             _ => return None,
         };
         let origin = if matches!(object, Self::StoredImage(_)) {
@@ -287,8 +298,8 @@ impl ObjectRef {
         Some((object, rights, origin))
     }
 
-    // One more strong reference for a second handle; `false` when the object is already gone, and
-    // always for a reply right, which answers one call once.
+    // One more strong reference for a second handle; `false` when the object is already gone or
+    // may have only one handle.
     pub(crate) fn acquire(self, world: &World) -> bool {
         match self {
             Self::Endpoint(endpoint) => world.endpoints.acquire(endpoint).is_ok(),
@@ -304,7 +315,7 @@ impl ObjectRef {
             | Self::ImageStore
             | Self::StoredImage(_)
             | Self::Dead(_) => true,
-            Self::Reply(_) | Self::Input | Self::Snapshot(_) => false,
+            Self::Reply(_) | Self::Input | Self::Snapshot(_) | Self::Guest(_) => false,
         }
     }
 
@@ -318,6 +329,7 @@ impl ObjectRef {
             Self::Process(observation) => process::release(world, observation),
             Self::Input => crate::input::release(),
             Self::Snapshot(local) => crate::world::snapshot::release(world, local),
+            Self::Guest(local) => guest::release(world, local),
             Self::File(_)
             | Self::Directory(_)
             | Self::ForeignMemory(_)
