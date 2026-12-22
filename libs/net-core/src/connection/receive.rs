@@ -91,7 +91,7 @@ impl Connection {
         receive_storage: &mut [u8],
     ) -> Result<Option<Header>, Stop> {
         let length = segment_length(header, payload.len());
-        self.check_sequence(header, length)?;
+        self.check_sequence(header, payload.len(), length)?;
         self.check_reset(header)?;
         self.check_synchronize(header)?;
         self.check_acknowledgment(header, payload.len(), length)?;
@@ -100,7 +100,12 @@ impl Connection {
         self.accept_payload(start, header, payload, receive_storage)
     }
 
-    fn check_sequence(&mut self, header: &Header, length: u32) -> Result<(), Stop> {
+    fn check_sequence(
+        &mut self,
+        header: &Header,
+        payload_length: usize,
+        length: u32,
+    ) -> Result<(), Stop> {
         let start = SequenceNumber(header.sequence);
         let window = self.receive_window();
         let acceptable = if length == 0 {
@@ -131,6 +136,10 @@ impl Connection {
         let unexpected = if header.flags.contains(Flags::SYN) {
             Unexpected::Synchronize
         } else if length > 0 {
+            // A peer may repeat its FIN on every ACK until it hears of it, and those ACKs count.
+            if end == self.receive_next {
+                self.check_acknowledgment(header, payload_length, length)?;
+            }
             return Err(Stop::Answered(Some(self.acknowledge())));
         } else if start.advance(1) == self.receive_next {
             Unexpected::Probe

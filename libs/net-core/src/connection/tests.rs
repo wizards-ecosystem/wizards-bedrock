@@ -144,6 +144,28 @@ fn a_fin_that_overtakes_data_takes_effect_once_the_gap_fills() {
 }
 
 #[test]
+fn an_acknowledgment_that_comes_with_a_repeated_fin_counts() {
+    let mut pair = connect(LARGE);
+    pair.client.close(0);
+    let mut fin = pair.client_segment(0).unwrap();
+    pair.give_server(0, &fin);
+    let data = [7; 100];
+    let mut server_send = [0; LARGE];
+    pair.server.write(0, &mut server_send, &data).unwrap();
+    let answer = pair.server.transmit(0, &server_send).unwrap().unwrap();
+    fin.0.acknowledgment = answer.header.sequence.wrapping_add(data.len() as u32);
+    pair.give_server(0, &fin);
+    assert_eq!(
+        (
+            pair.server.status().writable,
+            pair.server.transmit(2 * SECOND_NS, &server_send).unwrap()
+        ),
+        (LARGE, None),
+        "nothing is sent again"
+    );
+}
+
+#[test]
 fn a_closed_window_is_probed_at_growing_intervals_for_as_long_as_the_peer_answers() {
     let mut pair = connect(SMALL);
     let data = *b"twelve bytes";
