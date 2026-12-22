@@ -45,6 +45,7 @@ linux-boot.workspace = true
 native-abi.workspace = true
 net-core.workspace = true
 packet-ring.workspace = true
+socket-abi.workspace = true
 tmpfs.workspace = true
 virtio.workspace = true
 witness-rt.workspace = true

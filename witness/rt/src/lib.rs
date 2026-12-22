@@ -13,10 +13,10 @@ use core::sync::atomic::{Ordering, compiler_fence};
 
 use native_abi::guest::DeviceFacts;
 use native_abi::ring::{
-    COMPLETION_BYTES, COMPLETIONS, COMPLETIONS_AT, Completion, DATA_BYTES, ENTRIES_AT,
-    SUBMISSION_BYTES, SUBMISSIONS, Submission, header,
+    COMPLETION_BYTES, COMPLETIONS, COMPLETIONS_AT, Completion, DATA_BYTES, ENTRIES_AT, Opcode,
+    SUBMISSION_BYTES, SUBMISSIONS, Submission, flags, header, status,
 };
-use native_abi::{Call, GATE_VECTOR, entry, witness};
+use native_abi::{Call, GATE_VECTOR, PAGE_BYTES, entry, witness};
 
 const ALIGNMENT_CHECK: u64 = 1 << 18;
 
@@ -495,6 +495,70 @@ impl Ring {
         compiler_fence(Ordering::Release);
         self.store(header::COMPLETION_HEAD, head);
     }
+
+    // One operation from start to end, on a ring where nothing is pending or unread.
+    fn complete(&mut self, submission: Submission) -> Option<u64> {
+        let index = self.submission_head();
+        if self.completion_tail() != index {
+            return None;
+        }
+        let next = index.wrapping_add(1);
+        self.submit(index, submission);
+        self.publish_submission_tail(next);
+        call(Call::RingEnter, 0);
+        if self.completion_tail() == index {
+            call(Call::RingWait, index.into());
+        }
+        if self.completion_tail() != next {
+            return None;
+        }
+        let answer = self.completion(index);
+        self.release_completion_head(next);
+        (answer.status == status::OK).then_some(answer.value)
+    }
+
+    // New zeroed pages at `base`, below the window that peers share. The kernel refuses a range that
+    // is taken, and the object's one handle ends here, so nothing else in the program names them.
+    fn map_private(&mut self, base: u64, bytes: usize) -> Option<usize> {
+        let pages = u32::try_from(bytes.div_ceil(PAGE_BYTES)).ok()?;
+        let end = base.checked_add(u64::from(pages) * PAGE_BYTES as u64)?;
+        if base == 0 || end > SharedMemory::WINDOW.start {
+            return None;
+        }
+        let memory = self.complete(Submission::simple(Opcode::MemoryCreate, 0, pages.into()))?;
+        let mapped = self.complete(Submission {
+            second: memory,
+            argument: base,
+            length: pages,
+            flags: flags::MAP_WRITE,
+            ..Submission::simple(Opcode::Map, 0, 0)
+        });
+        self.complete(Submission::about(Opcode::Close, 0, memory, 0))?;
+        mapped.map(|_| base as usize)
+    }
+
+    // Keeps `value` for the program's life in memory of its own. `None` when the kernel refuses it.
+    pub fn place<T>(&mut self, base: u64, value: T) -> Option<&'static mut T> {
+        const {
+            assert!(
+                align_of::<T>() <= PAGE_BYTES && size_of::<T>() != 0,
+                "a placed value needs a page or less of alignment and some bytes"
+            );
+        }
+        let place = ptr::with_exposed_provenance_mut::<T>(self.map_private(base, size_of::<T>())?);
+        // SAFETY: the range is mapped writable for the whole value and starts on a page.
+        unsafe { place.write(value) };
+        // SAFETY: the value was just written, and nothing else names memory `map_private` answers.
+        Some(unsafe { &mut *place })
+    }
+
+    // Zeroed bytes for the program's life, which never pass through a call stack.
+    pub fn place_zeroed<const N: usize>(&mut self, base: u64) -> Option<&'static mut [u8; N]> {
+        const { assert!(N != 0, "no bytes to place") };
+        let place = ptr::with_exposed_provenance_mut::<[u8; N]>(self.map_private(base, N)?);
+        // SAFETY: the pages are new, zeroed and mapped writable, and nothing else names them.
+        Some(unsafe { &mut *place })
+    }
 }
 
 // An array can lower to eight volatile byte loads. A buffer may start at any byte.
@@ -610,6 +674,19 @@ impl SharedMemory {
             base: base as usize,
             bytes,
         })
+    }
+
+    // A second view, of `bytes` bytes from `at`.
+    #[must_use]
+    pub fn part(&self, at: usize, bytes: usize) -> Self {
+        assert!(
+            at.is_multiple_of(align_of::<u32>()),
+            "unaligned part of shared memory"
+        );
+        Self {
+            base: self.address(at, bytes),
+            bytes,
+        }
     }
 
     fn address(&self, at: usize, length: usize) -> usize {

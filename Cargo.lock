@@ -512,6 +512,7 @@ dependencies = [
  "native-abi",
  "net-core",
  "packet-ring",
+ "socket-abi",
  "tmpfs",
  "virtio",
  "witness-rt",

@@ -471,6 +471,23 @@ in it.
 
 - **Form.** Each request and each claim has one encoding. The decoder refuses every other kind, length
   and value, and no input makes it panic.
+- **Hostile program.** Nothing a program writes into its session or its channel makes the stack
+  read or write outside that session's object, wait for the program, panic or end. A message of no
+  known form, or one out of its order, ends the session and touches no other.
+- **Separate tenants.** A session acts on the one tenant the supervisor opened it for. No message
+  names a tenant, and an area, a claim and a listener are looked up only among that tenant's.
+- **Claims.** Each accepted connection is adopted at most once, by the first session of its tenant that
+  presents its index, generation and random word. A wrong one of these draws the same answer. A claim
+  nobody adopted ends 10 seconds after its offer, or with its listener.
+- **Order of a stream.** An area carries one connection at a time, and the program can use it again only
+  after the stack has taken everything sent on it before the close. Bytes, and the end that follows
+  them, arrive in the order they were sent.
+- **End of a program.** Once a session has ended, the stack keeps no mapping, handle or connection of it.
+  Each connection it had adopted is reset.
+- **Idle stack.** An arrival, a message or room that the last pass lacked is either seen before the
+  stack sleeps or ends that sleep. An idle stack sleeps until its earliest deadline.
+- **Private memory.** Memory placed for a program's life is named by one reference, and no mapping,
+  handle or shared window reaches it.
 
 ## Extensions
 

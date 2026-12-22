@@ -29,8 +29,8 @@ that is sent, and `next_deadline` asks the same function that `transmit` obeys.
 
 `net_core::stack::Stack` is one tenant's whole network state: its interface, key, connections,
 listeners, UDP sockets, neighbours and counters. It holds no reference and no global exists, so a
-service keeps one value per tenant. A stack starts from the constant `Stack::VACANT` in a static, and
-`start` fills it in place, because its tables are too large for a call stack. The caller owns the
+service keeps one value per tenant. A stack starts from the constant `Stack::VACANT` in memory of its
+own, and `start` fills it in place, because its tables are too large to move about. The caller owns the
 buffers, one `Storage` array per stack, and passes it to each call. Each connection has a fixed send
 and receive range in it, and each UDP socket and pending echo has fixed packet slots.
 
@@ -63,8 +63,8 @@ until the first use has asked for it.
 Closing a connection ends its handle at once. What was written still goes out, but unread bytes, or
 bytes that arrive later, reset it. A closed connection that has not ended after 180 seconds is
 reset, whatever its peer answers, or after 240 in TIME-WAIT. Unbinding a socket ends its handle too,
-and its port is free once its accepted datagrams have gone. The network program uses the Ethernet
-and ARP formats of `net-core`, and no kernel crate depends on it.
+and its port is free once its accepted datagrams have gone. The network program runs one stack for
+each tenant, and no kernel crate depends on `net-core`.
 
 The kernel uses `deny` rather than `forbid` because `wost::entry!` expands
 `#[allow(unsafe_code)]` boot glue into the binary crate. That glue, `kernel/linker.ld` and
@@ -1638,9 +1638,9 @@ builder checks its form on every build.
 
 The supervisor runs in the root world. It takes the fenced VirtIO card, or the 82574L where there is
 none, and starts two worlds. The driver's world has the loan of the card. The other world runs the
-stack's side, and the card is never lent to it. Today a small peer stands there
-(`network_peer.rs`): it answers ARP for each tenant and returns frames of the witness EtherType to
-their sender.
+network stack of every tenant, and the card is never lent to it. The supervisor then starts one
+program for each tenant, in a world of its own. Its table `TOPOLOGY` holds each tenant's addresses
+and program. Today both tenants run an echo server on TCP port 7 (`network_echo.rs`).
 
 One message from the supervisor tells each side the tenants, and carries one end of the channel
 that joins the two (`network_setup.rs`). Integers are little endian and addresses are in network
@@ -1648,9 +1648,9 @@ order.
 
 | Offset | Contents |
 |---|---|
-| 0 | version, 1 (`u32`) |
+| 0 | version, 2 (`u32`) |
 | 4 | tenants, 1 to 8 (`u32`) |
-| 8 | eight rows of 12 bytes: Ethernet address (6), zero (2), IPv4 address (4) |
+| 8 | eight rows of 16 bytes: Ethernet address (6), prefix length (1), zero (1), IPv4 address (4), gateway or zero (4) |
 
 The two then greet each other on that channel (`network_link.rs`). Both greetings are the version
 and the tenant count, and each side refuses another count than its own. The stack's carries the
@@ -1678,9 +1678,92 @@ the stack's ring clear. The first sleep may return at once and cost an empty pas
 A side that finds a bad index, length or message kind ends itself. When the stack's world dies its
 object is revoked. The driver then faults on the next touch, or its raise answers `DEAD`, and it
 ends. When the driver dies the stack keeps its object and its raise answers `DEAD`, which it
-ignores. The supervisor waits for both processes. Once either ends it retires both worlds and ends
-with the exit status of the first. Any failure on the way retires what was started. It does not
-start them again.
+ignores. The supervisor waits for every process. Once the driver or the stack ends it retires every
+world and ends with the exit status of the first. Any failure on the way retires what was started. A
+program that ends takes only its own world and session with it. Nothing is started again.
+
+### Sockets
+
+A program reaches the stack of its tenant through a session. The supervisor starts the program with
+one end of a channel and moves the other end to the stack with the tenant's number, so a program
+never names a tenant. `libs/socket-abi` holds the layout, which both sides compile in.
+
+The stack's process makes the session object, maps it and sends it over the channel with a handle to
+its event. Both go with the 4 bytes of the version, 1. The program maps the object, answers with the
+same bytes and its own event, and raises the stack's. Until then the session serves nothing. The
+object belongs to the stack's world, has one mapper and is laid out so:
+
+| Offset | Contents |
+|---|---|
+| 0 | requests, from the program: 32 slots of 64 bytes |
+| 2176 | events, from the stack: 32 slots of 64 bytes |
+| 4352 | 16 areas, one for each open connection: a ring from the program and a ring to it, each of 8 slots of 2048 bytes |
+
+A request is 24 bytes: a word, then the index (`u32`), generation (`u64`) and random word (`u64`) of a
+claim. An event is two words of 4 bytes. An unused field is zero, and any other form is refused.
+
+| Request | Fields | Answer |
+|---|---|---|
+| 1, listen | port | 1, with a refusal or zero, after the listener's endpoint came over the channel |
+| 2, adopt | area, claim | 2, with a refusal or zero |
+| 3, close | area | 3, with the area, once everything sent before it is in the stack |
+
+The refusals are 1 for a port that is zero or taken, 2 for no room and 3 for a claim. The messages of
+an area are bytes (kind 1), the end of what one side sends (2) and, from the stack alone, a broken
+connection (3). An end and the bytes before it share a ring, so they cannot pass each other.
+
+A listener is a channel. The stack keeps one end and the program gets the other with `READ` and
+`TRANSFER`, so it can read, close and move it but not write. Each connection the stack accepts is one
+message there, the claim, and `adopt` binds it to a free area of the session that presents it. Only
+sessions of the same tenant can adopt it. Outgoing connections and datagram sockets have no request
+yet.
+
+The stack (`network_stack.rs`, `network_sockets.rs`, `network_session.rs`) is one thread that works in
+passes. It takes all arrivals into the tenants' stacks. Then for each tenant it drops expired claims,
+serves each session's requests, moves bytes between areas and TCP buffers, and offers new claims. At
+last it fills the ring to the card, one tenant after another, and another tenant starts each pass. A
+pass takes at most one ring of messages from each ring and answers each request once. It takes a
+message from an area only when the TCP buffer has room for the longest one, and gives one only when the
+area has room, so a slow program or peer holds up its own connection alone. Each peer is raised at
+most once for a ring's batch, and only when it sleeps.
+
+A pass that moved nothing sets its word in each ring whose lack of a message or of room ended the
+work, looks at each again and sleeps in one `EventWait` until the earliest deadline: a stack's, or a
+claim's end. With no room in the ring to the card only the driver or a claim ends the sleep.
+The stack reads channels after a raise and otherwise at most every 10 ms, and never waits on one.
+
+| Table | Size | When full |
+|---|---:|---|
+| Sessions of a tenant | 2 | the supervisor opens no third |
+| Listeners of a tenant | 3 | `listen` is refused |
+| Claims of a listener | 16 | connections wait in its accept queue |
+| Areas of a session | 16 | the program adopts nothing more |
+
+| What ends | What follows |
+|---|---|
+| A program closes a connection | what it wrote still goes out; bytes that wait in the TCP buffer reset the connection, and bytes already in the area count as delivered |
+| A program ends, or breaks the protocol | its adopted connections are reset and its session's pages go |
+| Nobody adopts a claim for 10 seconds | the connection is reset and the claim is refused |
+| Nobody holds a listener's endpoint | the listener ends and its unadopted connections are reset, at the next connection, the next refused `listen` of the tenant or the end of a session, whichever comes first |
+
+The stack knows that a program has ended when a raise answers `DEAD` or when the supervisor says so. The
+supervisor first retires the program's world, then sends the order to end the session, and shows the
+counts the stack answers with: the messages and bytes of every copy between shared memory and its own.
+Ending a session unmaps its object, which is its last reference, so a program that still runs faults
+at its next access.
+
+The memory of the stack is fixed at start. Each tenant has 8 MiB of addresses from `0x5000_0000`,
+which hold its `Storage` (4,482,816 bytes) and then its tables. `witness/rt` makes and maps those
+pages itself (`Ring::place`, `Ring::place_zeroed`) and closes the object's one handle, so each
+reference to them is the only one. The objects of the sessions follow the widest driver link in the
+shared window. The world has frames for every session of its tenants and 64 handles per table, the
+root's own limit. That covers eight tenants with every session and listener open.
+
+A program uses `network_client.rs`: `listen`, `accept`, `read`, `write`, `shutdown`, `close` and
+`wait`. Only `wait` and a request that needs an answer sleep, on the program's event. After a claim
+the stack raises every session of the tenant, because any of them may hold the endpoint. `accept` asks
+the kernel for the head of the endpoint, so a pass of the program costs one kernel entry beside its
+raise and its sleep.
 
 ### The form of an extension
 

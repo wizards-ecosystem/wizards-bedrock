@@ -6,10 +6,15 @@
 mod boot_program;
 mod event;
 mod gate;
+mod network_client;
 mod network_driver;
+mod network_echo;
 mod network_link;
-mod network_peer;
+mod network_poll;
+mod network_session;
 mod network_setup;
+mod network_sockets;
+mod network_stack;
 mod network_supervisor;
 mod nic;
 mod packet;
@@ -27,13 +32,15 @@ witness_rt::thread_entry!(serve_card);
 
 const VIRTIO_DRIVER: u64 = 0x4e45_5401;
 const E1000E_DRIVER: u64 = 0x4e45_5402;
-const PEER: u64 = 0x4e45_5403;
+const STACK: u64 = 0x4e45_5403;
+const ECHO: u64 = 0x4e45_5404;
 
 fn start(entry: &Entry) -> u64 {
     let result = match entry.argument() {
         SUPERVISOR => network_supervisor::run(entry),
         VIRTIO_DRIVER | E1000E_DRIVER => network_driver::run(entry),
-        PEER => network_peer::run(entry),
+        STACK => network_stack::run(entry),
+        ECHO => network_echo::run(entry),
         _ => Err(Failure::Entry),
     };
     result.unwrap_or_else(Failure::exit_status)

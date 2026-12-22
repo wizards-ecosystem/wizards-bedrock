@@ -1,11 +1,13 @@
 use native_abi::ring::{Opcode, Submission, flags};
 use native_abi::{Call, PAGE_BYTES, Rights};
+use net_core::stack::Interface;
 use packet_ring::{Consumer, Error, Layout, Memory, Producer};
+use socket_abi::Part;
 use witness_rt::{Data, SharedMemory};
 
 use crate::boot_program::{Failure, Session};
 use crate::gate::call;
-use crate::network_setup::{TENANTS, Tenant};
+use crate::network_setup::TENANTS;
 use crate::packet::{read_packet, send_packet};
 
 // The object the stack's world owns and shares with the driver: the ring from the stack to the
@@ -13,6 +15,8 @@ use crate::packet::{read_packet, send_packet};
 const RING: Layout = Layout::new(128, 1536);
 const RING_PAGES: usize = RING.bytes().div_ceil(PAGE_BYTES);
 const BASE: u64 = SharedMemory::WINDOW.start;
+// The first address of the window past the widest link.
+pub(super) const END: u64 = BASE + pages(TENANTS) as u64 * PAGE_BYTES as u64;
 
 pub(super) const MESSAGE_BYTES: usize = RING.message_bytes();
 // The kind of every message on the link.
@@ -51,7 +55,7 @@ fn ring(index: usize) -> Result<Shared, Failure> {
     .ok_or(Failure::Child)
 }
 
-fn pages(tenants: usize) -> u32 {
+const fn pages(tenants: usize) -> u32 {
     ((1 + tenants) * RING_PAGES) as u32
 }
 
@@ -68,7 +72,18 @@ fn check_greeting(bytes: [u8; GREETING_BYTES], tenants: usize) -> Result<(), Fai
         .ok_or(Failure::Child)
 }
 
-fn open_event(session: &mut Session) -> Result<u64, Failure> {
+// The two ends of one ring of a session object.
+pub(super) fn producer(object: &SharedMemory, part: Part) -> Producer<Shared> {
+    let bytes = object.part(part.at, part.layout.bytes());
+    Producer::new(Shared(bytes), part.layout)
+}
+
+pub(super) fn consumer(object: &SharedMemory, part: Part) -> Consumer<Shared> {
+    let bytes = object.part(part.at, part.layout.bytes());
+    Consumer::new(Shared(bytes), part.layout)
+}
+
+pub(super) fn open_event(session: &mut Session) -> Result<u64, Failure> {
     Ok(session.simple(Opcode::EventOpen, 0)?.value)
 }
 
@@ -83,7 +98,7 @@ pub(super) fn broken(_: Error) -> Failure {
 pub(super) struct StackSide {
     pub(super) driver: u64,
     pub(super) outgoing: Producer<Shared>,
-    pub(super) incoming: [Option<(Tenant, Consumer<Shared>)>; TENANTS],
+    pub(super) incoming: [Option<(Interface, Consumer<Shared>)>; TENANTS],
 }
 
 impl StackSide {
@@ -92,7 +107,7 @@ impl StackSide {
         session: &mut Session,
         data: &mut Data,
         link: u64,
-        tenants: [Option<Tenant>; TENANTS],
+        tenants: [Option<Interface>; TENANTS],
     ) -> Result<Self, Failure> {
         let count = tenants.iter().flatten().count();
         let memory = session
@@ -132,7 +147,7 @@ impl StackSide {
 pub(super) struct DriverSide {
     pub(super) stack: u64,
     pub(super) outgoing: Consumer<Shared>,
-    pub(super) incoming: [Option<(Tenant, Producer<Shared>)>; TENANTS],
+    pub(super) incoming: [Option<(Interface, Producer<Shared>)>; TENANTS],
 }
 
 impl DriverSide {
@@ -141,7 +156,7 @@ impl DriverSide {
         session: &mut Session,
         data: &mut Data,
         link: u64,
-        tenants: [Option<Tenant>; TENANTS],
+        tenants: [Option<Interface>; TENANTS],
     ) -> Result<Self, Failure> {
         let count = tenants.iter().flatten().count();
         let (offer, [memory, stack]) = read_packet(session, data, link)?;

@@ -4,6 +4,9 @@ use witness_rt::Data;
 
 use crate::boot_program::{BootProgram, Failure, Session};
 
+// The bytes of a message and the handles it brought.
+pub(super) type Packet<const B: usize, const N: usize> = ([u8; B], [u64; N]);
+
 pub(super) fn send_packet(
     session: &mut Session,
     data: &mut Data,
@@ -30,18 +33,26 @@ pub(super) fn read_packet<const B: usize, const N: usize>(
     session: &mut Session,
     data: &mut Data,
     from: u64,
-) -> Result<([u8; B], [u64; N]), Failure> {
+) -> Result<Packet<B, N>, Failure> {
+    offer_room::<B, N>(data);
+    let answer = session.simple(Opcode::ChannelRead, from)?;
+    if answer.value != B as u64 || answer.extra != N as u64 {
+        return Err(Failure::Child);
+    }
+    Ok(take_packet(data))
+}
+
+pub(super) fn offer_room<const B: usize, const N: usize>(data: &mut Data) {
     let mut header = [0; message::ENTRIES_AT];
     put_word(&mut header, message::VERSION_AT, message::VERSION);
     put_word(&mut header, message::BYTE_CAPACITY, B as u32);
     put_word(&mut header, message::HANDLE_CAPACITY, N as u32);
     data.write(0, &header);
-    let answer = session.simple(Opcode::ChannelRead, from)?;
+}
+
+pub(super) fn take_packet<const B: usize, const N: usize>(data: &Data) -> Packet<B, N> {
     let mut payload = [0; B];
     data.read(message::BYTES_AT, &mut payload);
-    if answer.value != B as u64 || answer.extra != N as u64 {
-        return Err(Failure::Child);
-    }
     let mut handles = [0; N];
     for (index, handle) in handles.iter_mut().enumerate() {
         let mut entry = [0; 8];
@@ -49,7 +60,7 @@ pub(super) fn read_packet<const B: usize, const N: usize>(
         data.read(at, &mut entry);
         *handle = u64::from_le_bytes(entry);
     }
-    Ok((payload, handles))
+    (payload, handles)
 }
 
 pub(super) fn offer_packet<const N: usize>(
