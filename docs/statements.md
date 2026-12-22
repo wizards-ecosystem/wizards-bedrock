@@ -46,8 +46,9 @@ against them. A statement changes only together with the code it governs.
   times a power of two, so worlds that compare readings resolve nothing finer than the finest
   precision among them. A clone or a loaded world starts at the captured time and never reads below
   it, however short this boot has been. In recorded mode it changes only inside a kernel entry
-  and equals the logged value.
-- **Limit.** A processor cannot trap `RDRAND`, `RDSEED` or `RDPID` outside a virtual machine, and a
+  and equals the logged value, and every deadline of the world is decided from it.
+- **Limit.** A processor cannot trap `RDRAND`, `RDSEED` or `RDPID` outside a virtual machine, nor
+  `CPUID` on every model, so the log of a recorded world does not hold what they return. A
   world with two threads or a device can count time. Only the software in a guest whose world lacks
   the raw time right is denied every such source, and only its replay is exact by construction.
 
@@ -118,6 +119,20 @@ against them. A statement changes only together with the code it governs.
   rights captured. The caller never gains a right through that move. The endpoint
   belongs to the caller or to the clone, never both: a refused clone leaves it with the
   caller, and no thread of the clone runs before the move.
+- **Recorded start.** A recorded world is a clone of a resident snapshot with one process, one
+  thread, no descendants, no raw time right and no guest. A snapshot that does not fit is refused
+  before a world exists. The log's first record is written before the clone's thread runs and holds
+  the ABI versions, the world key, the identity and the time the clone starts with.
+- **Recorded inputs.** What a recorded world observes through the kernel is a function of its
+  snapshot, its log and its own steps. It is served only the calls and operations on one list, no
+  handle enters or leaves it, and no other world spawns, lends or grants into it. A record precedes
+  its effect: the bytes are in the log before the page, ring, buffer or register that carries them,
+  and are the reader's before the call returns to ring 3.
+- **Log.** Record sequence numbers start at 1 and have no gap. A record is never dropped while its
+  world can still return to ring 3, and no unread byte is overwritten: a thread without room waits,
+  and a kill ends the wait. The reader's position moves only forward and never past the writer's.
+  No world but the root can map the log's memory, the kernel never reads it back or prints from it,
+  and closing the log ends its world.
 - **Diff.** The same process ordinal and aligned virtual page must resolve in
   both resident images. Compare every byte at its mapped object offset once.
   Report the exact count and least differing index, or the page length as the

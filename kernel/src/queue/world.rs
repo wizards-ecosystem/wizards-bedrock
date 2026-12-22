@@ -5,12 +5,14 @@ use native_abi::world::{BYTES, VERSION, flags, offset};
 use world_tree::{Limits, NodeRef};
 use wost::arch::current::cpu::CounterAccess;
 
-use super::{PendingKind, Process, Queue, answer, refuse, unresolved};
+use super::{PendingKind, Process, Queue, answer, memory, refuse, unresolved};
 use crate::arena::Local;
 use crate::handle::HandleError;
+use crate::memory::Kind;
 use crate::object::ObjectRef;
+use crate::world::recording::{self, Log};
 use crate::world::snapshot::{self, Snapshot};
-use crate::world::{KillRefusal, Killer, Refusal, Request, Time};
+use crate::world::{KillRefusal, Killer, Recording, Refusal, Request, Time};
 
 const RIGHTS: Rights = Rights::DUPLICATE
     .union(Rights::TRANSFER)
@@ -42,17 +44,16 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
                 })
         }
         Opcode::WorldClone | Opcode::WorldSave | Opcode::WorldLoad => {
-            let local = match process.table.resolve(process.context, submission.handle) {
-                Ok((ObjectRef::Snapshot(local), rights)) if rights.contains(Rights::SPAWN) => local,
-                Ok(_) => return refuse(token, status::DENIED),
-                Err(error) => return refuse(token, unresolved(error)),
+            let local = match spawnable(&mut process, submission.handle) {
+                Ok(local) => local,
+                Err(code) => return refuse(token, code),
             };
             if submission.opcode == Opcode::WorldSave {
                 snapshot::save(process.context, process.world, local)
                     .map(|(saved, bytes)| (ObjectRef::Snapshot(saved), Rights::SPAWN, bytes))
             } else {
                 let restored = if submission.opcode == Opcode::WorldClone {
-                    clone(&mut process, local, submission.second)
+                    clone(&mut process, local, submission.second, None)
                 } else {
                     snapshot::load(process.context, process.world, local)
                 };
@@ -103,14 +104,82 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
     }
 }
 
+fn spawnable(process: &mut Process<'_, '_>, handle: u64) -> Result<Local<Snapshot>, u32> {
+    match process.table.resolve(process.context, handle) {
+        Ok((ObjectRef::Snapshot(local), rights)) if rights.contains(Rights::SPAWN) => Ok(local),
+        Ok(_) => Err(status::DENIED),
+        Err(error) => Err(unresolved(error)),
+    }
+}
+
+// A clone recorded from its first instruction into the memory object `argument` names. Completes
+// with the world's handle and the log's, whose close ends the world.
+pub(super) fn record(mut process: Process<'_, '_>, submission: Submission) -> Completion {
+    let token = submission.token;
+    if crate::world::root() != Some(process.here.world) {
+        return refuse(token, status::DENIED);
+    }
+    if !crate::time::is_calibrated() {
+        return refuse(token, status::UNAVAILABLE);
+    }
+    let (Ok(world_slot), Ok(log_slot)) = (
+        process.table_ref.reserve_slot(),
+        process.table_ref.reserve_slot(),
+    ) else {
+        return refuse(token, status::NO_HANDLE_SLOT);
+    };
+    let log = match open_log(&mut process, submission.argument) {
+        Ok(log) => log,
+        Err(code) => return refuse(token, code),
+    };
+    let recording = Some(Recording::new(process.here.world, log));
+    let cloned = spawnable(&mut process, submission.handle)
+        .and_then(|snapshot| clone(&mut process, snapshot, submission.second, recording));
+    let node = match cloned {
+        Ok((node, _)) => node,
+        Err(code) => {
+            recording::release(process.world, log);
+            return refuse(token, code);
+        }
+    };
+    // One handle and no right to move or copy it, so the log's memory has one reader.
+    let logged = log_slot.install(
+        process.context,
+        ObjectRef::Log(log),
+        Rights::WRITE,
+        Rights::WRITE,
+    );
+    let Ok(logged) = logged else {
+        recording::release(process.world, log);
+        return refuse(token, status::BAD_HANDLE);
+    };
+    match world_slot.install(process.context, ObjectRef::World(node), RIGHTS, RIGHTS) {
+        Ok(handle) => Completion {
+            extra: logged,
+            ..answer(token, handle)
+        },
+        Err(_) => {
+            let _ = process.table.close(process.context, process.world, logged);
+            refuse(token, status::BAD_HANDLE)
+        }
+    }
+}
+
+fn open_log(process: &mut Process<'_, '_>, handle: u64) -> Result<Local<Log>, u32> {
+    let memory = memory::resolve(process, handle, Rights::READ.union(Rights::WRITE))?;
+    memory::pin(process.world, memory, Kind::Sealable)?;
+    recording::create(process.context, process.world, memory, process.here)
+}
+
 // `second` is 0 or an endpoint handle that leaves the caller's table only with the new world.
 fn clone(
     process: &mut Process<'_, '_>,
     snapshot: Local<Snapshot>,
     second: u64,
+    recording: Option<Recording>,
 ) -> Result<(NodeRef, u64), u32> {
     if second == 0 {
-        return snapshot::instantiate(process.context, process.world, snapshot, None);
+        return snapshot::instantiate(process.context, process.world, snapshot, None, recording);
     }
     let named = [(second, snapshot::reconnect_rights(process.world, snapshot)?)];
     let mut moved = [None];
@@ -123,7 +192,14 @@ fn clone(
         })?;
     let restored = match moved {
         [Some((ObjectRef::Endpoint(endpoint), _))] => {
-            snapshot::instantiate(process.context, process.world, snapshot, Some(endpoint))
+            let endpoint = Some(endpoint);
+            snapshot::instantiate(
+                process.context,
+                process.world,
+                snapshot,
+                endpoint,
+                recording,
+            )
         }
         _ => Err(status::DENIED),
     };
@@ -211,6 +287,7 @@ pub(super) fn create(
             } else {
                 CounterAccess::Raw
             },
+            recording: None,
         },
     };
     let Ok(reservation) = process.table_ref.reserve_slot() else {

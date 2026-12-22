@@ -26,6 +26,10 @@ impl Queue {
         self.ring.lock_leaf().data.write_at(at, bytes)
     }
 
+    pub(crate) fn read_buffer(&self, at: usize, into: &mut [u8]) -> bool {
+        self.ring.lock_leaf().data.read_at(at, into)
+    }
+
     pub(super) fn submission_tail(&self) -> u32 {
         load_index(&self.ring.lock_leaf().pages, header::SUBMISSION_TAIL)
     }

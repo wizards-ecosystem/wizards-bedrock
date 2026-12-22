@@ -76,6 +76,10 @@ impl Frozen {
         self.table.reconnect_slot()
     }
 
+    pub(crate) const fn has_guest(&self) -> bool {
+        self.table.has_guest()
+    }
+
     pub(crate) fn diff(
         &self,
         owner: &World,

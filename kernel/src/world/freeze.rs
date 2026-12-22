@@ -16,6 +16,10 @@ pub(crate) fn checkpoint(
     if Some(here.world()) == super::root() {
         return Err(status::DENIED);
     }
+    // A snapshot of a recorded world never holds a time its log does not.
+    if let Some(recording) = world.recording() {
+        recording.commit();
+    }
     let _parked = process.park(registers).ok_or(status::BUSY)?;
     let before = {
         let mut life = world.life.lock_leaf();
@@ -31,6 +35,10 @@ pub(crate) fn checkpoint(
     }
     while world.life.lock_leaf().capturing && !resumed() {
         thread::yield_now(context);
+    }
+    if let Some(recording) = world.recording() {
+        let clock = registry::clock(here.world()).ok_or(status::DEAD)?;
+        recording.turn(context, clock);
     }
     Ok(0)
 }

@@ -173,6 +173,8 @@ pub enum Opcode {
     NetworkInterrupt,
     EventOpen,
     EventRead,
+    WorldRecord,
+    LogAdvance,
     Unknown(u32),
 }
 
@@ -236,6 +238,8 @@ impl Opcode {
             61 => Self::NetworkInterrupt,
             62 => Self::EventOpen,
             63 => Self::EventRead,
+            67 => Self::WorldRecord,
+            68 => Self::LogAdvance,
             other => Self::Unknown(other),
         }
     }
@@ -299,6 +303,8 @@ impl Opcode {
             Self::NetworkInterrupt => 61,
             Self::EventOpen => 62,
             Self::EventRead => 63,
+            Self::WorldRecord => 67,
+            Self::LogAdvance => 68,
             Self::Unknown(other) => other,
         }
     }

@@ -49,6 +49,7 @@ fn child(context: &mut ThreadContext, parent: NodeRef, branches: u32) -> Option<
             time: Time {
                 precision_ns: 0,
                 counter: CounterAccess::Trapped,
+                recording: None,
             },
         },
     )

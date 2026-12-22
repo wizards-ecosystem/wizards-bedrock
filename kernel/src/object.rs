@@ -9,6 +9,7 @@ use crate::process::{self, Observation, ProcessRef};
 use crate::queue::{self, Caller, NetworkQueue};
 use crate::space::{self, Staged};
 use crate::world::World;
+use crate::world::recording::{self, Log};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ObjectType {
@@ -29,6 +30,7 @@ pub(crate) enum ObjectType {
     Guest,
     NetworkQueue,
     Event,
+    Log = 18,
 }
 
 impl ObjectType {
@@ -42,7 +44,7 @@ impl ObjectType {
                 .union(Rights::EXECUTE)
                 .union(Rights::MAP),
             Self::World => Rights::SPAWN.union(Rights::KILL).union(Rights::FREEZE),
-            Self::Reply | Self::Console | Self::Event => Rights::WRITE,
+            Self::Reply | Self::Console | Self::Event | Self::Log => Rights::WRITE,
             Self::Space => Rights::MAP,
             Self::Process => Rights::NONE,
             Self::Snapshot => Rights::SPAWN.union(Rights::INSPECT),
@@ -70,6 +72,7 @@ impl ObjectType {
             14 => Self::Guest,
             15 => Self::NetworkQueue,
             16 => Self::Event,
+            18 => Self::Log,
             _ => return None,
         })
     }
@@ -116,6 +119,8 @@ pub(crate) enum ObjectRef {
     NetworkQueue(NetworkQueue),
     // Weak: one process's event count, which any world may be given to raise.
     Event(ProcessRef),
+    // A recorded world's log. It never leaves its world, and has one handle.
+    Log(Local<Log>),
     // An object whose world died in transit, or that may not enter its holder's world: every use
     // answers `DEAD`.
     Dead(ObjectType),
@@ -141,6 +146,7 @@ impl ObjectRef {
             Self::Guest(_) => ObjectType::Guest,
             Self::NetworkQueue(_) => ObjectType::NetworkQueue,
             Self::Event(_) => ObjectType::Event,
+            Self::Log(_) => ObjectType::Log,
             Self::Dead(kind) => *kind,
         }
     }
@@ -165,6 +171,7 @@ impl ObjectRef {
             | Self::Guest(_)
             | Self::NetworkQueue(_)
             | Self::Event(_)
+            | Self::Log(_)
             | Self::Dead(_) => None,
         }
     }
@@ -189,6 +196,7 @@ impl ObjectRef {
             | Self::Guest(_)
             | Self::NetworkQueue(_)
             | Self::Event(_)
+            | Self::Log(_)
             | Self::Dead(_) => None,
         }
     }
@@ -235,6 +243,7 @@ impl ObjectRef {
                 let [world, place] = process.to_words();
                 (22, [world, place, 0])
             }
+            Self::Log(log) => (24, [log.to_bits(), 0, 0]),
             Self::StoredImage(digest) => {
                 // An immutable image has no world-local reference to release.
                 bytes[0] = 18;
@@ -306,6 +315,7 @@ impl ObjectRef {
             20 => Self::Guest(Local::from_bits(first)),
             21 => Self::NetworkQueue(NetworkQueue::from_words([first, second])),
             22 => Self::Event(ProcessRef::from_words([first, second])),
+            24 => Self::Log(Local::from_bits(first)),
             _ => return None,
         };
         let origin = if matches!(object, Self::StoredImage(_)) {
@@ -344,7 +354,8 @@ impl ObjectRef {
             | Self::Input
             | Self::Snapshot(_)
             | Self::Guest(_)
-            | Self::NetworkQueue(_) => false,
+            | Self::NetworkQueue(_)
+            | Self::Log(_) => false,
         }
     }
 
@@ -359,6 +370,7 @@ impl ObjectRef {
             Self::Input => crate::input::release(),
             Self::Snapshot(local) => crate::world::snapshot::release(world, local),
             Self::Guest(local) => guest::release(world, local),
+            Self::Log(local) => recording::release(world, local),
             Self::File(_)
             | Self::Directory(_)
             | Self::ForeignMemory(_)

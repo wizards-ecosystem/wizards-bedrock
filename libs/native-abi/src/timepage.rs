@@ -1,8 +1,10 @@
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 pub mod mode {
     pub const NONE: u32 = 0;
     pub const NORMAL: u32 = 1;
+    // Time moves only inside a kernel call, so a program that spins on this page never sees it move.
+    pub const RECORDED: u32 = 2;
 }
 
 pub mod constants {

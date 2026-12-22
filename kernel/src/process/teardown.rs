@@ -20,7 +20,7 @@ pub(super) fn finish(here: ProcessRef, context: &mut ThreadContext) -> bool {
                 crate::virtio_pci::driver::NETWORK.stop_process(here);
                 crate::e1000e::stop_process(here);
                 crate::nvme_driver::stop_process(here);
-                exit(&process)
+                exit(&world, &process)
             }
             ProcessStep::Quiesce => quiesce(&process),
             ProcessStep::AbandonQueue => abandon(&process),
@@ -50,7 +50,7 @@ pub(super) fn finish(here: ProcessRef, context: &mut ThreadContext) -> bool {
 }
 
 // P0: the status is fixed once, then written where the spawner observes it.
-fn exit(process: &Process) -> Progress {
+fn exit(world: &World, process: &Process) -> Progress {
     let status = {
         let mut life = process.life.lock_leaf();
         let status = status_of(life.ending);
@@ -60,9 +60,12 @@ fn exit(process: &Process) -> Progress {
         }
         status
     };
+    let (kind, detail) = super::observation::ending(status);
+    if let Some(recording) = world.recording() {
+        recording.end(kind, detail);
+    }
     // Answered once the pin is gone, so no queue is posted to with interrupts off.
     let waiters = observe(process.observer, |observation| observation.record(status)).flatten();
-    let (kind, detail) = super::observation::ending(status);
     for waiter in waiters.into_iter().flatten().flatten() {
         waiter
             .queue

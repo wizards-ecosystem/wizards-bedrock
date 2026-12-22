@@ -11,7 +11,7 @@ use crate::supervisor::{CHILD_FRAMES, retire_world, usage, with_world, with_worl
 const PROCESSES: usize = 4;
 const COPIES: usize = 16;
 // Each process of a machine with paired roots needs two sets of tables.
-const FROZEN_FRAMES: u32 = 1024;
+pub(super) const FROZEN_FRAMES: u32 = 1024;
 const TIMEOUT_NS: u64 = 2_000_000_000;
 const ROLE_SHIFT: u32 = witness::DRAWN.trailing_zeros() - PROCESSES.ilog2();
 const SAMPLE_BITS: u32 = ROLE_SHIFT - u16::BITS;
@@ -221,7 +221,7 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
                 )?;
                 program.handle(Opcode::Close, channel)?;
             }
-            freeze(program, world)?;
+            freeze(program, world, PROCESSES as u64)?;
             if !matches!(
                 program.spawn(child),
                 Err(Failure::Refused(Opcode::ProcessSpawn, status::BUSY))
@@ -289,7 +289,7 @@ fn reload(program: &mut BootProgram, receipt: u64, cohort: &Cohort) -> Result<()
         }
         Ok(())
     })()
-    .and_then(|_| freeze(program, copy.world))
+    .and_then(|_| freeze(program, copy.world, PROCESSES as u64))
     .and_then(|_| resume_copy(program, copy));
     let retired = retire_world(program, copy.world);
     let draws = check?;
@@ -307,14 +307,14 @@ fn reload(program: &mut BootProgram, receipt: u64, cohort: &Cohort) -> Result<()
     retired
 }
 
-fn freeze(program: &mut BootProgram, world: u64) -> Result<(), Failure> {
+pub(super) fn freeze(program: &mut BootProgram, world: u64, processes: u64) -> Result<(), Failure> {
     let start = witness_rt::call(Call::Uptime, 0);
     loop {
         match program.handle(Opcode::WorldFreeze, world) {
             Err(Failure::Refused(_, status::BUSY))
                 if witness_rt::call(Call::Uptime, 0).saturating_sub(start) < TIMEOUT_NS => {}
             Err(error) => return Err(error),
-            Ok(done) if done.value == PROCESSES as u64 => return Ok(()),
+            Ok(done) if done.value == processes => return Ok(()),
             Ok(_) => return Err(Failure::Child),
         }
     }
@@ -333,7 +333,7 @@ fn clone_all(
     let mut result = (|| {
         let connected = issue(&mut program.session, snapshot, link.extra, copies)?;
         for copy in copies.iter().flatten() {
-            freeze(program, copy.world)?;
+            freeze(program, copy.world, PROCESSES as u64)?;
         }
         handoff::receive::<0>(
             &mut program.session,

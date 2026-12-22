@@ -4,6 +4,7 @@ use world_tree::NodeRef;
 
 use super::{Local, MemoryObject, PendingKind, Process, Queue, answer, memory, refuse, world};
 use crate::passthrough;
+use crate::world::{recording, registry};
 
 pub(super) struct Grant {
     pub(super) owner: NodeRef,
@@ -77,7 +78,13 @@ pub(super) fn child(
         return Err(status::DENIED);
     }
     match world::resolve(process, submission.handle, Rights::KILL)? {
-        child if child != owner => Ok((owner, child)),
+        child if child != owner => {
+            let world = registry::hold(child).ok_or(status::DEAD)?;
+            if !recording::admits_authority(&world) {
+                return Err(status::DENIED);
+            }
+            Ok((owner, child))
+        }
         _ => Err(status::DENIED),
     }
 }

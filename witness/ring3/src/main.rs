@@ -18,6 +18,7 @@ mod nvme_driver;
 mod packet;
 mod private_page;
 mod queue_pages;
+mod recorded;
 mod stored_image;
 mod supervisor;
 mod terminal;
@@ -118,6 +119,12 @@ fn behave(entry: &Entry) -> u64 {
     }
     if entry.argument() == witness::behaviour::EVENT_RAISER {
         return match event_raise::run(entry) {
+            Ok(()) => AGREED,
+            Err(failure) => failure.exit_status(),
+        };
+    }
+    if entry.argument() == witness::behaviour::RECORDED {
+        return match recorded::run(entry) {
             Ok(()) => AGREED,
             Err(failure) => failure.exit_status(),
         };

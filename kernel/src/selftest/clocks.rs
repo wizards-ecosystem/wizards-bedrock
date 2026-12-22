@@ -40,14 +40,17 @@ pub(super) fn sibling_worlds_keep_their_own_clock_and_randomness(
     const TRAPPED: Time = Time {
         precision_ns: 2 * time::NANOSECONDS_PER_MS,
         counter: CounterAccess::Trapped,
+        recording: None,
     };
     const RAW: Time = Time {
         precision_ns: 4 * time::NANOSECONDS_PER_MS,
         counter: CounterAccess::Raw,
+        recording: None,
     };
     const OFF_LADDER: Time = Time {
         precision_ns: 3 * time::NANOSECONDS_PER_MS,
         counter: CounterAccess::Trapped,
+        recording: None,
     };
 
     let Some(root) = world::root() else {

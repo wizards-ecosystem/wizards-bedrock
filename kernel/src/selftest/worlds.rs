@@ -21,6 +21,7 @@ const SAMPLES: u32 = 4;
 const INHERITED: Time = Time {
     precision_ns: 0,
     counter: CounterAccess::Trapped,
+    recording: None,
 };
 
 fn child_of(context: &mut ThreadContext, parent: NodeRef, mask: u64) -> Option<NodeRef> {

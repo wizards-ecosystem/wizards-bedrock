@@ -150,10 +150,10 @@ pub(super) fn prepare(
     };
     entry
         .clock
-        .start(time.precision_ns, frame, home)
+        .start(time.precision_ns, time.recording.is_some(), frame, home)
         .map_err(|_| Refused::NoMemory)?;
     let record = entry.records.insert(&mut earmark, || {
-        World::new(arena, time.counter, path, donation, limits)
+        World::new(arena, time, path, donation, limits)
     });
     // Nothing reads the key before `publish`, so the zero key it replaces is never observed.
     let Some(()) = entry

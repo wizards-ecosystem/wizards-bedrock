@@ -195,27 +195,33 @@ pub(super) fn register(
         Ok(local) => local,
         Err(status) => return refuse(token, status),
     };
-    let Some(object) = Held::take(process.world, local) else {
-        return refuse(token, status::BAD_HANDLE);
-    };
-    if object.kind() != Kind::Shareable {
-        return refuse(token, status::DENIED);
-    }
-    match object.acquire_writer() {
-        Ok(()) => {}
-        Err(StateRefusal::Saturated) => return refuse(token, status::BUSY),
-        Err(_) => return refuse(token, status::DENIED),
-    }
-    if !ObjectRef::Memory(local).acquire(process.world) {
-        object.release_writer();
-        return refuse(token, status::BAD_HANDLE);
+    if let Err(code) = pin(process.world, local, Kind::Shareable) {
+        return refuse(token, code);
     }
     if !queue.register(submission.argument, local) {
-        object.release_writer();
-        ObjectRef::Memory(local).release(process.world);
+        crate::memory::unpin(process.world, local);
         return refuse(token, status::BUSY);
     }
     answer(token, 0)
+}
+
+// A strong reference and a writer, so neither a close nor a seal ends an object the kernel writes
+// after this operation; `memory::unpin` gives both back.
+pub(super) fn pin(world: &World, local: Local<MemoryObject>, kind: Kind) -> Result<(), u32> {
+    let object = Held::take(world, local).ok_or(status::BAD_HANDLE)?;
+    if object.kind() != kind {
+        return Err(status::DENIED);
+    }
+    match object.acquire_writer() {
+        Ok(()) => {}
+        Err(StateRefusal::Saturated) => return Err(status::BUSY),
+        Err(_) => return Err(status::DENIED),
+    }
+    if !ObjectRef::Memory(local).acquire(world) {
+        object.release_writer();
+        return Err(status::BAD_HANDLE);
+    }
+    Ok(())
 }
 
 // The object's single handle becomes one new handle without `WRITE`; a refusal leaves both alone.

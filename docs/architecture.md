@@ -759,7 +759,8 @@ per-type rights are `READ` (8), `WRITE` (9), `EXECUTE` (10), `MAP` (11), `TRAVER
 `ENUMERATE` (13) and `MODIFY` (14). An undefined bit is refused, never masked. The object types are
 an `Endpoint`, a `File`, a `Directory`, a memory object, a world, a reply right, a staged space, a
 process observation, a code quota, the console, its input, the image store, a stored image, a
-snapshot, a guest, a network queue and a process event (`kernel/src/object.rs`).
+snapshot, a guest, a network queue, a process event and the log of a recorded world
+(`kernel/src/object.rs`).
 
 Each process's table is an object in its world's table pool (`kernel/src/handle.rs`). Its capacity
 is the world's handles limit (64 for the root world), and its entry pages, 32 entries each, are
@@ -991,6 +992,8 @@ inserted or has an earlier deadline than the ones before it.
 | 61 | `NetworkInterrupt` | completes with the interrupt sequence of the network queue `handle`, of either card, once it differs from `second`, at once when it already does. Needs `READ` and the bound process. It has no deadline and accepts cancellation. Answers `DEAD` once the loan has ended and `NO_ROOM` without a free pending slot |
 | 62 | `EventOpen` | completes with a handle `DUPLICATE TRANSFER WRITE` to the calling process's own event |
 | 63 | `EventRead` | completes with the calling process's event count once it differs from `argument`, at once when it already does. It has no deadline and accepts cancellation. Answers `LIMIT` at the last count and `NO_ROOM` without a free pending slot |
+| 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
+| 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument` and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the reader cannot have reached, `DEAD` once the log has ended at `second` and `NO_ROOM` without a free pending slot |
 
 The receipt pins the digest, stored length and expanded length. The archive binds the native entry and ring versions,
 resource limits, clock policy and elapsed time to the saved process set. Each process carries its
@@ -1171,6 +1174,62 @@ space loans and returns, process commits, revocations and teardown hold read per
 world. A pending capture prevents new readers; it scans aliases after existing readers leave.
 Spawn into a descendant takes the source permit before the target permit.
 The kernel restores all processes before allowing any to return to user mode.
+
+### Recorded worlds
+
+`WorldRecord` starts a clone whose every outside input is written to a log before the world can see
+it (`kernel/src/world/recording.rs`). A snapshot fits when it is resident and has one process, one
+thread, no descendants, no raw time right and no guest. Any other answers `DENIED`, so no world is
+recorded in part.
+
+A recorded world may use only what the log can hold. The calls are `Exit`, `ThreadExit`,
+`RingEnter`, `RingWait`, `ThreadBase`, `Call`, `Receive`, `ReplyReceive`, `Uptime`, `EventWait`,
+`EventSignal` and `Checkpoint`. The operations are `Echo`, `Uptime`, `Duplicate`, `Close`, `Timer`,
+`Cancel`, `Random`, `MemoryCreate` without flags, `MemoryCopy`, `MemorySeal`, `SpaceCreate`,
+`Reserve`, `Map`, `Unmap`, `ChannelCreate`, `ChannelRead` and `ChannelWrite`. Every other call and
+operation, and any added later, answers `DENIED`. Handles do not move in either direction. A writer
+or replier that names one for a recorded world is refused, and a queued message that already carried
+one answers `DENIED` to its reader. No process is spawned into such a world and no device is lent or
+granted to it.
+
+The log is a byte ring over a sealable memory object of the root, which no other world can map. The
+kernel keeps a reference and a writer on it, so closing its handle does not free it and a seal
+answers `BUSY`. The kernel and the root each have a position, counted in bytes from the start of the
+stream; a byte lies at its position modulo the object's size. The kernel never reads the log back,
+and `LogAdvance` refuses a root position below the last one or past the kernel's.
+
+The stream is a run of `native_abi::replay` records, the format of the block receipts in section 8.
+Sequence numbers start at 1 and rise by one. `Record::prefix` splits the first record off a stream
+and `Event::decode` checks its payload. Integers are little endian.
+
+| Kind | Record | Payload |
+|---:|---|---|
+| 1 | `BlockCommit` | a block receipt, never in a log |
+| 2 | `Start` | 64 bytes: the ring, entry and time page versions and a zero word (`u32` each), the clone identity, the world time it starts at, the 32-byte world key |
+| 3 | `Time` | the world time now served |
+| 4 | `Completion` | the 32-byte ring completion, then what a successful `ChannelRead` left in buffer 0 |
+| 5 | `Return` | the call number and `rax`, then what `Call`, `Receive` or `ReplyReceive` left in buffer 0 |
+| 6 | `Random` | up to 256 bytes of a draw |
+| 8 | `End` | the ending's kind and detail, as `Wait` reports them |
+
+Bytes from buffer 0 are the descriptor's 32-byte header and, on success, the message. `Start` comes
+first and `End` last. Between them each call writes a `Time`, the completions and random bytes in
+the order the world gets them, another `Time` after each wait and a `Return`. A refused call outside
+the list above leaves no record, since the refusal never varies. The log does not tell a channel
+with both ends inside the world from one that reaches outside: it holds every message read, and the
+only endpoint with an outside peer is the one `WorldRecord` moved in.
+
+Before a call is served, and again after each wait, the thread hands over what it wrote and waits
+until the log has room for the most a call can be told before it next waits, and for the `End`. That
+bound is `native_abi::replay::TURN_BYTES`. So an append allocates nothing and cannot run out of
+room. A kill ends the wait, and the world's teardown writes `End` in the room kept for it. The
+records of a call become the root's together, before the thread returns to ring 3. A leaf lock
+guards the writer's position and sequence and encloses no copy; only the world's one thread writes,
+and the reaper once that thread is gone.
+
+The log's handle cannot be copied or moved. Closing it, or the end of the root process that holds
+it, ends the recorded world first, so no world runs on unlogged. A pending `LogAdvance` then answers
+`DEAD`.
 
 ### Guests
 
@@ -1624,9 +1683,9 @@ entry enclave is checked by walking the tables again, not by building lists, so 
 space takes no kernel heap either.
 
 The time page is mapped read-only at its placed address (`kernel/src/timepage.rs`, layout and field
-widths in `native_abi::timepage`, whose `Constants::encode` writes the constants). Version 2 holds
-constants written before any mapping exists: version (`u32` at 0, value `2`), page size (`u32` at
-4), mode (`u32` at 8: `0` none, `1` normal), precision in nanoseconds (`u64` at 16) and generation
+widths in `native_abi::timepage`, whose `Constants::encode` writes the constants). Version 3 holds
+constants written before any mapping exists: version (`u32` at 0, value `3`), page size (`u32` at
+4), mode (`u32` at 8: `0` none, `1` normal, `2` recorded), precision in nanoseconds (`u64` at 16) and generation
 (`u64` at 24, initially 1, set to the clone identity before any restored mapping).
 One aligned `u64` at 64 holds world time in nanoseconds. Only a world with
 the raw time right can execute `rdtsc`, so the page carries a value, not a conversion, and needs no
@@ -1658,6 +1717,12 @@ alarm at least every max(precision, 1 ms), so a program spinning in ring 3 sees 
 cost is one timer interrupt per millisecond on a processor running such a thread, and none while no
 program's thread runs. Spawn takes the target world's clock (`registry::clock`) and maps that
 world's page.
+
+A recorded world's clock moves only in `WorldClock::advance`, once when a call is admitted and once
+after each wait, and each move is logged. `now_ns` returns the value last served, no refresh alarm
+is armed for the world, and a deadline has passed exactly when that value reaches it
+(`decision_ns`). A program that spins on such a page would wait for ever, so the mode word says
+`recorded` and the program must enter the kernel to see time pass.
 
 ## 7. Processes and the loader
 

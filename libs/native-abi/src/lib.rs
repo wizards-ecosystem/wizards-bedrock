@@ -649,6 +649,7 @@ pub mod witness {
         pub const CHECKPOINT: u64 = 52;
         pub const EVENT_RAISER: u64 = 53;
         pub const SUPERVISOR_CRASH_LOG: u64 = 54;
+        pub const RECORDED: u64 = 90;
     }
 
     // The supervisor's status after it read a crash log: a tag over the start of the text's SHA-256.

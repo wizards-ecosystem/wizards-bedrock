@@ -4,11 +4,12 @@ use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use channel_state::CallEvent;
-use native_abi::Rights;
 use native_abi::limits::BUFFERS;
+use native_abi::replay::{self, Kind};
 use native_abi::ring::{
     COMPLETIONS, Completion, DATA_BYTES, Opcode, SUBMISSIONS, Submission, flags, header, status,
 };
+use native_abi::{Rights, message};
 use ring_proto::{Capacity, Queues, SharedLayout};
 use world_tree::NodeRef;
 use wost::mm::pool::{ArenaFrame, Earmark, FrameKind};
@@ -26,12 +27,14 @@ use crate::process::{Observation, ProcessRef, ThreadRefusal};
 use crate::thread::{self, Start, ThreadContext};
 use crate::timepage::WorldClock;
 use crate::wait::WaitQueue;
-use crate::world::{QueuePool, World, registry};
+use crate::world::recording::{self, Inbound, Log};
+use crate::world::{QueuePool, Recording, World, registry};
 
 mod call;
 mod channel;
 mod device;
 mod event;
+mod log;
 mod memory;
 mod network;
 mod process;
@@ -105,6 +108,12 @@ enum PendingKind {
     EventRead {
         after: u64,
     },
+    // Ready once the log moved past the position its reader last saw, or ended.
+    LogAdvance {
+        log: Local<Log>,
+        after: u64,
+        ready: bool,
+    },
     // Ends when the world's teardown credits its frames; a cancel ends only the wait.
     Kill,
     // Armed on its endpoint until a write readies it; served at the next ring wait.
@@ -140,6 +149,7 @@ impl PendingKind {
                 | Self::VirtioBlockInterrupt { .. }
                 | Self::NetworkInterrupt { .. }
                 | Self::EventRead { .. }
+                | Self::LogAdvance { .. }
         ) || self.is_queued_work()
     }
 
@@ -160,6 +170,7 @@ impl PendingKind {
             | Self::DeviceMessage { .. }
             | Self::NetworkInterrupt { .. }
             | Self::EventRead { .. }
+            | Self::LogAdvance { .. }
             | Self::Kill
             | Self::ChannelRead { .. }
             | Self::ChannelCall { .. }
@@ -221,6 +232,7 @@ pub(crate) struct Queue {
     readied: AtomicUsize,
     // Its own world, whose clock is resolved by generation at each use.
     world: NodeRef,
+    recording: Option<Recording>,
     // One call cell and its prepaid staging per pending slot.
     calls: [CallSlot; SUBMISSIONS as usize],
     // Buffers 1 to 15: shareable objects of this world, each held with a writer until the process
@@ -260,7 +272,7 @@ impl Buffer<'_> {
 }
 
 // The largest `Random` draw held on the stack at once.
-const RANDOM_CHUNK: usize = 256;
+const RANDOM_CHUNK: usize = replay::RANDOM_BYTES;
 
 // Names a queue by its world and its place in that world's arena.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -282,7 +294,9 @@ impl QueueRef {
         world: &World,
         ring: SharedQueue,
     ) -> Self {
-        let queue = world.queues.insert(earmark, || Queue::new(world_ref, ring));
+        let queue = world
+            .queues
+            .insert(earmark, || Queue::new(world_ref, world.recording(), ring));
         Self {
             world: world_ref,
             queue,
@@ -368,7 +382,7 @@ impl SharedQueue {
 }
 
 impl Queue {
-    fn new(world: NodeRef, ring: SharedQueue) -> Self {
+    fn new(world: NodeRef, recording: Option<Recording>, ring: SharedQueue) -> Self {
         Self {
             ring: SpinLock::new(ring),
             waiters: WaitQueue::new(),
@@ -376,6 +390,7 @@ impl Queue {
             served: AtomicUsize::new(0),
             readied: AtomicUsize::new(0),
             world,
+            recording,
             calls: core::array::from_fn(|_| CallSlot::new()),
             buffers: SpinLock::new([None; REGISTERED]),
         }
@@ -416,10 +431,7 @@ impl Queue {
             let Some(local) = self.buffers.lock_leaf()[slot].take() else {
                 continue;
             };
-            if let Some(object) = world.memories.hold(local) {
-                object.release_writer();
-            }
-            ObjectRef::Memory(local).release(world);
+            crate::memory::unpin(world, local);
         }
     }
 
@@ -427,6 +439,10 @@ impl Queue {
     fn clock(&self) -> &'static WorldClock {
         registry::clock(self.world)
             .unwrap_or_else(|| panic!("a queue outlived the generation of its world's node"))
+    }
+
+    pub(crate) fn decision_ns(&self) -> u64 {
+        self.clock().decision_ns()
     }
 
     pub(crate) fn serve(
@@ -457,7 +473,8 @@ impl Queue {
                 self.waiters.wake_from_outside();
                 continue;
             };
-            self.post(completion);
+            let read_at = (submission.opcode == Opcode::ChannelRead).then_some(submission.at);
+            self.answer(completion, read_at);
             served += 1;
         }
 
@@ -466,6 +483,56 @@ impl Queue {
             self.waiters.wake_all();
         }
         served
+    }
+
+    // The one way a completion reaches ring 3, behind its record in a recorded world. `read_at` is
+    // where a channel read left its message.
+    fn answer(&self, completion: Completion, read_at: Option<u64>) {
+        if let Some(recording) = self.recording {
+            let inbound = read_at
+                .filter(|_| completion.status == status::OK)
+                .and_then(|at| self.inbound(0, at, completion.value));
+            recording.record(Kind::Completion, &completion.encode(), inbound);
+        }
+        self.post(completion);
+    }
+
+    // `None` for a descriptor the kernel could not have written.
+    fn inbound(&self, buffer: u64, at: u64, message: u64) -> Option<Inbound<'_>> {
+        let header = usize::try_from(at).ok().filter(|_| buffer == 0)?;
+        let message = usize::try_from(message).ok()?;
+        let end = match message {
+            0 => header.checked_add(replay::INBOUND_HEADER)?,
+            _ => header
+                .checked_add(message::BYTES_AT)?
+                .checked_add(message)?,
+        };
+        (end <= DATA_BYTES).then_some(Inbound {
+            queue: self,
+            header,
+            message,
+        })
+    }
+
+    // The record of a call that answers through its descriptor, which carries the message's size.
+    pub(crate) fn exchanged(&self, exchange: Exchange, answer: u64) -> Option<Inbound<'_>> {
+        let header = self.inbound(exchange.buffer, exchange.at, 0)?;
+        if answer != u64::from(status::OK) {
+            return Some(header);
+        }
+        let mut length = [0; 4];
+        if !self.read_buffer(header.header + message::BYTES, &mut length) {
+            return None;
+        }
+        let message = u64::from(u32::from_le_bytes(length));
+        self.inbound(exchange.buffer, exchange.at, message)
+    }
+
+    // After a wait, before anything it may have changed is looked at.
+    fn turn(&self, context: &mut ThreadContext) {
+        if let Some(recording) = self.recording {
+            recording.turn(context, self.clock());
+        }
     }
 
     pub(crate) fn served_count(&self) -> usize {
@@ -478,6 +545,9 @@ impl Queue {
             return Some(refuse(token, status::UNKNOWN_OPCODE));
         };
         if !used.admit(&submission) {
+            return Some(refuse(token, status::DENIED));
+        }
+        if self.recording.is_some() && !recording::admits_operation(&submission) {
             return Some(refuse(token, status::DENIED));
         }
         Some(match submission.opcode {
@@ -520,6 +590,8 @@ impl Queue {
             | Opcode::WorldSave
             | Opcode::WorldLoad
             | Opcode::WorldProcess => world::snapshot(process, submission),
+            Opcode::WorldRecord => world::record(process, submission),
+            Opcode::LogAdvance => return log::advance(self, process, submission),
             Opcode::WorldDiff => world::diff(process, submission),
             Opcode::WorldInspect => world::inspect(process, submission),
             Opcode::ProcessSpawn => process::spawn(self, process, submission),
@@ -701,6 +773,9 @@ impl Queue {
             {
                 break Some(status::UNAVAILABLE);
             }
+            if let Some(recording) = self.recording {
+                recording.record(Kind::Random, round, None);
+            }
             if !self.write_data(at + written, round) {
                 break Some(status::BAD_BUFFER);
             }
@@ -750,7 +825,11 @@ impl Queue {
     }
 
     fn settle_with(&self, index: usize, entry: Pending, completion: Completion) {
-        self.post(completion);
+        let read_at = match entry.kind {
+            PendingKind::ChannelRead { at, .. } => Some(at),
+            _ => None,
+        };
+        self.answer(completion, read_at);
         let mut pending = self.pending.lock_leaf();
         let Some(current) = pending.slots.get(index).copied().flatten() else {
             panic!("terminal work lost its pending entry");
@@ -888,7 +967,7 @@ impl Queue {
         let before = self.served_count();
         loop {
             let readied = self.readied.load(Ordering::Acquire);
-            self.expire(crate::time::now_ns());
+            self.expire(self.decision_ns());
             self.serve_ready(context, here, table);
             self.waiters.pass_on();
             if self.served_count() != before || self.is_quiet() || crate::world::current_is_dying()
@@ -899,6 +978,7 @@ impl Queue {
                 .wait_until(context, self.earliest_deadline(), || {
                     self.served_count() != before || self.readied.load(Ordering::Acquire) != readied
                 });
+            self.turn(context);
         }
     }
 
@@ -913,9 +993,9 @@ impl Queue {
         loop {
             let input_ready = crate::input::ready(here);
             let Some((index, entry)) = self.begin_settlement(|entry| match entry.kind {
-                PendingKind::ChannelRead { ready, .. } | PendingKind::ChannelCall { ready, .. } => {
-                    ready
-                }
+                PendingKind::ChannelRead { ready, .. }
+                | PendingKind::ChannelCall { ready, .. }
+                | PendingKind::LogAdvance { ready, .. } => ready,
                 PendingKind::ReadInput => input_ready,
                 PendingKind::DeviceMessage { generation } => {
                     crate::passthrough::message_waits(generation)
@@ -954,6 +1034,9 @@ impl Queue {
                 PendingKind::DeviceMessage { .. } => Some(answer(entry.token, 0)),
                 PendingKind::EventRead { .. } => {
                     event_count().map(|count| answer(entry.token, count))
+                }
+                PendingKind::LogAdvance { log, after, .. } => {
+                    Some(log::serve(process, entry.token, log, after))
                 }
                 PendingKind::ReadInput => {
                     let outcome = terminal::consume(here, entry.token);
@@ -1146,6 +1229,12 @@ impl Fields {
                     | flags::NETWORK_QUEUE
                     | flags::E1000E_QUEUE
                     | flags::NVME_QUEUE,
+                ..none
+            },
+            Opcode::WorldRecord | Opcode::LogAdvance => Self {
+                handle: true,
+                second: true,
+                argument: true,
                 ..none
             },
             Opcode::WorldDiff => Self {

@@ -7,7 +7,7 @@ use wost::mm::pool;
 use wost::mm::slab::Blank;
 
 use super::archive::{Archive, Read, Receipt, Size, Write};
-use super::{Request, Time, World, registry};
+use super::{Recording, Request, Time, World, recording, registry};
 use crate::arena::{Local, Pages, Pool};
 use crate::channel::{self, Endpoint, Peer};
 use crate::process::{Frozen, Observation, ObservationRef};
@@ -148,6 +148,7 @@ pub(crate) fn capture(
         time: Time {
             precision_ns: clock.precision_ns(),
             counter: world.counter(),
+            recording: None,
         },
     };
     let mut last = None;
@@ -198,9 +199,10 @@ pub(crate) fn instantiate(
     owner: &World,
     local: Local<Snapshot>,
     endpoint: Option<Local<Endpoint>>,
+    recording: Option<Recording>,
 ) -> Result<(NodeRef, u64), u32> {
     with_snapshot(owner, local, |backing| match backing {
-        Backing::Resident(image) => image.instantiate(context, owner, endpoint),
+        Backing::Resident(image) => image.instantiate(context, owner, endpoint, recording),
         Backing::Stored(_) => Err(status::DENIED),
     })
 }
@@ -276,7 +278,7 @@ pub(crate) fn load(
         let image = Image::load(context, owner, &mut archive)?;
         archive.finished()?;
         drop(archive);
-        image.instantiate(context, owner, None)
+        image.instantiate(context, owner, None, None)
     })
 }
 
@@ -353,6 +355,7 @@ impl Image {
             time: Time {
                 precision_ns,
                 counter,
+                recording: None,
             },
         };
         let processes = Set::build(context, owner, count, limits, |context, index, set| {
@@ -370,9 +373,26 @@ impl Image {
         context: &mut ThreadContext,
         owner: &World,
         endpoint: Option<Local<Endpoint>>,
+        recording: Option<Recording>,
     ) -> Result<(NodeRef, u64), u32> {
+        let processes = self.processes.installation.installed();
+        let Request { limits, time, .. } = self.request;
+        if recording.is_some()
+            && !recording::admits_world(
+                limits,
+                time.counter,
+                processes,
+                self.processes.get(0)?.has_guest(),
+            )
+        {
+            return Err(status::DENIED);
+        }
+        let request = Request {
+            time: Time { recording, ..time },
+            ..self.request
+        };
         let node =
-            super::create(context, owner.node(), self.request).map_err(|reason| match reason {
+            super::create(context, owner.node(), request).map_err(|reason| match reason {
                 super::Refusal::NoMemory => status::NO_MEMORY,
                 super::Refusal::Limit => status::LIMIT,
                 super::Refusal::Denied => status::DENIED,
@@ -394,10 +414,14 @@ impl Image {
         endpoint: Option<Local<Endpoint>>,
     ) -> Result<u64, u32> {
         let identity = node.clone_identity().ok_or(status::LIMIT)?;
-        let world = super::spawning(node).map_err(|_| status::DEAD)?;
-        registry::clock(node)
-            .ok_or(status::DEAD)?
-            .inherit(self.elapsed, identity);
+        let world = super::restoring(node).map_err(|_| status::DEAD)?;
+        let clock = registry::clock(node).ok_or(status::DEAD)?;
+        clock.inherit(self.elapsed, identity);
+        if let Some(recording) = world.recording() {
+            recording
+                .start(&world, identity, clock)
+                .ok_or(status::DEAD)?;
+        }
         let count = self.processes.installation.installed();
         let mut first = None;
         let observations =

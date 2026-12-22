@@ -109,6 +109,7 @@ fn child(
         time: Time {
             precision_ns: 0,
             counter: CounterAccess::Trapped,
+            recording: None,
         },
     };
     let node = world::create(context, root, request).map_err(|_| "could not reserve a world")?;

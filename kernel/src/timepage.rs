@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use native_abi::timepage::{Constants, NOW_NS, constants, mode};
 use ring_proto::SharedLayout;
@@ -31,6 +31,8 @@ pub(crate) struct WorldClock {
     epoch: AtomicI64,
     precision_ns: AtomicU64,
     served_ns: AtomicU64,
+    // The world sees time move only where its log says so.
+    recorded: AtomicBool,
     page: SpinLock<Leaf, Option<PageWords>>,
 }
 
@@ -40,6 +42,7 @@ impl WorldClock {
             epoch: AtomicI64::new(0),
             precision_ns: AtomicU64::new(PRECISION_NS),
             served_ns: AtomicU64::new(0),
+            recorded: AtomicBool::new(false),
             page: SpinLock::new(None),
         }
     }
@@ -48,6 +51,7 @@ impl WorldClock {
     pub(crate) fn start(
         &self,
         precision_ns: u64,
+        recorded: bool,
         frame: ArenaFrame,
         home: ArenaFrame,
     ) -> Result<(), Error> {
@@ -58,10 +62,10 @@ impl WorldClock {
             .into_ring(layout)
             .map_err(|_| Error::Absent)?;
 
-        let mode = if time::is_calibrated() {
-            mode::NORMAL
-        } else {
-            mode::NONE
+        let mode = match (recorded, time::is_calibrated()) {
+            (true, _) => mode::RECORDED,
+            (false, true) => mode::NORMAL,
+            (false, false) => mode::NONE,
         };
         let constants = Constants {
             page_bytes: PAGE_SIZE as u32,
@@ -73,6 +77,7 @@ impl WorldClock {
 
         self.precision_ns.store(precision_ns, Ordering::Release);
         self.served_ns.store(0, Ordering::Release);
+        self.recorded.store(recorded, Ordering::Release);
         self.resume_at(0);
         *self.page.lock_leaf() = Some(page);
         Ok(())
@@ -85,8 +90,29 @@ impl WorldClock {
         drop(page);
     }
 
-    // Rounded down to the precision and raised by a maximum, so no reader sees time go back.
+    pub(crate) fn is_recorded(&self) -> bool {
+        self.recorded.load(Ordering::Acquire)
+    }
+
+    // What the world may see now: a recorded one, only what `advance` last served.
     pub(crate) fn now_ns(&self) -> u64 {
+        if self.is_recorded() {
+            return self.served_ns.load(Ordering::Acquire);
+        }
+        self.advance()
+    }
+
+    // The host time by which this world's deadlines pass, so a recorded one never acts on a time
+    // it was not served.
+    pub(crate) fn decision_ns(&self) -> u64 {
+        if self.is_recorded() {
+            return self.to_host_ns(self.now_ns());
+        }
+        time::now_ns()
+    }
+
+    // Rounded down to the precision and raised by a maximum, so no reader sees time go back.
+    pub(crate) fn advance(&self) -> u64 {
         let rounded = self.to_world_ns(time::now_ns());
         let served = self.served_ns.load(Ordering::Acquire);
         if rounded <= served {
@@ -104,6 +130,9 @@ impl WorldClock {
     }
 
     pub(crate) fn captured_ns(&self) -> u64 {
+        if self.is_recorded() {
+            return self.now_ns();
+        }
         self.epoch().captured(time::now_ns(), self.precision_ns())
     }
 
@@ -125,7 +154,7 @@ impl WorldClock {
             write(page, constants::GENERATION, &identity.to_le_bytes());
         }
         self.resume_at(elapsed);
-        self.now_ns();
+        self.advance();
     }
 
     fn resume_at(&self, elapsed: u64) {
@@ -137,8 +166,9 @@ impl WorldClock {
         Epoch(self.epoch.load(Ordering::Acquire))
     }
 
-    pub(crate) fn refresh_interval_ns(&self) -> u64 {
-        self.precision_ns().max(MIN_REFRESH_NS)
+    // `None` where no interrupt may move the page.
+    pub(crate) fn refresh_interval_ns(&self) -> Option<u64> {
+        (!self.is_recorded()).then(|| self.precision_ns().max(MIN_REFRESH_NS))
     }
 
     pub(crate) fn precision_ns(&self) -> u64 {

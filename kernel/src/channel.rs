@@ -15,7 +15,7 @@ use crate::queue::{self, CallCell, Caller, QueueRef};
 use crate::rank;
 use crate::thread::Sleeper;
 use crate::world::registry::{self, Pin};
-use crate::world::{EndpointPool, World};
+use crate::world::{EndpointPool, World, recording};
 
 const _: () = assert!(
     MESSAGE_BYTES <= BYTES as u32 && MESSAGE_HANDLES <= HANDLES as u32,
@@ -584,10 +584,9 @@ fn admit(there: &World, here: NodeRef, to: Peer, moved: &Moved) -> Result<(), Wr
 }
 
 pub(crate) fn admits(there: &World, here: NodeRef, moved: &Moved) -> bool {
-    moved
-        .iter()
-        .flatten()
-        .all(|&(object, _)| enters(there, here, object))
+    let mut moved = moved.iter().flatten().peekable();
+    (moved.peek().is_none() || recording::admits_authority(there))
+        && moved.all(|&(object, _)| enters(there, here, object))
 }
 
 // A memory object leaves its world only when shareable and only from its owner, a world or code
@@ -602,6 +601,7 @@ fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
             | ObjectRef::Process(_)
             | ObjectRef::Snapshot(_)
             | ObjectRef::Guest(_)
+            | ObjectRef::Log(_)
             | ObjectRef::ImageStore
             | ObjectRef::Console
             | ObjectRef::Input => false,

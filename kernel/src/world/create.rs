@@ -74,6 +74,7 @@ pub(crate) fn create(
         let time = Time {
             precision_ns,
             counter: request.time.counter,
+            recording: request.time.recording,
         };
         (path, mask, time)
     };

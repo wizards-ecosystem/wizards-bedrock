@@ -2,6 +2,7 @@ pub(crate) mod archive;
 mod create;
 mod freeze;
 mod mapping;
+pub(crate) mod recording;
 pub(crate) mod registry;
 pub(crate) mod snapshot;
 mod teardown;
@@ -24,7 +25,7 @@ use crate::channel::Endpoint;
 use crate::guest::Guests;
 use crate::handle::Table;
 use crate::memory::{CodeQuota, MemoryObject};
-use crate::process::{Observation, Process, ProcessRef};
+use crate::process::{Observation, Process, ProcessRef, SpawnRefusal};
 use crate::queue::{FileQueue, Queue};
 use crate::space::Staged;
 use crate::thread::{Thread, ThreadContext};
@@ -33,6 +34,7 @@ use crate::{info, random, rank, thread, timepage, warn};
 pub(crate) use create::{Refusal, Request, create};
 pub(crate) use freeze::{checkpoint, freeze, resume};
 pub(crate) use mapping::{MappingGate, MappingPermit};
+pub(crate) use recording::Recording;
 pub(crate) use teardown::{KillRefusal, inspect, kill, kill_for, step};
 
 // The kernel keeps 1/32 of each colour for its heap, page tables and threads.
@@ -60,11 +62,13 @@ pub(crate) struct Killer {
     pub(crate) id: u64,
 }
 
-// A world's clock precision and its access to the counter, fixed when the world is made.
+// A world's clock precision, its access to the counter and the log that serves its time instead of
+// the host, fixed when the world is made.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Time {
     pub(crate) precision_ns: u64,
     pub(crate) counter: CounterAccess,
+    pub(crate) recording: Option<Recording>,
 }
 
 // Children join and leave `descendants` and debit `budgets` only under this lock, and the world
@@ -90,6 +94,7 @@ pub(crate) struct World {
     // Keyed from the kernel generator, never from `key`, so the stored key reveals no output.
     stream: SpinLock<rank::Object, Local>,
     counter: CounterAccess,
+    recording: Option<Recording>,
     path: Path,
     donation: Option<Donation>,
     limits: Limits,
@@ -99,6 +104,7 @@ pub(crate) struct World {
     parked: crate::wait::WaitQueue,
     restored: SpinLock<Leaf, Option<snapshot::Observations>>,
     pub(crate) snapshots: Pool<snapshot::Snapshot, 8>,
+    pub(crate) logs: recording::LogPool,
     ordinals: AtomicU64,
     spaces: AtomicU64,
     // Endpoints that lost their last reference under a pin, for the reaper to destroy.
@@ -140,7 +146,7 @@ pub(crate) type StagedPool = Pool<Staged, 4>;
 impl World {
     fn new(
         arena: ArenaId,
-        counter: CounterAccess,
+        time: Time,
         path: Path,
         donation: Option<Donation>,
         limits: Limits,
@@ -149,7 +155,8 @@ impl World {
             arena,
             key: WorldKey([0; 32]),
             stream: SpinLock::new(Local::new(mm::wipe)),
-            counter,
+            counter: time.counter,
+            recording: time.recording,
             path,
             donation,
             limits,
@@ -165,6 +172,7 @@ impl World {
             parked: crate::wait::WaitQueue::new(),
             restored: SpinLock::new(None),
             snapshots: Pool::new(),
+            logs: Pool::new(),
             ordinals: AtomicU64::new(0),
             spaces: AtomicU64::new(0),
             condemned: AtomicU64::new(crate::channel::NO_ENDPOINT),
@@ -238,6 +246,10 @@ impl World {
         self.counter
     }
 
+    pub(crate) const fn recording(&self) -> Option<Recording> {
+        self.recording
+    }
+
     // One thread against what the world kept of its threads limit; `false` past it.
     pub(crate) fn debit_thread(&self) -> bool {
         let mut life = self.life.lock_leaf();
@@ -276,6 +288,7 @@ impl World {
         let restored = self.restored.lock_leaf().take();
         drop(restored);
         self.snapshots.close();
+        self.logs.close();
         self.tables.close();
         self.queues.close();
         self.files.assert_empty();
@@ -320,8 +333,16 @@ pub(crate) struct Spawning {
     world: Hold<World>,
 }
 
-pub(crate) fn spawning(node: NodeRef) -> Result<Spawning, crate::process::SpawnRefusal> {
-    use crate::process::SpawnRefusal;
+pub(crate) fn spawning(node: NodeRef) -> Result<Spawning, SpawnRefusal> {
+    let spawning = restoring(node)?;
+    if !recording::admits_authority(&spawning) {
+        return Err(SpawnRefusal::Denied);
+    }
+    Ok(spawning)
+}
+
+// As `spawning`, for the clone that gives a recorded world its one process.
+fn restoring(node: NodeRef) -> Result<Spawning, SpawnRefusal> {
     let world = registry::hold(node).ok_or(SpawnRefusal::Dead)?;
     {
         let mut life = world.life.lock_leaf();
@@ -402,6 +423,7 @@ fn create_root(context: &mut ThreadContext) -> Result<NodeRef, RootRefusal> {
     let time = Time {
         precision_ns: timepage::PRECISION_NS,
         counter: CounterAccess::Raw,
+        recording: None,
     };
     let root = registry::prepare(context, arena, &key, Path::ROOT, None, limits, time)
         .map_err(RootRefusal::Arena)?;

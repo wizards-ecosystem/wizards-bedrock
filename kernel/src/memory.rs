@@ -1251,6 +1251,14 @@ pub(crate) fn release(world: &World, memory: Local<MemoryObject>) {
     }
 }
 
+// The writer and the strong reference an operation pinned the object with.
+pub(crate) fn unpin(world: &World, memory: Local<MemoryObject>) {
+    if let Some(object) = world.memories.hold(memory) {
+        object.release_writer();
+    }
+    release(world, memory);
+}
+
 // Under a pin of the object's world, so a last release leaves the end to the reaper; `false` once
 // no reference remains.
 pub(crate) fn release_pinned(world: &World, memory: Local<MemoryObject>) -> bool {

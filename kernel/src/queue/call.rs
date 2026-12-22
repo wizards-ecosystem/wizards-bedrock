@@ -226,7 +226,7 @@ fn admit(
         let named = queue.buffer(buffer).ok_or(status::BAD_BUFFER)?;
         let header = header(&named, at)?;
         let room = room(&header, at, &named)?;
-        read_message(&named, &header, at, message)?;
+        read_message(&named, process.world, &header, at, message)?;
         room
     };
     let to = endpoint(process, handle, Rights::WRITE)?;
@@ -325,7 +325,7 @@ pub(super) fn reply(queue: &Queue, process: Process<'_, '_>, submission: Submiss
         .ok_or(status::BAD_BUFFER)
         .and_then(|buffer| {
             let header = header(&buffer, submission.at)?;
-            read_message(&buffer, &header, submission.at, &mut message)
+            read_message(&buffer, process.world, &header, submission.at, &mut message)
         })
     {
         return refuse(token, code);
@@ -726,12 +726,13 @@ impl Queue {
         let decided = || call.cell.load().state().is_outcome();
         loop {
             record.wait_call(context, until, decided, handed.take());
+            self.turn(context);
             if decided() {
                 break;
             }
             let dying = world::current_is_dying();
             let due = until.is_some_and(|deadline| {
-                !crate::time::is_calibrated() || crate::time::now_ns() >= deadline
+                !crate::time::is_calibrated() || self.decision_ns() >= deadline
             });
             if !dying && !due {
                 continue;
@@ -818,7 +819,7 @@ impl Queue {
                 return status::CANCELLED;
             }
             if until.is_some_and(|deadline| {
-                !crate::time::is_calibrated() || crate::time::now_ns() >= deadline
+                !crate::time::is_calibrated() || self.decision_ns() >= deadline
             }) {
                 return status::TIMED_OUT;
             }
@@ -843,6 +844,7 @@ impl Queue {
             }
             woken = sleeper
                 .is_some_and(|sleeper| !channel::unarm(&world, endpoint, Reader::Thread(sleeper)));
+            self.turn(context);
         }
     }
 

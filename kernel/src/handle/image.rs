@@ -85,6 +85,10 @@ impl TableImage {
         Ok(block.0[(index % SLOTS_PER_BLOCK) as usize])
     }
 
+    pub(crate) const fn has_guest(&self) -> bool {
+        self.guest.is_some()
+    }
+
     // The slot a clone fills with an endpoint, and the rights it kept.
     pub(crate) fn reconnect_slot(&self) -> Option<(u32, Rights)> {
         (0..self.capacity).find_map(|index| match self.get(index).ok()?.held {

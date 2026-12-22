@@ -4,6 +4,8 @@ use boot_record::{Exit, Record};
 use native_abi::Call;
 use native_abi::entry::{self, offset};
 use native_abi::error::{EINVAL, ENOSYS};
+use native_abi::replay::{self, Kind};
+use native_abi::ring::status;
 use wost::arch::current::interrupt::UserRegisters;
 use wost::arch::current::task;
 use wost::arch::current::vmx::Start;
@@ -13,6 +15,7 @@ use crate::handle::TableRef;
 use crate::process::ProcessRef;
 use crate::queue::{self, Exchange, Queue, QueueRef};
 use crate::virtio_pci::driver::{BLOCK, SEQUENCE_MASK};
+use crate::world::{Recording, recording, registry};
 use crate::{guest, info, thread, warn};
 
 pub(crate) const ENTRY_STACK_BYTES: u64 = (entry::BYTES as u64 + 15) & !15;
@@ -60,6 +63,49 @@ pub(crate) fn refusals() -> (usize, usize) {
 pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegisters<'_>) {
     EXECUTED.store(true, Ordering::Release);
     let call = Call::decode(registers.rax());
+    match Recording::current() {
+        None => dispatch(context, registers, call),
+        Some(recording) => recorded(context, registers, call, recording),
+    }
+}
+
+// The log holds all this call tells the world before ring 3 runs again.
+fn recorded(
+    context: &mut thread::ThreadContext,
+    registers: &mut UserRegisters<'_>,
+    call: Call,
+    recording: Recording,
+) {
+    if !recording::admits_call(call) {
+        registers.set_return(status_or_value(Err(status::DENIED)));
+        return;
+    }
+    // Neither returns, and the process's teardown writes the ending.
+    if matches!(call, Call::Exit | Call::ThreadExit) {
+        return dispatch(context, registers, call);
+    }
+    let Some(clock) =
+        thread::current_process().and_then(|process| registry::clock(process.world()))
+    else {
+        return;
+    };
+    // Refused only in a dying world, whose thread retires on its way back.
+    if !recording.turn(context, clock) {
+        return;
+    }
+    let exchange = matches!(call, Call::Call | Call::Receive | Call::ReplyReceive)
+        .then(|| exchange(call, registers));
+    dispatch(context, registers, call);
+    let ring = authority_of().and_then(|(here, _)| here.hold());
+    let inbound = exchange
+        .zip(ring.as_ref())
+        .and_then(|(exchange, ring)| ring.exchanged(exchange, registers.rax()));
+    let answer = replay::pair(call.number(), registers.rax());
+    recording.record(Kind::Return, &answer, inbound);
+    recording.commit();
+}
+
+fn dispatch(context: &mut thread::ThreadContext, registers: &mut UserRegisters<'_>, call: Call) {
     match call {
         Call::Exit => {
             super::record_ending(Record::Exit(Exit {
@@ -71,38 +117,13 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
             thread::note_exit(registers.rdi());
             thread::retire(context)
         }
-        Call::Call => {
-            let exchange = exchange(
-                registers.rdi(),
-                registers.rsi(),
-                registers.rdx(),
-                registers.r10(),
-            );
-            let answer =
-                synchronous(|queue, authority| queue.call_and_wait(context, authority, exchange));
-            registers.set_return(answer);
-        }
-        Call::Receive => {
-            let exchange = exchange(
-                registers.rdi(),
-                registers.rsi(),
-                registers.rdx(),
-                registers.r10(),
-            );
-            let answer =
-                synchronous(|queue, authority| queue.receive(context, authority, exchange));
-            registers.set_return(answer);
-        }
-        Call::ReplyReceive => {
+        Call::Call | Call::Receive | Call::ReplyReceive => {
+            let exchange = exchange(call, registers);
             let right = registers.rdi();
-            let exchange = exchange(
-                registers.rsi(),
-                registers.rdx(),
-                registers.r10(),
-                registers.r8(),
-            );
-            let answer = synchronous(|queue, authority| {
-                queue.reply_receive(context, authority, right, exchange)
+            let answer = synchronous(|queue, authority| match call {
+                Call::Call => queue.call_and_wait(context, authority, exchange),
+                Call::Receive => queue.receive(context, authority, exchange),
+                _ => queue.reply_receive(context, authority, right, exchange),
             });
             registers.set_return(answer);
         }
@@ -114,7 +135,7 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
         Call::RingWait => registers.set_return(wait_ring(context)),
         Call::Uptime => registers.set_return(
             thread::current_process()
-                .and_then(|process| crate::world::registry::clock(process.world()))
+                .and_then(|process| registry::clock(process.world()))
                 .map_or(ENOSYS, crate::timepage::WorldClock::now_ns),
         ),
         Call::BlockNotify => {
@@ -264,7 +285,7 @@ pub(crate) fn call(context: &mut thread::ThreadContext, registers: &mut UserRegi
 }
 
 fn caller_process() -> Result<ProcessRef, u32> {
-    thread::current_process().ok_or(native_abi::ring::status::DENIED)
+    thread::current_process().ok_or(status::DENIED)
 }
 
 fn status_or_value(answer: Result<u64, u32>) -> u64 {
@@ -284,17 +305,26 @@ fn serve_ring(context: &mut thread::ThreadContext) -> u64 {
     ring.reap_up_to(ring.completion_head());
     let before = ring.served_count();
     // Due work completes before admission, so it never costs a new submission its slot.
-    ring.expire(crate::time::now_ns());
+    ring.expire(ring.decision_ns());
     ring.serve(context, here, table);
     ring.served_since(before) as u64
 }
 
-const fn exchange(endpoint: u64, buffer: u64, at: u64, deadline: u64) -> Exchange {
-    Exchange {
-        endpoint,
-        buffer,
-        at,
-        deadline,
+// `ReplyReceive` names its reply right first.
+const fn exchange(call: Call, registers: &UserRegisters<'_>) -> Exchange {
+    match call {
+        Call::ReplyReceive => Exchange {
+            endpoint: registers.rsi(),
+            buffer: registers.rdx(),
+            at: registers.r10(),
+            deadline: registers.r8(),
+        },
+        _ => Exchange {
+            endpoint: registers.rdi(),
+            buffer: registers.rsi(),
+            at: registers.rdx(),
+            deadline: registers.r10(),
+        },
     }
 }
 

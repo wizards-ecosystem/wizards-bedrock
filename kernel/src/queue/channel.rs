@@ -16,6 +16,7 @@ use crate::channel::{
 };
 use crate::handle::Reservations;
 use crate::object::ObjectRef;
+use crate::world::{World, recording};
 
 const HEADER: usize = ENTRIES_AT;
 
@@ -117,6 +118,7 @@ impl Message {
 // Read into the caller's message, so a debug build keeps one copy of it on the stack.
 pub(super) fn read_message(
     buffer: &Buffer<'_>,
+    world: &World,
     header: &[u8; HEADER],
     at: u64,
     message: &mut Message,
@@ -124,6 +126,9 @@ pub(super) fn read_message(
     let (length, count) = (word(header, BYTES), word(header, HANDLES));
     if length > MESSAGE_BYTES || count > MESSAGE_HANDLES {
         return Err(status::LIMIT);
+    }
+    if count > 0 && !recording::admits_authority(world) {
+        return Err(status::DENIED);
     }
     message.length = length as usize;
     message.count = count as usize;
@@ -166,7 +171,7 @@ pub(super) fn write(
         .ok_or(status::BAD_BUFFER)
         .and_then(|buffer| {
             let header = header(&buffer, submission.at)?;
-            read_message(&buffer, &header, submission.at, &mut message)
+            read_message(&buffer, process.world, &header, submission.at, &mut message)
         })
     {
         return refuse(token, code);
@@ -381,6 +386,10 @@ pub(super) fn attempt(
                 call,
             } => (bytes, handles, foreign, call),
         };
+        // Sent before the reader's world was recorded, so no sender could be refused.
+        if handles > 0 && !recording::admits_authority(process.world) {
+            return Some(refuse(token, status::DENIED));
+        }
         if bytes > room.bytes || handles > room.handles {
             return Some(Completion {
                 token,

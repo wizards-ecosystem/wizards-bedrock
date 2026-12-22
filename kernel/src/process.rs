@@ -414,7 +414,7 @@ impl ProcessRef {
         after: u64,
         world_deadline: u64,
     ) -> Result<u64, u32> {
-        let (_world, process) = self.hold().ok_or(status::DEAD)?;
+        let (world, process) = self.hold().ok_or(status::DEAD)?;
         let clock = registry::clock(self.world).ok_or(status::DEAD)?;
         let deadline = clock.to_host_ns(world_deadline);
         loop {
@@ -431,7 +431,7 @@ impl ProcessRef {
             if !crate::time::is_calibrated() {
                 return Err(status::UNAVAILABLE);
             }
-            if crate::time::now_ns() >= deadline {
+            if clock.decision_ns() >= deadline {
                 return Err(status::TIMED_OUT);
             }
             // Recheck before linking under the wait-list lock, closing the observation-to-park race.
@@ -439,6 +439,9 @@ impl ProcessRef {
                 .waiters
                 .wait_until(context, Some(deadline), || process.event_count() != after);
             process.waiters.pass_on();
+            if let Some(recording) = world.recording() {
+                recording.turn(context, clock);
+            }
         }
     }
 
