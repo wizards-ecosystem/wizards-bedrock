@@ -180,11 +180,14 @@ impl Machine {
             return Ok(false);
         };
         let checkpoint = Checkpoint::of(&mut self.program, snapshot, position)?;
-        // The base this machine has stays, and the log goes on from there.
+        // What this machine had stays right, and the holder ends the link once it hears of this.
         if checkpoint.digest != digest {
             self.program.handle(Opcode::Close, snapshot)?;
+            if let Some(peer) = &mut self.peer {
+                peer.owes_digest = Some((position, checkpoint.digest));
+            }
             self.tell(Report::DigestDiffers)?;
-            return Ok(false);
+            return Ok(true);
         }
         self.next = Some(Next::over(checkpoint));
         self.tell(Report::Digest(first_bits(&checkpoint.digest)))?;

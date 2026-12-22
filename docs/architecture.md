@@ -2250,13 +2250,13 @@ again what it holds. A link that breaks is not opened again in that term. A mach
 does not follow yet then begins again with a new identity and the same address.
 
 **A wrong copy.** Each part of a snapshot names the digest the holder found. A standby that finds
-another drops the snapshot and ends the link before it relies on it, so what it has stays the base
-and the log since, which are right. The holder compares what the standby answers too. If that
-differs, it ends the link and claims at once, since its world is the one the clients saw. A standby
-whose replay and snapshot differ, or whose replay leaves the log, drops its copy and begins again
-with a new identity. One that has claimed cannot, because the next term may already be granted to
-the identity it has. It reports that and stops, and the service stops with it if the term is its
-own.
+another drops the snapshot before it relies on it, so the base and the log it already had stay
+right, and answers with what it found. The holder compares every such answer with its own digest. If
+they differ, it ends the link and claims at once, since its world is the one the clients saw. A
+joiner whose first snapshot was wrong begins again. A standby whose replay and snapshot differ, or
+whose replay leaves the log, drops its copy and begins again with a new identity. One that has
+claimed cannot, because the next term may already be granted to the identity it has. It reports that
+and stops, and the service stops with it if the term is its own.
 
 **Suspicion.** The holder and a standby that follows each say something at least every 200 ms. A
 standby claims after 2 seconds without a word. A primary claims after 3 seconds, or when a frame has
