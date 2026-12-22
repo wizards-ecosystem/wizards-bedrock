@@ -290,6 +290,9 @@ impl Stack {
         if listener.accepted.is_full() {
             return Err(Discard::BacklogFull);
         }
+        if !self.has_place() {
+            return Err(Discard::ConnectionsFull);
+        }
         let local = SocketAddrV4::new(interface.address, header.destination_port);
         let record = HalfOpen {
             local,
@@ -301,7 +304,9 @@ impl Stack {
             answered_at: self.clock,
             retries: 0,
         };
-        listener.admit(Pending::new(record, peer.hardware));
+        if let Some(listener) = self.listeners.at_mut(index) {
+            listener.admit(Pending::new(record, peer.hardware));
+        }
         self.due[FIRST_LISTENER + index] = 0;
         Ok(())
     }

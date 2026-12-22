@@ -3,7 +3,7 @@ use core::net::SocketAddrV4;
 use super::{FRAME_BYTES, Handle, Interface, STORAGE_BYTES, Stack, Storage};
 use crate::connection::{Connection, State};
 use crate::interface::Peer;
-use crate::listener::HALF_OPEN;
+use crate::listener::{BACKLOG, HALF_OPEN};
 use crate::round_trip::SECOND_NS;
 use crate::wire::ethernet::MacAddress;
 use crate::wire::ipv4::{Ipv4Address, Protocol};
@@ -183,6 +183,22 @@ fn a_flood_of_openings_leaves_room_for_a_real_one() {
     );
     let status = client.stack.connection(near).unwrap().status();
     assert_eq!(status.state, State::Established, "and the client knows");
+}
+
+#[test]
+fn a_connection_that_finds_the_queue_full_is_accepted_once_another_has_left_it() {
+    let (mut client, mut server) = (Host::start(1), Host::start(2));
+    let mut now = 0;
+    let listener = server.stack.listen(PORT).unwrap();
+    let remote = SocketAddrV4::new(interface(2).address, PORT);
+    for _ in 0..=BACKLOG {
+        client.stack.connect(now, remote).unwrap();
+    }
+    exchange(now, &mut client, &mut server);
+    server.stack.accept(listener).unwrap().unwrap();
+    run(&mut now, 2 * SECOND_NS, &mut client, &mut server);
+    let waiting = core::iter::from_fn(|| server.stack.accept(listener).unwrap());
+    assert_eq!(waiting.count(), BACKLOG, "the late one is among them");
 }
 
 #[test]

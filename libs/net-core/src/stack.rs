@@ -501,12 +501,24 @@ impl Stack {
         Some(handle)
     }
 
-    // With no free slot, the one closed longest ago whose peer has everything we sent goes.
+    fn has_place(&self) -> bool {
+        self.connections.has_room() || self.spent().is_some()
+    }
+
     fn make_room(&mut self) -> bool {
         if self.connections.has_room() {
             return true;
         }
-        let spent = (0..CONNECTIONS)
+        let Some(index) = self.spent() else {
+            return false;
+        };
+        self.release(index);
+        true
+    }
+
+    // With no free slot, the one closed longest ago whose peer has everything we sent goes.
+    fn spent(&self) -> Option<usize> {
+        (0..CONNECTIONS)
             .filter(|&index| {
                 self.connections.at(index).is_some_and(|connection| {
                     let state = connection.status().state;
@@ -514,12 +526,8 @@ impl Stack {
                 })
             })
             .filter_map(|index| self.abandoned_at[index].map(|at| (at, index)))
-            .min();
-        let Some((_, index)) = spent else {
-            return false;
-        };
-        self.release(index);
-        true
+            .min()
+            .map(|(_, index)| index)
     }
 
     fn release(&mut self, index: usize) {
