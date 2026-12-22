@@ -2,7 +2,7 @@ use core::time::Duration;
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Error, Result, anyhow, bail, ensure};
 use boot_record::{Exit, Record};
 use native_abi::witness::durable;
 use native_abi::witness::takeover::{Report, Standby};
@@ -13,6 +13,7 @@ use crate::qemu::{
 };
 
 const POLL: Duration = Duration::from_millis(5);
+const LAST_WORDS: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Digest {
@@ -180,7 +181,7 @@ impl Guest {
                     }
                     match durable::Report::decode(status) {
                         Some(durable::Report::Served(state)) => self.served.push(state),
-                        _ => bail!("a program of machine {number} ended with {status:#x}"),
+                        _ => return Err(self.failure(status)),
                     }
                 }
                 Some(Record::Fault(fault)) => {
@@ -189,6 +190,20 @@ impl Guest {
                 _ => {}
             }
         }
+    }
+
+    // The kernel names a program's fault after it has told the program's parent.
+    fn failure(&mut self, status: u64) -> Error {
+        let deadline = Instant::now() + LAST_WORDS;
+        while let Ok(Event::Line(line)) = self.machine.next(deadline) {
+            if let Ok(Some(Record::Fault(fault))) = serial::read_record(&line) {
+                return anyhow!("a program of machine {} faulted: {fault:x?}", self.number);
+            }
+        }
+        anyhow!(
+            "a program of machine {} ended with {status:#x}",
+            self.number
+        )
     }
 
     // `granted` is the newest term that the arbiter's own answers gave this machine.
