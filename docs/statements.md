@@ -99,8 +99,9 @@ against them. A statement changes only together with the code it governs.
 - **Verdict by record.** The gate decides a boot only from boot records and the exit code, and an
   unparsable or unknown record fails it. Only the kernel writes records, and no bytes a program
   controls can form one.
-- **Unsafe.** Outside `wost`, `unsafe` appears only in the ring 3 runtime `witness/rt`, and each of
-  its exports is sound for any caller.
+- **Unsafe.** Outside `wost`, `unsafe` appears only in the ring 3 runtime `witness/rt`. Each of its
+  exports is sound for any caller, except that `Ring::mapped` and `Data::mapped` take the caller's
+  word that the program mapped such a page at that address for its life.
 
 ## Worlds
 
