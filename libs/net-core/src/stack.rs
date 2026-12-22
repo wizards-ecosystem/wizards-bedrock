@@ -22,7 +22,7 @@ use crate::wire::tcp;
 pub use crate::connection::Connection;
 pub use crate::datagram::Socket;
 pub use crate::interface::Interface;
-pub use crate::listener::Listener;
+pub use crate::listener::{BACKLOG, Listener};
 pub use crate::storage::{
     CONNECTIONS, DATAGRAM_BYTES, DATAGRAM_SOCKETS, FRAME_BYTES, Frame, RECEIVE_BYTES, SEND_BYTES,
     STORAGE_BYTES, Storage,

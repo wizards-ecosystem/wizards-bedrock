@@ -15,7 +15,7 @@ use native_abi::witness::echoed::{
     SESSION_BASE, STOP, TERM,
 };
 use native_abi::witness::{LOADER_AGREED, SUPERVISOR_AGREED};
-use net_core::stack::RECEIVE_BYTES;
+use net_core::stack::{BACKLOG, RECEIVE_BYTES};
 use socket_abi::{AREAS, TEXT_BYTES};
 
 use super::{
@@ -70,6 +70,14 @@ const PAGE_FAULT: u64 = 14;
 // By a program that read where nothing is mapped.
 const USER_READ: u64 = 4;
 const CROWD: usize = AREAS + AREAS / 2;
+// QEMU loses what it has sent on a connection when the guest answers its SYN twice.
+const _: () = assert!(
+    CROWD <= BACKLOG,
+    "the guest cannot take every handshake of a crowd the first time"
+);
+// QEMU listens with a backlog of one, which holds two connections. The host drops or resets those
+// past it, so each port of the guest has as many host ports as its largest crowd needs.
+const DOORS: usize = CROWD.div_ceil(2);
 
 // Connections that stay open while the listener moves, and those that come one after another.
 const HELD: usize = 8;
@@ -94,21 +102,33 @@ const SCENARIOS: [(&str, Scenario); 6] = [
     ("more connections than areas", crowds),
 ];
 
-// The guest's address and the host's ends of the ports forwarded to it.
-#[derive(Clone, Copy)]
+// The host's ports for one of the guest's, used in turn.
+struct Forward {
+    doors: Vec<SocketAddr>,
+    used: AtomicUsize,
+}
+
+impl Forward {
+    fn next(&self) -> SocketAddr {
+        self.doors[self.used.fetch_add(1, Ordering::Relaxed) % self.doors.len()]
+    }
+}
+
+// The guest's address and its forwarded ports.
+#[derive(Clone)]
 struct Tenant {
     guest: Ipv4Addr,
-    echo: SocketAddr,
+    echo: Arc<Forward>,
     // Without a listener, on the tenant whose filter passes such a port.
-    closed: Option<SocketAddr>,
-    filtered: SocketAddr,
+    closed: Option<Arc<Forward>>,
+    filtered: Arc<Forward>,
 }
 
 // The two ports of the tenant that attacks the service, and how each of its programs breaks the
 // protocol in the end.
 struct Hostile {
-    flood: SocketAddr,
-    breach: SocketAddr,
+    flood: Arc<Forward>,
+    breach: Arc<Forward>,
     flooder: Breach,
     breaker: Breach,
 }
@@ -214,7 +234,7 @@ fn exercise(run: &RunDirectory, nic: Nic, flooder: Breach, breaker: Breach) -> R
     ] {
         for port in ports {
             // QEMU binds a free host port for zero, so two checks at once cannot collide.
-            backend.push_str(&format!(",hostfwd=tcp:127.0.0.1:0-{guest}:{port}"));
+            backend.push_str(&format!(",hostfwd=tcp:127.0.0.1:0-{guest}:{port}").repeat(DOORS));
         }
     }
     let command = Installation::locate()?.command_with_nic(
@@ -262,11 +282,11 @@ fn exercise(run: &RunDirectory, nic: Nic, flooder: Breach, breaker: Breach) -> R
     watch(&mut machine, traffic, records, deadline)
 }
 
-fn forwarded(forwards: &str, guest: Ipv4Addr, port: u16) -> Result<SocketAddr> {
+fn forwarded(forwards: &str, guest: Ipv4Addr, port: u16) -> Result<Arc<Forward>> {
     let (guest, port) = (guest.to_string(), port.to_string());
-    forwards
+    let doors: Vec<_> = forwards
         .lines()
-        .find_map(|line| {
+        .filter_map(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
             match fields[..] {
                 ["TCP[HOST_FORWARD]", _, host, host_port, to, to_port, ..]
@@ -277,7 +297,16 @@ fn forwarded(forwards: &str, guest: Ipv4Addr, port: u16) -> Result<SocketAddr> {
                 _ => None,
             }
         })
-        .with_context(|| format!("QEMU lists no host port for {guest}:{port}: {forwards}"))
+        .collect();
+    ensure!(
+        doors.len() == DOORS,
+        "QEMU lists {} host ports for {guest}:{port}: {forwards}",
+        doors.len()
+    );
+    Ok(Arc::new(Forward {
+        doors,
+        used: AtomicUsize::new(0),
+    }))
 }
 
 // Sorts what the kernel records of programs that end.
@@ -387,7 +416,7 @@ fn conclude(traffic: JoinHandle<Result<()>>, machine: &mut Machine) -> Result<()
 fn converse(tenants: &[Tenant], hostile: &Hostile, guest: &Guest) -> Result<()> {
     let deadline = guest.deadline;
     for tenant in tenants {
-        engage(tenant.echo, &[1], deadline)
+        engage(&tenant.echo, &[1], deadline)
             .and_then(|peer| peer.expect(&[1]).and_then(|()| peer.finish()))
             .with_context(|| format!("waiting for {} to serve", tenant.guest))?;
     }
@@ -428,7 +457,7 @@ fn timed<T>(name: &str, scenario: impl FnOnce() -> Result<T>) -> Result<T> {
 
 // A connection that has answered. The guest does not tell when a listener opens, and refuses every
 // connection until then.
-fn engage(to: SocketAddr, sent: &[u8], deadline: Instant) -> Result<Peer> {
+fn engage(to: &Forward, sent: &[u8], deadline: Instant) -> Result<Peer> {
     while Instant::now() < deadline {
         let peer = Peer::connect(to, deadline)?;
         peer.stream.set_read_timeout(Some(left(deadline)))?;
@@ -449,14 +478,14 @@ fn engage(to: SocketAddr, sent: &[u8], deadline: Instant) -> Result<Peer> {
 fn hand_on(tenant: &Tenant, deadline: Instant) -> Result<()> {
     let mut held = Vec::new();
     for _ in 0..HELD {
-        let peer = Peer::connect(tenant.echo, deadline)?;
+        let peer = Peer::connect(&tenant.echo, deadline)?;
         let body = peer.pattern(2 * TEXT_BYTES);
         peer.send(&body[..TEXT_BYTES])?;
         peer.expect(&body[..TEXT_BYTES])?;
         held.push((peer, body));
     }
-    let tenant = *tenant;
     let arrived = on_threads((0..AREAS - HELD).map(|_| {
+        let tenant = tenant.clone();
         move || {
             (0..NEWCOMERS / (AREAS - HELD)).try_for_each(|_| echo(&tenant, RECEIVE_BYTES, deadline))
         }
@@ -473,9 +502,12 @@ fn hand_on(tenant: &Tenant, deadline: Instant) -> Result<()> {
 }
 
 // Whole bodies there and back on every worker's connection at once.
-fn load(tenant: Tenant, deadline: Instant) -> Result<Duration> {
+fn load(tenant: &Tenant, deadline: Instant) -> Result<Duration> {
     let started = Instant::now();
-    let ended = on_threads((0..WORKERS).map(|_| move || echo(&tenant, LONG_BYTES, deadline)));
+    let ended = on_threads((0..WORKERS).map(|_| {
+        let tenant = tenant.clone();
+        move || echo(&tenant, LONG_BYTES, deadline)
+    }));
     for _ in 0..WORKERS {
         next_of(&ended)?;
     }
@@ -489,8 +521,8 @@ fn orders(breach: Breach) -> Vec<u8> {
 
 fn beside_hostile(tenants: &[Tenant], hostile: &Hostile, guest: &Guest) -> Result<Sample> {
     let deadline = guest.deadline;
-    let alone = load(tenants[0], deadline)?;
-    let flood = Arc::new(engage(hostile.flood, &orders(hostile.flooder), deadline)?);
+    let alone = load(&tenants[0], deadline)?;
+    let flood = Arc::new(engage(&hostile.flood, &orders(hostile.flooder), deadline)?);
     let taken = Arc::new(AtomicUsize::new(0));
     let reader = {
         let (flood, taken) = (Arc::clone(&flood), Arc::clone(&taken));
@@ -498,11 +530,11 @@ fn beside_hostile(tenants: &[Tenant], hostile: &Hostile, guest: &Guest) -> Resul
     };
     // Their claims fill the endpoint that the flooder never reads again.
     let unread = (0..AREAS)
-        .map(|_| Peer::connect(hostile.flood, deadline))
+        .map(|_| Peer::connect(&hostile.flood, deadline))
         .collect::<Result<Vec<_>>>()?;
 
     let before = taken.load(Ordering::Relaxed);
-    let beside = load(tenants[0], deadline).context("beside the flood")?;
+    let beside = load(&tenants[0], deadline).context("beside the flood")?;
     let flooded = taken.load(Ordering::Relaxed) - before;
     println!(
         "[xtask] echo: {} bytes each way in {} ms alone and in {} ms beside {flooded} bytes of flood",
@@ -519,8 +551,8 @@ fn beside_hostile(tenants: &[Tenant], hostile: &Hostile, guest: &Guest) -> Resul
         "the flood starved another tenant"
     );
 
-    let (breach, sent) = (hostile.breach, orders(hostile.breaker));
-    let breaker = std::thread::spawn(move || engage(breach, &sent, deadline));
+    let (breach, sent) = (Arc::clone(&hostile.breach), orders(hostile.breaker));
+    let breaker = std::thread::spawn(move || engage(&breach, &sent, deadline));
     while !breaker.is_finished() {
         for tenant in tenants {
             echo(tenant, RECEIVE_BYTES, deadline).context("beside forged claims")?;
@@ -579,7 +611,7 @@ fn count(tenants: &[Tenant], guest: &Guest) -> Result<()> {
             .with_context(|| format!("stopping {}", tenant.guest))
     };
     let earlier = stopped(&tenants[1])?;
-    load(tenants[0], guest.deadline)?;
+    load(&tenants[0], guest.deadline)?;
     let spent = stopped(&tenants[0])?.since(earlier);
 
     let bytes = (WORKERS * LONG_BYTES) as u64;
@@ -630,7 +662,7 @@ fn count(tenants: &[Tenant], guest: &Guest) -> Result<()> {
 }
 
 fn stop(tenant: &Tenant, deadline: Instant) -> Result<()> {
-    let peer = Peer::connect(tenant.echo, deadline)?;
+    let peer = Peer::connect(&tenant.echo, deadline)?;
     peer.send(&STOP)?;
     peer.expect_any_end()
 }
@@ -647,7 +679,7 @@ fn every_size(tenants: &[Tenant], deadline: Instant) -> Result<()> {
 // Reads only once everything is sent and the sending side is closed.
 fn half_closes(tenants: &[Tenant], deadline: Instant) -> Result<()> {
     for tenant in tenants {
-        let peer = Peer::connect(tenant.echo, deadline)?;
+        let peer = Peer::connect(&tenant.echo, deadline)?;
         let body = peer.pattern(UNREAD_BYTES);
         peer.send(&body)
             .and_then(|()| peer.stop_sending())
@@ -662,7 +694,7 @@ fn half_closes(tenants: &[Tenant], deadline: Instant) -> Result<()> {
 fn resets(tenants: &[Tenant], deadline: Instant) -> Result<()> {
     for tenant in tenants {
         for round in 0..=AREAS {
-            let peer = Peer::connect(tenant.echo, deadline)?;
+            let peer = Peer::connect(&tenant.echo, deadline)?;
             peer.send(&peer.pattern(UNREAD_BYTES))
                 .and_then(|()| peer.wait_for_bytes())
                 .with_context(|| format!("before reset {round} to {}", tenant.guest))?;
@@ -678,12 +710,12 @@ fn resets(tenants: &[Tenant], deadline: Instant) -> Result<()> {
 // answer, so its port shows nothing at all.
 fn refusals(tenants: &[Tenant], deadline: Instant) -> Result<()> {
     for tenant in tenants {
-        if let Some(closed) = tenant.closed {
+        if let Some(closed) = &tenant.closed {
             let peer = Peer::connect(closed, deadline.min(Instant::now() + REFUSAL))?;
             peer.expect_any_end()
                 .with_context(|| format!("a port of {} without a listener", tenant.guest))?;
         }
-        let peer = Peer::connect(tenant.filtered, deadline.min(Instant::now() + SILENCE))?;
+        let peer = Peer::connect(&tenant.filtered, deadline.min(Instant::now() + SILENCE))?;
         let read = peer.read(&mut [0]);
         ensure!(
             read.as_ref().is_err_and(is_late),
@@ -695,8 +727,9 @@ fn refusals(tenants: &[Tenant], deadline: Instant) -> Result<()> {
 }
 
 fn both_at_once(tenants: &[Tenant], deadline: Instant) -> Result<()> {
-    let workers = (0..WORKERS).flat_map(|first| tenants.iter().map(move |&tenant| (first, tenant)));
+    let workers = (0..WORKERS).flat_map(|first| tenants.iter().map(move |tenant| (first, tenant)));
     let ended = on_threads(workers.map(|(first, tenant)| {
+        let tenant = tenant.clone();
         move || {
             (0..SIZES.len())
                 .try_for_each(|step| echo(&tenant, SIZES[(first + step) % SIZES.len()], deadline))
@@ -717,7 +750,7 @@ fn crowds(tenants: &[Tenant], deadline: Instant) -> Result<()> {
 
 fn crowd(tenant: &Tenant, deadline: Instant) -> Result<()> {
     let peers = (0..CROWD)
-        .map(|_| Peer::connect(tenant.echo, deadline))
+        .map(|_| Peer::connect(&tenant.echo, deadline))
         .collect::<Result<Vec<_>>>()?;
     let answered = on_threads(peers.into_iter().map(|peer| {
         move || {
@@ -760,7 +793,7 @@ fn next_of<T>(results: &Receiver<Result<T>>) -> Result<T> {
 
 // Sends and reads at once, since a long body fills every buffer on the way.
 fn echo(tenant: &Tenant, length: usize, deadline: Instant) -> Result<()> {
-    let peer = Peer::connect(tenant.echo, deadline)?;
+    let peer = Peer::connect(&tenant.echo, deadline)?;
     let body = peer.pattern(length);
     std::thread::scope(|scope| {
         let sender = scope.spawn(|| peer.send(&body).and_then(|()| peer.stop_sending()));
@@ -784,7 +817,8 @@ struct Peer {
 }
 
 impl Peer {
-    fn connect(to: SocketAddr, deadline: Instant) -> Result<Self> {
+    fn connect(to: &Forward, deadline: Instant) -> Result<Self> {
+        let to = to.next();
         let stream = TcpStream::connect_timeout(&to, left(deadline))
             .map_err(|error| explain(error, "connecting to QEMU's forwarded port"))?;
         stream.set_nodelay(true)?;

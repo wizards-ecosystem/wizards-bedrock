@@ -3,11 +3,13 @@ use core::net::SocketAddrV4;
 use crate::connection::{Connection, HalfOpen};
 use crate::queue::Queue;
 use crate::round_trip::SECOND_NS;
+use crate::storage::CONNECTIONS;
 use crate::table::Handle;
 use crate::wire::ethernet::MacAddress;
 
 pub(crate) const HALF_OPEN: usize = 128;
-const BACKLOG: usize = 16;
+// Half of the table, so that one listener nobody accepts from cannot fill it.
+pub const BACKLOG: usize = CONNECTIONS / 2;
 // Sent at 0, 1 and 3 seconds, so a record that is never acknowledged lives for 7.
 const ANSWERS: u8 = 3;
 
