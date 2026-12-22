@@ -1476,7 +1476,7 @@ fn vmwrite(field: u64, value: u64) -> Result<(), Failure> {
     // SAFETY: a VMCS is current on this processor and each caller uses a defined writable field.
     unsafe {
         asm!(
-            "vmwrite {value}, {field}",
+            "vmwrite {field}, {value}",
             "setbe {failed}",
             value = in(reg) value,
             field = in(reg) field,
@@ -1725,11 +1725,11 @@ fn enter(
             "push rdi",
             "mov rax, rsp",
             "mov r8, 0x6c14",
-            "vmwrite rax, r8",
+            "vmwrite r8, rax",
             "jbe 3f",
             "lea rax, [rip + 2f]",
             "mov r8, 0x6c16",
-            "vmwrite rax, r8",
+            "vmwrite r8, rax",
             "jbe 3f",
             "mov rax, [rsp]",
             "mov rbx, [rax + {rbx}]",
