@@ -1219,8 +1219,12 @@ admitted.
 | stop | waits for the box's answers, powers its guest off and kills its world | the box is of another group |
 | kill | kills the box's world at once | the box is of another group |
 
-An order that names an absent box, or would make a thirteenth, is refused too. A refusal changes
-nothing but the sequence.
+An order that names an absent box, would make a thirteenth or meets a shortage of memory, handles
+or code quota is refused too. A refusal leaves every other box as it was: a new world is retired
+with its channel. A copy or an image that would leave the manager less than 4 MiB for its own
+reports counts as a shortage. When the first box boots and its image meets one, the box ends with
+the refusal after its report. The kernel can refuse a snapshot or a clone for what a running box's
+monitor holds or left pending. That ends the box as crashed, and no other.
 
 A box belongs to one trust group for life. The common image is taken after the guest reports itself
 ready and before anything is typed into it, so it holds nothing of any group. The manager asks the

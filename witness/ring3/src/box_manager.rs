@@ -9,13 +9,15 @@ use crate::box_media::{self, Media};
 use crate::box_monitor::{self, ADDRESS, RAM_BYTES, SETUP_BYTES, Setup, VIEWS};
 use crate::mailbox::{self, CHECKPOINT, CONSOLE, FRAME, MAIL_BYTES, POWERED_OFF, Patience};
 use crate::packet::send_packet;
-use crate::worlds::{CHILD_FRAMES, create_world, retire_world};
+use crate::worlds::{CHILD_FRAMES, create_world, retire_world, usage};
 use crate::{MILLISECOND, MONITOR, box_network, uptime};
 
 const BOXES: usize = 12;
 const LINE_BYTES: usize = 160;
 // Page tables, the monitor's own image and stack, and the kernel's records of a box.
 const OVERHEAD_FRAMES: u32 = 1024;
+// What the manager keeps of its own memory, since every report takes some.
+const SPARE_FRAMES: u64 = 1024;
 // How long a box may take to answer what it was asked, a cold boot being the slowest answer.
 const ANSWER_NS: u64 = 90_000 * MILLISECOND;
 // Messages one sender may have served before the next sender's turn.
@@ -134,31 +136,22 @@ impl Manager {
         };
         match verb {
             Verb::Start => {
-                self.start(slot, subject, group)?;
+                if let Err(reason) = self.start(slot, subject, group)? {
+                    self.discard(slot)?;
+                    return Ok(Err(reason));
+                }
                 self.enter(slot, text)?;
             }
             Verb::Clone { from } => {
-                let source = match (from, self.image) {
-                    (None, Some(image)) => Ok(image),
-                    (None, None) => return Ok(Err(Reason::Unfit)),
-                    (Some(from), _) => match self.find(from) {
-                        Some(source) if self.belongs(source, group) => Err(source),
-                        Some(_) => return Ok(Err(Reason::ForeignGroup)),
-                        None => return Ok(Err(Reason::Unfit)),
-                    },
+                let source = match from.map(|from| self.find(from)) {
+                    None => None,
+                    Some(Some(source)) if self.belongs(source, group) => Some(source),
+                    Some(Some(_)) => return Ok(Err(Reason::ForeignGroup)),
+                    Some(None) => return Ok(Err(Reason::Unfit)),
                 };
-                match source {
-                    Ok(image) => self.clone_box(slot, image, subject, group)?,
-                    Err(source) => {
-                        // Between commands, so the copy does not repeat one under way.
-                        self.settle(source, |running| running.unanswered == 0)?;
-                        let Some(image) = self.capture(source)? else {
-                            return Ok(Ok(()));
-                        };
-                        let cloned = self.clone_box(slot, image, subject, group);
-                        self.program.handle(Opcode::Close, image)?;
-                        cloned?;
-                    }
+                if let Err(reason) = self.clone_box(slot, source, subject, group)? {
+                    self.discard(slot)?;
+                    return Ok(Err(reason));
                 }
                 self.enter(slot, text)?;
             }
@@ -184,7 +177,32 @@ impl Manager {
             .is_some_and(|running| running.group == group)
     }
 
-    fn start(&mut self, slot: usize, subject: u16, group: u32) -> Result<(), Failure> {
+    fn start(
+        &mut self,
+        slot: usize,
+        subject: u16,
+        group: u32,
+    ) -> Result<Result<(), Reason>, Failure> {
+        if let Err(reason) = unfit(self.launch(slot, subject, group))? {
+            return Ok(Err(reason));
+        }
+        if !self.has_room()? {
+            return Ok(Err(Reason::Unfit));
+        }
+        if self.settle(slot, |running| running.boots != 0)? && self.image.is_none() {
+            self.image = match self.capture(slot)? {
+                Ok(image) => image,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            if let Some(running) = &self.boxes[slot] {
+                let identities = running.identities;
+                self.report(Report::Frozen { identities })?;
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    fn launch(&mut self, slot: usize, subject: u16, group: u32) -> Result<(), Failure> {
         let header = &self.media.header;
         let setup = Setup {
             wall_seconds: header
@@ -196,7 +214,7 @@ impl Manager {
         let [_, _, (_, root_pages)] = self.media.images;
         let frames = (RAM_BYTES / PAGE_BYTES as u64) as u32 + root_pages + OVERHEAD_FRAMES;
         let world = create_world(&mut self.program, frames, 1)?;
-        let (process, channel) = self.program.spawn_with_initializer(
+        let spawned = self.program.spawn_with_initializer(
             Child {
                 world,
                 argument: MONITOR,
@@ -205,19 +223,18 @@ impl Manager {
             },
             true,
             &self.media.views(VIEWS),
-        )?;
+        );
+        let (process, channel) = match spawned {
+            Ok(spawned) => spawned,
+            Err(failure) => {
+                retire_world(&mut self.program, world)?;
+                return Err(failure);
+            }
+        };
+        self.admit(slot, subject, group, world, channel);
         self.program.handle(Opcode::Close, process)?;
         let (session, data) = (&mut self.program.session, &mut self.program.data);
-        send_packet(session, data, channel, &setup, &[])?;
-        self.admit(slot, subject, group, world, channel);
-        if self.settle(slot, |running| running.boots != 0)? && self.image.is_none() {
-            self.image = self.capture(slot)?;
-            if let Some(running) = &self.boxes[slot] {
-                let identities = running.identities;
-                self.report(Report::Frozen { identities })?;
-            }
-        }
-        Ok(())
+        send_packet(session, data, channel, &setup, &[])
     }
 
     fn admit(&mut self, slot: usize, subject: u16, group: u32, world: u64, channel: u64) {
@@ -234,7 +251,45 @@ impl Manager {
         });
     }
 
+    // Copies the box in `source`, or the first image without one.
     fn clone_box(
+        &mut self,
+        slot: usize,
+        source: Option<usize>,
+        subject: u16,
+        group: u32,
+    ) -> Result<Result<(), Reason>, Failure> {
+        let mut image = self.image;
+        if let Some(source) = source {
+            // Between commands, so the copy does not repeat one under way.
+            self.settle(source, |running| running.unanswered == 0)?;
+            image = match self.capture(source)? {
+                Ok(None) => return Ok(Ok(())),
+                Ok(image) => image,
+                Err(reason) => return Ok(Err(reason)),
+            };
+        }
+        let Some(image) = image else {
+            return Ok(Err(Reason::Unfit));
+        };
+        let cloned = self.instantiate(slot, image, subject, group);
+        if source.is_some() {
+            self.program.handle(Opcode::Close, image)?;
+        }
+        match cloned {
+            Err(Failure::Refused(Opcode::WorldClone, code)) if !is_shortage(code) => {
+                let Some(source) = source else {
+                    return Ok(Err(Reason::Unfit));
+                };
+                self.crash(source, code)?;
+                Ok(Ok(()))
+            }
+            Ok(()) if !self.has_room()? => Ok(Err(Reason::Unfit)),
+            cloned => unfit(cloned),
+        }
+    }
+
+    fn instantiate(
         &mut self,
         slot: usize,
         image: u64,
@@ -246,52 +301,65 @@ impl Manager {
             handle: image,
             second: pair.extra,
             ..Submission::simple(Opcode::WorldClone, 0, 0)
-        })?;
-        self.admit(slot, subject, group, copy.value, pair.value);
-        Ok(())
+        });
+        match copy {
+            Ok(copy) => {
+                self.admit(slot, subject, group, copy.value, pair.value);
+                Ok(())
+            }
+            Err(failure) => {
+                for endpoint in [pair.value, pair.extra] {
+                    let _ = self.program.handle(Opcode::Close, endpoint);
+                }
+                Err(failure)
+            }
+        }
     }
 
-    // Freezes the box where its monitor stops for it, takes an image and lets it go on.
-    fn capture(&mut self, slot: usize) -> Result<Option<u64>, Failure> {
+    fn has_room(&mut self) -> Result<bool, Failure> {
+        let (reserved, used) = usage(&mut self.program, 0)?;
+        Ok(reserved.saturating_sub(used) >= SPARE_FRAMES)
+    }
+
+    // Freezes the box where its monitor stops for it, takes an image and lets it go on. Answers
+    // no image for a box that ended instead.
+    fn capture(&mut self, slot: usize) -> Result<Result<Option<u64>, Reason>, Failure> {
         let deadline = uptime().saturating_add(ANSWER_NS);
         let mut asked = false;
-        while let Some(&Running {
-            subject,
-            world,
-            channel,
-            ..
-        }) = self.boxes[slot].as_ref()
-        {
+        while let Some(&Running { world, channel, .. }) = self.boxes[slot].as_ref() {
             if !asked {
-                let (session, data) = (&mut self.program.session, &mut self.program.data);
-                asked = match mailbox::send(session, data, channel, CHECKPOINT, &[]) {
-                    Ok(sent) => sent,
-                    // The next sweep retires a box whose monitor has ended.
-                    Err(Failure::Refused(Opcode::ChannelWrite, status::PEER_CLOSED)) => false,
-                    Err(failure) => return Err(failure),
-                };
+                asked = post(&mut self.program, channel, CHECKPOINT, &[])?;
             }
             if asked {
                 match self.program.handle(Opcode::WorldFreeze, world) {
                     Ok(_) => {
                         let image = self.program.handle(Opcode::WorldSnapshot, world);
                         self.program.handle(Opcode::WorldResume, world)?;
-                        return Ok(Some(image?.value));
+                        match unfit(image) {
+                            Ok(Ok(image)) => {
+                                if self.has_room()? {
+                                    return Ok(Ok(Some(image.value)));
+                                }
+                                self.program.handle(Opcode::Close, image.value)?;
+                                return Ok(Err(Reason::Unfit));
+                            }
+                            Ok(Err(reason)) => return Ok(Err(reason)),
+                            Err(Failure::Refused(_, code)) => self.crash(slot, code)?,
+                            Err(failure) => return Err(failure),
+                        }
                     }
                     Err(Failure::Refused(Opcode::WorldFreeze, status::BUSY)) => {}
-                    Err(Failure::Refused(Opcode::WorldFreeze, code)) => {
-                        self.crash(slot, subject, code)?;
-                    }
+                    Err(Failure::Refused(Opcode::WorldFreeze, code)) => self.crash(slot, code)?,
                     Err(failure) => return Err(failure),
                 }
             }
             if uptime() > deadline {
-                self.crash(slot, subject, status::TIMED_OUT)?;
+                self.crash(slot, status::TIMED_OUT)?;
             }
             self.sweep()?;
             self.pause()?;
         }
-        Ok(None)
+        Ok(Ok(None))
     }
 
     // Types commands, each a line, into the box's console.
@@ -299,14 +367,9 @@ impl Manager {
         while !text.is_empty()
             && let Some(running) = &mut self.boxes[slot]
         {
-            let (session, data) = (&mut self.program.session, &mut self.program.data);
-            match mailbox::send(session, data, running.channel, CONSOLE, text) {
-                Ok(true) => {
-                    running.unanswered += text.iter().filter(|&&byte| byte == b'\n').count() as u32;
-                    break;
-                }
-                Ok(false) | Err(Failure::Refused(Opcode::ChannelWrite, status::PEER_CLOSED)) => {}
-                Err(failure) => return Err(failure),
+            if post(&mut self.program, running.channel, CONSOLE, text)? {
+                running.unanswered += text.iter().filter(|&&byte| byte == b'\n').count() as u32;
+                break;
             }
             self.sweep()?;
             self.pause()?;
@@ -322,8 +385,7 @@ impl Manager {
                 return Ok(true);
             }
             if uptime() > deadline {
-                let subject = running.subject;
-                self.crash(slot, subject, status::TIMED_OUT)?;
+                self.crash(slot, status::TIMED_OUT)?;
             } else if !self.sweep()? {
                 self.pause()?;
             }
@@ -336,16 +398,24 @@ impl Manager {
         self.program.session.submit(timer).map(|_| ())
     }
 
-    fn crash(&mut self, slot: usize, subject: u16, detail: u32) -> Result<(), Failure> {
+    fn crash(&mut self, slot: usize, detail: u32) -> Result<(), Failure> {
+        let Some(subject) = self.boxes[slot].as_ref().map(|running| running.subject) else {
+            return Ok(());
+        };
         self.retire(slot, Report::Crashed { subject, detail })
     }
 
     fn retire(&mut self, slot: usize, report: Report) -> Result<(), Failure> {
+        self.discard(slot)?;
+        self.report(report)
+    }
+
+    fn discard(&mut self, slot: usize) -> Result<(), Failure> {
         if let Some(running) = self.boxes[slot].take() {
             retire_world(&mut self.program, running.world)?;
             self.program.handle(Opcode::Close, running.channel)?;
         }
-        self.report(report)
+        Ok(())
     }
 
     // A program whose exit status is the report, since the kernel writes that to the boot record.
@@ -389,7 +459,7 @@ impl Manager {
                     Ok(None) => break,
                     Ok(Some((kind, bytes))) => (kind, bytes.len()),
                     Err(Failure::Refused(Opcode::ChannelRead, code)) => {
-                        self.crash(slot, subject, code)?;
+                        self.crash(slot, code)?;
                         break;
                     }
                     Err(failure) => return Err(failure),
@@ -402,7 +472,7 @@ impl Manager {
                         let boots = self.boxes[slot].as_ref().map_or(0, |it| it.boots);
                         self.retire(slot, Report::Ended { subject, boots })?;
                     }
-                    _ => self.crash(slot, subject, status::DENIED)?,
+                    _ => self.crash(slot, status::DENIED)?,
                 }
             }
         }
@@ -438,11 +508,7 @@ impl Manager {
             } else if target != running.address() || !translate(frame, 0, ARP_TARGET, ADDRESS) {
                 continue;
             }
-            let (session, data) = (&mut self.program.session, &mut self.program.data);
-            match mailbox::send(session, data, running.channel, FRAME, frame) {
-                Ok(_) | Err(Failure::Refused(Opcode::ChannelWrite, status::PEER_CLOSED)) => {}
-                Err(failure) => return Err(failure),
-            }
+            post(&mut self.program, running.channel, FRAME, frame)?;
             if target != BROADCAST {
                 break;
             }
@@ -526,6 +592,30 @@ impl Manager {
             _ => Report::Failed { subject },
         };
         self.report(report)
+    }
+}
+
+// Answers false when a box did not take the message. The next sweep retires one that has ended.
+fn post(program: &mut BootProgram, to: u64, kind: u8, bytes: &[u8]) -> Result<bool, Failure> {
+    match mailbox::send(&mut program.session, &mut program.data, to, kind, bytes) {
+        Err(Failure::Refused(Opcode::ChannelWrite, _)) => Ok(false),
+        sent => sent,
+    }
+}
+
+const fn is_shortage(code: u32) -> bool {
+    matches!(
+        code,
+        status::NO_MEMORY | status::NO_QUOTA | status::NO_HANDLE_SLOT | status::LIMIT
+    )
+}
+
+// A shortage refuses the order that met it and leaves every box as it was.
+fn unfit<T>(result: Result<T, Failure>) -> Result<Result<T, Reason>, Failure> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(Failure::Refused(_, code)) if is_shortage(code) => Ok(Err(Reason::Unfit)),
+        Err(failure) => Err(failure),
     }
 }
 

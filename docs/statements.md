@@ -173,7 +173,10 @@ in it.
   guest.
 - **Orders.** The manager creates, copies, stops or kills a box only on an order whose tag the
   control system's key made and whose sequence is above every order it admitted before. A refused
-  order changes no box. Nothing a guest or a monitor sends is an order.
+  order changes no box that ran before it. Nothing a guest or a monitor sends is an order.
+- **Faults of a box.** What a box holds, sends, refuses or leaves pending can end that box, delay an
+  order by a bounded time or have one refused for want of memory. It ends no other box and never the
+  manager.
 - **Trust groups.** A box belongs to one trust group from its creation to its end. It is copied from
   a box of the same group or from the frozen image, which was taken before anything was typed into
   it. Boxes of different groups share no running box and no writable memory.

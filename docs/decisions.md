@@ -1646,6 +1646,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   hypervisor takes the processor away without telling the guest, which counts as time the clone
   used and can only lengthen it. A clone that is slow every time still fails. `world-probe` runs the
   same worlds under TCG and judges no time.
+- **D-945** A snapshot or clone the kernel refuses for a shortage refuses the order, and any other
+  refusal ends the box that was copied. The statuses cannot name a culprit, but a monitor that only
+  runs its guest never causes the others, while a shortage can come from valid orders alone. The
+  manager also refuses a copy or an image that would leave it under 1024 frames, because a guest
+  chooses how much memory its image takes and a report needs some. A reservation for reports would
+  need a world that spawns them itself.
 
 ## DMA isolation and PCI
 
