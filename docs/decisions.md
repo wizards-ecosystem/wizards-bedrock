@@ -369,9 +369,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
   read in one load through `GS`. A thread asks for them with interrupts on. When the address of the
   processor's block came first, a thread that was moved between the two loads read the state of the
   processor it had left, which could end a correct program without a record or panic the kernel over
-  a lock nobody held wrongly. Turning interrupts off around each read would cost more on every
-  kernel call. A stripped root maps the page, so it shows the address of a task record beside the
-  block's.
+  a lock nobody held wrongly. Turning interrupts off around each read would add work to every kernel
+  call. A stripped root maps the page, so it shows the address of a task record beside the block's.
+  Amends D-560 (the held-rank word is no longer in the block).
 
 ## Memory
 

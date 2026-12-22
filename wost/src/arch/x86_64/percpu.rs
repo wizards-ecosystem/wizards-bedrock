@@ -73,7 +73,8 @@ const _: () = assert!(
     "every entry stack sits above its own guard page inside one stride"
 );
 
-// The entry assembly reads these fields through `GS` before it may load the full root.
+// The entry assembly reads the fields up to the stack tops through `GS` before it may load the full
+// root.
 #[derive(Debug)]
 #[repr(C)]
 pub(super) struct EntryPage {
@@ -594,10 +595,13 @@ fn bit(block: &PerCpu) -> u64 {
 }
 
 fn others_where(keep: impl Fn(&PerCpu) -> bool) -> u64 {
+    let disabled = interrupt::disable();
     let me = core::ptr::from_ref(current());
-    online()
+    let others = online()
         .filter(|block| !core::ptr::eq(*block, me) && keep(block))
-        .fold(0, |set, block| set | bit(block))
+        .fold(0, |set, block| set | bit(block));
+    disabled.restore();
+    others
 }
 
 pub(super) fn others() -> u64 {
