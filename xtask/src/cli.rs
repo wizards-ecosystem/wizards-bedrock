@@ -58,6 +58,8 @@ NOT IN CI:
     crash-log-check   panic, reset the machine and require the next boot to report the panic
     replay-check      record two programs, replay each 100 times to the same digest or failure,
                       and require an altered log to stop at the altered record
+    durable-check     kill a TCP server's world in the middle of a stream, take it over from its
+                      copied log and require that its client sees no reset and no wrong byte
     model-check       run TLC over the models (needs java)
     verify            run Verus over the proven crates (needs verus)
     qualify-vmware    check the serial log of a VMware boot of the generated machine
@@ -121,6 +123,7 @@ pub enum Task {
     EchoCheck,
     CrashLogCheck,
     ReplayCheck,
+    DurableCheck,
     StoreCheck,
     WorldCheck,
     BoxCheck {
@@ -381,6 +384,7 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "echo-check" => Task::EchoCheck,
         "crash-log-check" => Task::CrashLogCheck,
         "replay-check" => Task::ReplayCheck,
+        "durable-check" => Task::DurableCheck,
         "store-check" => Task::StoreCheck,
         "world-check" if options.kvm => Task::WorldCheck,
         "world-check" => bail!("`world-check` times the host's processor; pass `--kvm`"),

@@ -1,6 +1,7 @@
 mod boot;
 pub(crate) mod boxes;
 mod crash;
+pub(crate) mod durable;
 pub(crate) mod e1000e;
 pub(crate) mod echo;
 pub(crate) mod network;

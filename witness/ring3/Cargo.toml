@@ -40,6 +40,12 @@ path = "src/replay_service.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "bedrock-durable"
+path = "src/durable_service.rs"
+test = false
+bench = false
+
 [dependencies]
 e1000e.workspace = true
 bedrock-sha256.workspace = true

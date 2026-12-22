@@ -12,7 +12,7 @@ use witness_rt::{Data, Entry};
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
 use crate::packet::{read_packet, send_packet};
-use crate::recording::{FROZEN_FRAMES, digest, finish, freeze};
+use crate::recording::{FROZEN_FRAMES, begin, digest, finish, freeze};
 use crate::supervisor::{retire_world, with_world};
 
 const LOG_PAGES: u32 = LOG_BYTES.div_ceil(PAGE_BYTES) as u32;
@@ -200,13 +200,7 @@ fn answer_to(round: u64) -> [u8; ANSWER_BYTES] {
 }
 
 pub(super) fn converse(entry: &Entry) -> Result<(), Failure> {
-    let mut session = Session::open(entry)?;
-    let mut data = Data::take(entry).ok_or(Failure::Entry)?;
-    let bootstrap = entry.bootstrap_handle();
-    if witness_rt::checkpoint() == 0 {
-        return Err(Failure::Child);
-    }
-    let link = bootstrap ^ session.rekey_delta();
+    let (mut session, mut data, link) = begin(entry)?;
     let mut sum = 0u64;
     loop {
         let (round, []) = handoff::read(&mut session, &mut data, link)?;
@@ -428,13 +422,7 @@ fn is_ours(start: &Start) -> bool {
 }
 
 pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
-    let mut session = Session::open(entry)?;
-    let mut data = Data::take(entry).ok_or(Failure::Entry)?;
-    let bootstrap = entry.bootstrap_handle();
-    if witness_rt::checkpoint() == 0 {
-        return Err(Failure::Child);
-    }
-    let link = bootstrap ^ session.rekey_delta();
+    let (mut session, mut data, link) = begin(entry)?;
     let now = || witness_rt::time_word(entry, timepage::NOW_NS);
     if witness_rt::time_word(entry, timepage::constants::MODE) as u32 != timepage::mode::RECORDED
         || witness_rt::call(Call::Uptime, 0) != now()

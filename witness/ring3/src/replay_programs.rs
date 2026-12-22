@@ -6,6 +6,7 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{Failure, Session};
 use crate::describe;
+use crate::recording::begin;
 
 const ROUND_NS: u64 = 2_000_000;
 const DRAW_BYTES: usize = 32;
@@ -101,17 +102,6 @@ pub(super) fn flaky(entry: &Entry) -> Result<u64, Failure> {
     let mut detail = [0; 8];
     detail.copy_from_slice(&drawn[..8]);
     Ok(replayed::Report::Failing(u64::from_le_bytes(detail)).encode())
-}
-
-fn begin(entry: &Entry) -> Result<(Session, Data, u64), Failure> {
-    let session = Session::open(entry)?;
-    let data = Data::take(entry).ok_or(Failure::Entry)?;
-    let bootstrap = entry.bootstrap_handle();
-    if witness_rt::checkpoint() == 0 {
-        return Err(Failure::Child);
-    }
-    let link = bootstrap ^ session.rekey_delta();
-    Ok((session, data, link))
 }
 
 fn draw(session: &mut Session, data: &Data) -> Result<[u8; DRAW_BYTES], Failure> {

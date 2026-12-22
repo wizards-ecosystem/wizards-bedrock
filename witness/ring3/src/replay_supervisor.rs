@@ -1,52 +1,39 @@
 use native_abi::message::{BYTES, BYTES_AT};
-use native_abi::replay::{Event, HEADER_BYTES, LOG_BYTES, PAIR_BYTES, RECORD_BYTES, Record, check};
-use native_abi::ring::{Opcode, Submission, flags, status};
+use native_abi::replay::{Event, HEADER_BYTES, PAIR_BYTES, RECORD_BYTES, Record, check};
+use native_abi::ring::{Opcode, Submission};
+use native_abi::wait;
 use native_abi::witness::behaviour::{FLAKY, STEADY};
 use native_abi::witness::replayed::{ECHOED, REPLAYS, ROUNDS, Report};
 use native_abi::witness::{self, replayed};
-use native_abi::{PAGE_BYTES, wait};
 use witness_rt::{Entry, SharedMemory};
 
-use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES};
+use crate::boot_program::{BootProgram, Failure, STACK_PAGES};
 use crate::describe;
-use crate::recording::{FROZEN_FRAMES, Finish, digest, finish, freeze, parked_digest};
-use crate::worlds::{create_world, retire_world};
+use crate::recording::{FROZEN_FRAMES, digest, parked_digest};
+use crate::replaying::{self, Log, Shape, end, parked, replay_from, start};
 
-// The kernel keeps room for its largest turn, so the stream itself has the pages beyond that and
-// never wraps. A recording that outgrew them would wait for room and time out at its checkpoint.
-const LOG_PAGES: u32 = LOG_BYTES.div_ceil(PAGE_BYTES) as u32 + 16;
-const LOG_SPAN: usize = LOG_PAGES as usize * PAGE_BYTES;
-const LOG_BASE: u64 = SharedMemory::WINDOW.start;
+// The stream has the pages beyond the kernel's room and never wraps. A recording that outgrew them
+// would wait for room and time out at its checkpoint.
+const SPARE_PAGES: u32 = 16;
 const LONGEST_DELAY_NS: u64 = 4_000_000;
 // About one run in four fails, so this many passes in a row mean the program is broken.
 const TRIES: u32 = 64;
 
-enum Stop {
-    Failed(Failure),
-    Found(Report),
-}
-
-impl From<Failure> for Stop {
-    fn from(failure: Failure) -> Self {
-        Self::Failed(failure)
-    }
-}
+type Stop = replaying::Stop<Report>;
 
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
-    let memory = program.session.memory(LOG_PAGES)?;
-    program
-        .session
-        .map(0, memory, LOG_BASE, LOG_PAGES, flags::MAP_WRITE)?;
-    let mut log = Log {
-        memory,
-        bytes: SharedMemory::mapped(LOG_BASE, LOG_SPAN).ok_or(Failure::Child)?,
-    };
-    let checked = parked(&mut program, STEADY, |program, snapshot| {
+    let [steady, flaky] = [STEADY, FLAKY].map(|argument| Shape {
+        frames: FROZEN_FRAMES,
+        argument,
+        stack_pages: STACK_PAGES,
+    });
+    let mut log = Log::open(&mut program, 0, SPARE_PAGES)?;
+    let checked = parked(&mut program, steady, |program, snapshot| {
         repeat_digest(program, snapshot, &mut log)
     })
     .and_then(|()| {
-        parked(&mut program, FLAKY, |program, snapshot| {
+        parked(&mut program, flaky, |program, snapshot| {
             repeat_failure(program, snapshot, &log)
         })
     });
@@ -55,53 +42,6 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         Err(Stop::Found(report)) => Ok(report.encode()),
         Err(Stop::Failed(failure)) => Err(failure),
     }
-}
-
-struct Log {
-    memory: u64,
-    bytes: SharedMemory,
-}
-
-struct Run {
-    world: u64,
-    log: u64,
-    process: u64,
-}
-
-struct Ended {
-    log: Finish,
-    ending: (u64, u64),
-}
-
-impl Ended {
-    // Whether a replay read the whole log of `recorded`, agreed with all of it and ended the same.
-    fn repeats(&self, recorded: &Self) -> bool {
-        self.log.check == 0
-            && self.log.record == recorded.log.record
-            && self.log.bytes == recorded.log.bytes
-            && self.ending == recorded.ending
-    }
-}
-
-// Runs `check` on a snapshot of a program that waits at its first checkpoint.
-fn parked(
-    program: &mut BootProgram,
-    argument: u64,
-    check: impl FnOnce(&mut BootProgram, u64) -> Result<(), Stop>,
-) -> Result<(), Stop> {
-    let world = create_world(program, FROZEN_FRAMES, 1)?;
-    let process = program.spawn(Child {
-        world,
-        argument,
-        stack_pages: STACK_PAGES,
-        grants: None,
-    })?;
-    freeze(program, world, 1)?;
-    let snapshot = program.handle(Opcode::WorldSnapshot, world)?.value;
-    check(program, snapshot)?;
-    program.handle(Opcode::Close, snapshot)?;
-    program.handle(Opcode::Close, process)?;
-    Ok(retire_world(program, world)?)
 }
 
 fn repeat_digest(program: &mut BootProgram, snapshot: u64, log: &mut Log) -> Result<(), Stop> {
@@ -184,53 +124,6 @@ fn repeat_failure(program: &mut BootProgram, snapshot: u64, log: &Log) -> Result
         return Ok(());
     }
     Err(Stop::Found(Report::Unfailing))
-}
-
-fn start(
-    program: &mut BootProgram,
-    snapshot: u64,
-    log: &Log,
-    endpoint: u64,
-    direction: u64,
-) -> Result<Run, Failure> {
-    let started = program.session.submit(Submission {
-        second: endpoint,
-        flags: direction,
-        ..Submission::about(Opcode::WorldRecord, 0, snapshot, log.memory)
-    })?;
-    let process = program.handle(Opcode::WorldProcess, started.value)?.value;
-    Ok(Run {
-        world: started.value,
-        log: started.extra,
-        process,
-    })
-}
-
-// A replay with the whole log in hand from its first instruction.
-fn replay_from(
-    program: &mut BootProgram,
-    snapshot: u64,
-    log: &Log,
-    length: u64,
-) -> Result<Run, Failure> {
-    let run = start(program, snapshot, log, 0, flags::REPLAY)?;
-    program
-        .session
-        .submit(Submission::about(Opcode::LogAdvance, 0, run.log, length))?;
-    Ok(run)
-}
-
-fn end(program: &mut BootProgram, run: Run, position: u64) -> Result<Ended, Failure> {
-    let log = finish(&mut program.session, run.log, position)?;
-    let ending = program.wait(run.process)?;
-    // A replay that stopped took its world with it.
-    match program.handle(Opcode::WorldKill, run.world) {
-        Ok(_) | Err(Failure::Refused(_, status::DEAD)) => {}
-        Err(failure) => return Err(failure),
-    }
-    program.handle(Opcode::Close, run.world)?;
-    program.handle(Opcode::Close, run.log)?;
-    Ok(Ended { log, ending })
 }
 
 // Sends drawn bytes after a drawn delay.

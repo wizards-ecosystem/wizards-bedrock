@@ -7,6 +7,7 @@ mod boot_program;
 mod recording;
 mod replay_programs;
 mod replay_supervisor;
+mod replaying;
 mod spawn;
 #[expect(dead_code, reason = "every world here has the size of a frozen one")]
 mod worlds;

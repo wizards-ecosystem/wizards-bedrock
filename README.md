@@ -54,6 +54,7 @@ cargo xtask net-check          exchange Ethernet batches across a fenced driver 
 cargo xtask echo-check         echo TCP through two tenants' stacks beside a hostile one, on both cards
 cargo xtask crash-log-check    panic, reset the machine and require the next boot to report it
 cargo xtask replay-check       record two programs and replay each 100 times from its log
+cargo xtask durable-check      kill a TCP server's world mid-stream and go on from its copied log
 cargo xtask net-bench          compare four-processor VirtIO networking on Linux TAP
 cargo xtask vmware             generate vm/self-test/ (or --shipped, --boxes for a Linux box)
 cargo xtask vmx-smoke          run a small 64-bit guest and four clones under QEMU with nested VMX

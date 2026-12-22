@@ -1,11 +1,13 @@
 use native_abi::Call;
 use native_abi::ring::{Completion, Opcode, Submission, status};
+use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Failure, Session};
 
 // Each process of a machine with paired roots needs two sets of tables.
 pub(super) const FROZEN_FRAMES: u32 = 1024;
-const PARK_NS: u64 = 2_000_000_000;
+// Long enough for a replay to read a whole log before it parks.
+const PARK_NS: u64 = 10_000_000_000;
 const DIGEST_BYTES: usize = 32;
 
 pub(super) fn freeze(program: &mut BootProgram, world: u64, processes: u64) -> Result<(), Failure> {
@@ -19,6 +21,18 @@ pub(super) fn freeze(program: &mut BootProgram, world: u64, processes: u64) -> R
             Ok(_) => return Err(Failure::Child),
         }
     }
+}
+
+// Ready to be captured, and then the end of the channel that a recorded clone was given.
+pub(super) fn begin(entry: &Entry) -> Result<(Session, Data, u64), Failure> {
+    let session = Session::open(entry)?;
+    let data = Data::take(entry).ok_or(Failure::Entry)?;
+    let bootstrap = entry.bootstrap_handle();
+    if witness_rt::checkpoint() == 0 {
+        return Err(Failure::Child);
+    }
+    let link = bootstrap ^ session.rekey_delta();
+    Ok((session, data, link))
 }
 
 // Where a log ended: the kernel's position, the last record's number and why a replay stopped.

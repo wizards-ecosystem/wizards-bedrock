@@ -3244,6 +3244,35 @@ status that names it, and the task prints that. The log memory holds the whole s
 room the kernel keeps for a turn, so this check covers neither a log that wraps nor one handed over
 in parts.
 
+`cargo xtask durable-check` is outside the gate. It boots the shipped kernel with a fourth program,
+`bedrock-durable` (`witness/ring3/src/durable_service.rs`), on one machine without a network card.
+A recorded world runs `libs/net-core` over its one channel, an Ethernet frame to a message, and a
+server that answers each TCP request with the count and a running hash of all it received
+(`durable_server.rs`). The gateway (`durable_gateway.rs`) carries frames between that world and a
+client with a stack of its own (`durable_client.rs`), which sends 48 requests of 1 to 3000 random
+bytes, one at a time.
+
+- **Commit rule.** The gateway copies the primary's log, record by record, into the standby's log
+  object. It takes a frame from the primary, then reads the log's position, and releases the frame
+  only when it has copied, and handed to a standby that runs, all up to there. The answer to a
+  request that the copy does not hold fails the check. The mean time a frame waits is reported; the
+  root's clock moves by 1 ms, so only the mean over a run says anything.
+- **Loss.** The gateway kills the primary at a drawn step of the stream and does not look at the log
+  again. The world that takes over with `LogTakeOver` is in even rounds a replay that followed the
+  copy, and in odd rounds one started after the loss. It gets a new channel, and TCP sends again
+  what the loss dropped.
+- **Claims.** The client must see no reset, no byte beside its answers and no wrong answer. The
+  server exits with the state the client computed. A replay of the whole log, both halves, must
+  reach the `WorldDigest` of the world that took over, read every record and end the same.
+- **Rounds.** There are at least 16, and more, up to 96, until the loss has fallen before the copy
+  held the request, between that and the answer, between the answer and its release, and between two
+  requests. In two rounds of four the gateway waits for the request's record before it reads a
+  frame, or the second case would be rare; the other two leave the order to the kernel. A round
+  fails after 30 seconds or 512 KiB of log.
+
+The world that took over has no standby, so its frames are released at once. A broken claim ends the
+gateway with a `native_abi::witness::durable` status that names it and the round.
+
 `cargo xtask echo-check` is outside the gate and needs no privileges. It boots the shipped kernel
 with `bedrock-network` twice, on the VirtIO card and on the 82574L, and talks to all three tenants
 from the host's own TCP stack (`xtask/src/qemu/echo.rs`). QEMU's user network joins the two. It
