@@ -1,6 +1,6 @@
 [package]
 name = "net-core"
-description = "Network protocol wire formats and TCP data structures"
+description = "The protocol core of an IPv4 host: Ethernet, ARP, ICMP echo, UDP and TCP"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
