@@ -1,10 +1,10 @@
-use core::net::{Ipv4Addr, SocketAddr};
+use core::net::{Ipv4Addr, SocketAddrV4};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -39,10 +39,13 @@ const POLL: Duration = Duration::from_millis(50);
 // Running time after the last connection, so a panic it caused shows.
 const SETTLE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(200);
+const TAKING: Duration = Duration::from_millis(1);
 // QEMU ends a connection that the guest leaves unanswered after 75 seconds, which is no refusal.
 const REFUSAL: Duration = Duration::from_secs(30);
 // Long enough for the answer of a guest that gives one.
 const SILENCE: Duration = Duration::from_secs(3);
+// The state of a listener in Linux's list of sockets.
+const LISTENING: &str = "0A";
 
 const SEGMENT_BYTES: usize = 1460;
 // More than the guest and QEMU hold for one connection.
@@ -75,9 +78,6 @@ const _: () = assert!(
     CROWD <= BACKLOG,
     "the guest cannot take every handshake of a crowd the first time"
 );
-// QEMU listens with a backlog of one, which holds two connections. The host drops or resets those
-// past it, so each port of the guest has as many host ports as its largest crowd needs.
-const DOORS: usize = CROWD.div_ceil(2);
 
 // Connections that stay open while the listener moves, and those that come one after another.
 const HELD: usize = 8;
@@ -102,15 +102,55 @@ const SCENARIOS: [(&str, Scenario); 6] = [
     ("more connections than areas", crowds),
 ];
 
-// The host's ports for one of the guest's, used in turn.
+// The host's port for one of the guest's. The guest sees the client's port behind QEMU's one
+// address, so a second host port would let two open connections look like one to it.
 struct Forward {
-    doors: Vec<SocketAddr>,
-    used: AtomicUsize,
+    door: SocketAddrV4,
+    turn: Mutex<()>,
 }
 
 impl Forward {
-    fn next(&self) -> SocketAddr {
-        self.doors[self.used.fetch_add(1, Ordering::Relaxed) % self.doors.len()]
+    // QEMU listens with a backlog of one, and the host drops or resets what comes past it. So each
+    // connection waits until QEMU has taken the one before.
+    fn connect(&self, deadline: Instant) -> Result<TcpStream> {
+        let _turn = self
+            .turn
+            .lock()
+            .map_err(|_| anyhow!("another connection's thread panicked"))?;
+        let stream = TcpStream::connect_timeout(&self.door.into(), left(deadline))
+            .map_err(|error| explain(error, "connecting to QEMU's forwarded port"))?;
+        while self.untaken()? != 0 {
+            ensure!(
+                Instant::now() < deadline,
+                "QEMU did not take a connection before the deadline"
+            );
+            std::thread::sleep(TAKING);
+        }
+        Ok(stream)
+    }
+
+    // Linux shows the length of a listener's queue as what it has received.
+    fn untaken(&self) -> Result<u32> {
+        let door = format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(self.door.ip().octets()),
+            self.door.port()
+        );
+        let sockets = std::fs::read_to_string("/proc/net/tcp")
+            .context("reading the host's connections, which needs Linux")?;
+        sockets
+            .lines()
+            .find_map(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                match fields[..] {
+                    [_, local, _, LISTENING, queues, ..] if local == door => {
+                        let (_, received) = queues.split_once(':')?;
+                        u32::from_str_radix(received, 16).ok()
+                    }
+                    _ => None,
+                }
+            })
+            .with_context(|| format!("QEMU no longer listens on {}", self.door))
     }
 }
 
@@ -234,7 +274,7 @@ fn exercise(run: &RunDirectory, nic: Nic, flooder: Breach, breaker: Breach) -> R
     ] {
         for port in ports {
             // QEMU binds a free host port for zero, so two checks at once cannot collide.
-            backend.push_str(&format!(",hostfwd=tcp:127.0.0.1:0-{guest}:{port}").repeat(DOORS));
+            backend.push_str(&format!(",hostfwd=tcp:127.0.0.1:0-{guest}:{port}"));
         }
     }
     let command = Installation::locate()?.command_with_nic(
@@ -284,9 +324,9 @@ fn exercise(run: &RunDirectory, nic: Nic, flooder: Breach, breaker: Breach) -> R
 
 fn forwarded(forwards: &str, guest: Ipv4Addr, port: u16) -> Result<Arc<Forward>> {
     let (guest, port) = (guest.to_string(), port.to_string());
-    let doors: Vec<_> = forwards
+    let door = forwards
         .lines()
-        .filter_map(|line| {
+        .find_map(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
             match fields[..] {
                 ["TCP[HOST_FORWARD]", _, host, host_port, to, to_port, ..]
@@ -297,15 +337,10 @@ fn forwarded(forwards: &str, guest: Ipv4Addr, port: u16) -> Result<Arc<Forward>>
                 _ => None,
             }
         })
-        .collect();
-    ensure!(
-        doors.len() == DOORS,
-        "QEMU lists {} host ports for {guest}:{port}: {forwards}",
-        doors.len()
-    );
+        .with_context(|| format!("QEMU lists no host port for {guest}:{port}: {forwards}"))?;
     Ok(Arc::new(Forward {
-        doors,
-        used: AtomicUsize::new(0),
+        door,
+        turn: Mutex::new(()),
     }))
 }
 
@@ -818,11 +853,9 @@ struct Peer {
 
 impl Peer {
     fn connect(to: &Forward, deadline: Instant) -> Result<Self> {
-        let to = to.next();
-        let stream = TcpStream::connect_timeout(&to, left(deadline))
-            .map_err(|error| explain(error, "connecting to QEMU's forwarded port"))?;
+        let stream = to.connect(deadline)?;
         stream.set_nodelay(true)?;
-        let seed = u64::from(stream.local_addr()?.port()) << 16 | u64::from(to.port());
+        let seed = u64::from(stream.local_addr()?.port()) << 16 | u64::from(to.door.port());
         Ok(Self {
             stream,
             deadline,

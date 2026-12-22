@@ -3278,9 +3278,11 @@ with `bedrock-network` twice, on the VirtIO card and on the 82574L, and talks to
 from the host's own TCP stack (`xtask/src/qemu/echo.rs`). QEMU's user network joins the two. It
 forwards host ports on `127.0.0.1` to each tenant's address: to the echo port, to one that the
 tenant's filter drops and, where the filter passes one, to a port without a listener. The hostile
-tenant's two programs have a guest port each. A guest port has twelve host ports that take turns,
-since QEMU listens on each with room for one connection and the host drops what comes faster. QEMU
-binds the host ports itself and the check asks it which they are, so several checks can run at once.
+tenant's two programs have a guest port each. A guest port has one host port, because the guest sees
+only the client's port and two host ports would let two open connections look like one. QEMU listens
+with room for one connection and the host drops what comes faster, so the check connects again only
+once Linux shows that QEMU has taken the connection before. QEMU binds the host ports itself and the
+check asks it which they are, so several checks can run at once.
 For an address QEMU has not seen, it asks by ARP and holds the packet, so a tenant need not announce
 itself. The guest does not say when it is ready. The check retries a refused connection to each
 program until one byte comes back, and after that every failure counts.
