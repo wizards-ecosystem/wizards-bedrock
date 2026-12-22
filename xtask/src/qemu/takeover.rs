@@ -422,6 +422,15 @@ impl Check<'_> {
             }
         }
         ensure!(!taken.is_empty(), "no standby reported a digest");
+        ensure!(
+            self.kinds.len() < Loss::ALL.len()
+                || self
+                    .guests
+                    .iter()
+                    .flat_map(|guest| &guest.reached)
+                    .any(|digest| given.contains(digest)),
+            "no replay of a standby reached a checkpoint of a primary"
+        );
         let mut lost = 0;
         for digest in &taken {
             if !given.contains(digest) {

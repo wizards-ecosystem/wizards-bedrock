@@ -39,6 +39,8 @@ pub(super) struct Guest {
     is_gone: bool,
     pub(super) served: Vec<u64>,
     has_replayed: bool,
+    // Of the digests, those that its replay of a log it was receiving came to.
+    pub(super) reached: Vec<u64>,
 }
 
 impl Guest {
@@ -71,6 +73,7 @@ impl Guest {
             is_gone: false,
             served: Vec::new(),
             has_replayed: false,
+            reached: Vec::new(),
         })
     }
 
@@ -196,6 +199,15 @@ impl Guest {
                 Some(_) => Digest::Given(digest),
                 None => Digest::Taken(digest),
             }),
+            Report::Reached(digest) => {
+                ensure!(
+                    self.term.is_none(),
+                    "machine {number} holds {:?} and reports the replay of a standby",
+                    self.term
+                );
+                self.digests.push(Digest::Taken(digest));
+                self.reached.push(digest);
+            }
             Report::Replayed(digest) => {
                 ensure!(
                     self.digests.last() == Some(&Digest::Given(digest)),

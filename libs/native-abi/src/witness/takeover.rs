@@ -30,6 +30,9 @@ pub enum Report {
     Strayed(u64),
     // A program of the machine failed with this exit status.
     Broken(u64),
+    // The same digest as `Digest`, at a checkpoint that a standby's replay of the log it receives
+    // reached.
+    Reached(u64),
 }
 
 const TAG: u64 = 0xb4;
@@ -48,6 +51,7 @@ impl Report {
             Self::DigestDiffers => (8, 0),
             Self::Strayed(check) => (9, check),
             Self::Broken(status) => (10, status),
+            Self::Reached(digest) => (11, digest),
         };
         TAG << 56 | kind << 48 | value & VALUE
     }
@@ -68,6 +72,7 @@ impl Report {
             8 if value == 0 => Self::DigestDiffers,
             9 => Self::Strayed(value),
             10 => Self::Broken(value),
+            11 => Self::Reached(value),
             _ => return None,
         })
     }
