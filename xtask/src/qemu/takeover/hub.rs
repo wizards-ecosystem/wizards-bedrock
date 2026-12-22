@@ -180,6 +180,7 @@ impl Hub {
             return Ok(());
         }
         state.ports[strike.primary].reach = Reach::Whole;
+        state.judge.returns(strike.primary);
         if let Some(process) = strike.process {
             signal(process, "CONT")?;
         }

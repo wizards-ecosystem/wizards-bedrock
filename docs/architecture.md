@@ -3482,7 +3482,8 @@ network namespace with one TAP interface at 10.77.0.1/16, and xtask runs itself 
     position its standby last confirmed, crossed the link. All later bytes lie behind that position.
     While the link is cut nothing is confirmed, so this limit stands still.
   - Once the holder of a later term has sent from the service's address, no earlier one acknowledges
-    more than had been carried by then. An answer it sends late is no fault.
+    more than had been carried by then. An answer it sends late is no fault until five seconds after
+    the loss has ended. From then on it sends nothing from that address.
   - The holder of the newest term never acknowledges less than the client has been told before.
 - **Judged by the reports** (`native_abi::witness::takeover`). A machine that reports a term must have
   been given it. Every digest of a standby is also a primary's, but for the newest that a standby had

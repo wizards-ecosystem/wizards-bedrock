@@ -1,5 +1,7 @@
 use core::net::{Ipv4Addr, SocketAddrV4};
+use core::time::Duration;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::Instant;
 
 use ::takeover::wire::{Fault, Message};
 use ::takeover::{Ask, Grant, Identity};
@@ -12,6 +14,10 @@ use net_core::wire::{arp, udp};
 
 use super::link::Flows;
 use super::{ARBITER_PORT, LINK_PORT, SERVICE, SERVICE_HARDWARE, SERVICE_PORT};
+
+// Within this time of reaching the others again, the holder of an older term has learned of the new
+// one and is silent for the service.
+const LAST_WORD: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Station {
@@ -69,6 +75,8 @@ pub(super) struct Judge {
     // What a machine may still acknowledge once the holder of a later term has spoken. It is none
     // when no client had sent anything by then.
     fences: HashMap<usize, Option<SequenceNumber>>,
+    // When a machine that was lost could reach the others again.
+    returned: HashMap<usize, Instant>,
     stream: Option<Stream>,
 }
 
@@ -151,6 +159,10 @@ impl Judge {
             let asked = stream.carried.count_since(stream.first.advance(1));
             (asked, stream.sent.len().saturating_sub(1))
         })
+    }
+
+    pub(super) fn returns(&mut self, machine: usize) {
+        self.returned.insert(machine, Instant::now());
     }
 
     // The newest term the machine was granted.
@@ -316,6 +328,16 @@ impl Judge {
             }
             self.fences.remove(&machine);
         }
+        ensure!(
+            term == self.spoken
+                || self
+                    .returned
+                    .get(&machine)
+                    .is_none_or(|since| since.elapsed() < LAST_WORD),
+            "machine {name} still speaks for the service {} seconds after it could learn of term {}",
+            LAST_WORD.as_secs(),
+            self.spoken
+        );
         let Some((addresses, segment)) = packet.filter(|(it, _)| it.protocol == Protocol::Tcp)
         else {
             return Ok(());
