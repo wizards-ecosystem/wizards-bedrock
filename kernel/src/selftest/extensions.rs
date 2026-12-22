@@ -6,7 +6,7 @@ use wost::arch::current::paging;
 use wost::mm;
 use x86_paging::{Flags, PAGE_SIZE};
 
-use crate::extension;
+use crate::extension::{self, Policy};
 use crate::thread::ThreadContext;
 use crate::world::{self, World, registry};
 
@@ -73,15 +73,14 @@ fn runs_and_goes(context: &mut ThreadContext, world: &World, program: &[u8]) -> 
     let Ok(local) = extension::load(context, world, world.node(), program) else {
         return false;
     };
-    let ran = world.extensions.pool.hold(local).and_then(|extension| {
-        let code = extension.code();
+    let ran = Policy::new(world, local).ok().and_then(|policy| {
         let asks = |asked: Rights| {
             let mut words = [0; RIGHTS_WORDS];
             words[rights::ASKED as usize] = u64::from(asked.bits());
-            code.decide_rights(&words)
+            policy.allows(&words)
         };
         let decided = asks(Rights::TRANSFER) && !asks(Rights::EXECUTE);
-        (decided && is_sealed_code(code.entry())).then_some(code.entry())
+        (decided && is_sealed_code(policy.entry())).then_some(policy.entry())
     });
     extension::release(world, local);
     ran.is_some_and(|entry| paging::translate(entry).is_none())

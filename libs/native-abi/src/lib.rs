@@ -7,6 +7,7 @@
 
 pub mod guest;
 pub mod metrics;
+pub mod policy;
 pub mod replay;
 mod rights;
 pub mod ring;
@@ -653,6 +654,7 @@ pub mod witness {
         pub const CHECKPOINT: u64 = 52;
         pub const EVENT_RAISER: u64 = 53;
         pub const SUPERVISOR_CRASH_LOG: u64 = 54;
+        pub const POLICED: u64 = 70;
         pub const RECORDED: u64 = 90;
         pub const METERED: u64 = 100;
         pub const TRACE_EXPORTER: u64 = 101;

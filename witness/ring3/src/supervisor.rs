@@ -56,6 +56,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     crate::event_raise::exercise(&mut program)?;
     crate::metrics::exercise(&mut program)?;
     crate::trace::exercise(&mut program)?;
+    crate::policed::exercise(&mut program)?;
     crate::extension_load::exercise(&mut program)?;
     crate::checkpoint::exercise(&mut program)?;
     crate::recorded::exercise(&mut program)?;

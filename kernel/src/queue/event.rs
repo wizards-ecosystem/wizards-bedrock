@@ -5,6 +5,7 @@ use native_abi::ring::{Completion, Submission, status};
 
 use super::{PendingKind, Process, Queue, QueueRef, answer, refuse, unresolved};
 use crate::object::ObjectRef;
+use crate::policy::Allowed;
 use crate::process::ProcessRef;
 use crate::thread::{self, ThreadContext};
 
@@ -20,7 +21,11 @@ pub(super) fn open(process: Process<'_, '_>, submission: Submission) -> Completi
     let Ok(reservation) = process.table_ref.reserve_slot() else {
         return refuse(token, status::NO_HANDLE_SLOT);
     };
-    match reservation.install(process.context, ObjectRef::Event(caller), RIGHTS, RIGHTS) {
+    match reservation.install(
+        process.context,
+        ObjectRef::Event(caller),
+        Allowed::minted(RIGHTS),
+    ) {
         Ok(handle) => answer(token, handle),
         Err(_) => refuse(token, status::BAD_HANDLE),
     }

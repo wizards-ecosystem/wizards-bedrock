@@ -9,6 +9,7 @@ use super::{
 use crate::e1000e;
 use crate::handle::Table;
 use crate::object::ObjectRef;
+use crate::policy::Allowed;
 use crate::process::ProcessRef;
 use crate::thread::{self, ThreadContext};
 use crate::virtio_pci::driver::{NETWORK, SEQUENCE_MASK};
@@ -200,7 +201,7 @@ pub(super) fn open(mut process: Process<'_, '_>, submission: Submission) -> Comp
         Ok(queue) => ObjectRef::NetworkQueue(queue),
         Err(code) => return refuse(token, code),
     };
-    match reservation.install(process.context, queue, RIGHTS, RIGHTS) {
+    match reservation.install(process.context, queue, Allowed::minted(RIGHTS)) {
         Ok(handle) => answer(token, handle),
         Err(_) => refuse(token, status::BAD_HANDLE),
     }

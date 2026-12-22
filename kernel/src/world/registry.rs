@@ -1,6 +1,7 @@
 use core::ops::Deref;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use native_abi::ring::status;
 use world_tree::{Admission, Limits, MAX_DEPTH, NodeRef, Path, Reclaimed, WorldEvent, WorldState};
 use wost::mm::pool::{self, ArenaId, FrameKind, Refused};
 use wost::mm::slab::{Hold, Removal};
@@ -8,6 +9,7 @@ use wost::sync::{Leaf, PinGuard, SpinLock};
 
 use super::{Donation, Killer, Time, World, WorldKey, tally};
 use crate::arena::{Local, Pool};
+use crate::extension::Policy;
 use crate::rank;
 use crate::thread::ThreadContext;
 use crate::timepage::WorldClock;
@@ -176,6 +178,42 @@ pub(super) fn prepare(
     })
 }
 
+// Only into a world that never had a process, and while nothing else holds its record, so a policy
+// is read without a lock and never changes under a derivation. `BUSY` while another operation holds
+// the record.
+pub(crate) fn police(node: NodeRef, policy: Policy) -> Result<(), u32> {
+    let admits = |entry: &Entry| {
+        entry.is(node) && matches!(entry.state(), WorldState::Free | WorldState::Live)
+    };
+    let entry = entry(node)
+        .filter(|entry| admits(entry))
+        .ok_or(status::DEAD)?;
+    let mut offered = Some(policy);
+    let mut policed = Err(status::BUSY);
+    // A refused policy drops after the pool's lock, since the last one waits for a flush.
+    let _ = entry.records.with_alone(entry.record(), |world| {
+        policed = if !admits(entry) || world.node() != node {
+            Err(status::DEAD)
+        } else if world.policy.is_some() || world.life.get_mut().started {
+            Err(status::DENIED)
+        } else {
+            world.policy = offered.take();
+            Ok(())
+        };
+    });
+    policed
+}
+
+// Takes a gone world's policy out of its record, to drop outside the pool's lock; a record that is
+// still borrowed keeps it.
+fn unpolice(entry: &Entry) {
+    let mut policy = None;
+    let _ = entry
+        .records
+        .with_alone(entry.record(), |world| policy = world.policy.take());
+    drop(policy);
+}
+
 // Under the world's own life lock, which a dying ancestor's kill takes after it turned Dying, so
 // either that kill finds it Live or this finds that ancestor not Live and refuses.
 #[must_use = "a refused publish leaves the child for its creation to unwind"]
@@ -231,7 +269,11 @@ pub(crate) fn withdraw(node: NodeRef) -> bool {
     else {
         panic!("world {} was withdrawn though it was published", node.node);
     };
+    unpolice(entry);
     if let Some(world) = entry.records.hold(entry.record()) {
+        if world.policy.is_some() {
+            return false;
+        }
         world.release();
     }
     match entry.records.destroy_in_place(entry.record()) {
@@ -321,11 +363,16 @@ pub(super) fn retire(node: NodeRef, leave: impl FnOnce(&World)) -> bool {
     else {
         return false;
     };
+    // Before the world leaves its ancestors, one of which owns the policy's code.
+    unpolice(entry);
     let world = match entry.records.hold_alone(entry.record()) {
         Ok(world) => world,
         Err(Removal::Borrowed) => return false,
         Err(Removal::Refused(_)) => panic!("closed world {} lost its record", node.node),
     };
+    if world.policy.is_some() {
+        return false;
+    }
     leave(&world);
     world.release();
     drop(world);

@@ -15,12 +15,16 @@ use super::ring::buffer_bounds;
 use super::{PendingKind, Process, Queue, QueueRef, WorkPhase, refuse, unresolved};
 use crate::handle::SlotReservation;
 use crate::object::ObjectRef;
+use crate::policy::{self, Allowed, Derivation, Site};
 use crate::thread::ThreadContext;
 use crate::wait::WaitQueue;
 use crate::world::{World, registry};
 use crate::{rank, vfs};
 
 const WORK_DEPTH: usize = 8;
+const IMAGE_RIGHTS: Rights = Rights::READ
+    .union(Rights::DUPLICATE)
+    .union(Rights::TRANSFER);
 
 #[derive(Debug)]
 struct Work {
@@ -53,7 +57,7 @@ enum WorkPayload {
     OpenAt(OpenRequest),
     Read(ReadRequest),
     ReadDirectory(DirectoryRequest),
-    ImageOpen(Lookup<SlotReservation>),
+    ImageOpen(Lookup<(SlotReservation, Allowed)>),
     ImageRead(Read<READ_BYTES>),
     WriteConsole(ConsoleRequest),
 }
@@ -454,16 +458,26 @@ impl Queue {
         submission: Submission,
     ) -> Option<Completion> {
         let token = submission.token;
-        match process.table.resolve(process.context, submission.handle) {
-            Ok((ObjectRef::ImageStore, rights)) if rights.contains(Rights::READ) => {}
+        let held = match process.table.resolve(process.context, submission.handle) {
+            Ok((ObjectRef::ImageStore, rights)) if rights.contains(Rights::READ) => rights,
             Ok((ObjectRef::ImageStore, _)) => return Some(refuse(token, status::DENIED)),
             Ok(_) => return Some(refuse(token, status::BAD_HANDLE)),
             Err(error) => return Some(refuse(token, unresolved(error))),
-        }
+        };
         let mut digest = [0; 32];
         if self.read_data(&submission, &mut digest) != Some(digest.len()) {
             return Some(refuse(token, status::BAD_BUFFER));
         }
+        let derivation = Derivation {
+            site: Site::Open,
+            object: ObjectRef::StoredImage(digest),
+            held,
+            asked: IMAGE_RIGHTS,
+            from: process.here.world,
+        };
+        let Some(allowed) = policy::derive(process.world, derivation) else {
+            return Some(refuse(token, status::DENIED));
+        };
         let Ok(reservation) = process.table_ref.reserve_slot() else {
             return Some(refuse(token, status::NO_HANDLE_SLOT));
         };
@@ -471,7 +485,7 @@ impl Queue {
             process,
             self,
             token,
-            WorkPayload::ImageOpen(Lookup::new(digest, reservation)),
+            WorkPayload::ImageOpen(Lookup::new(digest, (reservation, allowed))),
         )
     }
 
@@ -721,17 +735,12 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
         WorkPayload::ReadDirectory(request) => serve_directory(queue, request),
         WorkPayload::ImageOpen(lookup) => match crate::nvme::lookup_image(lookup) {
             Resolution::Install {
-                reservation,
+                reservation: (slot, allowed),
                 digest,
-            } => {
-                let rights = Rights::READ
-                    .union(Rights::DUPLICATE)
-                    .union(Rights::TRANSFER);
-                match reservation.install(context, ObjectRef::StoredImage(digest), rights, rights) {
-                    Ok(handle) => (status::OK, handle),
-                    Err(_) => (status::DENIED, 0),
-                }
-            }
+            } => match slot.install(context, ObjectRef::StoredImage(digest), allowed) {
+                Ok(handle) => (status::OK, handle),
+                Err(_) => (status::DENIED, 0),
+            },
             Resolution::Release { reservation, error } => {
                 drop(reservation);
                 match error {
@@ -794,10 +803,16 @@ fn service(context: &mut ThreadContext, world: &World, queue: &Queue, Work { key
                     return charged().finish(world, queue, status::DENIED, 0);
                 }
             };
-            match reservation.install(context, produced, offered, offered) {
-                Ok(handle) => (status::OK, handle),
-                Err(_) => (status::DENIED, 0),
-            }
+            let derivation = Derivation {
+                site: Site::Open,
+                object: produced,
+                held,
+                asked: offered,
+                from: world.node(),
+            };
+            let installed = policy::derive(world, derivation)
+                .and_then(|allowed| reservation.install(context, produced, allowed).ok());
+            installed.map_or((status::DENIED, 0), |handle| (status::OK, handle))
         }
     };
 

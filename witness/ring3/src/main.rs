@@ -18,6 +18,7 @@ mod nested_ipc;
 mod network;
 mod nvme_driver;
 mod packet;
+mod policed;
 mod private_page;
 mod queue_pages;
 mod recorded;
@@ -123,6 +124,12 @@ fn behave(entry: &Entry) -> u64 {
     }
     if entry.argument() == witness::behaviour::EVENT_RAISER {
         return match event_raise::run(entry) {
+            Ok(()) => AGREED,
+            Err(failure) => failure.exit_status(),
+        };
+    }
+    if entry.argument() == witness::behaviour::POLICED {
+        return match policed::run(entry) {
             Ok(()) => AGREED,
             Err(failure) => failure.exit_status(),
         };

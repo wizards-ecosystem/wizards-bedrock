@@ -23,6 +23,7 @@ use crate::guest;
 use crate::handle::{HandleError, Table, TableRef};
 use crate::memory::MemoryObject;
 use crate::object::ObjectRef;
+use crate::policy::{self, Allowed, Derivation, Site};
 use crate::process::{Observation, ProcessRef, ThreadRefusal};
 use crate::thread::{self, Start, ThreadContext};
 use crate::timepage::WorldClock;
@@ -53,7 +54,7 @@ mod world;
 #[cfg(feature = "selftest")]
 pub(crate) use selftest::TestQueue;
 
-pub(crate) use call::{CallCell, CallSlot, Caller, abandon, close_call};
+pub(crate) use call::{CallCell, CallSlot, Caller, abandon, close_call, right as reply_right};
 pub(crate) use event::raise as raise_event;
 use network::Nic;
 pub(crate) use network::{
@@ -657,6 +658,7 @@ impl Queue {
             Opcode::EventOpen => event::open(process, submission),
             Opcode::EventRead => return event::read(self, submission),
             Opcode::ExtensionLoad => extension::load(self, process, submission),
+            Opcode::ExtensionAttach => extension::attach(process, submission),
             Opcode::WorldMetrics => world::metrics(self, process, submission),
             Opcode::TraceRead => trace::read(self, process, submission),
             Opcode::Unknown(_) => refuse(token, status::UNKNOWN_OPCODE),
@@ -684,11 +686,21 @@ impl Queue {
         if !held.contains(Rights::DUPLICATE) || held.attenuate(declared).is_none() {
             return refuse(token, status::DENIED);
         }
+        let derivation = Derivation {
+            site: Site::Duplicate,
+            object,
+            held,
+            asked: declared,
+            from: process.here.world,
+        };
+        let Some(allowed) = policy::derive(process.world, derivation) else {
+            return refuse(token, status::DENIED);
+        };
         // A close racing this duplicate may have taken the last reference since the resolve.
         if !object.acquire(process.world) {
             return refuse(token, status::BAD_HANDLE);
         }
-        match reservation.install(process.context, object, held, declared) {
+        match reservation.install(process.context, object, allowed) {
             Ok(handle) => answer(token, handle),
             Err(_) => {
                 object.release(process.world);
@@ -755,7 +767,7 @@ impl Queue {
             Ok(local) => ObjectRef::Guest(local),
             Err(code) => return refuse(token, code),
         };
-        match reservation.install(process.context, guest, guest::RIGHTS, guest::RIGHTS) {
+        match reservation.install(process.context, guest, Allowed::minted(guest::RIGHTS)) {
             Ok(handle) => answer(token, handle),
             Err(_) => {
                 guest.release(process.world);
@@ -1196,7 +1208,10 @@ impl Fields {
                 length: true,
                 ..none
             },
-            Opcode::VirtioNetworkAttach | Opcode::WorldClone | Opcode::NetworkInterrupt => Self {
+            Opcode::VirtioNetworkAttach
+            | Opcode::WorldClone
+            | Opcode::NetworkInterrupt
+            | Opcode::ExtensionAttach => Self {
                 handle: true,
                 second: true,
                 ..none
@@ -1382,12 +1397,13 @@ fn answer(token: u32, value: u64) -> Completion {
     }
 }
 
-// A handle whose object died in transit answers `DEAD`; any other that does not resolve `BAD_HANDLE`.
+// A handle whose object died in transit answers `DEAD`, one its world's policy keeps from moving
+// `DENIED`, and any other that does not resolve `BAD_HANDLE`.
 fn unresolved(error: HandleError) -> u32 {
-    if error == HandleError::Gone {
-        status::DEAD
-    } else {
-        status::BAD_HANDLE
+    match error {
+        HandleError::Gone => status::DEAD,
+        HandleError::Refused => status::DENIED,
+        _ => status::BAD_HANDLE,
     }
 }
 

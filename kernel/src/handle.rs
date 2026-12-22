@@ -10,6 +10,7 @@ use wost::sync::SpinLock;
 use crate::arena::{Local, Pages};
 use crate::channel::Endpoint;
 use crate::object::{ObjectRef, ObjectType};
+use crate::policy::{self, Allowed, Derivation, Site};
 use crate::rank;
 use crate::thread::ThreadContext;
 use crate::world::{World, registry};
@@ -31,6 +32,7 @@ pub(crate) enum HandleError {
     Meaningless,
     QuotaExhausted,
     Gone,
+    Refused,
 }
 
 impl core::fmt::Display for HandleError {
@@ -42,6 +44,7 @@ impl core::fmt::Display for HandleError {
             Self::Meaningless => "right means nothing for this object type",
             Self::QuotaExhausted => "handle quota exhausted",
             Self::Gone => "the object the handle named is gone",
+            Self::Refused => "the policy of the world refuses the rights",
         })
     }
 }
@@ -136,8 +139,9 @@ impl Table {
         &self,
         context: &mut ThreadContext,
         object: ObjectRef,
-        rights: Rights,
+        allowed: Allowed,
     ) -> Result<u64, HandleError> {
+        let rights = allowed.rights();
         if !rights.are_meaningful_for(object.kind().per_type_rights()) {
             return Err(HandleError::Meaningless);
         }
@@ -198,8 +202,9 @@ impl Table {
         context: &mut ThreadContext,
         handle: u64,
         object: ObjectRef,
-        rights: Rights,
+        allowed: Allowed,
     ) -> Result<u64, HandleError> {
+        let rights = allowed.rights();
         if !rights.are_meaningful_for(object.kind().per_type_rights()) {
             return Err(HandleError::Meaningless);
         }
@@ -260,10 +265,12 @@ impl Table {
     }
 
     // Every handle of a message leaves the table together or none does; each keeps its value
-    // while it moves, so a restore gives back exactly what was taken.
+    // while it moves, so a restore gives back exactly what was taken. The table's own world is asked
+    // for each.
     pub(crate) fn take(
         &self,
         context: &mut ThreadContext,
+        (world, site): (&World, Site),
         moved: &[(u64, Rights)],
         into: &mut [Option<(ObjectRef, Rights)>],
     ) -> Result<(), HandleError> {
@@ -273,7 +280,7 @@ impl Table {
             let Some(&(handle, declared)) = moved.get(taken) else {
                 return Ok(());
             };
-            match self.take_one(&mut pages, handle, declared) {
+            match self.take_one(&mut pages, (world, site), handle, declared) {
                 Ok(object) => into[taken] = Some(object),
                 Err(refusal) => break refusal,
             }
@@ -289,6 +296,7 @@ impl Table {
     fn take_one(
         &self,
         pages: &mut Pages<Block>,
+        (world, site): (&World, Site),
         handle: u64,
         declared: Rights,
     ) -> Result<(ObjectRef, Rights), HandleError> {
@@ -305,9 +313,17 @@ impl Table {
         if !held.contains(Rights::TRANSFER) {
             return Err(HandleError::Denied);
         }
-        let granted = held.attenuate(declared).ok_or(HandleError::Denied)?;
+        let asked = held.attenuate(declared).ok_or(HandleError::Denied)?;
+        let derivation = Derivation {
+            site,
+            object,
+            held,
+            asked,
+            from: world.node(),
+        };
+        let allowed = policy::derive(world, derivation).ok_or(HandleError::Refused)?;
         entry.generation = moving;
-        Ok((object, granted))
+        Ok((object, allowed.rights()))
     }
 
     pub(crate) fn restore(&self, context: &mut ThreadContext, moved: &[(u64, Rights)]) {
@@ -471,10 +487,9 @@ impl SlotReservation {
         mut self,
         context: &mut ThreadContext,
         object: ObjectRef,
-        offered: Rights,
-        declared: Rights,
+        allowed: Allowed,
     ) -> Result<u64, HandleError> {
-        let granted = offered.attenuate(declared).ok_or(HandleError::Denied)?;
+        let granted = allowed.rights();
         if !granted.are_meaningful_for(object.kind().per_type_rights()) {
             return Err(HandleError::Meaningless);
         }

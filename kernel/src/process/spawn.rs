@@ -8,6 +8,8 @@ use super::{Objects, ObservationRef, ProcessRef};
 use crate::channel::{self, Endpoint, Peer};
 use crate::handle::{Table, TableRef};
 use crate::interrupts::UserIsolation;
+use crate::object::ObjectRef;
+use crate::policy::{self, Allowed, Derivation, Site};
 use crate::queue::{QueueRef, SharedQueue};
 use crate::space::{Mapping, Page, Space, Target};
 use crate::thread::{self, ThreadContext};
@@ -25,8 +27,8 @@ pub(crate) struct Begin {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Refusal {
-    // The start is not executable, the stack has no room for the entry block, or the space holds
-    // a record no process can carry.
+    // The start is not executable, the stack has no room for the entry block, the space holds a
+    // record no process can carry, or the target's policy refuses the bootstrap endpoint.
     Denied,
     NoMemory,
     NoQuota,
@@ -57,7 +59,7 @@ pub(crate) fn spawn(
     home_permit: &MappingPermit<'_>,
     seat: &mut Option<Space>,
     begin: Begin,
-    bootstrap: (Peer, Rights),
+    (bootstrap, rights): (Peer, Rights),
 ) -> Result<ObservationRef, Refusal> {
     let isolated = match crate::interrupts::user_isolation() {
         UserIsolation::Closed => return Err(Refusal::Dead),
@@ -76,6 +78,15 @@ pub(crate) fn spawn(
         return Err(Refusal::Denied);
     }
     let world = world::spawning(target)?;
+    let derivation = Derivation {
+        site: Site::Spawn,
+        object: ObjectRef::Endpoint(bootstrap.endpoint),
+        held: rights,
+        asked: rights,
+        from: bootstrap.world,
+    };
+    let allowed = policy::derive(&world, derivation).ok_or(Refusal::Denied)?;
+    let bootstrap = (bootstrap, allowed);
     let target_permit = if target != spawner {
         Some(world.mapping_read(context).ok_or(Refusal::Dead)?)
     } else {
@@ -241,7 +252,7 @@ fn build(
     seat: &mut Option<Space>,
     (mut earmark, mut spawner, reservation): (Earmark, Spawner, thread::Reservation),
     begin: Begin,
-    (bootstrap, rights): (Peer, Rights),
+    (bootstrap, allowed): (Peer, Allowed),
 ) -> Result<ObservationRef, Refused> {
     let Some(space) = seat.as_mut() else {
         return Err((Refusal::Dead, None));
@@ -327,8 +338,8 @@ fn build(
         let Some((_, table)) = held.objects().table.hold() else {
             panic!("a process lost its table before its first thread ran");
         };
-        let object = crate::object::ObjectRef::Endpoint(endpoint);
-        let Ok(handle) = table.insert(context, object, rights) else {
+        let object = ObjectRef::Endpoint(endpoint);
+        let Ok(handle) = table.insert(context, object, allowed) else {
             panic!("a fresh table refused its first entry");
         };
         let Some(space) = seat.take() else {

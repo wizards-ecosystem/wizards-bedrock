@@ -291,6 +291,10 @@ pub struct Hold<T> {
 // the object, so moving it to another processor needs only `T: Sync`.
 unsafe impl<T: Sync> Send for Hold<T> {}
 
+// SAFETY: a shared hold gives out only `&T`, which `T: Sync` lets any processor use, and clones
+// itself through the atomic borrow count.
+unsafe impl<T: Sync> Sync for Hold<T> {}
+
 // A second borrow of an object the first keeps live, taken without the page's lock.
 impl<T> Clone for Hold<T> {
     fn clone(&self) -> Self {

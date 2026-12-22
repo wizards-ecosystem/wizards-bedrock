@@ -6,6 +6,7 @@ use wost::mm::pool::{self, ArenaId, ColourMask, Refused};
 use wost::arch::current::cpu::CounterAccess;
 
 use super::{Donation, Time, World, WorldKey, registry, teardown};
+use crate::extension::Policy;
 use crate::thread::ThreadContext;
 use crate::trace::{self, Kind};
 use crate::{random, timepage};
@@ -43,6 +44,7 @@ struct Child<'key> {
     path: Path,
     mask: ColourMask,
     time: Time,
+    policy: Option<Policy>,
     request: Request,
     key: Option<&'key [u8; 32]>,
     arena: Option<ArenaId>,
@@ -66,7 +68,7 @@ pub(super) fn create_keyed(
     request: Request,
     key: Option<&[u8; 32]>,
 ) -> Result<NodeRef, Refusal> {
-    let (path, mask, time) = {
+    let (path, mask, time, policy) = {
         let world = registry::pin(parent, Admission::Live).ok_or(Refusal::Dead)?;
         let path = world.path.child(parent).map_err(|_| Refusal::Limit)?;
         let mask = match request.mask {
@@ -89,7 +91,12 @@ pub(super) fn create_keyed(
             counter: request.time.counter,
             recording: request.time.recording,
         };
-        (path, mask, time)
+        let policy = world
+            .policy()
+            .map(Policy::share)
+            .transpose()
+            .map_err(|_| Refusal::Limit)?;
+        (path, mask, time, policy)
     };
     let Some(mut creation) = Creation::new(&path) else {
         panic!("a child path is never the root path");
@@ -99,6 +106,7 @@ pub(super) fn create_keyed(
         path,
         mask,
         time,
+        policy,
         request,
         key,
         arena: None,
@@ -205,6 +213,11 @@ impl Child<'_> {
         ) {
             Ok(node) => {
                 self.node = Some(node);
+                if let Some(policy) = self.policy.take()
+                    && registry::police(node, policy).is_err()
+                {
+                    panic!("an unpublished world was held before it took its policy");
+                }
                 CreationEvent::Done
             }
             Err(_) => CreationEvent::Halted(CreationRefusal::NoMemory),

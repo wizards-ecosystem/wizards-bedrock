@@ -15,6 +15,7 @@ use crate::channel::{self, Endpoint, Peer};
 use crate::handle::{HandleError, Table, TableRef};
 use crate::memory::{Kind, MemoryObject};
 use crate::object::ObjectRef;
+use crate::policy::Allowed;
 use crate::process::{Objects, ObservationRef, ProcessRef};
 use crate::queue::{QueueRef, SharedQueue};
 use crate::space::{self, Mapping, Page, Target};
@@ -252,7 +253,7 @@ fn build(
     };
     let bootstrap = ObjectRef::Endpoint(endpoint);
     let (_, table) = objects.table.hold().ok_or(SpawnError::NoWorld)?;
-    let handle = match table.insert(context, bootstrap, channel::RIGHTS) {
+    let handle = match table.insert(context, bootstrap, Allowed::minted(channel::RIGHTS)) {
         Ok(handle) => handle,
         Err(reason) => {
             bootstrap.release(world);

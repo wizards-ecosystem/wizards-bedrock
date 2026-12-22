@@ -23,7 +23,7 @@ use wost::sync::{Leaf, SpinLock};
 
 use crate::arena::Pool;
 use crate::channel::Endpoint;
-use crate::extension::Extensions;
+use crate::extension::{Extensions, Policy};
 use crate::guest::Guests;
 use crate::handle::Table;
 use crate::memory::{CodeQuota, MemoryObject};
@@ -82,6 +82,8 @@ struct Life {
     spawns: u32,
     barrier: Barrier,
     capturing: bool,
+    // A process was once admitted, so the world's policy is fixed.
+    started: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -97,6 +99,8 @@ pub(crate) struct World {
     stream: SpinLock<rank::Object, Local>,
     counter: CounterAccess,
     recording: Option<Recording>,
+    // Written only while nothing else holds the record: before the first process, and once at the end.
+    policy: Option<Policy>,
     path: Path,
     donation: Option<Donation>,
     limits: Limits,
@@ -160,6 +164,7 @@ impl World {
             stream: SpinLock::new(Local::new(mm::wipe)),
             counter: time.counter,
             recording: time.recording,
+            policy: None,
             path,
             donation,
             limits,
@@ -169,6 +174,7 @@ impl World {
                 spawns: 0,
                 barrier: Barrier::Gathering(0),
                 capturing: false,
+                started: false,
             }),
             mappings: MappingGate::new(),
             resumed: AtomicU64::new(0),
@@ -252,6 +258,10 @@ impl World {
 
     pub(crate) const fn recording(&self) -> Option<Recording> {
         self.recording
+    }
+
+    pub(crate) const fn policy(&self) -> Option<&Policy> {
+        self.policy.as_ref()
     }
 
     // One thread against what the world kept of its threads limit; `false` past it.
@@ -358,6 +368,7 @@ fn restoring(node: NodeRef) -> Result<Spawning, SpawnRefusal> {
             return Err(SpawnRefusal::Busy);
         }
         life.spawns += 1;
+        life.started = true;
     }
     Ok(Spawning { world })
 }

@@ -37,6 +37,7 @@ mod object;
 mod panic;
 mod passthrough;
 mod pci;
+mod policy;
 mod process;
 mod processors;
 mod queue;

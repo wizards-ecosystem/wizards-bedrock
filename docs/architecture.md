@@ -887,13 +887,13 @@ table lock, each needing `TRANSFER` and keeping the rights the descriptor names 
 holds, then commits the message into the peer's inbox under the peer's lock. A full inbox answers
 `FULL`, a closed peer `PEER_CLOSED`, a peer that kept moving between worlds through the write
 `BUSY`, and moving the receiving endpoint into its own inbox `DENIED`, as does moving a sealable
-memory object, a guest, an extension, the trace, or another world's object, into another world, or a
-world handle into a world that is neither it nor an ancestor; each restores every taken handle with
-its value and rights. A writing endpoint that left its table in a message meanwhile answers
-`BAD_HANDLE`. A
-committed message's handles are erased from the writer's table, and each object's strong reference
-moves with it, held by the inbox until a reader installs it. The writer reaches the peer only under
-a strong reference of its own, so the peer cannot go mid-write.
+memory object, a guest, an extension, the trace, or another world's object, into another world, a
+world handle into a world that is neither it nor an ancestor, or a handle that the rights policy of
+either world refuses; each restores every taken handle with its value and rights. A writing endpoint
+that left its table in a message meanwhile answers `BAD_HANDLE`. A committed message's handles are
+erased from the writer's table, and each object's strong reference moves with it, held by the inbox
+until a reader installs it. The writer reaches the peer only under a strong reference of its own, so
+the peer cannot go mid-write.
 
 `ChannelRead` reads the head message into the descriptor at its buffer offset when it fits the
 declared room, reserving a table slot for each moved handle first; a message too large answers
@@ -1029,7 +1029,7 @@ that read and the call ends the wait at once.
 |---:|---|---|
 | 1 | `Echo` | completes with the argument |
 | 2 | `Uptime` | completes with world time in nanoseconds, the value the time page shows |
-| 3 | `Duplicate` | needs `DUPLICATE`; completes with a new handle whose rights may only narrow |
+| 3 | `Duplicate` | needs `DUPLICATE`; completes with a new handle whose rights may only narrow. A rights policy that refuses this or any later derivation makes the operation answer `DENIED` |
 | 4 | `Timer` | completes once world time reaches `argument` nanoseconds past now, rounded up to the precision; the value is that deadline |
 | 5 | `Cancel` | ends the oldest operation whose token is `argument`; the target still completes once, with `CANCELLED` |
 | 6 | `OpenAt` | resolves the path in `buffer`, `at`, `length` from a directory handle; completes with a new handle. A path naming the directory itself is `BAD_PATH` |
@@ -1066,7 +1066,7 @@ that read and the call ends the wait at once.
 | 48 | `ImageRead` | requires `READ` on an image and reads up to 512 bytes at `offset` into the selected buffer, returning the byte count or zero at EOF |
 | 49 | `WorldFreeze` | root holder of `FREEZE` closes a live leaf to spawns once all its threads park. Returns the count or `BUSY` |
 | 50 | `WorldResume` | root holder of `FREEZE` opens a frozen leaf and releases the parked threads. Returns the count or `BUSY` |
-| 51 | `WorldSnapshot` | root captures a frozen direct child with `FREEZE SPAWN INSPECT`. Returns a `SPAWN INSPECT` snapshot handle and process count |
+| 51 | `WorldSnapshot` | root captures a frozen direct child with `FREEZE SPAWN INSPECT`. Returns a `SPAWN INSPECT` snapshot handle and process count. Answers `DENIED` for a world with a rights policy |
 | 52 | `WorldClone` | root instantiates a snapshot with `SPAWN`. Returns a new world handle and the identity seen at the continuation. A nonzero `second` moves the caller's endpoint into the first process's reconnect slot. It needs `TRANSFER` and every right the slot kept, or answers `DENIED`, as does a snapshot without the slot |
 | 53 | `WorldProcess` | root acquires a process observation by zero-based index in a clone with `INSPECT` |
 | 54 | `WorldSave` | root publishes the resident snapshot on the exclusive world volume and receives a receipt handle and byte count. A snapshot with a guest answers `DENIED`. Without the volume it returns `UNAVAILABLE`, and `IO` once the volume's controller has stopped |
@@ -1080,6 +1080,7 @@ that read and the call ends the wait at once.
 | 62 | `EventOpen` | completes with a handle `DUPLICATE TRANSFER WRITE` to the calling process's own event |
 | 63 | `EventRead` | completes with the calling process's event count once it differs from `argument`, at once when it already does. It has no deadline and accepts cancellation. Answers `LIMIT` at the last count and `NO_ROOM` without a free pending slot |
 | 64 | `ExtensionLoad` | checks and emits the rights program of `length` bytes at `at` in buffer 0, and charges its pages to the code quota `handle` (`MODIFY`). Completes with an extension handle `TRANSFER WRITE`. Answers `DENIED` for a program the checker refuses, `NO_QUOTA`, `LIMIT` past 8 live extensions of the world, `BUSY` while another load of the world runs, and `UNAVAILABLE` before the random generator is seeded |
+| 65 | `ExtensionAttach` | makes the extension `second` (`WRITE`) of the caller's world the rights policy of the world `handle` (`KILL`), a descendant of the caller's that never had a process. Completes with 0. Answers `DENIED` for any other world, one that has a policy or one that began a spawn, `DEAD` for a world that is gone or dying and `BUSY` while another operation holds the world's record |
 | 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). With flag bit 0 `REPLAY` it instead replays the log whose `Start` the object already holds at byte 0, and `second` is zero. Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover and for a `Start` of another snapshot or ABI, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
 | 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument`, or in a replay hands over the bytes written before it, and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the root cannot have reached, `DEAD` once the log has ended at `second`, with the last record's number in `value` and in `extra` why a replay stopped (`replay::check`, 0 for no fault), and `NO_ROOM` without a free pending slot |
 | 70 | `WorldMetrics` | writes the 80-byte record of `native_abi::metrics` for the world `handle` (`INSPECT`), or the caller's for 0, into `buffer` at `at`; completes with the record's size. A `length` below it, or a range outside the buffer, answers `BAD_BUFFER`, and a world that is not live `DEAD` |
@@ -1980,6 +1981,61 @@ charges the pages to the code quota that `handle` names. So only a holder of a c
 code into ring 0, as only a holder can make code for ring 3. An extension is an object of the
 loader's world with one handle, and it never enters another world. Its last reference releases the
 code first and credits the quota after that. A snapshot refuses a world in which a handle names one.
+
+### The rights policy of a world
+
+`ExtensionAttach` makes an extension the rights policy of a world. The kernel then runs it at each
+derivation of a handle in that world, and a refusal makes the operation answer `DENIED`. It can
+refuse what the kernel would allow. It cannot allow what the kernel refuses, or change the rights
+asked for.
+
+A handle table takes rights only as a `policy::Allowed` (`kernel/src/policy.rs`), whose field is
+private. `policy::derive` asks the policy and makes one. `Allowed::minted` makes one for a new object
+that came from no handle and no message. `Allowed::admitted` makes one for a handle whose receiving
+world was asked when it entered an inbox or a reply. So code that adds a handle must ask, or name one
+of the two reasons not to. These are the sites (`native_abi::policy::site`):
+
+| Site | Asked | Of which world |
+|---|---|---|
+| `DUPLICATE` (0) | in `Duplicate`, before the copy | the caller's |
+| `SEND` (1) | for each handle that a message, a call or a reply takes out of a table | the sender's |
+| `RECEIVE` (2) | for each handle that enters an inbox or the stage of a reply, and again when a re-homed inbox carries it into another world | the one it enters |
+| `REPLY` (3) | for the reply right of a call, before the call commits and again when the read installs it | the receiver's |
+| `SPAWN` (4) | for the staged space and the bootstrap endpoint a spawn takes, then for that endpoint in the new process | the spawner's, then the new process's |
+| `OPEN` (5) | for what `OpenAt` found, and in `ImageOpen` before the lookup | the caller's |
+| `SEAL` (6) | in `MemorySeal`, before anything is charged or sealed | the caller's |
+
+The policy reads five words: the site, the object type (`native_abi::policy::object`), the rights of
+the source, the rights asked for, and whether the object belongs to another world. At `RECEIVE` the
+source is the message, so the two rights are equal. An object of no one world, such as a file or a
+network queue, is never foreign.
+
+A refused send or reply puts every handle back, and a refused reply keeps its right. A call whose
+reply right is refused never commits. A re-homed handle that is refused arrives dead, like one that
+may not enter the world. A call that a re-home carried into a world that refuses the reply right is
+abandoned at its read, and the reader gets the message with no right.
+
+These make a new object for the caller and ask nothing: `ChannelCreate`, `MemoryCreate`,
+`SpaceCreate`, `WorldCreate`, `GuestCreate`, `ExtensionLoad`, `EventOpen` and the process handle of a
+spawn. So do operations of the root alone, which never has a policy: snapshots, clones, records,
+stored worlds and network queues. `Map` and `BufferRegister` make no handle.
+
+The policy is a plain field of the world's record. It is written only while nothing else holds the
+record, so a derivation reads it without a lock. A world takes one policy at most, before its first
+spawn begins, and keeps it until it is gone. A new world shares its parent's policy before anyone
+can name it, so a world with a policy has no descendant without it. A snapshot refuses such a world,
+because a clone is a child of the root and would have none.
+
+A derivation can run under the table's lock or under the pin of the receiving world, with interrupts
+off. The code takes no lock and runs at most 256 instructions. A message asks about at most 16
+handles for each world, and a re-home about at most 32.
+
+The code stays in the world that loaded it, charged to the quota named there, and the loader may close
+its handle. Each world with the policy holds one counted reference and one borrow of the extension
+(`extension::Policy`), which is the only way to run one. It gives up the borrow first, so the last
+reference never meets one. A world gives up its policy before it leaves its ancestors, one of which
+is the loader, and a world closes only after its descendants leave. So the code outlives every world
+that runs it.
 
 ### Entry block and time page
 

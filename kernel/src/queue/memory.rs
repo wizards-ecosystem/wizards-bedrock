@@ -14,6 +14,7 @@ use super::{Process, Queue, answer, refuse, unresolved};
 use crate::arena::Local;
 use crate::memory::{ClaimRefusal, Foreign, Kind, MemoryObject, Payer, SEALED_RIGHTS, SealRefusal};
 use crate::object::ObjectRef;
+use crate::policy::{self, Allowed, Derivation, Site};
 use crate::process::ProcessRef;
 use crate::space::{self, Absent, MapRefusal, Mapping, Space, Staged, Target, UnmapRefusal};
 use crate::thread::{self, ThreadContext};
@@ -95,7 +96,7 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
     let object = ObjectRef::Memory(process.world.memories.insert(&mut earmark, || object));
     drop(earmark);
     let rights = kind.rights();
-    match reservation.install(process.context, object, rights, rights) {
+    match reservation.install(process.context, object, Allowed::minted(rights)) {
         Ok(handle) => Completion {
             extra: u64::from(dma == Some(true)),
             ..answer(token, handle)
@@ -253,9 +254,19 @@ pub(super) fn seal(mut process: Process<'_, '_>, submission: Submission) -> Comp
             Err(code) => return refuse(token, code),
         },
     };
-    let local = match resolve(&mut process, submission.handle, Rights::WRITE) {
-        Ok(local) => local,
+    let (local, held) = match resolve_held(&mut process, submission.handle, Rights::WRITE) {
+        Ok(resolved) => resolved,
         Err(status) => return refuse(token, status),
+    };
+    let derivation = Derivation {
+        site: Site::Seal,
+        object: ObjectRef::Memory(local),
+        held,
+        asked: rights,
+        from: process.here.world,
+    };
+    let Some(allowed) = policy::derive(process.world, derivation) else {
+        return refuse(token, status::DENIED);
     };
     let Some(object) = Held::take(process.world, local) else {
         return refuse(token, status::BAD_HANDLE);
@@ -327,7 +338,7 @@ pub(super) fn seal(mut process: Process<'_, '_>, submission: Submission) -> Comp
         process.context,
         submission.handle,
         ObjectRef::Memory(local),
-        rights,
+        allowed,
     ) {
         Ok(handle) => answer(token, handle),
         Err(_) => refuse(token, status::BAD_HANDLE),
@@ -604,7 +615,7 @@ pub(super) fn create_space(process: Process<'_, '_>, submission: Submission) -> 
         return refuse(token, status::NO_MEMORY);
     };
     let object = ObjectRef::Space(staged);
-    match reservation.install(process.context, object, SPACE_RIGHTS, SPACE_RIGHTS) {
+    match reservation.install(process.context, object, Allowed::minted(SPACE_RIGHTS)) {
         Ok(handle) => answer(token, handle),
         Err(_) => {
             object.release(process.world);
@@ -706,6 +717,14 @@ pub(super) fn resolve(
     handle: u64,
     wanted: Rights,
 ) -> Result<Local<MemoryObject>, u32> {
+    resolve_held(process, handle, wanted).map(|(local, _)| local)
+}
+
+fn resolve_held(
+    process: &mut Process<'_, '_>,
+    handle: u64,
+    wanted: Rights,
+) -> Result<(Local<MemoryObject>, Rights), u32> {
     let (object, rights) = process
         .table
         .resolve(process.context, handle)
@@ -716,7 +735,7 @@ pub(super) fn resolve(
     if !rights.contains(wanted) {
         return Err(status::DENIED);
     }
-    Ok(local)
+    Ok((local, rights))
 }
 
 // A strong reference for the operation's length, so a close racing it leaves the last release here.

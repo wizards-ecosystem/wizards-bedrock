@@ -13,11 +13,12 @@ use super::{
 };
 use crate::arena::Local;
 use crate::channel::{
-    self, ArmRefusal, Endpoint, Head, NONE_MOVED, NONE_RECEIVED, RIGHTS, Reader, Received,
+    self, ArmRefusal, Endpoint, Head, Moved, NONE_MOVED, NONE_RECEIVED, RIGHTS, Reader, Received,
     WriteRefusal,
 };
-use crate::handle::Reservations;
+use crate::handle::{HandleError, Reservations};
 use crate::object::ObjectRef;
+use crate::policy::{Allowed, Site};
 use crate::world::recording::Replaying;
 use crate::world::{World, recording, tally};
 
@@ -43,7 +44,7 @@ pub(super) fn create(process: Process<'_, '_>, submission: Submission) -> Comple
     drop(earmark);
     let installed = [(first, first_slot), (second, second_slot)].map(|(endpoint, slot)| {
         let object = ObjectRef::Endpoint(endpoint);
-        slot.install(process.context, object, RIGHTS, RIGHTS)
+        slot.install(process.context, object, Allowed::minted(RIGHTS))
             .map_err(|_| object.release(process.world))
     });
     match installed {
@@ -200,6 +201,21 @@ pub(super) fn write(
     }
 }
 
+// Every handle a message or a reply names leaves the table, or none does.
+pub(super) fn take(
+    process: &mut Process<'_, '_>,
+    named: &[(u64, Rights)],
+    moved: &mut Moved,
+) -> Result<(), u32> {
+    process
+        .table
+        .take(process.context, (process.world, Site::Send), named, moved)
+        .map_err(|error| match error {
+            HandleError::Refused => status::DENIED,
+            _ => status::BAD_HANDLE,
+        })
+}
+
 // Commits the message with the handles it names and hands back the reader to wake; a refusal
 // leaves every handle in the table with its value and rights.
 pub(super) fn send(
@@ -210,13 +226,7 @@ pub(super) fn send(
 ) -> Result<Option<Reader>, u32> {
     let named = message.named();
     let mut moved = NONE_MOVED;
-    if process
-        .table
-        .take(process.context, named, &mut moved)
-        .is_err()
-    {
-        return Err(status::BAD_HANDLE);
-    }
+    take(process, named, &mut moved)?;
     match channel::write(
         process.world,
         from,
@@ -504,13 +514,14 @@ fn supply(
     Some(answer(token, supplied.bytes as u64))
 }
 
-// The right to answer a received call, in the slot its read reserved; a right no slot takes is
-// dropped, which abandons the call.
+// The right to answer a received call, in the slot its read reserved; a right no slot takes, or
+// that the policy of a world the call was carried into refuses, is dropped, which abandons the call.
 fn mint(process: &mut Process<'_, '_>, slots: &mut Reservations, caller: Caller) -> u64 {
     let right = ObjectRef::Reply(caller);
     match slots
         .next()
-        .map(|slot| slot.install(process.context, right, call::RIGHTS, call::RIGHTS))
+        .zip(call::right(process.world, caller))
+        .map(|(slot, allowed)| slot.install(process.context, right, allowed))
     {
         Some(Ok(handle)) => handle,
         Some(Err(_)) | None => {
@@ -531,11 +542,12 @@ pub(super) fn install(
         let Some(carried) = carried.take() else {
             continue;
         };
+        let allowed = Allowed::admitted(&carried);
         let object = channel::arrive(earmark.as_deref_mut(), process.world, carried);
         let rights = carried.rights;
         match slots
             .next()
-            .map(|slot| slot.install(process.context, object, rights, rights))
+            .map(|slot| slot.install(process.context, object, allowed))
         {
             Some(Ok(handle)) => *out = (handle, rights),
             Some(Err(_)) | None => object.release(process.world),

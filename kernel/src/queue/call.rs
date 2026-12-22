@@ -11,7 +11,7 @@ use wost::mm::slab::Hold;
 use wost::sync::{Leaf, SpinLock};
 
 use super::channel::{
-    Message, Room, attempt, describe, endpoint, header, install, read_message, room, send,
+    Message, Room, attempt, describe, endpoint, header, install, read_message, room, send, take,
 };
 use super::{
     Exchange, Pending, PendingKind, Process, Queue, QueueRef, answer, refuse, replay, unresolved,
@@ -20,6 +20,7 @@ use crate::arena::Local;
 use crate::channel::{self, ArmRefusal, Endpoint, Moved, NONE_MOVED, NONE_RECEIVED, Reader};
 use crate::handle::{Reservations, TableRef};
 use crate::object::ObjectRef;
+use crate::policy::{self, Allowed, Derivation, Site};
 use crate::thread::{self, Thread, ThreadContext, ThreadRef};
 use crate::world::recording::Replaying;
 use crate::world::{self, World, tally};
@@ -69,7 +70,7 @@ impl Caller {
         }
     }
 
-    fn world(self) -> NodeRef {
+    pub(crate) fn world(self) -> NodeRef {
         match self.home {
             Home::Ring { queue, .. } => queue.world,
             Home::Thread(thread) => thread.world(),
@@ -114,6 +115,18 @@ impl Caller {
             generation: call >> TAG_BITS,
         }
     }
+}
+
+// What the policy of `world` says of the right to answer `caller` there.
+pub(crate) fn right(world: &World, caller: Caller) -> Option<Allowed> {
+    let derivation = Derivation {
+        site: Site::Reply,
+        object: ObjectRef::Reply(caller),
+        held: RIGHTS,
+        asked: RIGHTS,
+        from: caller.world(),
+    };
+    policy::derive(world, derivation)
 }
 
 // The cell a caller waits on, held for one step in the caller's world.
@@ -333,7 +346,11 @@ fn prepay(
 }
 
 // The right is spent by a reply and by a refused claim; a refusal of the reply itself keeps it.
-pub(super) fn reply(queue: &Queue, process: Process<'_, '_>, submission: Submission) -> Completion {
+pub(super) fn reply(
+    queue: &Queue,
+    mut process: Process<'_, '_>,
+    submission: Submission,
+) -> Completion {
     let token = submission.token;
     let mut message = Message::EMPTY;
     if let Err(code) = queue
@@ -353,12 +370,8 @@ pub(super) fn reply(queue: &Queue, process: Process<'_, '_>, submission: Submiss
     };
     let named = message.named();
     let mut moved = NONE_MOVED;
-    if process
-        .table
-        .take(process.context, named, &mut moved)
-        .is_err()
-    {
-        return refuse(token, status::BAD_HANDLE);
+    if let Err(code) = take(&mut process, named, &mut moved) {
+        return refuse(token, code);
     }
     // Every reply right a recorded world holds answers a caller outside it.
     let claimed = match queue.replay() {

@@ -3,8 +3,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use native_abi::Rights;
 use native_abi::ring::status;
 use world_tree::NodeRef;
-use wost::arch::current::extension::{Code, Draft, Refused};
+use wost::arch::current::extension::{Code, Draft, RIGHTS_WORDS, Refused};
 use wost::mm::pool;
+use wost::mm::slab::Hold;
 
 use crate::arena::{Local, Pool};
 use crate::thread::ThreadContext;
@@ -17,7 +18,7 @@ type ExtensionPool = Pool<Extension, 8>;
 
 #[derive(Debug)]
 pub(crate) struct Extensions {
-    pub(crate) pool: ExtensionPool,
+    pool: ExtensionPool,
     // A draft lies in the kernel's own heap, so a world makes one at a time.
     loading: AtomicBool,
 }
@@ -71,10 +72,57 @@ impl Charge {
     }
 }
 
-#[cfg(feature = "selftest")]
-impl Extension {
-    pub(crate) const fn code(&self) -> &Code {
-        &self.code
+// A rights policy, the one way to run an extension. The hold drops before the counted reference, so
+// an extension that loses its last reference is never borrowed.
+#[derive(Debug)]
+pub(crate) struct Policy {
+    extension: Hold<Extension>,
+    reference: Reference,
+}
+
+#[derive(Debug)]
+struct Reference {
+    owner: NodeRef,
+    local: Local<Extension>,
+}
+
+impl Policy {
+    pub(crate) fn new(owner: &World, local: Local<Extension>) -> Result<Self, u32> {
+        let pool = &owner.extensions.pool;
+        pool.acquire(local).map_err(|_| status::BAD_HANDLE)?;
+        let reference = Reference {
+            owner: owner.node(),
+            local,
+        };
+        let extension = pool.hold(local).ok_or(status::BAD_HANDLE)?;
+        Ok(Self {
+            extension,
+            reference,
+        })
+    }
+
+    pub(crate) fn share(&self) -> Result<Self, u32> {
+        let owner = registry::hold(self.reference.owner).ok_or(status::DEAD)?;
+        Self::new(&owner, self.reference.local)
+    }
+
+    // At most 256 instructions that take no lock, so a caller may hold one with interrupts off.
+    pub(crate) fn allows(&self, words: &[u64; RIGHTS_WORDS]) -> bool {
+        self.extension.code.decide_rights(words)
+    }
+
+    #[cfg(feature = "selftest")]
+    pub(crate) fn entry(&self) -> u64 {
+        self.extension.code.entry()
+    }
+}
+
+impl Drop for Reference {
+    fn drop(&mut self) {
+        let Some(owner) = registry::hold(self.owner) else {
+            panic!("a world closed before a descendant let go of its policy");
+        };
+        release(&owner, self.local);
     }
 }
 

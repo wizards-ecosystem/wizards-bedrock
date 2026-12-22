@@ -12,6 +12,7 @@ use crate::arena::Local;
 use crate::handle::HandleError;
 use crate::memory::Kind;
 use crate::object::ObjectRef;
+use crate::policy::{Allowed, Site};
 use crate::world::recording::{self, Direction, Log};
 use crate::world::snapshot::{self, Snapshot};
 use crate::world::{KillRefusal, Killer, Recording, Refusal, Request, Time};
@@ -76,7 +77,7 @@ pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> 
         Ok(result) => result,
         Err(reason) => return refuse(token, reason),
     };
-    match slot.install(process.context, object, rights, rights) {
+    match slot.install(process.context, object, Allowed::minted(rights)) {
         Ok(handle) => {
             let elapsed = crate::time::now_ns().saturating_sub(start.0);
             let ran = crate::thread::processor_ns().saturating_sub(start.1);
@@ -154,14 +155,17 @@ pub(super) fn record(mut process: Process<'_, '_>, submission: Submission) -> Co
     let logged = log_slot.install(
         process.context,
         ObjectRef::Log(log),
-        Rights::WRITE,
-        Rights::WRITE,
+        Allowed::minted(Rights::WRITE),
     );
     let Ok(logged) = logged else {
         recording::release(process.world, log);
         return refuse(token, status::BAD_HANDLE);
     };
-    match world_slot.install(process.context, ObjectRef::World(node), RIGHTS, RIGHTS) {
+    match world_slot.install(
+        process.context,
+        ObjectRef::World(node),
+        Allowed::minted(RIGHTS),
+    ) {
         Ok(handle) => Completion {
             extra: logged,
             ..answer(token, handle)
@@ -203,7 +207,12 @@ fn clone(
     let mut moved = [None];
     process
         .table
-        .take(process.context, &named, &mut moved)
+        .take(
+            process.context,
+            (process.world, Site::Spawn),
+            &named,
+            &mut moved,
+        )
         .map_err(|error| match error {
             HandleError::Denied => status::DENIED,
             error => unresolved(error),
@@ -318,7 +327,11 @@ pub(super) fn create(
         Err(Refusal::Denied) => return refuse(token, status::DENIED),
         Err(Refusal::Dead) => return refuse(token, status::DEAD),
     };
-    match reservation.install(process.context, ObjectRef::World(node), RIGHTS, RIGHTS) {
+    match reservation.install(
+        process.context,
+        ObjectRef::World(node),
+        Allowed::minted(RIGHTS),
+    ) {
         Ok(handle) => answer(token, handle),
         Err(_) => {
             crate::world::kill(node);

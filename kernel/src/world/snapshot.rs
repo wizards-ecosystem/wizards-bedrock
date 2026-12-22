@@ -125,6 +125,10 @@ pub(crate) fn capture(
     if world.path.nearest(0) != Some(owner.node()) || Some(owner.node()) != super::root() {
         return Err(status::DENIED);
     }
+    // A clone is a child of the root and takes its policy, none, so it would escape this one.
+    if world.policy().is_some() {
+        return Err(status::DENIED);
+    }
     if registry::state(node) != Some(WorldState::Live) {
         return Err(status::DEAD);
     }

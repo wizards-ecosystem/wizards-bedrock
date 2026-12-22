@@ -7,6 +7,7 @@ use native_abi::spawn::{BYTES, VERSION, offset};
 use super::{Pending, PendingKind, Process, Queue, QueueRef, answer, refuse, unresolved};
 use crate::channel::Peer;
 use crate::object::ObjectRef;
+use crate::policy::{Allowed, Site};
 use crate::process::{self, Begin, SpawnRefusal as Refusal, Waiter, Watched};
 use crate::space::{self, Absent};
 use crate::world::registry;
@@ -69,7 +70,11 @@ pub(super) fn spawn(queue: &Queue, process: Process<'_, '_>, submission: Submiss
         (bootstrap_handle, endpoint_rights),
     ];
     let mut taken = [None; 2];
-    if let Err(error) = process.table.take(process.context, &moved, &mut taken) {
+    let asked = (process.world, Site::Spawn);
+    if let Err(error) = process
+        .table
+        .take(process.context, asked, &moved, &mut taken)
+    {
         return refuse(token, unresolved(error));
     }
     let Some((_, granted)) = taken[1] else {
@@ -137,7 +142,7 @@ pub(super) fn spawn(queue: &Queue, process: Process<'_, '_>, submission: Submiss
     // The erased entry's reference was the staged space's; a copied space goes to the reaper.
     space::staged::release(world, staged);
     let handle = ObjectRef::Process(observation.into_handle());
-    match reservation.install(process.context, handle, PROCESS_RIGHTS, PROCESS_RIGHTS) {
+    match reservation.install(process.context, handle, Allowed::minted(PROCESS_RIGHTS)) {
         Ok(handle) => answer(token, handle),
         Err(_) => {
             handle.release(world);

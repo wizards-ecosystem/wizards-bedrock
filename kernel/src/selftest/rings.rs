@@ -4,6 +4,7 @@ use native_abi::ring::{Completion, Opcode, Submission, status};
 use super::clocks::spins_until;
 use super::runs_until;
 use crate::handle::TestTable;
+use crate::policy::Allowed;
 use crate::queue::TestQueue;
 use crate::thread::ThreadContext;
 use crate::vfs;
@@ -230,7 +231,11 @@ fn open_the_small_file_in(
 ) -> Option<u64> {
     let object = crate::object::directory(vfs::root()?);
     let directory = table
-        .insert(context, object, Rights::UNIVERSAL.union(Rights::TRAVERSE))
+        .insert(
+            context,
+            object,
+            Allowed::minted(Rights::UNIVERSAL.union(Rights::TRAVERSE)),
+        )
         .ok()?;
     if !queue.write_data_for_test(0, SMALL_NAME) {
         return None;
@@ -267,13 +272,19 @@ pub(super) fn opening_a_node_does_not_restore_universal_rights(
         return false;
     };
     let (Ok(walkable), Ok(universal)) = (
-        table.insert(context, crate::object::directory(root), Rights::TRAVERSE),
         table.insert(
             context,
             crate::object::directory(root),
-            Rights::UNIVERSAL
-                .union(Rights::TRAVERSE)
-                .union(Rights::ENUMERATE),
+            Allowed::minted(Rights::TRAVERSE),
+        ),
+        table.insert(
+            context,
+            crate::object::directory(root),
+            Allowed::minted(
+                Rights::UNIVERSAL
+                    .union(Rights::TRAVERSE)
+                    .union(Rights::ENUMERATE),
+            ),
         ),
     ) else {
         return false;
@@ -400,14 +411,14 @@ fn reach_fixture(
         .insert(
             context,
             crate::object::directory(root),
-            Rights::UNIVERSAL.union(Rights::ENUMERATE),
+            Allowed::minted(Rights::UNIVERSAL.union(Rights::ENUMERATE)),
         )
         .ok()?;
     let walkable = table
         .insert(
             context,
             crate::object::directory(root),
-            Rights::UNIVERSAL.union(Rights::TRAVERSE),
+            Allowed::minted(Rights::UNIVERSAL.union(Rights::TRAVERSE)),
         )
         .ok()?;
 
@@ -419,13 +430,17 @@ fn reach_fixture(
         return None;
     };
     let unreadable = table
-        .insert(context, crate::object::file(file), Rights::UNIVERSAL)
+        .insert(
+            context,
+            crate::object::file(file),
+            Allowed::minted(Rights::UNIVERSAL),
+        )
         .ok()?;
     let readable = table
         .insert(
             context,
             crate::object::file(file),
-            Rights::UNIVERSAL.union(Rights::READ),
+            Allowed::minted(Rights::UNIVERSAL.union(Rights::READ)),
         )
         .ok()?;
     Some((unwalkable, walkable, unreadable, readable))

@@ -1,4 +1,5 @@
 use native_abi::Rights;
+use native_abi::policy::object;
 use world_tree::NodeRef;
 
 use crate::arena::Local;
@@ -13,27 +14,28 @@ use crate::world::World;
 use crate::world::recording::{self, Log};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
 pub(crate) enum ObjectType {
-    Endpoint,
-    File,
-    Directory,
-    Memory,
-    World,
-    Reply,
-    Space,
-    Process,
-    CodeQuota,
-    Console,
-    Input,
-    ImageStore,
-    StoredImage,
-    Snapshot,
-    Guest,
-    NetworkQueue,
-    Event,
-    Extension,
-    Log = 18,
-    Trace = 19,
+    Endpoint = object::ENDPOINT,
+    File = object::FILE,
+    Directory = object::DIRECTORY,
+    Memory = object::MEMORY,
+    World = object::WORLD,
+    Reply = object::REPLY,
+    Space = object::SPACE,
+    Process = object::PROCESS,
+    CodeQuota = object::CODE_QUOTA,
+    Console = object::CONSOLE,
+    Input = object::INPUT,
+    ImageStore = object::IMAGE_STORE,
+    StoredImage = object::STORED_IMAGE,
+    Snapshot = object::SNAPSHOT,
+    Guest = object::GUEST,
+    NetworkQueue = object::NETWORK_QUEUE,
+    Event = object::EVENT,
+    Extension = object::EXTENSION,
+    Log = object::LOG,
+    Trace = object::TRACE,
 }
 
 impl ObjectType {
@@ -218,6 +220,35 @@ impl ObjectRef {
             | Self::Trace
             | Self::Dead(_) => None,
         }
+    }
+
+    // Whether the object, in a table or message of `from`, belongs to a world other than `here`.
+    pub(crate) fn is_foreign(self, from: NodeRef, here: NodeRef) -> bool {
+        let home = match self {
+            Self::Endpoint(_)
+            | Self::Memory(_)
+            | Self::Space(_)
+            | Self::Process(_)
+            | Self::Snapshot(_)
+            | Self::Guest(_)
+            | Self::Extension(_)
+            | Self::Log(_) => from,
+            Self::ForeignMemory(memory) => memory.world,
+            Self::World(node) | Self::CodeQuota(node) => node,
+            Self::Reply(caller) => caller.world(),
+            Self::Event(process) => process.world(),
+            // Of no one world.
+            Self::File(_)
+            | Self::Directory(_)
+            | Self::Console
+            | Self::Input
+            | Self::ImageStore
+            | Self::StoredImage(_)
+            | Self::NetworkQueue(_)
+            | Self::Trace
+            | Self::Dead(_) => here,
+        };
+        home != here
     }
 
     pub(crate) fn encode(self, rights: Rights, origin: NodeRef) -> [u8; TRANSIT] {

@@ -11,6 +11,7 @@ use wost::sync::SpinLock;
 
 use crate::arena::Local;
 use crate::object::{ObjectRef, ObjectType, TRANSIT};
+use crate::policy::{self, Derivation, Site};
 use crate::queue::{self, CallCell, Caller, QueueRef};
 use crate::rank;
 use crate::thread::Sleeper;
@@ -264,7 +265,8 @@ pub(crate) enum WriteRefusal {
     Gone,
     PeerClosed,
     Full,
-    // An endpoint written into its own inbox, or an object that may not enter the peer's world.
+    // An endpoint written into its own inbox, an object that may not enter the peer's world, or a
+    // call whose reply right that world's policy refuses.
     Denied,
     // The peer kept moving between worlds while the write followed it.
     Busy,
@@ -515,7 +517,7 @@ fn write_from(
         let committed = match reach_record(world, to) {
             Some(there) => {
                 let live = there.live();
-                let admitted = admit(&there, me.world, to, moved);
+                let admitted = admit(&there, me.world, to, moved, call.map(|(caller, _)| caller));
                 let committed = commit(
                     &held(&there, to.endpoint),
                     me,
@@ -570,13 +572,20 @@ fn linked(world: &World, from: Local<Endpoint>) -> Result<Peer, WriteRefusal> {
     }
 }
 
-fn admit(there: &World, here: NodeRef, to: Peer, moved: &Moved) -> Result<(), WriteRefusal> {
+fn admit(
+    there: &World,
+    here: NodeRef,
+    to: Peer,
+    moved: &Moved,
+    call: Option<Caller>,
+) -> Result<(), WriteRefusal> {
     let own_inbox = to.world == here
         && moved
             .iter()
             .flatten()
             .any(|&(object, _)| object == ObjectRef::Endpoint(to.endpoint));
-    if own_inbox || !admits(there, here, moved) {
+    let answerable = call.is_none_or(|caller| queue::reply_right(there, caller).is_some());
+    if own_inbox || !answerable || !admits(there, here, moved) {
         Err(WriteRefusal::Denied)
     } else {
         Ok(())
@@ -586,14 +595,14 @@ fn admit(there: &World, here: NodeRef, to: Peer, moved: &Moved) -> Result<(), Wr
 pub(crate) fn admits(there: &World, here: NodeRef, moved: &Moved) -> bool {
     let mut moved = moved.iter().flatten().peekable();
     (moved.peek().is_none() || recording::admits_authority(there))
-        && moved.all(|&(object, _)| enters(there, here, object))
+        && moved.all(|&(object, rights)| enters(there, here, object, rights))
 }
 
 // A memory object leaves its world only when shareable and only from its owner, a world or code
 // quota handle enters only that world or an ancestor, and a staged space, a process, a guest, an
-// extension or the trace stays home.
-fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
-    from == there.node()
+// extension or the trace stays home. What may enter is then the answer of the world's policy.
+fn enters(there: &World, from: NodeRef, object: ObjectRef, rights: Rights) -> bool {
+    let fits = from == there.node()
         || match object {
             ObjectRef::Memory(memory) => crate::memory::shareable(from, memory),
             ObjectRef::ForeignMemory(_)
@@ -616,7 +625,15 @@ fn enters(there: &World, from: NodeRef, object: ObjectRef) -> bool {
             | ObjectRef::NetworkQueue(_)
             | ObjectRef::Event(_)
             | ObjectRef::Dead(_) => true,
-        }
+        };
+    let derivation = Derivation {
+        site: Site::Receive,
+        object,
+        held: rights,
+        asked: rights,
+        from,
+    };
+    fits && policy::derive(there, derivation).is_some()
 }
 
 // Admission is checked before the record's lock, since it reads the world's own, and counts only
@@ -881,7 +898,7 @@ fn admit_copy(world: &World, frame: &mut ArenaFrame) -> u32 {
     for slot in 0..usize::from(HANDLES) {
         let at = TRANSIT_AT + slot * TRANSIT;
         if let Some(carried) = peek(frame, at)
-            && !enters(world, carried.origin, carried.object)
+            && !enters(world, carried.origin, carried.object, carried.rights)
         {
             let dead = ObjectRef::Dead(carried.object.kind());
             hand(frame, at, Some((dead, carried.rights)), world.node());

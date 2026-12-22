@@ -7,6 +7,7 @@ use wost::mm::slab::Hold;
 
 use super::{HandleError, Table, TableRef};
 use crate::object::ObjectRef;
+use crate::policy::Allowed;
 use crate::thread::ThreadContext;
 use crate::world::{self, TablePool, World, registry};
 
@@ -58,7 +59,7 @@ impl TestTable {
         rights: Rights,
     ) -> Result<u64, HandleError> {
         let root = ObjectRef::World(self.world().node());
-        self.insert(context, root, rights)
+        self.insert(context, root, Allowed::minted(rights))
     }
 }
 

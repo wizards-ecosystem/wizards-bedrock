@@ -1,9 +1,12 @@
 use extension_form::MAX_PROGRAM_BYTES;
+use native_abi::Rights;
 use native_abi::ring::{Completion, Submission, status};
 
-use super::{Process, Queue, answer, memory, refuse};
-use crate::extension;
+use super::{Process, Queue, answer, memory, refuse, unresolved, world};
+use crate::extension::{self, Policy};
 use crate::object::ObjectRef;
+use crate::policy::Allowed;
+use crate::world::registry;
 
 pub(super) fn load(
     queue: &Queue,
@@ -28,16 +31,35 @@ pub(super) fn load(
         Ok(local) => ObjectRef::Extension(local),
         Err(code) => return refuse(token, code),
     };
-    match reservation.install(
-        process.context,
-        object,
-        extension::RIGHTS,
-        extension::RIGHTS,
-    ) {
+    match reservation.install(process.context, object, Allowed::minted(extension::RIGHTS)) {
         Ok(handle) => answer(token, handle),
         Err(_) => {
             object.release(process.world);
             refuse(token, status::BAD_HANDLE)
         }
+    }
+}
+
+// The code stays in the caller's world, which ends only after every descendant has let go of it.
+pub(super) fn attach(mut process: Process<'_, '_>, submission: Submission) -> Completion {
+    let token = submission.token;
+    let target = match world::resolve(&mut process, submission.handle, Rights::KILL) {
+        Ok(target) => target,
+        Err(code) => return refuse(token, code),
+    };
+    let local = match process.table.resolve(process.context, submission.second) {
+        Ok((ObjectRef::Extension(local), rights)) if rights.contains(Rights::WRITE) => local,
+        Ok(_) => return refuse(token, status::DENIED),
+        Err(error) => return refuse(token, unresolved(error)),
+    };
+    if registry::state(target).is_none() {
+        return refuse(token, status::DEAD);
+    }
+    if target == process.here.world || !process.world.governs(target) {
+        return refuse(token, status::DENIED);
+    }
+    match Policy::new(process.world, local).and_then(|policy| registry::police(target, policy)) {
+        Ok(()) => answer(token, 0),
+        Err(code) => refuse(token, code),
     }
 }
