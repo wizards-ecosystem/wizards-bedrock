@@ -1,9 +1,10 @@
 use bedrock_sha256::digest;
 use store_publication::{
-    Action, Allocation, CHECKSUM, Commit, Head, Initial, MAGIC, Recovery, Selection,
+    Action, CHECKSUM, Commit, Draft, FIRST_BLOCK, Head, Initial, MAGIC, Recovery, Reference,
+    Selection,
 };
 
-use crate::{Block, Digest, Error, FIRST_BLOCK, Medium, Owner, Reference, put_number};
+use crate::{Block, Digest, Error, Medium, Owner};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Root {
@@ -105,8 +106,8 @@ impl Root {
         }
     }
 
-    pub(super) fn allocate(self, blocks: u64) -> Result<Allocation, Error> {
-        self.head.allocate(blocks).ok_or(Error::Capacity)
+    pub(super) fn draft(self, blocks: u64) -> Result<Draft, Error> {
+        Draft::new(self.head, self.index(), blocks).ok_or(Error::Capacity)
     }
 
     pub(super) fn reset(
@@ -140,6 +141,10 @@ impl Root {
             index_hash: index.hash,
         })
     }
+}
+
+fn put_number(into: &mut [u8], number: u64) {
+    into[..8].copy_from_slice(&number.to_le_bytes());
 }
 
 struct Pending {

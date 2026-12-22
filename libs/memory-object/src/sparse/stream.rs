@@ -300,9 +300,9 @@ proof fn lemma_packed(
         packing(before, now, at, end, last),
         at % 3968 == 0,
         0 < len <= 3968,
-        at + len <= before.len(),
+        at + len <= now.len(),
         if trailer.len() == 0 {
-            data == before.subrange(at, at + len)
+            data == now.subrange(at, at + len)
         } else {
             &&& len == 3968
             &&& trailer.len() == 16
@@ -311,7 +311,7 @@ proof fn lemma_packed(
             &&& word(trailer, 4) == data.len()
             &&& long(trailer, 8) != 0
             &&& expand_lines(long(trailer, 8) as int, data, 62)
-                == Some(before.subrange(at, at + len))
+                == Some(now.subrange(at, at + len))
         },
     ensures
         packing(
@@ -325,6 +325,8 @@ proof fn lemma_packed(
     let chunk = before.subrange(at, at + len);
     let packed = now.take(end);
     let after = splice(splice(now, end, data), end + data.len(), trailer);
+    assert(now.subrange(at, at + len) =~= now.skip(at).take(len));
+    assert(chunk =~= before.skip(at).take(len));
     assert(after.take(end + data.len() + trailer.len()) =~= packed + data + trailer);
     assert(before.take(at + len) =~= before.take(at) + chunk);
     assert(after.skip(at + len) =~= now.skip(at).skip(len));
@@ -356,17 +358,12 @@ fn pack_chunk<S: Store>(store: &mut S, at: u64, len: usize, end: u64, last: u32)
                 before, final(store).view(), at + len, next as int, number as int,
             ),
 {
+    hide(packing);
     let ghost now = store.view();
     let mut buffer = [0u8; CHUNK];
-    let Some(source) = store.chunk(at, len) else {
-        return Err(Refusal::Store);
-    };
-    let ghost chunk = source@;
+    let source = store.chunk(at, len).ok_or(Refusal::Store)?;
     let (mask, bytes) = if len == CHUNK {
-        let Some(encoded) = encode(source, &mut buffer) else {
-            return Err(Refusal::Store);
-        };
-        encoded
+        encode(source, &mut buffer).ok_or(Refusal::Store)?
     } else {
         buffer[..len].copy_from_slice(source);
         (0, len)
@@ -376,17 +373,8 @@ fn pack_chunk<S: Store>(store: &mut S, at: u64, len: usize, end: u64, last: u32)
         if mask == 0 && len == CHUNK {
             lemma_dense_lines(data, 62);
         }
-        assert forall|before| #[trigger]
-            packing(before, now, at as int, end as int, last as int)
-            implies before.subrange(at as int, at + len) == chunk by {
-            assert(now.subrange(at as int, at + len) =~= now.skip(at as int).take(len as int));
-            assert(before.subrange(at as int, at + len)
-                =~= before.skip(at as int).take(len as int));
-        }
     }
-    let Some(next) = placement(at, len, end, bytes, mask) else {
-        return Err(Refusal::Store);
-    };
+    let next = placement(at, len, end, bytes, mask).ok_or(Refusal::Store)?;
     if !store.write(end, &buffer[..bytes]) {
         return Err(Refusal::Store);
     }
@@ -458,13 +446,9 @@ pub fn pack<S: Store>(store: &mut S, raw: u64) -> (r: Result<u64, Refusal>)
         decreases raw - at,
     {
         let len = (raw - at).min(CHUNK as u64) as usize;
-        match pack_chunk(store, at, len, end, last) {
-            Ok((next, number)) => {
-                end = next;
-                last = number;
-            },
-            Err(refusal) => return Err(refusal),
-        }
+        let (next, number) = pack_chunk(store, at, len, end, last)?;
+        end = next;
+        last = number;
         at += len as u64;
     }
     if last == 0 {
@@ -555,8 +539,8 @@ proof fn lemma_unpacked(
         chunk.len() == left - at,
         0 <= start <= at < left,
         start <= end,
-        expand(before.take(end), left, last) == join_lines(
-            expand(before.take(end).take(start), at, previous),
+        expand(now.take(end), left, last) == join_lines(
+            expand(now.take(end).take(start), at, previous),
             chunk,
         ),
     ensures
@@ -591,6 +575,7 @@ fn unpack_chunk<S: Store>(store: &mut S, left: u64, end: u64, last: u32) -> (r: 
             old(store).view().take(end as int), left as int, last as int,
         ) is None,
 {
+    hide(unpacking);
     let len = ((left - 1) % CHUNK as u64 + 1) as usize;
     let at = left - len as u64;
     let ghost now = store.view();
@@ -632,9 +617,7 @@ fn unpack_chunk<S: Store>(store: &mut S, left: u64, end: u64, last: u32) -> (r: 
     if sparse && (mask == 0 || previous >= last) {
         return Err(Refusal::Malformed);
     }
-    let Some(start) = payload.checked_sub(count as u64) else {
-        return Err(Refusal::Malformed);
-    };
+    let start = payload.checked_sub(count as u64).ok_or(Refusal::Malformed)?;
     if placement(at, len, start, count, mask).is_none() {
         return Err(Refusal::Malformed);
     }
@@ -643,9 +626,7 @@ fn unpack_chunk<S: Store>(store: &mut S, left: u64, end: u64, last: u32) -> (r: 
         return Err(Refusal::Store);
     }
     assert(buffer@.take(count as int) =~= bytes.subrange(start as int, payload as int));
-    let Some(chunk) = store.chunk_mut(at, len) else {
-        return Err(Refusal::Store);
-    };
+    let chunk = store.chunk_mut(at, len).ok_or(Refusal::Store)?;
     if !sparse {
         chunk.copy_from_slice(&buffer[..count]);
     } else if !decode(mask, &buffer[..count], chunk) {
@@ -687,9 +668,7 @@ pub fn unpack<S: Store>(store: &mut S, packed: u64, raw: u64) -> (r: Result<(), 
     let ghost before = store.view();
     let ghost framed = before.take(packed as int);
     let ghost whole = unframe(framed, raw as int);
-    let Some(body) = packed.checked_sub(FOOTER) else {
-        return Err(Refusal::Malformed);
-    };
+    let body = packed.checked_sub(FOOTER).ok_or(Refusal::Malformed)?;
     let mut footer = [0u8; FOOTER as usize];
     if !store.read(body, &mut footer) {
         return Err(Refusal::Store);
@@ -729,14 +708,10 @@ pub fn unpack<S: Store>(store: &mut S, packed: u64, raw: u64) -> (r: Result<(), 
             whole == unframe(before.take(packed as int), raw as int),
         decreases left,
     {
-        match unpack_chunk(store, left, end, last) {
-            Ok((at, start, previous)) => {
-                left = at;
-                end = start;
-                last = previous;
-            },
-            Err(refusal) => return Err(refusal),
-        }
+        let (at, start, previous) = unpack_chunk(store, left, end, last)?;
+        left = at;
+        end = start;
+        last = previous;
     }
     proof {
         reveal(expand);

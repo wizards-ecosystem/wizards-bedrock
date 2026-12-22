@@ -185,6 +185,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `service-tree` | hierarchical CPU and device service across worlds |
 | `slab-layout` | heap size classes |
 | `stack-layout` | guarded stack geometry |
+| `store-publication` | the image store's publication order, allocation, manifest pages and index |
 | `timebase` | ticks to nanoseconds by multiply and shift |
 | `tmpfs` | mutable files owned by a ring 3 server |
 | `tlb-generation` | shootdown generations, CPU sets, PCID slots and acknowledgements |

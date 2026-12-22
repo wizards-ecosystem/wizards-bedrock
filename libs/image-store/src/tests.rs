@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use bedrock_sha256::digest;
 
-use super::{BLOCK_BYTES, Block, Digest, Error, Medium, ReadOnly, Store};
-use crate::index::{self, Key};
+use store_publication::index::{self, Key};
+
+use super::{BLOCK_BYTES, Block, Digest, Error, Hashed, Medium, ReadOnly, Store};
 use crate::root::Root;
 
 const OWNER: [u8; 32] = [17; 32];
@@ -323,7 +324,7 @@ fn exercise_read_only_and_root_regression() -> Result<(), Error> {
     let mut scratch = [0; BLOCK_BYTES];
     let selected = Root::read(&mut disk, &mut scratch, None)?;
     let manifest = index::find(
-        &mut disk,
+        &mut Hashed(&mut disk),
         selected.index(),
         selected.tail(),
         Key::image(new),

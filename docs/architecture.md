@@ -1817,8 +1817,14 @@ supplies the actual borrower and every slot under the mapper lock. The driver an
 the data flush, root write, root flush and acknowledgement. They also check retirement,
 allocation bounds and sparse zero reads. Recovery checks both root slots, their
 extents, padding, generation order and parent seal, and accepts a torn initial
-claim only against the expected root. The adapter computes the hashes, encodes
-that root and reports I/O completion. The `image-authority` proof binds a lookup to its reservation and digest
+claim only against the expected root.
+
+A manifest gives each of its pages one block of its own extent. A page is written only after every
+block it names, up to the index root, and index pages keep their keys in strict order. A page finds
+each entry inserted into it. These proofs go through the `Blocks` trait: a read that passes its
+hash check may name blocks, and a write adds one. They do not cover the descent through a whole
+index tree. The `image-store` adapter computes the hashes, encodes the root, streams the image and
+reports I/O completion. The `image-authority` proof binds a lookup to its reservation and digest
 and confines a read to its admitted range. Kernel code holds the immutable mount,
 charges the payer and drops a failed lookup's reservation.
 

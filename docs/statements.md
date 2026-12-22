@@ -358,12 +358,13 @@ in it.
 
 ## Storage
 
-- **Publication.** Data reaches stable storage before a root names it. Acknowledgement
-  follows the root flush. The previous owner's data cannot be allocated again until
-  the old root is durably retired. Sparse bytes return zeros. Publication and
-  recovery hash contiguous chunks from offset zero through the declared length.
-  Only the last chunk may be short. A different hash position stops the stream.
-  Completion requires the full length and the expected digest.
+- **Publication.** Data reaches stable storage before a root names it. A manifest or index
+  page is written only after every block it names. Acknowledgement follows the root flush.
+  The previous owner's data cannot be allocated again until the old root is durably
+  retired. Sparse bytes return zeros. Publication and recovery hash contiguous chunks from
+  offset zero through the declared length. Only the last chunk may be short. A different
+  hash position stops the stream. Completion requires the full length and the expected
+  digest.
 - **Authority.** A delegated image identifies one digest on a fixed read-only root.
   A read uses the submitting payer, cannot exceed its admitted buffer and cannot grant
   a lookup or a write. A failed lookup releases its reserved handle slot.

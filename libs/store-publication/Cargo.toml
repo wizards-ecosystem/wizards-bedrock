@@ -1,6 +1,6 @@
 [package]
 name = "store-publication"
-description = "Root publication, ownership transitions and allocation for the image store"
+description = "Publication order, allocation, manifest pages and index of the image store"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

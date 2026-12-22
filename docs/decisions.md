@@ -1548,6 +1548,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   completion or cancellation, so yielding needs no allocation and cannot lose a race to a new
   submission (amends D-809). The worker keeps the two chain positions across turns and discards
   both sector buffers each turn. The read buffer stays untouched until the seek finishes.
+- **D-970** The image store's manifest pages, index pages and chunk placement sit in
+  `store-publication` beside its allocation, and reach the disk through a `Blocks` trait. Its
+  contract says which blocks a verified page has named, so the proof can require that of every page
+  written. Marking `image-store` itself for Verus would have needed SHA-256 and the caller's image
+  source inside the proof, or a second exclusion beside `fmt`.
 
 ## Devices
 

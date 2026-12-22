@@ -2,11 +2,22 @@
 #![forbid(unsafe_code)]
 
 mod allocation;
+mod block;
+mod draft;
+// The crate's only unverified code: Verus cannot check formatting.
+#[cfg_attr(verus_only, verifier::external)]
+mod fmt;
+pub mod index;
+pub mod manifest;
 pub mod proof;
 mod recovery;
 mod stream;
 
 pub use allocation::Allocation;
+pub use block::{Block, Blocks, Digest, Error, Reference};
+#[cfg(verus_only)]
+pub use block::{Name, name_at, named, names_settled, number_at, splice};
+pub use draft::{Draft, Stored};
 pub use recovery::{CHECKSUM, Corrupt, Initial, MAGIC, Recovery, Selection};
 pub use stream::{Chunk, Stream};
 
