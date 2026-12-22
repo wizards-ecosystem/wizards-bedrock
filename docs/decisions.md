@@ -2343,6 +2343,21 @@ number and is added here, as one entry or as an amending id on the entry it chan
   refused frame costs neither a wake nor a copy. A refused program stops only its own tenant. Ring 3
   enters such a page only through `IngressFilter` in `witness/rt`, which reads the sealed page back
   before it is ever called.
+- **D-1078** An extension may be written in a subset of eBPF, which `libs/ebpf-form` translates into
+  the typed form. Nothing trusts the translator. Its output passes the checker like any program, so
+  an error in it can give a wrong verdict and no unsafe code. The alternative was to verify eBPF and
+  run it directly, which would put a search over paths and a second instruction set where one
+  forward pass now suffices.
+- **D-1079** A packet filter in eBPF reads the frame with the legacy loads `LD_ABS` and `LD_IND`,
+  and not with the packet pointers of XDP. These loads read network order and end the program with 0
+  outside the frame, which is what the form's `load` does. Packet pointers would need a proof of
+  each bound along each path. The instruction set calls the loads deprecated, which is the price. A
+  filter passes a frame when the low 32 bits of its answer are not zero, as a socket filter does.
+- **D-1080** Code that both sides of a branch share is translated once for each side. The form has
+  no jumps, so sharing would need flags kept across blocks and values joined from two paths. A copy
+  has one path, so what each register holds there is known exactly. The form's 448 instructions and
+  8 blocks and the translator's 1792 steps bound the copying, and a program with too many joins is
+  refused.
 
 ## Operability
 
