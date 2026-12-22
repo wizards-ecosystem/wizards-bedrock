@@ -15,7 +15,8 @@ pub struct Grant {
     pub holder: Identity,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+// Not `Clone`: two copies would grant one term twice.
+#[derive(PartialEq, Eq, Debug, Default)]
 pub struct Arbiter {
     granted: Option<Grant>,
 }

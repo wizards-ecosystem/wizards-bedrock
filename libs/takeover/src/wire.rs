@@ -25,10 +25,8 @@ impl Grant {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        match read_datagram(GRANT, bytes) {
-            Some((term, holder)) if term != 0 => Ok(Self { term, holder }),
-            _ => Err(Malformed),
-        }
+        let (term, holder) = read_datagram(GRANT, bytes).ok_or(Malformed)?;
+        Ok(Self { term, holder })
     }
 }
 
@@ -255,22 +253,15 @@ impl<'a> Message<'a> {
 
     fn is_valid(self) -> bool {
         match self {
-            Self::Hello(_) => true,
-            Self::Alive(Grant { term, .. })
-            | Self::Acknowledgement(Acknowledgement { term, .. })
-            | Self::Pairing(Pairing { term, .. })
-            | Self::Digest { term, .. } => term != 0,
             Self::Snapshot(part) => {
-                part.term != 0
-                    && part.snapshot != NONE
+                part.snapshot != NONE
                     && part.base != Some(NONE)
                     && is_within(part.offset, part.bytes, part.total)
             }
             Self::Log {
-                term,
-                position,
-                bytes,
-            } => term != 0 && is_within(position, bytes, u64::MAX),
+                position, bytes, ..
+            } => is_within(position, bytes, u64::MAX),
+            _ => true,
         }
     }
 }

@@ -13,4 +13,4 @@ mod tests;
 pub mod wire;
 
 pub use arbiter::{Arbiter, Ask, Grant, Identity};
-pub use member::{Acknowledgement, Member, Pair, Pairing, Role, Was};
+pub use member::{Acknowledgement, Member, Pair, Pairing, Role};

@@ -1,7 +1,7 @@
 use core::mem::take;
 
 use crate::wire::{CHUNK_BYTES, Fault, MESSAGE_BYTES, Malformed, Message, Part, Secret};
-use crate::{Acknowledgement, Arbiter, Ask, Grant, Identity, Member, Pairing, Role, Was};
+use crate::{Acknowledgement, Arbiter, Ask, Grant, Identity, Member, Pairing, Role};
 
 const RECORD: usize = 8;
 
@@ -188,14 +188,8 @@ impl Run {
                     "the holder of term {term} lacks what left a machine"
                 );
                 match before {
-                    Role::Claiming {
-                        was: Was::Primary(_),
-                        ..
-                    } => self.seen.kept_by_primary += 1,
-                    Role::Claiming {
-                        was: Was::Standby { .. },
-                        ..
-                    } => self.seen.taken_by_standby += 1,
+                    Role::Paired { .. } => self.seen.kept_by_primary += 1,
+                    Role::Following { .. } => self.seen.taken_by_standby += 1,
                     _ => {}
                 }
             }
@@ -203,20 +197,17 @@ impl Run {
                 machine.log.clear();
                 machine.frames.clear();
                 match before {
-                    Role::Claiming {
-                        was: Was::Primary(_),
-                        ..
-                    } => self.seen.refused_primary += 1,
-                    Role::Claiming {
-                        was: Was::Standby { .. },
-                        ..
-                    } => self.seen.refused_standby += 1,
+                    Role::Paired { .. } => self.seen.refused_primary += 1,
+                    Role::Following { claims: true, .. } => self.seen.refused_standby += 1,
                     Role::Following { .. } => self.seen.dropped_follower += 1,
                     _ => {}
                 }
-                let _ = machine.member.join(grant);
             }
             _ => {}
+        }
+        // Not always, so that a machine without a world hears late grants too.
+        if self.random.below(2) == 0 {
+            let _ = machine.member.join(grant);
         }
     }
 
@@ -226,7 +217,7 @@ impl Run {
             self.machines[of] = Machine::new(self.random.identity());
             return;
         }
-        let member = self.machines[of].member;
+        let member = &self.machines[of].member;
         if member.grant().is_some() {
             return self.serve(of, choice);
         }
@@ -237,7 +228,8 @@ impl Run {
         {
             self.send_link(Message::Acknowledgement(message));
         } else {
-            self.send(&Sent::Ask(member.ask().encode()));
+            let ask = member.ask();
+            self.send(&Sent::Ask(ask.encode()));
         }
     }
 
@@ -330,7 +322,7 @@ fn what_left_any_machine_is_in_the_log_of_the_next_holder() {
     let mut total = Seen::default();
     for seed in 0..2000 {
         let mut run = Run::new(seed);
-        for _ in 0..1500 {
+        for _ in 0..2500 {
             run.step();
         }
         total.frames += run.seen.frames;
@@ -350,6 +342,41 @@ fn what_left_any_machine_is_in_the_log_of_the_next_holder() {
             && total.dropped_follower > 50,
         "the runs reached too little: {total:?}"
     );
+}
+
+#[test]
+fn late_messages_of_a_lost_term_change_nothing() {
+    let mut random = Random(2);
+    let [first, second, third] = [(); 3].map(|()| random.identity());
+    let granted = |term, holder| Grant { term, holder };
+
+    let mut primary = Member::new(first);
+    primary.learn(granted(1, first));
+    let mut standby = Member::new(second);
+    standby.learn(granted(1, first));
+    assert!(standby.join(granted(1, first)) && standby.hold(1, 100));
+    let late = standby.acknowledgement().expect("a base is held");
+    assert!(primary.pair(second) && primary.claim());
+
+    primary.learn(granted(2, first));
+    standby.learn(granted(2, first));
+    assert!(standby.join(granted(2, first)) && standby.hold(2, 40));
+    assert!(primary.pair(second));
+    let _ = primary.acknowledged(late);
+    assert!(!primary.release(50), "an earlier copy vouched for this one");
+    let held = standby.acknowledgement().expect("a base is held");
+    assert!(primary.acknowledged(held) && primary.release(40));
+
+    let pairing = primary.pairing().expect("a pair");
+    assert!(standby.follow(pairing) && standby.claim());
+    standby.learn(granted(3, second));
+    assert!(standby.release(60) && standby.pair(third));
+    standby.learn(granted(4, third));
+    let _ = standby.join(granted(2, first));
+    let _ = standby.hold(2, 40);
+    let _ = standby.follow(pairing);
+    standby.learn(granted(3, second));
+    assert!(!standby.release(60), "an old grant was taken twice");
 }
 
 #[test]
@@ -440,7 +467,6 @@ fn a_message_has_one_form_and_any_other_is_refused() {
     let long = vec![0; CHUNK_BYTES + 1];
     let mut out = vec![0; 2 * MESSAGE_BYTES];
     for refused in [
-        Part { term: 0, ..part },
         Part {
             snapshot: [0; 16],
             ..part

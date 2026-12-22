@@ -2070,7 +2070,6 @@ A `Member` is one machine. Its role is the only thing that says whether a frame 
 | `Paired` with one standby | up to the position the standby acknowledged | no | yes |
 | `Joining`, may still lack something that left | no | once it holds a base | no |
 | `Following` | no | yes | yes |
-| `Claiming`, asks for the next term | as before the claim: a primary as `Paired`, a standby never | no | it has |
 
 **Positions.** A position counts bytes from the start of the world's one log, across snapshots and
 takeovers, and is the end of a whole record, since `LogTakeOver` takes only whole records. The
@@ -2086,19 +2085,22 @@ done so. Until the standby has the pairing message and that much of the log, the
 is the loss of the world.
 
 **Terms.** A primary pairs once in a term, so at most two machines can claim the next one. A claim
-ends only with a grant of a later term. If the grant names the machine it is `Alone`, and otherwise
-it is `Idle` and its world must go. The holder's own `Alive` message carries its grant and has the
-same effect, so a standby that was dropped learns it from either. A machine joins only a term it had
-no part in. One that loses its copy earlier draws a new identity and begins again, as after a restart.
+only makes the machine ask the arbiter, and is never withdrawn. Until the answer the primary goes on
+releasing and the standby goes on holding and acknowledging, so a false suspicion does not stop a
+healthy pair while the arbiter cannot be reached. That is safe because a standby goes live only when
+it learns of its grant, with all it ever acknowledged. A grant of a later term ends the role. If the
+grant names the machine it is `Alone`, and otherwise it is `Idle` and its world must go. The
+holder's own `Alive` message carries its grant and has the same effect, so a standby that was
+dropped learns it from either. A machine joins only a term it had no part in. One that loses its
+copy earlier draws a new identity and begins again, as after a restart.
 
 **The arbiter.** `Arbiter` holds the newest grant. It gives the term after it to the first that asks
 and answers every request with the newest grant, so a lost answer is had by asking again. A request
 for term 0 only asks. The rest depends on three things that the arbiter's owner must provide:
 
 - There is one arbiter. Two of them grant one term twice.
-- It never forgets a grant while a machine that knew it still runs. An arbiter that restarts either
-  reads its grant back from storage it wrote before it answered, or starts empty only after every
-  machine that knew the old one has stopped.
+- It never forgets a grant while a machine that knew it still runs. An arbiter that restarts starts
+  empty, and only after every machine that knew the old one has stopped.
 - An identity names one run of one machine. A machine restored from an image of its running state
   has the identity of the original and must not run beside it or after it.
 

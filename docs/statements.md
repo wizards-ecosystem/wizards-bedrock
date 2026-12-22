@@ -549,22 +549,24 @@ reused, whatever messages are lost, repeated, delayed or reordered.
   one term.
 - **Release.** A member lets a frame out only while it is `Alone`, or as the primary of a pair when
   the standby it paired with has acknowledged, in that term, every log position the frame depends on.
-- **Claims are final.** A member that has claimed gives no further acknowledgement, and only a grant
-  of a later term ends the claim. One that learns that another machine holds a later term lets
-  nothing out again unless it is granted a term after joining anew.
+- **Claims.** A claim changes only what a member asks the arbiter, and only a grant of a later term
+  ends it. A member that learns that another machine holds a later term lets nothing out again unless
+  it is granted a term after joining anew.
 - **What left is held.** All that has left any machine depends only on log positions that the holder
   of the next term has. A primary keeps its own log. A standby claims only when it holds the highest
   position anything depended on when the primary paired, and every later release waited for its
-  acknowledgement. A holder counts as let out all that it held when it was a standby.
-- **One claimant beside the primary.** A primary leaves `Paired` only by a claim, so in one term at
-  most one other machine becomes `Following`. It does so only on a pairing message that names it and
-  its term. A member never joins a term it already had a part in.
+  acknowledgement. It may acknowledge until it learns of its grant, and then holds all it ever
+  acknowledged and counts all it holds as let out.
+- **One claimant beside the primary.** A primary leaves `Paired` only when it learns of a grant of a
+  later term, its own or another machine's, so in one term at most one other machine becomes
+  `Following`. It does so only on a pairing message that names it and its term. A member never joins
+  a term it already had a part in.
 - **Caller of a member.** Every frame the machine sends from the service's address goes through
   `release`, those it makes itself included, with the log position read after the frame was taken.
   `hold` is called only for a whole snapshot, its `Start` record and every whole record up to the
-  position, all of one term, and none of it is given up while the member lives. After a claim no
-  record is added to the copy. A member that turns `Idle` has its world destroyed. Positions are those
-  of the world's whole log.
+  position, all of one term, and none of it is given up while the member lives. A standby that
+  learns of its grant goes live with all it held and adds no record of the old primary. A member
+  that turns `Idle` has its world destroyed. Positions are those of the world's whole log.
 - **Messages.** A decoder accepts exactly the bytes an encoder writes for some value and refuses all
   others without a panic. A message's length is bounded before the receiver waits for it. The bytes
   of a snapshot or a log are never printed.

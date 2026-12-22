@@ -24,12 +24,7 @@ pub struct Pair {
     pub released: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Was {
-    Primary(Pair),
-    Standby { held: u64 },
-}
-
+// `claims` says that the machine asks for the term after `term`. Nothing but a later grant ends it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
     // Asks for term 1, as every machine does first.
@@ -45,6 +40,7 @@ pub enum Role {
     Paired {
         term: u64,
         pair: Pair,
+        claims: bool,
     },
     Joining {
         term: u64,
@@ -54,15 +50,12 @@ pub enum Role {
     Following {
         term: u64,
         held: u64,
-    },
-    // Asks for the term after `term` until the arbiter's answer ends the role.
-    Claiming {
-        term: u64,
-        was: Was,
+        claims: bool,
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// Not `Clone`: a second copy would release by what the first one no longer may.
+#[derive(PartialEq, Eq, Debug)]
 pub struct Member {
     me: Identity,
     role: Role,
@@ -80,11 +73,16 @@ impl Member {
         self.role
     }
 
-    // What to send the arbiter. Outside `Founding` and `Claiming` it is only a question.
+    // What to send the arbiter. Without a claim it is only a question.
     pub const fn ask(&self) -> Ask {
         let term = match self.role {
             Role::Founding => 1,
-            Role::Claiming { term, .. } => term.saturating_add(1),
+            Role::Paired {
+                term, claims: true, ..
+            }
+            | Role::Following {
+                term, claims: true, ..
+            } => term.saturating_add(1),
             _ => 0,
         };
         Ask {
@@ -96,22 +94,14 @@ impl Member {
     // Takes the arbiter's answer, or the word of a primary about its own grant. A role in an older
     // term ends here: with the next term for the one that asked, else with the loss of its world.
     pub fn learn(&mut self, grant: Grant) {
-        // The last value is what the holder of the next term would have to hold.
+        // The last value is the highest position that anything let out may depend on.
         let (term, released) = match self.role {
             Role::Founding => (0, Some(0)),
-            Role::Claiming {
-                term,
-                was: Was::Primary(pair),
-            } => (term, Some(pair.released)),
-            Role::Claiming {
-                term,
-                was: Was::Standby { held },
-            } => (term, Some(held)),
-            Role::Idle { least: term }
-            | Role::Alone { term, .. }
-            | Role::Paired { term, .. }
-            | Role::Joining { term, .. }
-            | Role::Following { term, .. } => (term, None),
+            Role::Paired { term, pair, .. } => (term, Some(pair.released)),
+            Role::Following { term, held, .. } => (term, Some(held)),
+            Role::Idle { least: term } | Role::Alone { term, .. } | Role::Joining { term, .. } => {
+                (term, None)
+            }
         };
         if grant.term <= term {
             return;
@@ -129,12 +119,7 @@ impl Member {
     // This machine's own grant, for the one that joins and as a sign of life.
     pub const fn grant(&self) -> Option<Grant> {
         match self.role {
-            Role::Alone { term, .. }
-            | Role::Paired { term, .. }
-            | Role::Claiming {
-                term,
-                was: Was::Primary(_),
-            } => Some(Grant {
+            Role::Alone { term, .. } | Role::Paired { term, .. } => Some(Grant {
                 term,
                 holder: self.me,
             }),
@@ -145,59 +130,42 @@ impl Member {
     // Whether a frame that depends on the log up to `position` may go out now.
     #[must_use]
     pub const fn release(&mut self, position: u64) -> bool {
-        match self.role {
-            Role::Alone { term, released } => {
-                self.role = Role::Alone {
-                    term,
-                    released: later(released, position),
-                };
+        match &mut self.role {
+            Role::Alone { released, .. } => {
+                *released = later(*released, position);
                 true
             }
-            Role::Paired { term, pair } if position <= pair.held => {
-                self.role = Role::Paired {
-                    term,
-                    pair: pair.after_release(position),
-                };
-                true
-            }
-            Role::Claiming {
-                term,
-                was: Was::Primary(pair),
-            } if position <= pair.held => {
-                self.role = Role::Claiming {
-                    term,
-                    was: Was::Primary(pair.after_release(position)),
-                };
+            Role::Paired { pair, .. } if position <= pair.held => {
+                pair.released = later(pair.released, position);
                 true
             }
             _ => false,
         }
     }
 
-    // From here on frames wait for this standby. Only a claim ends it, so call it before the
+    // From here on frames wait for this standby, for the rest of the term, so call it before the
     // standby is told.
     #[must_use]
-    pub fn pair(&mut self, standby: Identity) -> bool {
-        match self.role {
-            Role::Alone { term, released } if standby != self.me => {
-                self.role = Role::Paired {
-                    term,
-                    pair: Pair {
-                        standby,
-                        held: 0,
-                        released,
-                    },
-                };
-                true
-            }
-            _ => false,
-        }
+    pub const fn pair(&mut self, standby: Identity) -> bool {
+        let Role::Alone { term, released } = self.role else {
+            return false;
+        };
+        self.role = Role::Paired {
+            term,
+            pair: Pair {
+                standby,
+                held: 0,
+                released,
+            },
+            claims: false,
+        };
+        true
     }
 
     // What to tell the standby, as often as wanted.
     pub const fn pairing(&self) -> Option<Pairing> {
         match self.role {
-            Role::Paired { term, pair } => Some(Pairing {
+            Role::Paired { term, pair, .. } => Some(Pairing {
                 term,
                 standby: pair.standby,
                 floor: pair.released,
@@ -208,24 +176,11 @@ impl Member {
 
     #[must_use]
     pub fn acknowledged(&mut self, message: Acknowledgement) -> bool {
-        match self.role {
-            Role::Paired { term, pair }
-                if message.term == term && message.standby == pair.standby =>
+        match &mut self.role {
+            Role::Paired { term, pair, .. }
+                if message.term == *term && message.standby == pair.standby =>
             {
-                self.role = Role::Paired {
-                    term,
-                    pair: pair.after_acknowledgement(message.held),
-                };
-                true
-            }
-            Role::Claiming {
-                term,
-                was: Was::Primary(pair),
-            } if message.term == term && message.standby == pair.standby => {
-                self.role = Role::Claiming {
-                    term,
-                    was: Was::Primary(pair.after_acknowledgement(message.held)),
-                };
+                pair.held = later(pair.held, message.held);
                 true
             }
             _ => false,
@@ -233,9 +188,9 @@ impl Member {
     }
 
     #[must_use]
-    pub fn join(&mut self, holder: Grant) -> bool {
+    pub const fn join(&mut self, holder: Grant) -> bool {
         match self.role {
-            Role::Idle { least } if holder.term >= least && holder.holder != self.me => {
+            Role::Idle { least } if holder.term >= least => {
                 self.role = Role::Joining {
                     term: holder.term,
                     held: None,
@@ -260,10 +215,11 @@ impl Member {
                 self.role = standby(term, Some(held), floor);
                 true
             }
-            Role::Following { term, held } if term == of_term => {
+            Role::Following { term, held, claims } if term == of_term => {
                 self.role = Role::Following {
                     term,
                     held: later(held, position),
+                    claims,
                 };
                 true
             }
@@ -271,7 +227,7 @@ impl Member {
         }
     }
 
-    // What to send the primary. A machine that has claimed has none.
+    // What to send the primary, also while this machine claims.
     pub const fn acknowledgement(&self) -> Option<Acknowledgement> {
         match self.role {
             Role::Joining {
@@ -279,7 +235,7 @@ impl Member {
                 held: Some(held),
                 ..
             }
-            | Role::Following { term, held } => Some(Acknowledgement {
+            | Role::Following { term, held, .. } => Some(Acknowledgement {
                 term,
                 standby: self.me,
                 held,
@@ -303,35 +259,23 @@ impl Member {
 
     #[must_use]
     pub const fn claim(&mut self) -> bool {
-        let (term, was) = match self.role {
-            Role::Paired { term, pair } => (term, Was::Primary(pair)),
-            Role::Following { term, held } => (term, Was::Standby { held }),
-            _ => return false,
-        };
-        self.role = Role::Claiming { term, was };
-        true
-    }
-}
-
-impl Pair {
-    const fn after_release(self, position: u64) -> Self {
-        Self {
-            released: later(self.released, position),
-            ..self
-        }
-    }
-
-    const fn after_acknowledgement(self, held: u64) -> Self {
-        Self {
-            held: later(self.held, held),
-            ..self
+        match &mut self.role {
+            Role::Paired { claims, .. } | Role::Following { claims, .. } => {
+                *claims = true;
+                true
+            }
+            _ => false,
         }
     }
 }
 
 const fn standby(term: u64, held: Option<u64>, floor: Option<u64>) -> Role {
     match (held, floor) {
-        (Some(held), Some(floor)) if held >= floor => Role::Following { term, held },
+        (Some(held), Some(floor)) if held >= floor => Role::Following {
+            term,
+            held,
+            claims: false,
+        },
         _ => Role::Joining { term, held, floor },
     }
 }
