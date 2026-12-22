@@ -201,7 +201,9 @@ pub(crate) fn run(
         hz: time::counter_hz(),
         counter: match world.counter() {
             CounterAccess::Raw => {
-                Counter::Offset(time::counter_at(clock.to_host_ns(0)).wrapping_neg())
+                // A restored world's time may have begun before the host's.
+                let elapsed = time::counter_ticks(clock.to_world_ns(0));
+                Counter::Offset(elapsed.wrapping_sub(time::counter_at(clock.to_host_ns(0))))
             }
             CounterAccess::Trapped => Counter::Served(&served),
         },
