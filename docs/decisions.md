@@ -2278,6 +2278,30 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-1025** Applies D-823 to world metrics. A count that other worlds can raise goes to the root
   alone, and the rest to any holder of `INSPECT`. Interrupts are the only such count, and a flag
   says whether it is present, so a withheld one never reads as zero.
+- **D-1043** Every processor keeps its last 1024 events in its own 32 KiB ring, always on, and a
+  full ring overwrites its oldest. The one writer runs with interrupts off and publishes a begun
+  count before it touches a slot and an ended count after. A reader takes the ended count, copies
+  and reads the begun count again. A stall is explained only by what was recorded before anyone
+  asked, and a writer that waited or locked could cause the stall it should show. So a slow reader
+  loses records and is told how many.
+- **D-1044** The trace records switches, gate calls, ring 3 faults, interrupts, the starts and ends
+  of worlds and processes, and flushes that wait past 2^20 counter ticks. Shootdowns, stop requests
+  and ring 0 faults are not recorded: the first would fill the rings, and the panic report covers
+  the other two. Names leave out generations so that a record stays four words.
+- **D-1045** One object names the trace. Only the bootstrap message hands it out, and it cannot
+  enter a world other than the root, because it shows raw host time and what every world does. The
+  console's bootstrap handle gains `DUPLICATE`, so the exporter and the terminal can both print.
+- **D-1046** The crash region is split in half: the panic, then the newest 8 trace records of each
+  processor under the same sequence number, stored only once the panic is complete. What came before
+  a panic often explains it, but it must never cost the panic itself. The panic now has half the
+  region, and the object that ring 3 gets carries the trace lines too. Amends D-987, D-988 and
+  D-989.
+- **D-1047** A flush that waits past 2^20 counter ticks is reported once, while it still waits,
+  through a fourth function in `Handlers`. One that never completes would otherwise leave nothing,
+  and `wost` cannot name the kernel's trace.
+- **D-1048** The trace exporter is an ordinary process of the root world that runs 3 rounds and
+  prints counts and the newest few records. Printing every record would fill the trace again, and
+  the console is shared with the terminal.
 
 ## Replay
 
