@@ -144,6 +144,29 @@ against them. A statement changes only together with the code it governs.
   operation can claim a turn. It keeps its slot across a partial lookup or seek, and a cancelled turn
   cannot complete against a reused pending slot. The frame returns after the last turn leaves.
 
+## Guests
+
+A guest is hostile. It runs its own ring 0 and controls every register, page table and instruction
+in it.
+
+- **Memory.** The processor reaches guest memory only through nested tables that name frames of the
+  guest's own arena, or frames of the image it was cloned from. An entry that names an image's frame
+  never admits a write, and no entry above it makes one below it writable. Two guest addresses take
+  the same entries only when they lie on the same page, so replacing one page's entry changes no
+  other page. A stale translation of a replaced entry is flushed before the guest runs again, on
+  every processor it runs on.
+- **Registers.** The guest reaches a model specific register without an exit only where the
+  processor swaps its value: SYSENTER and the segment bases, and reads of the syscall registers and
+  the processor number. Every other access exits, and one the engine does not name faults. What a
+  guest reads of the host is the set of vulnerabilities its processor does not have.
+- **Control state.** Whatever the guest writes to `CR0`, `CR4`, `EFER`, the page attribute table or
+  a listed register, the state it runs with is state the processor accepts at an entry: paged
+  protected long mode, caching on, native errors, canonical addresses and defined memory types. No
+  guest write turns off a bit the host holds.
+- **Interval.** A processor holds a guest only inside one interval with interrupts off. When the
+  interval ends no control structure is current, VMX is off and the host's registers, extended state
+  and descriptor tables hold what they held before.
+
 ## Arenas
 
 - **Containment.** Every kernel object made for a world's request lives in a frame that world's

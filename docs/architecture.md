@@ -1089,6 +1089,7 @@ timer. `supported` refuses any other processor, and one whose L1 data cache a gu
 rules that need no hardware are in `libs/guest-cpu`: the CPUID answers, which control register bits
 and model-specific registers the guest may have, how events are delivered again, and the form of a
 nested entry.
+Verus checks the nested entries, the control registers and the interception bitmap in `guest-cpu`.
 
 `run` keeps the guest on a processor for one interval at a time. An interval disables interrupts,
 enters VMX root operation, loads the control structure, swaps extended state and enters the guest.
