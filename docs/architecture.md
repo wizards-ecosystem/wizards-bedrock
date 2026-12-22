@@ -601,10 +601,11 @@ sums them one processor at a time and takes no lock for a count. The record is v
 | messages and bytes received | messages, calls and replies the kernel delivered into the world's buffers, and their payload |
 | threads, processes | records that exist now, an ended one included until the reaper frees it |
 
-Bytes are channel payload alone: no descriptor, no moved handle and no copy by another operation.
-A sent message is counted before anyone can read it, a reply before its caller wakes, and a call at
-entry. So a program that has received a message finds in the record everything its sender did up to
-that send. Counts cover the world alone, never its descendants, and a clone starts at zero.
+Bytes are channel payload alone: no descriptor, no moved handle and no copy by another operation. A
+sent message or reply is counted before anyone can read it, a received one before its read
+completes, and a call at entry. So a program that has received a message finds in the record
+everything its sender did up to that send. Counts cover the world alone, never its descendants, and
+a clone starts at zero.
 
 A world handle enters only its own world or an ancestor's, so only those read the record. They get
 every field that the world's own programs cause. Interrupts include those for other worlds' devices

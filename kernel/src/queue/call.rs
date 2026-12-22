@@ -413,6 +413,7 @@ fn claim(
     call.cell
         .step(CallEvent::Claim, caller.generation)
         .map_err(|_| Unanswered::Gone)?;
+    tally::sent(world.node(), bytes.len());
     // Registered for the process's life, and the call holds the process up while it is Replying.
     let copied = bytes.is_empty()
         || there.queues.hold(queue.queue).is_some_and(|queue| {
@@ -421,7 +422,6 @@ fn claim(
             })
         });
     assert!(copied, "a reply left the room its caller declared");
-    tally::sent(world.node(), bytes.len());
     tally::received(there.node(), bytes.len());
     {
         let mut stage = call.stage.lock_leaf();

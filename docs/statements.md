@@ -170,9 +170,10 @@ against them. A statement changes only together with the code it governs.
   cannot complete against a reused pending slot. The frame returns after the last turn leaves.
 - **Metrics.** A world's counts start at zero before it is published and never fall while it lives.
   Every gate call is counted before it is served, every submission before it is admitted, and every
-  sent message and reply before it can be read. A reader who learned of an event from the world finds
-  it counted. A read during other work is no snapshot across fields or processors. The
-  count of interrupts, which other worlds can raise, is given only to the root.
+  sent message and reply before it can be read, so a reader who learned of an event from the world
+  finds it counted. A received one is counted before the read or call that takes it completes. A
+  read during other work is no snapshot across fields or processors. The count of interrupts, which
+  other worlds can raise, is given only to the root.
 
 ## Guests
 
