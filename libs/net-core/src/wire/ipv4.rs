@@ -59,7 +59,7 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-pub(super) fn header_length(packet: &[u8]) -> Result<usize, Error> {
+pub(crate) fn header_length(packet: &[u8]) -> Result<usize, Error> {
     if packet.len() < HEADER_BYTES {
         return Err(Error::Truncated);
     }

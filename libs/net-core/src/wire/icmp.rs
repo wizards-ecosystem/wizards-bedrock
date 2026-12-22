@@ -4,6 +4,9 @@ use super::checksum::Checksum;
 use super::{ipv4, read};
 
 const HEADER_BYTES: usize = 8;
+const PORT_UNREACHABLE: u8 = 3;
+// An IPv4 header without options and the first eight bytes after it.
+pub const QUOTE_BYTES: usize = ipv4::HEADER_BYTES + 8;
 
 mod kind {
     pub(super) const ECHO_REPLY: u8 = 0;
@@ -126,6 +129,22 @@ fn quote(datagram: &[u8]) -> Result<Quote, Error> {
 }
 
 pub fn emit_echo(echo: Echo, data: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    let kind = match echo.kind {
+        EchoKind::Request => kind::ECHO_REQUEST,
+        EchoKind::Reply => kind::ECHO_REPLY,
+    };
+    let [first, second] = echo.identifier.to_be_bytes();
+    let [third, fourth] = echo.sequence.to_be_bytes();
+    let head = [kind, 0, 0, 0, first, second, third, fourth];
+    emit(head, data, out)
+}
+
+pub fn emit_port_unreachable(quote: &[u8; QUOTE_BYTES], out: &mut [u8]) -> Result<usize, Error> {
+    let kind = kind::DESTINATION_UNREACHABLE;
+    emit([kind, PORT_UNREACHABLE, 0, 0, 0, 0, 0, 0], quote, out)
+}
+
+fn emit(header: [u8; HEADER_BYTES], data: &[u8], out: &mut [u8]) -> Result<usize, Error> {
     let length = data
         .len()
         .checked_add(HEADER_BYTES)
@@ -134,13 +153,7 @@ pub fn emit_echo(echo: Echo, data: &[u8], out: &mut [u8]) -> Result<usize, Error
         .get_mut(..length)
         .and_then(<[u8]>::split_first_chunk_mut::<HEADER_BYTES>)
         .ok_or(Error::ShortBuffer)?;
-    *head = [0; HEADER_BYTES];
-    head[0] = match echo.kind {
-        EchoKind::Request => kind::ECHO_REQUEST,
-        EchoKind::Reply => kind::ECHO_REPLY,
-    };
-    head[4..6].copy_from_slice(&echo.identifier.to_be_bytes());
-    head[6..].copy_from_slice(&echo.sequence.to_be_bytes());
+    *head = header;
     body.copy_from_slice(data);
     let checksum = Checksum::default().add(head).add(body).finish();
     head[2..4].copy_from_slice(&checksum.to_be_bytes());

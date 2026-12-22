@@ -7,11 +7,19 @@
 
 mod congestion;
 pub mod connection;
+mod datagram;
+mod interface;
 pub mod isn;
+mod listener;
+mod neighbor;
+mod queue;
 pub mod ranges;
 pub mod ring;
 mod round_trip;
 pub mod sequence;
+pub mod stack;
+mod storage;
+mod table;
 pub mod wire;
 
 #[cfg(test)]

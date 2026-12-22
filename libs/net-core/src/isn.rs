@@ -36,7 +36,12 @@ impl IsnGenerator {
         connection[6..10].copy_from_slice(&remote.ip().octets());
         connection[10..].copy_from_slice(&remote.port().to_be_bytes());
         let clock = (now_ns / TICK_NS) as u32;
-        SequenceNumber(clock).advance(sip_hash(self.key, &connection) as u32)
+        SequenceNumber(clock).advance(self.hash(&connection) as u32)
+    }
+
+    // Unrelated to an initial number as long as the message is not twelve bytes long.
+    pub(crate) fn hash(&self, message: &[u8]) -> u64 {
+        sip_hash(self.key, message)
     }
 }
 

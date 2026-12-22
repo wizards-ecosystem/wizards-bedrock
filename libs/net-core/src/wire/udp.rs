@@ -4,7 +4,7 @@ use super::checksum::Checksum;
 use super::ipv4::{self, Protocol};
 use super::read;
 
-const HEADER_BYTES: usize = 8;
+pub(crate) const HEADER_BYTES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Header {

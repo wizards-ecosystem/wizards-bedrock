@@ -447,3 +447,25 @@ in it.
   reaches it without a gap, so the peer sends a dropped range again.
 - **Initial sequence numbers.** A connection starts at a 4 microsecond clock plus SipHash-2-4 of its
   two addresses and ports under a 128-bit key. The key is given to the generator and never printed.
+- **Total.** No frame, however malformed, and no call with a stale handle makes the core panic,
+  allocate or loop without a fixed bound. Each refused frame is counted under one cause.
+- **Separate stacks.** A stack reads and writes only itself, the storage passed to it and the
+  caller's buffers. The crate has no mutable global. Nothing one stack does shows in another's values,
+  and its timing is touched only through the processor they share.
+- **Bounded tables.** Every table and queue has a fixed size and a stated answer when full. A SYN
+  costs one half-open record, which lives at most 7 seconds, and never a connection. A connection its
+  program has closed ends within 180 seconds, or 60 more in TIME-WAIT, whatever its peer sends.
+- **Handles.** A handle names one socket of one stack. Once the socket is closed, the handle is
+  refused and no later socket answers to it.
+- **Blind attacks.** A reset ends a connection only with the exact next number. A SYN, or an
+  acknowledgement outside the window of plausible ones, draws a limited challenge and changes
+  nothing. An ICMP error must quote a number in flight, and ends only an unanswered SYN.
+- **Neighbours.** A reply is believed only for an address the stack has asked for. A request sent to
+  us never replaces an address that was asked for, and what it taught is checked on first use. Any
+  host on the link can still answer a question first, as ARP allows.
+- **Waking.** After `transmit` has answered that nothing is left, `next_deadline` lies later than the
+  time given, and no source has anything to send before it.
+- **Deviations.** Fragments are dropped, not reassembled. TIME-WAIT is 60 seconds and may be cut short
+  when connections run out. There is no selective acknowledgement, timestamp, path MTU discovery,
+  keep-alive, SYN cookie, IP option or urgent interface. An unknown IP protocol, and a datagram with IP
+  options to an unbound port, draw no ICMP answer.

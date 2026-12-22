@@ -306,6 +306,19 @@ impl Connection {
         connection
     }
 
+    // Whether a segment that starts at this number may still be on its way to the peer.
+    pub(crate) fn is_outstanding(&self, sequence: SequenceNumber) -> bool {
+        let flight = self.send_highest.count_since(self.unacknowledged);
+        sequence.is_in_window(self.unacknowledged, flight)
+    }
+
+    // The network says nobody is there. Only an unanswered SYN believes it.
+    pub(crate) fn refuse_opening(&mut self) {
+        if self.state == State::SynSent {
+            self.finish(End::Refused);
+        }
+    }
+
     pub const fn local(&self) -> SocketAddrV4 {
         self.local
     }
