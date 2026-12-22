@@ -239,12 +239,20 @@ impl Replaying {
         })
     }
 
-    // The pending slot whose completion comes next.
+    // The pending slot of the read that completes next. No read times out, so a log that says one did
+    // answers none.
     pub(crate) fn completed_slot(self) -> Option<usize> {
         self.look(|event| match event {
-            Event::Completion { slot, .. } => usize::try_from(slot).ok()?.checked_sub(1),
+            Event::Completion { entry, slot, .. } if entry.status != status::TIMED_OUT => {
+                usize::try_from(slot).ok()?.checked_sub(1)
+            }
             _ => None,
         })
+    }
+
+    pub(crate) fn returns(self) -> bool {
+        self.look(|event| matches!(event, Event::Return { .. }).then_some(()))
+            .is_some()
     }
 
     // A refusal that free frames, another holder or a caller's own chain of calls decided. It changed

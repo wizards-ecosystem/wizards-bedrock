@@ -1215,8 +1215,9 @@ recorded in part.
 A recorded world may use only what the log can hold. The calls are `Exit`, `ThreadExit`,
 `RingEnter`, `RingWait`, `ThreadBase`, `Call`, `Receive`, `ReplyReceive`, `Uptime`, `EventWait`,
 `EventSignal` and `Checkpoint`. The operations are `Echo`, `Uptime`, `Duplicate`, `Close`, `Timer`,
-`Cancel`, `Random`, `MemoryCreate` without flags, `MemoryCopy`, `MemorySeal`, `SpaceCreate`,
-`Reserve`, `Map`, `Unmap`, `ChannelCreate`, `ChannelRead` and `ChannelWrite`. Every other call and
+`Cancel`, `Random`, `MemoryCreate` without flags, `MemoryCopy`, `MemorySeal`, `Reserve`, `Map`,
+`Unmap`, `ChannelCreate`, `ChannelRead` and `ChannelWrite`. A closed staged space gives its objects
+back whenever the reaper reaches it, so `SpaceCreate` is not among them. Every other call and
 operation, and any added later, answers `DENIED`. Handles do not move in either direction. A writer
 or replier that names one for a recorded world is refused, and a queued message that already carried
 one answers `DENIED` to its reader. No process is spawned into such a world and no device is lent or

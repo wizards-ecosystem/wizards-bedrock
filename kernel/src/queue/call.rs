@@ -901,8 +901,9 @@ impl Queue {
                         Ok(()) => {
                             channel::unarm(&world, endpoint, reader);
                         }
-                        Err(ArmRefusal::Readable) => {}
-                        Err(ArmRefusal::Full) => return status::NO_ROOM,
+                        // The deadline may have come first, and then the log holds a time here.
+                        Err(ArmRefusal::Full) if replay.returns() => return status::NO_ROOM,
+                        Err(ArmRefusal::Readable | ArmRefusal::Full) => {}
                     }
                 }
                 self.turn(context);

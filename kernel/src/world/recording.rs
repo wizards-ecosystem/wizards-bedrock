@@ -71,7 +71,6 @@ pub(crate) const fn admits_operation(submission: &Submission) -> bool {
         | Opcode::Random
         | Opcode::MemoryCopy
         | Opcode::MemorySeal
-        | Opcode::SpaceCreate
         | Opcode::Reserve
         | Opcode::Map
         | Opcode::Unmap
