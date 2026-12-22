@@ -56,7 +56,17 @@ impl Machine {
             self.heard_at = now;
             self.sign_at = now;
         }
-        if !self.hear_holder(now)? || !self.keep_up()? {
+        if !self.hear_holder(now)? {
+            return self.lose_holder(now);
+        }
+        // The holder's frames wait for this word, which needs nothing of the replay.
+        if let Some((term, _)) = self.standby_term() {
+            if self.speak_to_holder(now, term).is_err() {
+                return self.lose_holder(now);
+            }
+            self.send(now)?;
+        }
+        if !self.keep_up()? {
             return self.lose_holder(now);
         }
         // The last word can have ended this machine's part in the term.

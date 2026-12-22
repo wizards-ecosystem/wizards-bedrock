@@ -369,7 +369,7 @@ impl Machine {
         self.withheld.push(frame, held);
     }
 
-    fn send(&mut self, now: u64) -> Result<(), Failure> {
+    pub(super) fn send(&mut self, now: u64) -> Result<(), Failure> {
         while self.card.has_room()?
             && let Some((frame, held)) = self.withheld.first()
             && self.member.release(held.position)
