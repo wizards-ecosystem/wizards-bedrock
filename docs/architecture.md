@@ -1912,8 +1912,11 @@ A driver can wait for its card on the ring beside its channels, its event and a 
 bound process may submit it and any may take its completion in `RingWait`; the doorbells and the
 synchronous waits stay with the pinned producer. The operation leaves its ring where the card's next
 interrupt finds it. The interrupt handler advances the sequence, takes that ring and wakes one of
-its waiters, so an interrupt that no operation waits for wakes no ring. The end of the loan does the
-same, and the operation then answers `DEAD`, unless the end of its process cancels it first.
+its waiters, so a ring in which no operation has waited since the last interrupt is not woken. A
+cancelled operation can cost its own ring one empty wake. The handle is checked when the operation
+is admitted: closing it later leaves the operation pending. The end of the loan wakes the ring as an
+interrupt does, and the operation then answers `DEAD`, unless the end of its process cancels it
+first.
 
 Verus checks the 82574L cursor and descriptor results in `e1000e-queue`.
 The driver supplies the status and result bytes, orders DMA access and

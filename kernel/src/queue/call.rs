@@ -634,17 +634,22 @@ impl Queue {
         current.settling = false;
     }
 
-    // A deadline that passed after the peer decided the call no longer applies.
+    // A deadline that passed after the peer decided the call no longer applies. A thread that the
+    // reply woke may have passed over the claimed entry and gone back to sleep, so it is woken again.
     pub(super) fn outlive(&self, index: usize, entry: Pending) {
-        let mut pending = self.pending.lock_leaf();
-        let Some(Some(current)) = pending.slots.get_mut(index) else {
-            panic!("a claimed call lost its pending entry");
-        };
-        assert!(current.id == entry.id, "a claimed call's slot was reused");
-        if let PendingKind::ChannelCall { deadline_ns, .. } = &mut current.kind {
-            *deadline_ns = NEVER;
+        {
+            let mut pending = self.pending.lock_leaf();
+            let Some(Some(current)) = pending.slots.get_mut(index) else {
+                panic!("a claimed call lost its pending entry");
+            };
+            assert!(current.id == entry.id, "a claimed call's slot was reused");
+            if let PendingKind::ChannelCall { deadline_ns, .. } = &mut current.kind {
+                *deadline_ns = NEVER;
+            }
+            current.settling = false;
         }
-        current.settling = false;
+        self.readied.fetch_add(1, Ordering::Release);
+        self.waiters.wake_from_outside();
     }
 }
 

@@ -305,7 +305,8 @@ in it.
 
 - **Pending operation.** While a thread sleeps in `RingWait`, no pending operation of that ring is
   ready or past its deadline without a wake that will reach the thread. This holds for an operation
-  another thread submitted after it fell asleep, also when it was ready at admission.
+  another thread submitted after it fell asleep, also when it was ready at admission, and for a call
+  whose peer answered while another thread was ending it.
 
 ## Processors
 
@@ -351,8 +352,8 @@ in it.
   carries no error and a delivered receive is a complete, error-free frame
   within the buffer limits. A batch wait checks the descriptor immediately
   before each tail, including when a tail wraps to zero.
-- **Network queue.** A program rings, reads the addresses of or waits on a pair only through its
-  handle, with the right for that side. A pair has at most one handle per loan generation. The handle
+- **Network queue.** A program rings, reads the addresses of or starts a wait on a pair only through
+  its handle, with the right for that side. A pair has at most one handle per loan generation. The handle
   works only in the process its loan is bound to, keeps nothing of the loan alive, and names no later
   loan.
 - **Network interrupt.** A pending `NetworkInterrupt` whose last sequence is no longer the current one
