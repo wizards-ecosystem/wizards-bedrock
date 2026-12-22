@@ -373,8 +373,8 @@ impl Recording {
         (snapshot, is_connected): ([u8; 16], bool),
     ) -> Option<()> {
         let log = hold(self.owner, self.log)?;
-        let start = log.describe(clock, snapshot, is_connected)?;
-        log.append_start(start);
+        let mut start = log.describe(clock, snapshot, (is_connected, false))?;
+        log.append_start(&mut start);
         self.publish(&log);
         Some(())
     }
@@ -458,15 +458,14 @@ impl Recording {
             writer.open = true;
             writer.captured.take()
         };
-        let start = captured.and_then(|snapshot| log.going_on(context, clock, snapshot));
-        let turn = if start.is_some() {
-            Turn::WentOn
-        } else {
-            Turn::Served
+        let mut start = captured.and_then(|snapshot| log.going_on(context, clock, snapshot));
+        let turn = match &mut start {
+            Some(start) => {
+                log.append_start(start);
+                Turn::WentOn
+            }
+            None => Turn::Served,
         };
-        if let Some(start) = start {
-            log.append_start(start);
-        }
         log.append(Kind::Time, &clock.advance().to_le_bytes(), None);
         turn
     }
@@ -538,12 +537,12 @@ impl Recording {
 }
 
 impl Held {
-    // The first record of a clone of `snapshot` that is this world.
+    // The record of a clone of `snapshot` that is this world. Its caller wipes the key.
     fn describe(
         &self,
         clock: &WorldClock,
         snapshot: [u8; 16],
-        is_connected: bool,
+        (is_connected, goes_on): (bool, bool),
     ) -> Option<Start> {
         let Writer {
             world, identity, ..
@@ -553,7 +552,7 @@ impl Held {
             entry: u32::try_from(native_abi::entry::VERSION).ok()?,
             time_page: native_abi::timepage::VERSION,
             is_connected,
-            goes_on: false,
+            goes_on,
             identity: identity?,
             origin_ns: clock.now_ns(),
             key: registry::hold(world?)?.key.0,
@@ -562,14 +561,15 @@ impl Held {
     }
 
     // The same as the calling world leaves the checkpoint `snapshot` was taken at. `None` when it
-    // holds an open endpoint other than the outside one, whose queue no snapshot has.
+    // holds an open endpoint other than the outside one, whose queue no snapshot has, or is parked
+    // where no capture is admitted.
     fn going_on(
         &self,
         context: &mut ThreadContext,
         clock: &WorldClock,
         snapshot: [u8; 16],
     ) -> Option<Start> {
-        let (_, process) = thread::current_process()?.hold()?;
+        let (world, process) = thread::current_process()?.hold()?;
         let (_, table) = process.objects().table.hold()?;
         let is_connected = match table.endpoint(context) {
             None | Some(ObjectRef::Dead(_)) => false,
@@ -583,13 +583,15 @@ impl Held {
             }
             Some(_) => return None,
         };
-        Some(Start {
-            goes_on: true,
-            ..self.describe(clock, snapshot, is_connected)?
-        })
+        let permit = world.mapping_read(context)?;
+        if !process.admits_parked(context, &world, &permit) {
+            return None;
+        }
+        self.describe(clock, snapshot, (is_connected, true))
     }
 
-    fn append_start(&self, mut start: Start) {
+    // Wipes the key from `start` once the log holds it.
+    fn append_start(&self, start: &mut Start) {
         let mut bytes = start.encode();
         self.append(Kind::Start, &bytes, None);
         mm::wipe(&mut bytes);

@@ -102,7 +102,8 @@ struct Image {
     request: Request,
     elapsed: u64,
     processes: Set<Frozen>,
-    // Drawn at capture, so a log names the one image its replays start from.
+    // Drawn at capture, so a log names the image its replays start from. An import has the one its
+    // stream names.
     identity: [u8; IDENTITY_BYTES],
 }
 
@@ -329,11 +330,11 @@ pub(crate) fn import(
     from: &MemoryObject,
     end: u64,
 ) -> Result<(Local<Snapshot>, u32), u32> {
-    let mut earmark =
-        Pool::<Snapshot, 8>::earmark(context, owner.arena(), 1).map_err(|_| status::NO_MEMORY)?;
     let image = with_resident(owner, base, |base| {
         Image::import(context, owner, base, from, end)
     })?;
+    let mut earmark =
+        Pool::<Snapshot, 8>::earmark(context, owner.arena(), 1).map_err(|_| status::NO_MEMORY)?;
     let count = image.processes.installation.installed();
     let snapshot = owner
         .snapshots

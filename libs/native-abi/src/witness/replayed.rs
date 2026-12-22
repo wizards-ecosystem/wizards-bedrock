@@ -36,7 +36,7 @@ pub enum Report {
     Wandered(u64),
     // The replay of the wandering program with this index reached another state or ending.
     Lost(u32),
-    // A replay did not stop at an altered record that says its world goes on.
+    // A replay did not stop at an altered or a forged record that says its world goes on.
     Misled,
     // An imported snapshot is not the one that was exported.
     Foreign,

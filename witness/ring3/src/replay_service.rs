@@ -15,7 +15,7 @@ mod spawn;
 mod worlds;
 
 use native_abi::message;
-use native_abi::witness::behaviour::{CALLING, FLAKY, STEADY, SUPERVISOR, WANDERING};
+use native_abi::witness::behaviour::{CALLING, FLAKY, STEADY, STRAYING, SUPERVISOR, WANDERING};
 use witness_rt::{Data, Entry};
 
 use boot_program::Failure;
@@ -28,6 +28,7 @@ fn start(entry: &Entry) -> u64 {
         STEADY => replay_programs::steady(entry),
         FLAKY => replay_programs::flaky(entry),
         CALLING => replay_programs::ask(entry),
+        STRAYING => replay_programs::stray(entry),
         WANDERING => replay_programs::wander(entry),
         _ => Err(Failure::Entry),
     };

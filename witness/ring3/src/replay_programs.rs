@@ -165,6 +165,12 @@ pub(super) fn ask(entry: &Entry) -> Result<u64, Failure> {
     Ok(replayed::Report::Called(heard.0).encode())
 }
 
+// Stops at a checkpoint on a stack that no thread may start on, so its world cannot be captured there.
+pub(super) fn stray(entry: &Entry) -> Result<u64, Failure> {
+    begin(entry)?;
+    witness_rt::enter_with_noncanonical_stack(Call::Checkpoint)
+}
+
 const SLOT_BYTES: usize = 64;
 const LONGEST: usize = 32;
 const GUARD: u8 = 0xA5;

@@ -1,10 +1,11 @@
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid_count, __get_cpuid_max};
 use core::fmt;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use x86_cpuid::physical::{ADDRESS_SIZE_LEAF, PhysicalAddressWidth};
 use x86_cpuid::{
-    CpuidLeaf, Cr4Additions, ExecutionEnvironment, FrequencyHints, SPEC_CTRL_MSR,
+    CpuidLeaf, Cr4Additions, ExecutionEnvironment, FEATURE_WORDS, FrequencyHints, SPEC_CTRL_MSR,
     SharedKernelMappingReason,
 };
 pub use x86_cpuid::{DmaHandoffPlatform, SeedSource, Speculation};
@@ -568,6 +569,37 @@ fn execution_environment() -> ExecutionEnvironment {
 
 pub(super) fn shared_kernel_mappings_are_safe() -> bool {
     shared_kernel_mapping_reason(&speculation_posture()).is_some()
+}
+
+static FEATURES: [AtomicU32; FEATURE_WORDS] = [const { AtomicU32::new(0) }; FEATURE_WORDS];
+
+// Of the boot processor, once `CR4` has its final value, which a feature word repeats.
+pub(super) fn record_features() {
+    const EXTENDED: u32 = 0x8000_0000;
+    const ABSENT: CpuidLeaf = CpuidLeaf::new(0, 0, 0, 0);
+
+    let leaf = |base, leaf, sub_leaf| {
+        if max_leaf(base) < leaf {
+            return ABSENT;
+        }
+        let answer = cpuid(leaf, sub_leaf);
+        CpuidLeaf::new(answer.eax, answer.ebx, answer.ecx, answer.edx)
+    };
+    let has_second = max_leaf(0) >= 7 && cpuid(7, 0).eax >= 1;
+    let second = if has_second { leaf(0, 7, 1) } else { ABSENT };
+    let words = x86_cpuid::feature_words(
+        leaf(0, 1, 0),
+        [leaf(0, 7, 0), second],
+        leaf(EXTENDED, EXTENDED + 1, 0),
+    );
+    for (word, value) in FEATURES.iter().zip(words) {
+        word.store(value, Ordering::Release);
+    }
+}
+
+// What the boot processor tells ring 3 it can do.
+pub fn features() -> [u32; FEATURE_WORDS] {
+    FEATURES.each_ref().map(|word| word.load(Ordering::Acquire))
 }
 
 #[derive(Clone, Copy, Default, Debug)]

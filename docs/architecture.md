@@ -1093,7 +1093,7 @@ that read and the call ends the wait at once.
 | 70 | `WorldMetrics` | writes the 80-byte record of `native_abi::metrics` for the world `handle` (`INSPECT`), or the caller's for 0, into `buffer` at `at`; completes with the record's size. A `length` below it, or a range outside the buffer, answers `BAD_BUFFER`, and a world that is not live `DEAD` |
 | 71 | `TraceRead` | copies whole 32-byte records of processor `argument` from the trace `handle` (`READ`), from position `second` on, into `length` bytes of `buffer` at `at`. Completes with the next position, and in `extra` how many records before it were overwritten unread; the rest of the distance was copied. Answers `NOT_FOUND` for a processor number of 16 or more, `DENIED` for a position past the newest record and `BAD_BUFFER` for less room than one record |
 | 72 | `WorldExport` | root writes the resident snapshot `handle` (`SPAWN INSPECT`) as one stream to the start of its own sealable memory object `argument` (`WRITE`), whole or, with a resident snapshot in `second` (`INSPECT`), as an increment over that base. Completes with the stream's length. Answers `TOO_SMALL` with the length in `extra` where the object is shorter, and `DENIED` for a stored snapshot or one with a guest. A refusal can leave part of a stream behind |
-| 73 | `WorldImport` | root makes a snapshot, `SPAWN INSPECT`, from the first `offset` bytes of the memory object `argument` (`READ`). `second` is the base of an increment (`SPAWN INSPECT`), else 0, and `handle` the caller's own code quota (`MODIFY`). Completes with the snapshot's handle and in `extra` its process count. Answers `DENIED` where the stream names another base or none, `NO_QUOTA` where the quota does not cover its code and `BAD_BUFFER` for a stream that is damaged or of other versions. A refusal keeps nothing |
+| 73 | `WorldImport` | root makes a snapshot, `SPAWN INSPECT`, from the first `offset` bytes of the memory object `argument` (`READ`). `second` is the base of an increment (`SPAWN INSPECT`), else 0, and `handle` the caller's own code quota (`MODIFY`). Completes with the snapshot's handle and in `extra` its process count. Answers `DENIED` where the stream names another base or none, `NO_QUOTA` where the quota does not cover its code, `UNAVAILABLE` where its processor differs in what the header says of it and `BAD_BUFFER` for a stream that is damaged or of other versions. A refusal keeps nothing |
 
 The receipt pins the digest, stored length and expanded length. The archive binds the native entry and ring versions,
 resource limits, clock policy and elapsed time to the saved process set. Each process carries its
@@ -1165,7 +1165,7 @@ The `0x80` gate dispatches on `rax` (`kernel/src/user/call.rs`, numbers in `nati
 | 18 | `E1000eExchange` | publishes both tails in `rsi` and `rdx` for the 82574L queue `rdi` (`READ WRITE`), waits for both last descriptors and returns the interrupt sequence. The relative timeout in `r10` must be positive and at most five seconds |
 | 19 | `EventWait` | returns the process event count if different from `rdi`, otherwise waits until the absolute world deadline in `rsi`. Zero in `rdi` always observes without waiting |
 | 20 | `EventSignal` | advances the count, wakes all process event waiters and pending `EventRead` operations and returns the new count. Exhaustion returns `LIMIT` without wrapping |
-| 21 | `Checkpoint` | a non-root process parks its sole thread until resumed. Requires a drained ring and no registered buffers. Returns zero on resume, the new identity in a clone or a negative ring status. When a snapshot was taken there and the world is recorded, every other register comes back as at the start of a thread |
+| 21 | `Checkpoint` | a non-root process parks its sole thread until resumed. Requires a drained ring and no registered buffers. Returns zero on resume, the new identity in a clone or a negative ring status. In a recorded world whose log then gets a later `Start`, every other register comes back as at the start of a thread |
 | 22 | `GuestStart` | gives guest `rdi` (`EXECUTE`) its first state: RIP `rsi`, RSI `rdx`, CR3 `r10` and GDT base `r8`. Answers `BUSY` once started |
 | 23 | `GuestRun` | runs guest `rdi` (`EXECUTE`) with the `Resume` word in `rsi` until it exits or the world clock reaches `rdx` (`u64::MAX` none), and returns the `Exit` word. Answers `DENIED` before a start, or for a `Resume` that answers no pending read or brings an interrupt the guest cannot take, and `DEAD` once the process is ending |
 | 24 | `GuestRead` | copies `r10` bytes, at most 4096, from guest physical `rsi` of guest `rdi` (`READ`) to user address `rdx`. A range outside guest RAM or an unusable address answers `BAD_BUFFER` |
@@ -1359,7 +1359,7 @@ A clone of the named snapshot is the same world from there on, so nothing may te
 The snapshot has the handles, the ring, the memory, the world time and the place where the kernel
 next puts a mapping. It has no registers. So the captured world leaves the checkpoint through the
 same entry as the clone (`user::go_on`), with its general and extended registers as a new thread has
-them.
+them. A capture is admitted only where a thread could start, and so is that `Start`.
 
 The log's handle cannot be copied or moved. Closing it, or the end of the root process that holds
 it, ends the recorded world first, so no world runs on unlogged. A pending `LogAdvance` then answers
@@ -1378,11 +1378,11 @@ reads it first and answers `DENIED`, before a world exists, unless it is a valid
 number 1 or with bit 1 set and a number below 2^63, whose ring, entry and time page versions are
 this kernel's, whose snapshot identity is the one named by `handle`, and whose time is on the
 snapshot's grid and not before its capture. A snapshot draws its identity when it is captured or
-loaded from the volume, and an import keeps the one it was exported with, so a log replays only from
-the snapshot it was recorded from or an import of it. The clone takes the key, the identity and the
-time from the record. If the recorded clone was given an endpoint, the replay has one in the same
-slot whose peer is closed: nothing sent on it can arrive anywhere, and the kernel knows it as the
-one endpoint the log answers for.
+loaded from the volume, and an import has the one its stream names. So a log replays only from the
+snapshot it was recorded from or an import of it, as long as each stream the root imports is one a
+kernel exported. The clone takes the key, the identity and the time from the record. If the recorded
+clone was given an endpoint, the replay has one in the same slot whose peer is closed: nothing sent
+on it can arrive anywhere, and the kernel knows it as the one endpoint the log answers for.
 
 A replay that begins at a later `Start` is not a new clone to its program. `Checkpoint` answers 0,
 the ring page keeps the translation it was captured with, the time page has the identity of the
@@ -1390,7 +1390,10 @@ world as its generation, and the next placement is drawn where the captured worl
 time must be the capture's own, and a key that does not fit the snapshot's handles is refused. A
 replay that began earlier and meets the record as it leaves the same checkpoint compares the
 versions, the key, the identity, the time and the endpoint with its own and stops if one differs. It
-does not compare the snapshot, which exists only where the recording ran.
+stops too if it is parked where no capture is admitted: no kernel wrote a later `Start` there, and
+its thread would enter ring 3 at a place nobody checked. A clone, stored and imported ones included,
+checks that place before it has a thread. The replay does not compare the snapshot, which exists
+only where the recording ran.
 
 **Handing the log over.** The positions keep their owners and change their work. The root writes
 records at their positions, modulo the object's size, and hands them over with `LogAdvance`, at most
@@ -1503,13 +1506,14 @@ gone on live. One killed before that ends as a replay the root kills early, with
 
 A snapshot can leave the machine through memory (`kernel/src/world/snapshot/transfer.rs`).
 `WorldExport` writes a stream and `WorldImport` makes a snapshot from one, here or on another
-machine that runs the same ABI versions. Both keep the identity that was drawn at the capture, so
-the log of a recorded world replays on any machine that imported the snapshot its `Start` names.
+machine that runs the same ABI versions on a like processor. Both keep the identity that was drawn
+at the capture, so the log of a recorded world replays on any machine that imported the snapshot its
+`Start` names.
 
 | Bytes | Content |
 |---|---|
-| 0 to 47 | `native_abi::snapshot::Header`: `WZSN`, the format version, the ring and entry versions (`u32` each), the identity of the base, zero for a whole snapshot, and the identity of the snapshot |
-| 48 on | the stream `WorldSave` archives, accessed bits included, each page behind a tag |
+| 0 to 107 | `native_abi::snapshot::Header`: `WZSN`, the versions of the format, the ring, the entry block and the time page (`u32` each), the identity of the base, zero for a whole snapshot, the identity of the snapshot, and what it depends on in the processor |
+| 108 on | the stream `WorldSave` archives, accessed bits included, each page behind a tag |
 | last 32 | the SHA-256 of all before it |
 
 A page is all zeros (tag 0), its 4096 bytes (1), or the page that the base has at the same address
@@ -1518,6 +1522,14 @@ taken from the base, and neither are the ring page and buffer 0. There is no dic
 is written once from start to end and read the same way, so neither side needs memory for it but the
 object.
 
+**Processor.** The header holds the number of cache colours (`u32`), the enabled extended-state
+components (`XCR0`, `u64`) and the eleven feature words of `CPUID` leaves 1, 7 and `0x8000_0001`,
+which the boot processor answered as it started. An image depends on the colours, since its frame
+grant is a mask of them, and a program on the rest, since it may have chosen its instructions by
+them. An import compares all of it with its own machine and answers `UNAVAILABLE` where one word
+differs, before it allocates anything. Nothing is translated. What the words leave out is under
+Replay limits in `docs/statements.md`.
+
 **Hostile streams.** The root can write the object while the kernel reads it, and the bytes come
 from another machine. Every value is copied once, and the copy alone is hashed, checked and used.
 The loader is the one that reads a stored image. It bounds each count, extent, handle, ring cursor
@@ -1525,7 +1537,9 @@ and bitmap before use, and a page of the base is found by the lookup `WorldDiff`
 charged as it is read, so a stream that claims more than the root's arena covers ends in
 `NO_MEMORY`. The snapshot gets its handle only after the last byte was read and the digest agreed;
 until then a refusal drops everything. The digest finds damage and not forgery: whoever writes the
-stream can name any identity, so the root checks where a stream came from.
+stream can name any identity, so the root checks where a stream came from. A root that imports an
+altered one can hold two different snapshots of one identity, and then a log or an increment made
+for one is taken for the other. That gives no world a right it lacked, and only the root is misled.
 
 A stream can hold code. Its executable pages are sealed against the quota the caller names, so an
 import makes no more code than `MemorySeal` would with the same handle.
@@ -3358,8 +3372,8 @@ carries the feature's marker.
 `cargo xtask replay-check` is outside the gate. It boots the shipped kernel once with a third ring 3
 program, `bedrock-replay` (`witness/ring3/src/replay_service.rs`), in place of the witness. Its
 supervisor (`replay_supervisor.rs`) records two programs of `replay_programs.rs` and replays each
-log 100 times from the snapshot it was recorded from, a third that goes on past its checkpoints and
-a fourth that calls out of its world:
+log 100 times from the snapshot it was recorded from, a third that goes on past its checkpoints, a
+fourth that calls out of its world and a fifth that parks where it cannot be captured:
 
 - The steady program races a message against a timer eight times and draws random bytes after each.
   It folds every answer, time and byte into one word, writes that word to a page it maps at an
@@ -3378,13 +3392,17 @@ a fourth that calls out of its world:
 - Both of its later snapshots are exported whole, and the second also as an increment, which must be
   at most a quarter of the whole. The increment is imported over the import of the first. Each
   import must have the digest of its original, and the log must replay from it as from the original.
-  An increment offered with no base, with another one or with one bit changed must be refused.
+  An increment offered with no base, with another one, for another number of cache colours or with
+  one bit changed must be refused.
 - The calling program draws 12 KiB and makes a `Call` out of its world, 32 times. Its log has room
   for one turn and 16 KiB more, so it wraps at least four times. The supervisor
   (`replay_follower.rs`) reads what was written before it answers a call, which gives the room back,
   and hands it to a replay that has started already, in parts of 1 to 1500 bytes cut without regard
   to records, into a second object of the same size. That replay must reach the same digest, read
   the whole log and end as recorded.
+- The straying program stops at a `Checkpoint` with a stack pointer no thread may start on, so its
+  capture must be refused. A later `Start` is then put into its log where it leaves, with the key,
+  identity and time of its world. The replay must stop at that record.
 
 Then one byte of the steady log is changed at a time: in the value of a completion, in the value a
 call returned and in a sequence number. Each replay must stop before its checkpoint and name that

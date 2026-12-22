@@ -1,13 +1,16 @@
+use core::num::{NonZeroU32, NonZeroU64};
 use core::ops::Range;
 
-use native_abi::replay::{Event, HEADER_BYTES, Start, check};
+use native_abi::replay::{
+    Event, HEADER_BYTES, Kind, Record, START_BYTES, Start, TIME_BYTES, check,
+};
 use native_abi::ring::{Completion, Opcode, Submission, flags, status};
 use native_abi::witness::replayed::{Report, STOPS};
-use native_abi::{PAGE_BYTES, wait};
+use native_abi::{Call, PAGE_BYTES, wait};
 use witness_rt::SharedMemory;
 
 use crate::boot_program::{BootProgram, Failure};
-use crate::recording::{answered, capture, digest, digest_of};
+use crate::recording::{answered, capture, digest, digest_of, freeze};
 use crate::replay_supervisor::{SPARE_PAGES, Stop, find, send_late, toggle};
 use crate::replaying::{Ended, Log, end, replay_from, start};
 
@@ -15,6 +18,8 @@ type Digest = [u8; 32];
 
 // Where a start says when its world left the checkpoint.
 const ORIGIN_AT: usize = 24;
+// Where a stream says how many cache colours its machine has.
+const COLOURS_AT: usize = 52;
 const CHUNK: usize = 512;
 // Streams are mapped above the logs.
 const STREAMS: u64 = SharedMemory::WINDOW.start + (1 << 28);
@@ -94,6 +99,71 @@ pub(super) fn go_on(program: &mut BootProgram, first: u64, log: &mut Log) -> Res
     Ok(())
 }
 
+// The world parks where no capture is admitted, so its log has no later start. One that is put there,
+// and says all else that the world would say, must still stop a replay.
+pub(super) fn mislead(program: &mut BootProgram, snapshot: u64, log: &mut Log) -> Result<(), Stop> {
+    let run = start(program, snapshot, log, 0, 0)?;
+    freeze(program, run.world, 1)?;
+    if !matches!(
+        program.handle(Opcode::WorldSnapshot, run.world),
+        Err(Failure::Refused(Opcode::WorldSnapshot, status::DENIED))
+    ) {
+        return Err(Failure::Child.into());
+    }
+    program.handle(Opcode::WorldResume, run.world)?;
+    let recorded = end(program, run, 0)?;
+    let length = usize::try_from(recorded.log.bytes).map_err(|_| Failure::Child)?;
+    let (at, _) = find(&log.bytes, 0..length, |event| {
+        matches!(
+            event,
+            Event::Return {
+                call: Call::Checkpoint,
+                ..
+            }
+        )
+    })?;
+    // The world was served the time of the call and then the time it left at.
+    let is_time = |event: &Event<'_>| matches!(event, Event::Time(_));
+    let left = at.checked_sub(TIME_BYTES).ok_or(Failure::Child)?;
+    let called = left.checked_sub(TIME_BYTES).ok_or(Failure::Child)?;
+    let (_, record) = find(&log.bytes, called..left, is_time)?;
+    let mut origin = [0; size_of::<u64>()];
+    log.bytes.read(called + HEADER_BYTES, &mut origin);
+
+    let mut bytes = [0; START_BYTES];
+    log.bytes.read(0, &mut bytes);
+    let first = Record::read(&bytes).ok_or(Failure::Child)?;
+    let Some(Event::Start(first)) = Event::decode(first) else {
+        return Err(Failure::Child.into());
+    };
+    let payload = Start {
+        goes_on: true,
+        origin_ns: u64::from_le_bytes(origin),
+        ..first
+    }
+    .encode();
+    let sequence = NonZeroU64::from(NonZeroU32::new(record + 1).ok_or(Failure::Child)?);
+    // No record follows it, so a replay that believed it stops at the number after its own.
+    let mut forged = [0; START_BYTES + HEADER_BYTES];
+    Record {
+        kind: Kind::Start,
+        sequence,
+        payload: &payload,
+    }
+    .write(&mut forged[..START_BYTES])
+    .ok_or(Failure::Child)?;
+    log.bytes.write(left, &forged);
+    let handed = (left + forged.len()) as u64;
+    let run = replay_from(program, snapshot, log, handed)?;
+    freeze(program, run.world, 1)?;
+    program.handle(Opcode::WorldResume, run.world)?;
+    let stopped = end(program, run, handed)?.log;
+    if (stopped.record, stopped.check) != (sequence.get(), check::KIND) {
+        return Err(Stop::Found(Report::Misled));
+    }
+    Ok(())
+}
+
 // What a machine that never ran the world makes of its snapshots: the first whole, and the second
 // whole and as an increment over that import.
 fn transfer(
@@ -119,13 +189,18 @@ fn transfer(
         }
     }
     // Half way lies a page's own bytes, which nothing but the digest covers.
-    let at = increment.length / 2;
-    toggle(&mut increment.bytes, at);
-    if !matches!(
-        increment.offer(program, base),
-        Err(Failure::Refused(Opcode::WorldImport, status::BAD_BUFFER))
-    ) {
-        return Err(Stop::Found(Report::Forged));
+    for (at, expected) in [
+        (COLOURS_AT, status::UNAVAILABLE),
+        (increment.length / 2, status::BAD_BUFFER),
+    ] {
+        toggle(&mut increment.bytes, at);
+        if !matches!(
+            increment.offer(program, base),
+            Err(Failure::Refused(Opcode::WorldImport, refused)) if refused == expected
+        ) {
+            return Err(Stop::Found(Report::Forged));
+        }
+        toggle(&mut increment.bytes, at);
     }
     Ok([base, direct, joined])
 }

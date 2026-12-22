@@ -57,10 +57,10 @@ against them. A statement changes only together with the code it governs.
 - **Limit.** A processor cannot trap `RDRAND`, `RDSEED` or `RDPID` outside a virtual machine, nor
   `CPUID` on every model. It also shows ring 3 its interrupts: a return from one clears a null
   selector left non-zero in a data segment register, and ends a hardware transaction where those are
-  enabled. The log of a recorded world holds none of this, so a program that looks for it does not
-  replay. A world with two threads or a device can count time. Only the software in a guest whose
-  world lacks the raw time right is denied every such source, and only its replay is exact by
-  construction.
+  enabled. It names its own features to ring 3, and the kernel masks none. The log of a recorded
+  world holds none of this, so a program that looks for it does not replay. A world with two threads
+  or a device can count time. Only the software in a guest whose world lacks the raw time right is
+  denied every such source, and only its replay is exact by construction.
 
 ## Kernel entry
 
@@ -140,7 +140,9 @@ against them. A statement changes only together with the code it governs.
   while the world was parked at the checkpoint it leaves next, and it names the newest. A clone made
   from such a record is served what the captured world is served from there on: the same key,
   identity, time, handles, ring, memory, placements and registers. What the snapshot lacks is given
-  the same value in both, or no such record is written.
+  the same value in both, or no such record is written. The captured world leaves the checkpoint
+  only at an entry and stack a thread may start on, and so does a replay whose log says that it was
+  captured, whoever wrote that.
 - **Recorded inputs.** What a recorded world observes through the kernel is a function of its
   snapshot, its log and its own steps. It is served only the calls and operations on one list, no
   handle enters or leaves it but the reply right of a call it receives, and no other world spawns,
@@ -162,7 +164,9 @@ against them. A statement changes only together with the code it governs.
 - **Replay.** Equal logs give equal states: two replays of one log from one snapshot that both reach
   a record have shown their program the same registers, ring, buffer, time and handles up to it. At
   each point where a recording writes a record, a replay either computes the same record or stops. A
-  replay starts only from the snapshot and the ABI versions its log names, or no world exists.
+  replay starts only from a snapshot with the identity and with the ABI versions its log names, or
+  no world exists. That is the snapshot the log was recorded from, or an import of it, if each
+  stream the root imported is one a kernel exported.
 - **Replay input.** The root can change the log while the kernel reads it. Each record is copied once,
   and only the copy is checked and used. No log byte can panic the kernel, make it read outside the
   log's memory or write outside the replay's own descriptor and room. A log that ends early makes the
@@ -186,9 +190,15 @@ against them. A statement changes only together with the code it governs.
   kernel does not stop the first world: the root must see that it is no longer heard.
 - **Replay limits.** What came from outside is supplied and not compared, so a log altered there is
   noticed only where the program then acts differently. The sources under Clock, Limit are not in a
-  log. A replay with fewer frames than its recording may stop at a refusal the recording did not
-  meet, and one that runs while the kernel loses its clock may stop at an answer the recording did
-  not get.
+  log. So a log replays on another machine only if both processors agree in what the program looks
+  at. An import refuses a snapshot unless they agree in the feature words of `CPUID` leaves 1, 7 and
+  `0x8000_0001`, the enabled extended-state components and the number of cache colours. It does not
+  see `RDRAND` and `RDSEED`, the other leaves, such as model, brand, cache and topology, what an
+  instruction leaves undefined or does otherwise on another model, nor a processor of the machine
+  that differs from the one it started on. A program that depends on one of these may take another
+  path there. A replay with fewer frames than its recording may stop at a refusal the recording did
+  not meet, and one that runs while the kernel loses its clock may stop at an answer the recording
+  did not get.
 - **Diff.** The same process ordinal and aligned virtual page must resolve in
   both resident images. Compare every byte at its mapped object offset once.
   Report the exact count and least differing index, or the page length as the
@@ -212,11 +222,13 @@ against them. A statement changes only together with the code it governs.
   state or kernel address. It is written from an image nothing can change, into an object of the
   root that cannot be sealed or freed meanwhile.
 - **Import.** A snapshot made from a stream is one that the checks of a stored image admit, so a
-  world cloned from it holds no right or mapping that a captured one could not. Each byte is
-  read once, the digest covers what was read, and no handle to the snapshot exists before the digest
+  world cloned from it holds no right or mapping that a captured one could not. Each byte is read
+  once, the digest covers what was read, and no handle to the snapshot exists before the digest
   agreed. An increment is joined only to a base with the identity it names. The code it brings is
-  charged to a quota whose handle the caller holds. An import of an export has the digest of the
-  snapshot that was exported. The digest does not say who wrote the stream.
+  charged to a quota whose handle the caller holds. An import of a stream a kernel exported, over a
+  base that is itself such an import or the original, has the digest of the snapshot that was
+  exported. The digest does not say who wrote the stream: an altered one can give another image the
+  same identity.
 
 - **Freeze.** A live leaf freezes only with at least one parked thread, every charged
   thread parked and no spawn in progress. Each parks once per resume generation after

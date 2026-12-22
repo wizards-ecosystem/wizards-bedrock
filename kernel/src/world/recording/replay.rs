@@ -141,20 +141,22 @@ impl Replaying {
         if log.went_live() {
             return Some(false);
         }
-        let logged = log.look(|event| match event {
+        let mut logged = log.look(|event| match event {
             Event::Start(start) => Some(start),
             _ => None,
         });
-        let Some(mut logged) = logged else {
+        let Some(logged) = &mut logged else {
             return Some(false);
         };
-        let own = log.going_on(context, clock, logged.snapshot);
-        let agrees = own.is_some_and(|mut own| {
-            let agrees = own == logged;
+        let mut own = log.going_on(context, clock, logged.snapshot);
+        let agrees = own.as_ref() == Some(&*logged);
+        if let Some(own) = &mut own {
             mm::wipe(&mut own.key);
-            agrees
-        });
+        }
         mm::wipe(&mut logged.key);
+        if current_is_dying() {
+            return None;
+        }
         if !agrees {
             log.refuse(check::KIND);
             return None;

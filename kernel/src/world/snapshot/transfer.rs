@@ -1,7 +1,8 @@
 use bedrock_sha256::Hasher;
 use native_abi::PAGE_BYTES;
 use native_abi::ring::status;
-use native_abi::snapshot::{DIGEST_BYTES, Header, Page};
+use native_abi::snapshot::{DIGEST_BYTES, Header, Page, Processor};
+use wost::arch::current::{cpu, xstate};
 use wost::mm::pool;
 
 use super::super::World;
@@ -55,6 +56,14 @@ struct Export<'a> {
     bytes: u64,
 }
 
+fn processor() -> Processor {
+    Processor {
+        colours: pool::colours(),
+        components: xstate::extended_control(),
+        features: cpu::features(),
+    }
+}
+
 impl Image {
     pub(super) fn export(
         &self,
@@ -65,6 +74,7 @@ impl Image {
         let header = Header {
             base: base.map(|base| base.identity),
             identity: self.identity,
+            processor: processor(),
         };
         let mut out = Export {
             base: Base {
@@ -118,6 +128,9 @@ impl Image {
         let header = Header::decode(&header).ok_or(status::BAD_BUFFER)?;
         if header.base != base.map(|base| base.identity) {
             return Err(status::DENIED);
+        }
+        if header.processor != processor() {
+            return Err(status::UNAVAILABLE);
         }
         let image = Self::load(context, owner, &mut input, header.identity)?;
         let mut digest = [0; DIGEST_BYTES];

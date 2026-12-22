@@ -118,6 +118,7 @@ pub fn init() -> Option<Extended> {
         SaveForm::Standard
     };
     FORM.store(form as u8, Ordering::Release);
+    cpu::record_features();
     super::sha256::register();
     Some(Extended {
         bytes,

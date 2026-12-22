@@ -88,6 +88,31 @@ impl CpuidLeaf {
     }
 }
 
+pub const FEATURE_WORDS: usize = 11;
+
+// The feature words of leaves 1, 7 (sub-leaves 0 and 1) and 0x8000_0001. The words left out name the
+// model, the brand or one processor of the machine.
+pub const fn feature_words(
+    basic: CpuidLeaf,
+    structured: [CpuidLeaf; 2],
+    extended: CpuidLeaf,
+) -> [u32; FEATURE_WORDS] {
+    let [first, second] = structured;
+    [
+        basic.ecx,
+        basic.edx,
+        first.ebx,
+        first.ecx,
+        first.edx,
+        second.eax,
+        second.ebx,
+        second.ecx,
+        second.edx,
+        extended.ecx,
+        extended.edx,
+    ]
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ExecutionEnvironment {
     kind: ExecutionEnvironmentKind,

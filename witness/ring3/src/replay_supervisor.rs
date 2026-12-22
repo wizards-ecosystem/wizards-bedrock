@@ -4,7 +4,7 @@ use native_abi::message::{BYTES, BYTES_AT};
 use native_abi::replay::{Event, HEADER_BYTES, PAIR_BYTES, RECORD_BYTES, Record, check};
 use native_abi::ring::{Opcode, Submission};
 use native_abi::wait;
-use native_abi::witness::behaviour::{CALLING, FLAKY, STEADY, WANDERING};
+use native_abi::witness::behaviour::{CALLING, FLAKY, STEADY, STRAYING, WANDERING};
 use native_abi::witness::replayed::{ECHOED, REPLAYS, ROUNDS, Report};
 use native_abi::witness::{self, replayed};
 use witness_rt::{Entry, SharedMemory};
@@ -13,7 +13,7 @@ use crate::boot_program::{BootProgram, Failure, STACK_PAGES};
 use crate::describe;
 use crate::recording::{FROZEN_FRAMES, digest, parked_digest};
 use crate::replay_follower::follow;
-use crate::replay_onward::go_on;
+use crate::replay_onward::{go_on, mislead};
 use crate::replaying::{self, Log, Shape, end, parked, replay_from, start};
 
 // The stream has the pages beyond the kernel's room and never wraps. A recording that outgrew them
@@ -27,8 +27,8 @@ pub(super) type Stop = replaying::Stop<Report>;
 
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
-    let [steady, flaky, wandering, calling] =
-        [STEADY, FLAKY, WANDERING, CALLING].map(|argument| Shape {
+    let [steady, flaky, wandering, calling, straying] =
+        [STEADY, FLAKY, WANDERING, CALLING, STRAYING].map(|argument| Shape {
             frames: FROZEN_FRAMES,
             argument,
             stack_pages: STACK_PAGES,
@@ -47,7 +47,12 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
             go_on(program, snapshot, &mut log)
         })
     })
-    .and_then(|()| parked(&mut program, calling, follow));
+    .and_then(|()| parked(&mut program, calling, follow))
+    .and_then(|()| {
+        parked(&mut program, straying, |program, snapshot| {
+            mislead(program, snapshot, &mut log)
+        })
+    });
     match checked {
         Ok(()) => Ok(witness::SUPERVISOR_AGREED),
         Err(Stop::Found(report)) => Ok(report.encode()),

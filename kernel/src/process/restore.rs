@@ -16,7 +16,9 @@ use crate::space::Image;
 use crate::thread::{self, Start, ThreadContext};
 use crate::user::Launch;
 use crate::world::archive::{Read, Write};
-use crate::world::{ObservationPool, ProcessPool, Recording, TablePool, World, registry};
+use crate::world::{
+    MappingPermit, ObservationPool, ProcessPool, Recording, TablePool, World, registry,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Continuation {
@@ -61,6 +63,22 @@ impl Process {
             base: task::read_thread_base(),
         });
         Some(CheckpointPark(self))
+    }
+
+    // Whether a capture of the parked process is admitted by where its thread goes on.
+    pub(crate) fn admits_parked(
+        &self,
+        context: &mut ThreadContext,
+        world: &World,
+        permit: &MappingPermit<'_>,
+    ) -> bool {
+        let continuation = self.life.lock_leaf().continuation;
+        continuation.is_some_and(|Continuation { entry, stack, .. }| {
+            self.with_space(context, permit, |_, space| {
+                space.admits_thread(world, entry, stack)
+            })
+            .unwrap_or(false)
+        })
     }
 }
 
@@ -147,7 +165,7 @@ impl Frozen {
         context: &mut ThreadContext,
         owner: &World,
         from: &World,
-        permit: &crate::world::MappingPermit<'_>,
+        permit: &MappingPermit<'_>,
         process: &Process,
         preceding: Option<&Self>,
     ) -> Result<Self, u32> {

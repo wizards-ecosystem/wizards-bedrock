@@ -35,7 +35,7 @@ pub(crate) fn check(paths: &Paths) -> Result<()> {
         Processors::Four,
         BlockFixture::ReadOnly,
     )?;
-    println!("[xtask] recording four programs and replaying two of them {REPLAYS} times");
+    println!("[xtask] recording five programs and replaying two of them {REPLAYS} times");
     let mut machine = Machine::launch(command, Control::Qmp)?;
     observe(&mut machine)
 }
@@ -96,7 +96,9 @@ fn observe(machine: &mut Machine) -> Result<()> {
                 bail!("replay {replay} of the wandering program went on to another state")
             }
             Some(Report::Misled) => {
-                bail!("a replay passed an altered record of a snapshot its world goes on from")
+                bail!(
+                    "a replay passed an altered or forged record of a snapshot its world goes on from"
+                )
             }
             Some(Report::Foreign) => bail!("an imported snapshot differs from the exported one"),
             Some(Report::Swollen) => {
