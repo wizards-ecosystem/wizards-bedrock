@@ -22,6 +22,8 @@ const SPARE_FRAMES: u64 = 1024;
 const ANSWER_NS: u64 = 90_000 * MILLISECOND;
 // Messages one sender may have served before the next sender's turn.
 const TURN: usize = 32;
+// Console lines after which a box's turn ends, and the most shown of one message.
+const LINES: usize = 32;
 
 const BROADCAST: [u8; 6] = [0xff; 6];
 const HEADER_BYTES: usize = 14;
@@ -450,7 +452,11 @@ impl Manager {
             busy = true;
         }
         for slot in 0..BOXES {
+            let mut lines = 0;
             for _ in 0..TURN {
+                if lines >= LINES {
+                    break;
+                }
                 let Some(&Running {
                     subject, channel, ..
                 }) = self.boxes[slot].as_ref()
@@ -471,7 +477,7 @@ impl Manager {
                 busy = true;
                 match kind {
                     FRAME => self.send_out(slot, &mut mail[1..=length])?,
-                    CONSOLE => self.read_console(slot, &mail[1..=length])?,
+                    CONSOLE => lines += self.read_console(slot, &mail[1..=length])?,
                     POWERED_OFF => {
                         let boots = self.boxes[slot].as_ref().map_or(0, |it| it.boots);
                         self.retire(slot, Report::Ended { subject, boots })?;
@@ -520,7 +526,9 @@ impl Manager {
         Ok(())
     }
 
-    fn read_console(&mut self, slot: usize, bytes: &[u8]) -> Result<(), Failure> {
+    // Answers how many lines the bytes ended.
+    fn read_console(&mut self, slot: usize, bytes: &[u8]) -> Result<usize, Failure> {
+        let mut lines = 0;
         for &byte in bytes {
             let Some(running) = &mut self.boxes[slot] else {
                 break;
@@ -528,17 +536,20 @@ impl Manager {
             if !running.push(byte) {
                 continue;
             }
+            lines += 1;
             let line = running.line;
             let filled = core::mem::take(&mut running.filled);
             let Ok(line) = core::str::from_utf8(&line[..filled]) else {
                 continue;
             };
-            self.show(line)?;
+            if lines <= LINES {
+                self.show(line)?;
+            }
             if let Some(answer) = line.strip_prefix("box: ") {
                 self.read_answer(slot, answer)?;
             }
         }
-        Ok(())
+        Ok(lines)
     }
 
     fn show(&mut self, line: &str) -> Result<(), Failure> {
@@ -565,10 +576,17 @@ impl Manager {
         let mut words = answer.split(' ');
         let said = (words.next().unwrap_or_default(), words.next());
         if said.0 == "ready" {
-            running.boots += 1;
+            running.boots = running.boots.saturating_add(1);
+            if running.boots > 1 {
+                return Ok(());
+            }
             return self.report(Report::Ready { subject });
         }
-        running.unanswered = running.unanswered.saturating_sub(1);
+        // An answer to no command earns no report, since each one costs a process.
+        let Some(unanswered) = running.unanswered.checked_sub(1) else {
+            return Ok(());
+        };
+        running.unanswered = unanswered;
         let report = match said {
             ("off", None) => return Ok(()),
             ("id", Some(identity)) => {

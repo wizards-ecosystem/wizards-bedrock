@@ -1252,6 +1252,10 @@ framebuffer and turns each `box: ` answer into a report (`witness::boxes::Report
 exit status of a program that does nothing else, so it reaches the serial log as an `exit` record.
 A box can lie about itself in its reports, and no decision about authority reads them.
 
+A box's turn ends after 32 messages or once it has ended 32 console lines, and at most 32 lines of
+one message are shown. A box earns a report for its first `box: ready` and for one answer to each
+command typed into it. The manager ignores any other.
+
 ### Entry block and time page
 
 A program starts at its ELF entry with `RSP` 16-byte aligned on a 64-byte entry block: version
