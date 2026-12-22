@@ -7,6 +7,7 @@ members = [
     "libs/address",
     "libs/bedrock-sha256",
     "libs/boot-record",
+    "libs/box-order",
     "libs/box-platform",
     "libs/channel-state",
     "libs/checkpoint",
@@ -70,6 +71,7 @@ default-members = [
     "libs/address",
     "libs/bedrock-sha256",
     "libs/boot-record",
+    "libs/box-order",
     "libs/box-platform",
     "libs/channel-state",
     "libs/checkpoint",
@@ -136,6 +138,7 @@ acpi-tables = { path = "libs/acpi-tables" }
 address = { path = "libs/address" }
 bedrock-sha256 = { path = "libs/bedrock-sha256" }
 boot-record = { path = "libs/boot-record" }
+box-order = { path = "libs/box-order" }
 box-platform = { path = "libs/box-platform" }
 channel-state = { path = "libs/channel-state" }
 checkpoint = { path = "libs/checkpoint" }

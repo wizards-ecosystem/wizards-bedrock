@@ -52,6 +52,13 @@ name = "boot-record"
 version = "0.5.0"
 
 [[package]]
+name = "box-order"
+version = "0.5.0"
+dependencies = [
+ "bedrock-sha256",
+]
+
+[[package]]
 name = "box-platform"
 version = "0.5.0"
 dependencies = [
