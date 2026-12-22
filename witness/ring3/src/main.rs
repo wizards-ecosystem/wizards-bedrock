@@ -9,6 +9,7 @@ mod boot_program;
 mod checkpoint;
 mod crash_log;
 mod e1000e;
+mod ebpf;
 mod event;
 mod event_raise;
 mod extension_load;

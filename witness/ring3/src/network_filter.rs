@@ -1,3 +1,4 @@
+use ebpf_form::{EbpfError, translate};
 use extension_form::{
     Assembler, FormError, Hook, Instruction, Operation, Register, RegisterType, Width, ingress,
 };
@@ -7,6 +8,7 @@ use net_core::wire::ipv4::Ipv4Address;
 use witness_rt::{Data, IngressFilter, Refused, Ring, SharedMemory};
 
 use crate::boot_program::{Failure, Session};
+use crate::ebpf::{EXIT, Slot, jump_if_equal, set, slot};
 use crate::network_link;
 use crate::network_setup::TENANTS;
 use crate::packet::{read_packet, send_packet};
@@ -47,9 +49,34 @@ pub(super) struct Program {
     length: usize,
 }
 
+// What a tenant's filter is written in. Both say the same.
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    Form,
+    Ebpf,
+}
+
 // Passes ARP, and what is for `address` if it is an echo request or TCP to a port of the range.
 // Drops the rest, with every fragment and every header that has options.
 pub(super) const fn services(
+    source: Source,
+    address: Ipv4Address,
+    first_port: u16,
+    last_port: u16,
+) -> Option<Program> {
+    match source {
+        Source::Form => match in_form(address, first_port, last_port) {
+            Ok(program) => Some(program),
+            Err(_) => None,
+        },
+        Source::Ebpf => match in_ebpf(address, first_port, last_port) {
+            Ok(program) => Some(program),
+            Err(_) => None,
+        },
+    }
+}
+
+const fn in_form(
     address: Ipv4Address,
     first_port: u16,
     last_port: u16,
@@ -96,6 +123,77 @@ pub(super) const fn services(
     writer.require(ECHO_REQUEST);
     writer.decide(ingress::PASS);
     match writer.assembler.finish() {
+        Ok(length) => Ok(Program { bytes, length }),
+        Err(error) => Err(error),
+    }
+}
+
+mod opcode {
+    pub(super) const JUMP: u8 = 0x05;
+    pub(super) const LOAD_CONSTANT: u8 = 0x18;
+    pub(super) const LOAD_FRAME_WORD: u8 = 0x20;
+    pub(super) const LOAD_FRAME_HALF: u8 = 0x28;
+    pub(super) const LOAD_FRAME_BYTE: u8 = 0x30;
+    pub(super) const JUMP_IF_GREATER: u8 = 0x25;
+    pub(super) const JUMP_IF_SHARED_BITS: u8 = 0x45;
+    pub(super) const JUMP_IF_NOT_EQUAL: u8 = 0x55;
+    pub(super) const JUMP_IF_NOT_EQUAL_REGISTER: u8 = 0x5d;
+    pub(super) const JUMP_IF_LESS: u8 = 0xa5;
+    pub(super) const MOVE_REGISTER: u8 = 0xbf;
+}
+
+const fn in_ebpf(
+    address: Ipv4Address,
+    first_port: u16,
+    last_port: u16,
+) -> Result<Program, EbpfError> {
+    const TO_TCP: usize = 18;
+    const TO_PASS: usize = 21;
+    const TO_DROP: usize = 23;
+    const fn load(code: u8, offset: u32) -> Slot {
+        slot(code, 0, 0, 0, offset as i32)
+    }
+    const fn distance(at: usize, target: usize) -> i16 {
+        (target - at - 1) as i16
+    }
+    const fn drop_if(code: u8, value: u64, at: usize) -> Slot {
+        slot(code, 0, 0, distance(at, TO_DROP), value as i32)
+    }
+    let program: [Slot; 25] = [
+        slot(opcode::MOVE_REGISTER, 6, 1, 0, 0),
+        load(opcode::LOAD_FRAME_HALF, ETHERTYPE_AT),
+        jump_if_equal(0, ARP as u32, distance(2, TO_PASS)),
+        drop_if(opcode::JUMP_IF_NOT_EQUAL, IPV4, 3),
+        load(opcode::LOAD_FRAME_BYTE, VERSION_AND_LENGTH_AT),
+        drop_if(opcode::JUMP_IF_NOT_EQUAL, WITHOUT_OPTIONS, 5),
+        load(opcode::LOAD_FRAME_HALF, FRAGMENT_AT),
+        drop_if(opcode::JUMP_IF_SHARED_BITS, FRAGMENT, 7),
+        load(opcode::LOAD_FRAME_WORD, DESTINATION_AT),
+        slot(opcode::LOAD_CONSTANT, 1, 0, 0, address.to_bits() as i32),
+        [0; 8],
+        slot(
+            opcode::JUMP_IF_NOT_EQUAL_REGISTER,
+            0,
+            1,
+            distance(11, TO_DROP),
+            0,
+        ),
+        load(opcode::LOAD_FRAME_BYTE, PROTOCOL_AT),
+        jump_if_equal(0, TCP as u32, distance(13, TO_TCP)),
+        drop_if(opcode::JUMP_IF_NOT_EQUAL, ICMP, 14),
+        load(opcode::LOAD_FRAME_HALF, ICMP_TYPE_AT),
+        jump_if_equal(0, ECHO_REQUEST as u32, distance(16, TO_PASS)),
+        slot(opcode::JUMP, 0, 0, distance(17, TO_DROP), 0),
+        load(opcode::LOAD_FRAME_HALF, TCP_PORT_AT),
+        drop_if(opcode::JUMP_IF_LESS, first_port as u64, 19),
+        drop_if(opcode::JUMP_IF_GREATER, last_port as u64, 20),
+        set(0, ingress::PASS),
+        EXIT,
+        set(0, ingress::DROP),
+        EXIT,
+    ];
+    let mut bytes = [0; PROGRAM_BYTES];
+    match translate(program.as_flattened(), Hook::Ingress, &mut bytes) {
         Ok(length) => Ok(Program { bytes, length }),
         Err(error) => Err(error),
     }

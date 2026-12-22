@@ -134,6 +134,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ebpf-form"
+version = "0.5.0"
+dependencies = [
+ "extension-form",
+]
+
+[[package]]
 name = "eevdf"
 version = "0.5.0"
 
@@ -507,6 +514,7 @@ dependencies = [
  "box-platform",
  "checkpoint",
  "e1000e",
+ "ebpf-form",
  "elf64",
  "extension-form",
  "linux-boot",

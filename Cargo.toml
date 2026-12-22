@@ -15,6 +15,7 @@ members = [
     "libs/dma-loan",
     "libs/e1000e",
     "libs/e1000e-queue",
+    "libs/ebpf-form",
     "libs/eevdf",
     "libs/elf64",
     "libs/entropy",
@@ -86,6 +87,7 @@ default-members = [
     "libs/dma-loan",
     "libs/e1000e",
     "libs/e1000e-queue",
+    "libs/ebpf-form",
     "libs/eevdf",
     "libs/elf64",
     "libs/entropy",
@@ -160,6 +162,7 @@ checkpoint = { path = "libs/checkpoint" }
 dma-loan = { path = "libs/dma-loan" }
 e1000e = { path = "libs/e1000e" }
 e1000e-queue = { path = "libs/e1000e-queue" }
+ebpf-form = { path = "libs/ebpf-form" }
 eevdf = { path = "libs/eevdf" }
 elf64 = { path = "libs/elf64" }
 entropy = { path = "libs/entropy" }

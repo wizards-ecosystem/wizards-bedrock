@@ -160,6 +160,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `channel-state` | inbox rings, bounded reader queues and the call cell machine |
 | `checkpoint` | copy-on-write checkpoints for a fenced extent |
 | `e1000e` | Intel 82574L register and descriptor operations |
+| `ebpf-form` | the translation of a subset of eBPF into the typed form of an extension |
 | `eevdf` | virtual-deadline scheduling arithmetic |
 | `elf64` | ELF64 headers, loadable segments and static position-independent images with relative relocations |
 | `entropy` | ChaCha20, BLAKE2s and the seeded random generator state |

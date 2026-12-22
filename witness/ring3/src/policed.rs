@@ -1,3 +1,4 @@
+use ebpf_form::translate;
 use extension_form::{Assembler, FormError, Hook, Instruction, Operation, RegisterType, rights};
 use native_abi::policy::site;
 use native_abi::ring::{Opcode, Submission, flags, status};
@@ -7,6 +8,7 @@ use witness_rt::{Data, Entry};
 
 use crate::ENDPOINT;
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
+use crate::ebpf::{EXIT, Slot, jump_if_equal, set, slot};
 use crate::extension_load::{load, refused};
 use crate::handoff;
 use crate::supervisor::with_world;
@@ -16,6 +18,37 @@ const GRANT: u64 = 0;
 const PROGRAM_BYTES: usize = 256;
 
 const KEPT: Rights = Rights::READ.union(Rights::WRITE);
+const BARRED: Rights = Rights::DUPLICATE
+    .union(Rights::TRANSFER)
+    .union(Rights::EXECUTE);
+
+const LOAD_DOUBLE: u8 = 0x79;
+const JUMP_IF_SHARED_BITS: u8 = 0x45;
+
+// The policy of `no_further` in eBPF, which finds the context in r1.
+const TWIN: [Slot; 8] = [
+    context_word(2, rights::SITE),
+    jump_if_equal(2, site::SPAWN, 2),
+    context_word(2, rights::ASKED),
+    slot(JUMP_IF_SHARED_BITS, 2, 0, 2, BARRED.bits() as i32),
+    set(0, rights::ALLOW),
+    EXIT,
+    set(0, rights::REFUSE),
+    EXIT,
+];
+
+const fn context_word(to: u8, word: u32) -> Slot {
+    slot(LOAD_DOUBLE, to, 1, 8 * word as i16, 0)
+}
+
+// Translated at build time, so a twin outside the subset fails the build.
+const TRANSLATED: ([u8; PROGRAM_BYTES], usize) = {
+    let mut program = [0; PROGRAM_BYTES];
+    match translate(TWIN.as_flattened(), Hook::Rights, &mut program) {
+        Ok(length) => (program, length),
+        Err(_) => panic!("the policy in eBPF does not translate"),
+    }
+};
 
 // Outside a spawn, no handle comes to be that could be copied, passed on or executed.
 fn no_further(program: &mut [u8]) -> Result<usize, FormError> {
@@ -32,9 +65,6 @@ fn no_further(program: &mut [u8]) -> Result<usize, FormError> {
     let allow = Instruction::DecideConstant {
         verdict: rights::ALLOW,
     };
-    let barred = Rights::DUPLICATE
-        .union(Rights::TRANSFER)
-        .union(Rights::EXECUTE);
 
     assembler.push(Instruction::Input {
         to: word,
@@ -49,7 +79,7 @@ fn no_further(program: &mut [u8]) -> Result<usize, FormError> {
         to: word,
         word: rights::ASKED,
     });
-    assembler.constant(other, barred.bits().into());
+    assembler.constant(other, BARRED.bits().into());
     assembler.push(Instruction::Binary {
         operation: Operation::And,
         to: word,
@@ -105,22 +135,25 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         Opcode::ExtensionLoad,
         status::DENIED,
     )?;
-    with_world(program, CHILD_FRAMES, |program, world| {
-        let extension = load(program, &policy[..length])?;
-        attach(program, world, extension)?;
-        refused(
-            attach(program, world, extension),
-            Opcode::ExtensionAttach,
-            status::DENIED,
-        )?;
-        program.handle(Opcode::Close, extension)?;
-        refused(
-            program.handle(Opcode::WorldSnapshot, world),
-            Opcode::WorldSnapshot,
-            status::DENIED,
-        )?;
-        keep(program, world)
-    })?;
+    let (twin, twin_length) = TRANSLATED;
+    for policy in [&policy[..length], &twin[..twin_length]] {
+        with_world(program, CHILD_FRAMES, |program, world| {
+            let extension = load(program, policy)?;
+            attach(program, world, extension)?;
+            refused(
+                attach(program, world, extension),
+                Opcode::ExtensionAttach,
+                status::DENIED,
+            )?;
+            program.handle(Opcode::Close, extension)?;
+            refused(
+                program.handle(Opcode::WorldSnapshot, world),
+                Opcode::WorldSnapshot,
+                status::DENIED,
+            )?;
+            keep(program, world)
+        })?;
+    }
     let length = nothing(&mut policy).map_err(|_| Failure::Image)?;
     with_world(program, CHILD_FRAMES, |program, world| {
         let extension = load(program, &policy[..length])?;

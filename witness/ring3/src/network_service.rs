@@ -4,6 +4,7 @@
 #![deny(unsafe_code)]
 
 mod boot_program;
+mod ebpf;
 mod event;
 mod gate;
 mod network_client;

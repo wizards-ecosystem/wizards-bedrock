@@ -1734,13 +1734,14 @@ network stack of every tenant, and the card is never lent to it. The supervisor 
 programs for each tenant, each in a world of its own. Its table `TOPOLOGY` holds each tenant's
 addresses and programs, and the TCP ports its packet filter lets through if it has one. Today both
 tenants run an echo server on TCP port 7 (`network_echo.rs`). The first tenant has a second program
-that takes over its listener, and the second has a filter for that port alone.
+that takes over its listener. Each has a filter: the first tenant's passes ports 7 to 9 and is written
+in eBPF, and the second's passes port 7 alone and is written in the form.
 
 The supervisor first gives the driver the filters (`network_filter.rs`). The programs are assembled
-at build time. They lie in a shareable object of its own world with one mapper, because three of them
-would fill a channel's 2304 bytes. The message that carries the object holds the version, 1 (`u32`).
-When any tenant has a filter a second message without bytes carries the code quota of the driver's
-world. The object has a slot of 1024 bytes for each of 8 tenants:
+or translated at build time. They lie in a shareable object of its own world with one mapper,
+because three of them would fill a channel's 2304 bytes. The message that carries the object holds
+the version, 1 (`u32`). When any tenant has a filter a second message without bytes carries the code
+quota of the driver's world. The object has a slot of 1024 bytes for each of 8 tenants:
 
 | Offset | Written by | Contents |
 |---|---|---|
@@ -1782,9 +1783,9 @@ The driver's pinned thread (`network_driver.rs`) works in passes. It copies each
 ring of the tenant whose address it bears, or into every tenant's for a broadcast. Any other frame
 is dropped. Between the choice of the tenant and that copy the tenant's filter decides on the
 driver's private copy of the frame, which neither the card nor another process can write. A frame it
-refuses is counted and nobody answers it. A tenant without a filter takes every frame. The filter of
-today passes ARP, and IPv4 to the tenant's address that is an ICMP echo request or TCP to a port of
-the range. It drops the rest, with every fragment and every header that has options. A frame for a
+refuses is counted and nobody answers it. A tenant without a filter takes every frame. The filters
+of today pass ARP, and IPv4 to the tenant's address that is an ICMP echo request or TCP to a port of
+the range. They drop the rest, with every fragment and every header that has options. A frame for a
 full ring is dropped and counted in that ring's header. The driver then moves frames from the
 stack's ring to the card while the card has room, rings the doorbell once and raises the stack's
 event at most once. It does not check source addresses, which are the stack's to choose.
@@ -2083,6 +2084,75 @@ undoes it. A trap follows every jump to an exit, the return and the last instruc
 rest of the array, so a processor that runs straight on past a jump finds no code there. No path
 executes a trap, so none is counted. The array must be the whole mapping, or what else the mapping
 holds must be traps too.
+
+### An extension written in eBPF
+
+`libs/ebpf-form` turns a subset of eBPF, the instruction set of RFC 9669, into a program of the form.
+`translate` takes the eBPF bytes, the hook and a caller's array, and returns the length of the
+program or an error that names an 8-byte slot. Nothing trusts it. What it writes passes the checker
+like any other program, in the kernel's door or the driver's, so a wrong translation can give a
+wrong verdict but no code that breaks the form. It verifies nothing about the eBPF beyond what the
+translation needs.
+
+An eBPF register that holds a number is a word of the form. The translator keeps what each register
+holds on the path it follows: nothing, the context pointer, a number or a known constant. In the
+table `s` is a scratch word, and `imm` is sign extended to 64 bits, or taken as 32 bits by an
+instruction of 32 bits.
+
+| eBPF | In the form |
+|---|---|
+| `ADD`, `SUB`, `MUL`, `OR`, `AND`, `XOR` | the same operation; an `imm` is put in `s` first |
+| `LSH`, `RSH` | the count modulo 64, or 32 for the 32-bit form, in `s`, then the shift |
+| `NEG` | 0 less the register |
+| any of these in 32 bits | the same, then `and` with 2^32 - 1; `RSH` clears the high half of its operand first |
+| `MOV`, `LD_IMM64` of a number | `move` or `constant`; a 32-bit `MOV` clears the high half |
+| `MOV` of the context pointer | nothing; the translator notes the copy |
+| `JA`, in both encodings | nothing; the translation goes on at the target |
+| `JEQ`, `JNE`, `JGT`, `JGE`, `JLT`, `JLE` | `equal` or `less`, then `if` |
+| `JSET` | `equal` of the register and the register less the shared bits, then `if` |
+| a jump that compares 32 bits | the same on copies with a clear high half |
+| `LDX DW` from the context at `8 * word` | `input`, for `RIGHTS` |
+| `LD_ABS`, `LD_IND` of 1, 2 or 4 bytes | `load` into r0, for `INGRESS` |
+| `EXIT` | `decide` |
+
+The packet loads are the legacy ones that socket filters use. They read network byte order and end the
+program with 0 when they leave the frame, which is what `load` does for `INGRESS`. As the Linux kernel
+documentation says, they need the context pointer in r6 and lose r1 to r5, so a later read of one of
+those is refused. The offset of `LD_IND` is the signed 32-bit sum of the register and `imm`. A negative
+sum lies outside the frame. Offset 0 is the first byte of the Ethernet header.
+
+At its start r1 holds the context pointer and no other register holds anything. The pointer is not a
+number: it may be copied and may be the base of a context load, and any other use is refused. For
+`RIGHTS` r0 is the verdict of the hook. For `INGRESS` a filter passes a frame when the low 32 bits of
+r0 are not all zero, as a socket filter does. A socket filter's answer is also the number of bytes to
+keep. Here the whole frame passes.
+
+The form has blocks and no jumps. Every accepted jump goes forward, so each path ends in an `EXIT`. At a
+branch one side goes inside an `if`, and because it always gives the verdict, the other side follows
+the end of the block without nesting. What the sides share is translated once for each. Each copy
+therefore has one path that reaches it, and a register that only another path wrote holds nothing in
+it. A pass from the last slot to the first (`nesting.rs`) finds how many blocks each instruction needs
+when the shallower side goes inside. The translation then follows one path at a time and keeps the other
+sides in an array of 8, so nothing recurses.
+
+| Limit | Value |
+|---|---|
+| eBPF slots | 448 |
+| Instructions of the form, copies included | 448 |
+| Instructions followed, copies included | 1792 |
+| Nested blocks | 8, so two sides that need the same number need one more |
+| Registers of the form | 8: one for each eBPF register that ever holds a number, a flag if there is a branch, and up to two scratch words |
+
+The first scratch word serves constants, masks and shift counts, and the second a comparison of 32 bits.
+So a program that branches and compares 64 bits can keep numbers in 6 registers. The cost limit of the
+hook applies as to any program.
+
+All else is refused: the stack and r10, stores, maps, calls, tail calls, backward jumps, signed
+comparisons, division, modulo, arithmetic right shifts, sign extension, byte swaps, atomic operations,
+and the direct packet pointers of XDP. Byte swaps have no use here, since the packet loads already give
+the order of the processor. An instruction with an unused field that is not zero is refused, also where
+no path reaches it. Two rules of the Linux verifier do not apply: unreachable instructions are allowed,
+and a constant shift count above the width is taken modulo the width.
 
 ### Loading an extension
 

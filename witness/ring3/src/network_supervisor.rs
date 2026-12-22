@@ -9,7 +9,7 @@ use witness_rt::Entry;
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES};
 use crate::network_client::PAIRED;
-use crate::network_filter::{self, Offered, Program};
+use crate::network_filter::{self, Offered, Program, Source};
 use crate::network_link;
 use crate::network_setup::{self, COPIES_BYTES, Copies, ENDPOINT, Order, Place, Tally};
 use crate::network_stack::{self, HANDLES, SESSIONS};
@@ -23,20 +23,25 @@ use crate::{E1000E_DRIVER, ECHO, FIRST_ECHO, NEXT_ECHO, STACK, VIRTIO_DRIVER};
 struct Row {
     tenant: Interface,
     programs: [Option<u64>; SESSIONS],
-    // The first and last TCP port that frames may reach. Without them every frame may.
-    ports: Option<(u16, u16)>,
+    // The filter's source and the first and last TCP port it passes. Without one every frame passes.
+    filter: Option<(Source, u16, u16)>,
 }
 
 const TOPOLOGY: [Row; 2] = [
-    row(1, 65, [Some(FIRST_ECHO), Some(NEXT_ECHO)], None),
-    row(2, 66, [Some(ECHO), None], Some((7, 7))),
+    row(
+        1,
+        65,
+        [Some(FIRST_ECHO), Some(NEXT_ECHO)],
+        Some((Source::Ebpf, 7, 9)),
+    ),
+    row(2, 66, [Some(ECHO), None], Some((Source::Form, 7, 7))),
 ];
 
 const fn row(
     number: u8,
     host: u8,
     programs: [Option<u64>; SESSIONS],
-    ports: Option<(u16, u16)>,
+    filter: Option<(Source, u16, u16)>,
 ) -> Row {
     Row {
         tenant: Interface {
@@ -46,7 +51,7 @@ const fn row(
             gateway: Some(Ipv4Address::new(10, 0, 2, 2)),
         },
         programs,
-        ports,
+        filter,
     }
 }
 
@@ -54,11 +59,11 @@ const FILTERS: [Option<Program>; TOPOLOGY.len()] = {
     let mut filters = [None; TOPOLOGY.len()];
     let mut index = 0;
     while index < TOPOLOGY.len() {
-        if let Some((first, last)) = TOPOLOGY[index].ports {
+        if let Some((source, first, last)) = TOPOLOGY[index].filter {
             let address = TOPOLOGY[index].tenant.address;
-            match network_filter::services(address, first, last) {
-                Ok(program) => filters[index] = Some(program),
-                Err(_) => panic!("the filter of a tenant breaks the form"),
+            match network_filter::services(source, address, first, last) {
+                Some(program) => filters[index] = Some(program),
+                None => panic!("the filter of a tenant does not translate or breaks the form"),
             }
         }
         index += 1;
