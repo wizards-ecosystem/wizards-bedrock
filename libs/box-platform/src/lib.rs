@@ -5,36 +5,21 @@
     deny(clippy::expect_used, clippy::panic, clippy::unwrap_used)
 )]
 
-use core::fmt;
-
-#[cfg_attr(verus_only, verifier::external)]
 mod acpi;
-#[cfg_attr(verus_only, verifier::external)]
 mod aml;
-mod buffers;
-#[cfg_attr(verus_only, verifier::external)]
 mod cmos;
-pub mod frame;
-#[cfg_attr(verus_only, verifier::external)]
 mod pci;
-#[cfg_attr(verus_only, verifier::external)]
 mod pic;
-#[cfg_attr(verus_only, verifier::external)]
 mod pit;
-mod queue;
-mod request;
-#[cfg_attr(verus_only, verifier::external)]
 mod tables;
-#[cfg_attr(verus_only, verifier::external)]
 mod time;
-#[cfg_attr(verus_only, verifier::external)]
 mod uart;
-#[cfg_attr(verus_only, verifier::external)]
 mod virtio_device;
 
-pub use buffers::{Buffers, MAX_SEGMENTS, Segment};
+pub use box_queue::buffers::{Buffers, MAX_SEGMENTS, Segment};
+pub use box_queue::request::{BlockAccess, BlockOperation, IDENTITY_BYTES};
+pub use box_queue::{Fault, GuestMemory, frame};
 pub use pci::SLOTS;
-pub use request::{BlockAccess, BlockOperation, IDENTITY_BYTES};
 pub use tables::{
     ACPI_TABLE_BYTES, ACPI_TABLES, GENERATION_ID, GENERATION_ID_BYTES, write_acpi_tables,
 };
@@ -47,9 +32,6 @@ use pic::{Chip, InterruptController};
 use pit::Timer;
 use uart::Uart;
 use virtio_device::VirtioDevice;
-use vstd::prelude::verus_verify;
-#[cfg(verus_only)]
-use vstd::prelude::*;
 
 pub(crate) const RESET_PORT: u16 = 0xcf9;
 pub(crate) const RESET_FULL: u8 = 0x06;
@@ -60,26 +42,6 @@ const SERIAL_INTERRUPT: u8 = 4;
 const CONFIGURATION_ADDRESS: u16 = 0xcf8;
 const CONFIGURATION_DATA: u16 = 0xcfc;
 const CONFIGURATION_DATA_LAST: u16 = 0xcff;
-
-#[verus_verify]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Fault;
-
-#[cfg_attr(verus_only, verifier::external)]
-impl fmt::Display for Fault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the range is outside guest memory or the request")
-    }
-}
-
-#[cfg_attr(verus_only, verifier::external)]
-impl core::error::Error for Fault {}
-
-#[verus_verify]
-pub trait GuestMemory {
-    fn read(&self, address: u64, into: &mut [u8]) -> Result<(), Fault>;
-    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Fault>;
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Width {

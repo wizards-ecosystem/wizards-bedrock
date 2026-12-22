@@ -9,7 +9,7 @@ use crate::buffers::Buffers;
 pub const IDENTITY_BYTES: usize = 20;
 
 #[verus_verify]
-pub(crate) const STATUS_ERROR: u8 = 1;
+pub const STATUS_ERROR: u8 = 1;
 #[verus_verify]
 const STATUS_UNSUPPORTED: u8 = 2;
 
@@ -41,7 +41,7 @@ pub enum BlockOperation {
 verus! {
 
 // Whole sectors inside the disk, for exactly the bytes that go with them.
-pub(crate) open spec fn inside(sector: u64, count: u32, bytes: u32, sectors: u64) -> bool {
+pub open spec fn inside(sector: u64, count: u32, bytes: u32, sectors: u64) -> bool {
     &&& count > 0
     &&& bytes == count * SECTOR_BYTES
     &&& sector + count <= sectors
@@ -60,7 +60,7 @@ fn fits(sector: u64, bytes: u32, sectors: u64) -> (r: Option<u32>)
 }
 
 // The work a request asks of a disk and the buffers for it, or the status that answers it.
-pub(crate) fn block(
+pub fn block(
     kind: u32,
     sector: u64,
     readable: Buffers,

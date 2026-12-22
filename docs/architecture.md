@@ -1163,8 +1163,9 @@ frame header, and answers malformed sector ranges and unsupported commands itsel
 the token, so a request finishes at most once, in any order. A token from before a reset of the
 device completes nothing. The guest's processor stays stopped from `next_request` to `finish`. A
 frame is 14 to 1514 bytes, so a full frame with a VLAN tag is dropped. A chain holds at most 34
-segments, and the block device advertises 32 for data. Verus checks the rings, the walk of a chain,
-the mapping of each byte of a request to its guest address, and which disk requests are allowed.
+segments, and the block device advertises 32 for data. `libs/box-queue` holds the rings, the walk of
+a chain, the mapping of each byte of a request to its guest address and the choice of which disk
+requests are allowed, and Verus checks them.
 
 `write_acpi_tables` fills one page that belongs at guest physical `0xe0000`, inside the range the
 boot memory map reserves. Linux scans that range for the root pointer. The page holds the RSDP,
@@ -1255,7 +1256,7 @@ and the boxes, and no box has a channel to another. Every guest has the same Eth
 because a clone keeps the one its image booted with. The manager gives each box its own address on
 the network and rewrites the Ethernet header and the ARP body in both directions. It passes only
 IPv4 and ARP, drops a frame that does not come from the guest's address, and gives a box only frames
-for its own address or for broadcast. Verus checks that filter (`box_platform::frame`).
+for its own address or for broadcast. Verus checks that filter (`box_queue::frame`).
 
 The manager types text into a box as console bytes and reads whole lines back. It shows them on the
 framebuffer and turns each `box: ` answer into a report (`witness::boxes::Report`). A report is the

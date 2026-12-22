@@ -153,6 +153,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `boot-record` | the versioned one-line records a boot is judged by |
 | `box-order` | orders to start, clone, stop and kill boxes, authenticated and never replayed |
 | `box-platform` | the devices a Linux guest sees: interrupt controller, timer, serial port, clock, power ports, PCI, virtio and ACPI tables |
+| `box-queue` | the rings, buffers, disk requests and network frames a Linux guest writes, decided before the devices use them |
 | `channel-state` | inbox rings, bounded reader queues and the call cell machine |
 | `checkpoint` | copy-on-write checkpoints for a fenced extent |
 | `e1000e` | Intel 82574L register and descriptor operations |

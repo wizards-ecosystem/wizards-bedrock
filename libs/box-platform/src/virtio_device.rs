@@ -3,11 +3,11 @@ use virtio::common;
 use virtio::net::{MAX_FRAME, MIN_FRAME};
 use virtio_queue::HEADER_BYTES;
 
-use crate::buffers::{Buffers, MAX_SEGMENTS};
 use crate::pci::{Configuration, Identity};
-use crate::queue::{Broken, Chain, QUEUE_SIZE, Queue};
-use crate::request::{self, BlockAccess, BlockOperation};
-use crate::{Effect, Fault, GuestMemory, Width};
+use crate::{Effect, GuestMemory, Width};
+use box_queue::buffers::{Buffers, MAX_SEGMENTS};
+use box_queue::queue::{Broken, Chain, QUEUE_SIZE, Queue};
+use box_queue::request::{self, BlockAccess, BlockOperation};
 
 pub(crate) const REGISTER_BYTES: u32 = 256;
 pub(crate) const COMMON_OFFSET: u8 = 0;
@@ -31,12 +31,6 @@ mod isr {
 
 const SEGMENT_LIMIT: u64 = 1 << 2;
 const NETWORK_ADDRESS: u64 = 1 << 5;
-
-impl From<Fault> for Broken {
-    fn from(_: Fault) -> Self {
-        Self
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Device {

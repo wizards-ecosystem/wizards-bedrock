@@ -270,3 +270,54 @@ impl Order {
         }
     }
 }
+
+#[verus_verify]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    Unproven,
+    Malformed,
+    Replayed,
+}
+
+// The sequence of the last order admitted.
+#[verus_verify]
+#[derive(Debug)]
+pub(crate) struct Sequence(pub(crate) u64);
+
+#[verus_verify]
+impl Sequence {
+    #[verus_spec(r => ensures r.0 == 0)]
+    pub(crate) const fn new() -> Self {
+        Self(0)
+    }
+
+    // `proven` says that the order's tag is the one the key gives these bytes.
+    #[verus_spec(r =>
+        ensures
+            r is Err ==> *final(self) == *old(self),
+            r matches Ok(order) ==> {
+                &&& proven
+                &&& order.formed()
+                &&& order.wire() == bytes@
+                &&& order.sequence > old(self).0
+                &&& final(self).0 == order.sequence
+            },
+    )]
+    pub(crate) fn admit(
+        &mut self,
+        bytes: &[u8; ORDER_BYTES],
+        proven: bool,
+    ) -> Result<Order, Refusal> {
+        if !proven {
+            return Err(Refusal::Unproven);
+        }
+        let Some(order) = Order::decode(bytes) else {
+            return Err(Refusal::Malformed);
+        };
+        if order.sequence <= self.0 {
+            return Err(Refusal::Replayed);
+        }
+        self.0 = order.sequence;
+        Ok(order)
+    }
+}

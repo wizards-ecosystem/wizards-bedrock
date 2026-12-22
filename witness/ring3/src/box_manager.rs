@@ -1,5 +1,5 @@
-use box_order::wire::{Denial, Order, Verb};
-use box_order::{Key, Refusal, Verifier};
+use box_order::wire::{Denial, Order, Refusal, Verb};
+use box_order::{Key, Verifier};
 use box_platform::frame;
 use native_abi::ring::{Opcode, Submission, status};
 use native_abi::witness::boxes::{Reason, Report, read_step};

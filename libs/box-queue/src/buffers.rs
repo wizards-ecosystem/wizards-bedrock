@@ -36,7 +36,7 @@ struct Cursor {
 
 verus! {
 
-pub(crate) open spec fn total(segments: Seq<Segment>) -> int
+pub open spec fn total(segments: Seq<Segment>) -> int
     decreases segments.len(),
 {
     if segments.len() == 0 {
@@ -47,7 +47,7 @@ pub(crate) open spec fn total(segments: Seq<Segment>) -> int
 }
 
 // The guest address of one byte of the segments, counted from the first.
-pub(crate) open spec fn place(segments: Seq<Segment>, offset: int) -> int
+pub open spec fn place(segments: Seq<Segment>, offset: int) -> int
     decreases segments.len(),
 {
     if segments.len() == 0 {
@@ -101,7 +101,7 @@ proof fn lemma_place(segments: Seq<Segment>, index: int, offset: int)
     }
 }
 
-pub(crate) open spec fn max(a: int, b: int) -> int {
+pub open spec fn max(a: int, b: int) -> int {
     if a > b { a } else { b }
 }
 
@@ -214,11 +214,11 @@ impl Buffers {
     }
 
     // The guest address of byte `offset` of the transfer.
-    pub(crate) open spec fn at(self, offset: int) -> int {
+    pub open spec fn at(self, offset: int) -> int {
         place(self.list(), offset)
     }
 
-    pub(crate) const fn empty() -> (r: Self)
+    pub const fn empty() -> (r: Self)
         ensures
             r.wf(),
             r.len() == 0,
@@ -241,7 +241,7 @@ impl Buffers {
     }
 
     // Refuses a segment whose end or whose running total would not fit its integer.
-    pub(crate) fn push(&mut self, segment: Segment) -> (r: Result<(), Fault>)
+    pub fn push(&mut self, segment: Segment) -> (r: Result<(), Fault>)
         requires
             old(self).wf(),
         ensures
@@ -267,7 +267,7 @@ impl Buffers {
         Ok(())
     }
 
-    pub(crate) fn skip(&mut self, bytes: u32)
+    pub fn skip(&mut self, bytes: u32)
         requires
             old(self).wf(),
         ensures
@@ -324,7 +324,7 @@ impl Buffers {
         };
     }
 
-    pub(crate) fn pop_last_byte(&mut self) -> (r: Option<u64>)
+    pub fn pop_last_byte(&mut self) -> (r: Option<u64>)
         requires
             old(self).wf(),
         ensures
@@ -479,33 +479,52 @@ proof fn lemma_prefix_bounded(segments: Seq<Segment>, index: int)
     }
 }
 
-} // verus!
-
-#[cfg_attr(verus_only, verifier::external)]
 impl Buffers {
-    pub fn read(
-        &self,
-        memory: &impl GuestMemory,
-        offset: u32,
-        into: &mut [u8],
-    ) -> Result<(), Fault> {
+    pub fn read(&self, memory: &impl GuestMemory, offset: u32, into: &mut [u8]) -> (r: Result<
+        (),
+        Fault,
+    >)
+        requires
+            self.wf(),
+        ensures
+            final(into).len() == old(into).len(),
+            r is Ok ==> offset + old(into).len() <= self.len(),
+    {
         let mut cursor = self.cursor(offset, into.len())?;
-        while let Some((address, range)) = cursor.next(self) {
+        while let Some((address, range)) = cursor.next(self)
+            invariant
+                cursor.wf(*self),
+                cursor.start == offset,
+                cursor.end == offset + into.len(),
+                into.len() == old(into).len(),
+            decreases cursor.end - cursor.at,
+        {
             memory.read(address, &mut into[range])?;
         }
         Ok(())
     }
 
-    pub fn write(
-        &self,
-        memory: &mut impl GuestMemory,
-        offset: u32,
-        bytes: &[u8],
-    ) -> Result<(), Fault> {
+    pub fn write(&self, memory: &mut impl GuestMemory, offset: u32, bytes: &[u8]) -> (r: Result<
+        (),
+        Fault,
+    >)
+        requires
+            self.wf(),
+        ensures
+            r is Ok ==> offset + bytes.len() <= self.len(),
+    {
         let mut cursor = self.cursor(offset, bytes.len())?;
-        while let Some((address, range)) = cursor.next(self) {
+        while let Some((address, range)) = cursor.next(self)
+            invariant
+                cursor.wf(*self),
+                cursor.start == offset,
+                cursor.end == offset + bytes.len(),
+            decreases cursor.end - cursor.at,
+        {
             memory.write(address, &bytes[range])?;
         }
         Ok(())
     }
 }
+
+} // verus!

@@ -9,14 +9,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+box-queue.workspace = true
 pci-config.workspace = true
 virtio.workspace = true
 virtio-queue.workspace = true
-vstd.workspace = true
 x86-pit.workspace = true
 
 [lints]
 workspace = true
-
-[package.metadata.verus]
-verify = true
