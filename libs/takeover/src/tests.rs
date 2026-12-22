@@ -363,9 +363,11 @@ fn late_messages_of_a_lost_term_change_nothing() {
     assert!(standby.join(granted(2, first)) && standby.hold(2, 40));
     assert!(primary.pair(second));
     let _ = primary.acknowledged(late);
-    assert!(!primary.release(50), "an earlier copy vouched for this one");
+    let _ = standby.hold(1, 100);
     let held = standby.acknowledgement().expect("a base is held");
-    assert!(primary.acknowledged(held) && primary.release(40));
+    assert!(primary.acknowledged(held));
+    assert!(!primary.release(50), "an earlier copy vouched for this one");
+    assert!(primary.release(40));
 
     let pairing = primary.pairing().expect("a pair");
     assert!(standby.follow(pairing) && standby.claim());
