@@ -3,16 +3,18 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANT Mutation
 ASSUME Mutation \in {"none", "StaleAcquire", "UncountedRead", "EarlyRelease", "Partial",
-                     "FailedEntry", "EarlyDispatch", "DoubleDispatch", "LostRetire", "RunAfterKill"}
+                     "FailedEntry", "EarlyDispatch", "DoubleDispatch", "LostRetire", "RunAfterKill",
+                     "EarlyMove", "UncheckedMove"}
 
 Users == 1..2
+Caller == 0
 Processes == 1..2
 Readers == {"reading", "aborting", "committed"}
 Committed == {"committed", "live"}
 Unstarted == {"pending", "issuing"}
 
-VARIABLES handle, generation, refs, backing, phase, thread, killed, consumed
-vars == <<handle, generation, refs, backing, phase, thread, killed, consumed>>
+VARIABLES handle, generation, refs, backing, phase, thread, killed, consumed, endpoint, wants
+vars == <<handle, generation, refs, backing, phase, thread, killed, consumed, endpoint, wants>>
 
 Init ==
     /\ handle = "open" /\ generation = 1 /\ refs = 1 /\ backing = 1
@@ -20,6 +22,7 @@ Init ==
     /\ thread = [u \in Users |-> [p \in Processes |-> "absent"]]
     /\ killed = {}
     /\ consumed = [u \in Users |-> [p \in Processes |-> 0]]
+    /\ endpoint = {Caller} /\ wants \in {{1}, {1, 2}}
 
 Move(u, state) == phase' = [phase EXCEPT ![u] = state]
 At(u, p, state) == thread' = [thread EXCEPT ![u][p] = state]
@@ -36,16 +39,16 @@ DropReference ==
 
 Close ==
     /\ handle = "open" /\ handle' = "closing"
-    /\ UNCHANGED <<generation, refs, backing, phase, thread, killed, consumed>>
+    /\ UNCHANGED <<endpoint, wants, generation, refs, backing, phase, thread, killed, consumed>>
 
 ReleaseHandle ==
     /\ handle = "closing" /\ handle' = "closed" /\ DropReference
-    /\ UNCHANGED <<phase, thread, killed, consumed>>
+    /\ UNCHANGED <<endpoint, wants, phase, thread, killed, consumed>>
 
 Resolve(u) ==
     /\ phase[u] = "new"
     /\ Move(u, IF handle = "open" THEN "resolved" ELSE "refused")
-    /\ UNCHANGED <<handle, generation, refs, backing, thread, killed, consumed>>
+    /\ UNCHANGED <<endpoint, wants, handle, generation, refs, backing, thread, killed, consumed>>
 
 Acquire(u) ==
     /\ phase[u] = "resolved"
@@ -54,36 +57,45 @@ Acquire(u) ==
             /\ refs' = IF Mutation = "UncountedRead" /\ \E v \in Users: phase[v] \in Readers
                        THEN refs ELSE refs + 1
        ELSE /\ Move(u, "refused") /\ UNCHANGED refs
-    /\ UNCHANGED <<handle, generation, backing, thread, killed, consumed>>
+    /\ UNCHANGED <<endpoint, wants, handle, generation, backing, thread, killed, consumed>>
+
+\* The caller offers one endpoint to every clone that wants it. The first to commit takes it.
+Give(u) == endpoint' = (endpoint \ {Caller}) \cup {u}
 
 Prepare(u, p) ==
     /\ phase[u] = "reading" /\ Installed(u) = 1..(p - 1)
     /\ At(u, p, "pending") /\ backing' = backing + 1
-    /\ UNCHANGED <<handle, generation, refs, phase, killed, consumed>>
+    /\ IF Mutation = "EarlyMove" /\ u \in wants /\ Caller \in endpoint
+       THEN Give(u) ELSE UNCHANGED endpoint
+    /\ UNCHANGED <<wants, handle, generation, refs, phase, killed, consumed>>
 
 Finish(u) ==
     /\ phase[u] = "reading"
     /\ \/ /\ Installed(u) = Processes \/ (Mutation = "Partial" /\ Installed(u) # {})
           /\ Move(u, "committed")
-       \/ /\ Installed(u) # Processes /\ Move(u, "aborting")
-    /\ UNCHANGED <<handle, generation, refs, backing, thread, killed, consumed>>
+          /\ IF u \in wants /\ u \notin endpoint
+             THEN (Caller \in endpoint \/ Mutation = "UncheckedMove") /\ Give(u)
+             ELSE UNCHANGED endpoint
+       \/ /\ Installed(u) # Processes \/ u \in wants
+          /\ Move(u, "aborting") /\ UNCHANGED endpoint
+    /\ UNCHANGED <<wants, handle, generation, refs, backing, thread, killed, consumed>>
 
 \* Taking the token out of its slot and placing the thread on a run queue are separate.
 Take(u, p) ==
     /\ phase[u] = "committed" \/ (Mutation = "EarlyDispatch" /\ phase[u] = "reading")
     /\ thread[u][p] = "pending" /\ Pending(u) \cap (1..(p - 1)) = {}
     /\ At(u, p, "issuing")
-    /\ UNCHANGED <<handle, generation, refs, backing, phase, killed, consumed>>
+    /\ UNCHANGED <<endpoint, wants, handle, generation, refs, backing, phase, killed, consumed>>
 
 Dispatch(u, p) ==
     /\ thread[u][p] = "issuing" \/ (Mutation = "DoubleDispatch" /\ thread[u][p] = "queued")
     /\ Consume(u, p) /\ At(u, p, "queued")
-    /\ UNCHANGED <<handle, generation, refs, backing, phase, killed>>
+    /\ UNCHANGED <<endpoint, wants, handle, generation, refs, backing, phase, killed>>
 
 Discard(u, p) ==
     /\ phase[u] = "aborting" /\ thread[u][p] = "pending"
     /\ Consume(u, p) /\ At(u, p, IF Mutation = "FailedEntry" THEN "queued" ELSE "retired")
-    /\ UNCHANGED <<handle, generation, refs, backing, phase, killed>>
+    /\ UNCHANGED <<endpoint, wants, handle, generation, refs, backing, phase, killed>>
 
 Return(u) ==
     /\ phase[u] \in {"committed", "aborting"}
@@ -92,33 +104,33 @@ Return(u) ==
        THEN /\ Move(u, "live") /\ UNCHANGED killed
        ELSE /\ Move(u, "failed") /\ killed' = killed \cup {u}
     /\ DropReference
-    /\ UNCHANGED <<handle, thread, consumed>>
+    /\ UNCHANGED <<endpoint, wants, handle, thread, consumed>>
 
 Kill(u) ==
     /\ phase[u] \in {"reading", "committed", "live"} /\ u \notin killed
     /\ killed' = killed \cup {u}
     /\ thread' = [thread EXCEPT ![u] =
         [p \in Processes |-> IF thread[u][p] = "user" THEN "stopping" ELSE thread[u][p]]]
-    /\ UNCHANGED <<handle, generation, refs, backing, phase, consumed>>
+    /\ UNCHANGED <<endpoint, wants, handle, generation, refs, backing, phase, consumed>>
 
 Enter(u, p) ==
     /\ thread[u][p] = "queued"
     /\ At(u, p, IF u \in killed /\ Mutation # "RunAfterKill" THEN "retired" ELSE "user")
-    /\ UNCHANGED <<handle, generation, refs, backing, phase, killed, consumed>>
+    /\ UNCHANGED <<endpoint, wants, handle, generation, refs, backing, phase, killed, consumed>>
 
 Retire(u, p) ==
     /\ thread[u][p] \in {"user", "stopping"} /\ At(u, p, "retired")
-    /\ UNCHANGED <<handle, generation, refs, backing, phase, killed, consumed>>
+    /\ UNCHANGED <<endpoint, wants, handle, generation, refs, backing, phase, killed, consumed>>
 
 Unmap(u, p) ==
     /\ thread[u][p] = "retired" /\ At(u, p, "unmapped")
     /\ backing' = IF Mutation = "EarlyRelease" THEN backing - 1 ELSE backing
-    /\ UNCHANGED <<handle, generation, refs, phase, killed, consumed>>
+    /\ UNCHANGED <<endpoint, wants, handle, generation, refs, phase, killed, consumed>>
 
 Flush(u, p) ==
     /\ thread[u][p] = "unmapped" /\ At(u, p, "flushed")
     /\ backing' = IF Mutation = "EarlyRelease" THEN backing ELSE backing - 1
-    /\ UNCHANGED <<handle, generation, refs, phase, killed, consumed>>
+    /\ UNCHANGED <<endpoint, wants, handle, generation, refs, phase, killed, consumed>>
 
 Progress ==
     \/ ReleaseHandle
@@ -156,6 +168,13 @@ ConsumedOnce == \A u \in Users:
     /\ phase[u] \in {"live", "failed"} => Pending(u) = {}
     /\ \A p \in Processes:
         consumed[u][p] = IF p \in (Installed(u) \ Pending(u)) THEN 1 ELSE 0
+
+\* One side holds the endpoint, a refused clone never does, and no thread runs before the move.
+Reconnect ==
+    /\ Cardinality(endpoint) = 1
+    /\ \A u \in Users:
+        /\ u \in endpoint => phase[u] \in Committed
+        /\ u \in wants /\ phase[u] \in Committed => u \in endpoint
 
 Settled(u) ==
     \/ phase[u] = "refused"

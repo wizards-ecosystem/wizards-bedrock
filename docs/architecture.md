@@ -2055,7 +2055,9 @@ self-test name failures for the message only.
 `models/Clone.tla` checks two readers racing the last handle close and immediate slot
 reuse. Both prepare two process threads. A failed restore retires every prepared thread;
 a committed world dispatches each exactly once before it can enter user mode. Kill blocks
-entry, and backing references survive through the last translation flush.
+entry, and backing references survive through the last translation flush. The caller offers one
+endpoint to both: the first clone to commit takes it before its threads run, and a refused one
+leaves it.
 
 `models/Inherited.tla` starts with one sealed executable and two eligible
 descendants. It checks quota refunds, two aliases per child, failed assembly

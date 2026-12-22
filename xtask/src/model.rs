@@ -225,6 +225,8 @@ const RUNS: &[(&str, &str, Option<&str>)] = &[
         Some("ConsumedOnce"),
     ),
     ("Clone.tla", "Clone.lost-retire.cfg", Some("ConsumedOnce")),
+    ("Clone.tla", "Clone.early-move.cfg", Some("Reconnect")),
+    ("Clone.tla", "Clone.unchecked-move.cfg", Some("Reconnect")),
     (
         "Clone.tla",
         "Clone.run-after-kill.cfg",
