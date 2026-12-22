@@ -18,6 +18,14 @@ pub const SECTOR_BYTES: u32 = 512;
 #[verus_verify]
 pub const HEADER_BYTES: usize = 12;
 #[verus_verify]
+pub const DESCRIPTOR_BYTES: usize = 16;
+#[verus_verify]
+pub const RING_INDEX: usize = 2;
+#[verus_verify]
+pub const RING_ELEMENTS: usize = 4;
+#[verus_verify]
+pub const USED_ELEMENT_BYTES: usize = 8;
+#[verus_verify]
 pub const MIN_FRAME: usize = 14;
 #[verus_verify]
 pub const MAX_FRAME: usize = 1514;

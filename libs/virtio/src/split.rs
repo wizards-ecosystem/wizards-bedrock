@@ -1,7 +1,4 @@
-pub const DESCRIPTOR_BYTES: usize = 16;
-pub const RING_INDEX: usize = 2;
-pub const RING_ELEMENTS: usize = 4;
-pub const USED_ELEMENT_BYTES: usize = 8;
+pub use virtio_queue::{DESCRIPTOR_BYTES, RING_ELEMENTS, RING_INDEX, USED_ELEMENT_BYTES};
 
 pub fn descriptor(
     address: u64,

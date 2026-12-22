@@ -1,4 +1,4 @@
-use virtio::block::{FLUSH, READ_ONLY, REQUEST_BYTES, SECTOR_BYTES, STATUS_OK};
+use virtio::block::{FLUSH, READ_ONLY, REQUEST_BYTES, STATUS_OK};
 use virtio::common;
 use virtio::net::{MAX_FRAME, MIN_FRAME};
 use virtio_queue::HEADER_BYTES;
@@ -6,7 +6,8 @@ use virtio_queue::HEADER_BYTES;
 use crate::buffers::{Buffers, MAX_SEGMENTS};
 use crate::pci::{Configuration, Identity};
 use crate::queue::{Broken, Chain, QUEUE_SIZE, Queue};
-use crate::{Effect, GuestMemory, Width};
+use crate::request::{self, BlockAccess, BlockOperation};
+use crate::{Effect, Fault, GuestMemory, Width};
 
 pub(crate) const REGISTER_BYTES: u32 = 256;
 pub(crate) const COMMON_OFFSET: u8 = 0;
@@ -18,7 +19,6 @@ pub(crate) const DEVICE_BYTES: u8 = 0x40;
 
 pub const RECEIVE_QUEUE: u16 = 0;
 pub const TRANSMIT_QUEUE: u16 = 1;
-pub const IDENTITY_BYTES: usize = 20;
 
 const MAX_QUEUES: usize = 2;
 const INDIRECT_DESCRIPTORS: u64 = 1 << 28;
@@ -29,22 +29,13 @@ mod isr {
     pub(super) const CONFIGURATION: u8 = 1 << 1;
 }
 
-mod block {
-    pub(super) const SEGMENT_LIMIT: u64 = 1 << 2;
-    pub(super) const READ: u32 = 0;
-    pub(super) const WRITE: u32 = 1;
-    pub(super) const FLUSH: u32 = 4;
-    pub(super) const IDENTIFY: u32 = 8;
-    pub(super) const STATUS_ERROR: u8 = 1;
-    pub(super) const STATUS_UNSUPPORTED: u8 = 2;
-}
-
+const SEGMENT_LIMIT: u64 = 1 << 2;
 const NETWORK_ADDRESS: u64 = 1 << 5;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BlockAccess {
-    ReadOnly,
-    ReadWrite,
+impl From<Fault> for Broken {
+    fn from(_: Fault) -> Self {
+        Self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,7 +71,7 @@ impl Device {
                         BlockAccess::ReadOnly => READ_ONLY,
                         BlockAccess::ReadWrite => 0,
                     };
-                    FLUSH | block::SEGMENT_LIMIT | read_only
+                    FLUSH | SEGMENT_LIMIT | read_only
                 }
                 Self::Network { .. } => NETWORK_ADDRESS,
                 Self::Entropy => 0,
@@ -101,7 +92,8 @@ impl Device {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Names one request in flight. It is neither copied nor rebuilt, so it finishes at most once.
+#[derive(Debug)]
 pub struct Token {
     device: u8,
     queue: u16,
@@ -118,14 +110,6 @@ impl Token {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BlockOperation {
-    Read { sector: u64, sectors: u32 },
-    Write { sector: u64, sectors: u32 },
-    Flush,
-    Identify,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub enum Work {
     Block(BlockOperation),
@@ -134,7 +118,7 @@ pub enum Work {
     Entropy,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Request {
     pub token: Token,
     pub work: Work,
@@ -174,7 +158,7 @@ impl VirtioDevice {
             driver_feature_select: 0,
             driver_features: 0,
             queue_select: 0,
-            queues: [Queue::RESET; MAX_QUEUES],
+            queues: [Queue::reset(); MAX_QUEUES],
             epoch: 0,
         }
     }
@@ -267,14 +251,14 @@ impl VirtioDevice {
             common::DRIVER_FEATURE => half(self.driver_features, self.driver_feature_select),
             MSIX_AND_QUEUES => pair(common::NO_VECTOR, self.device.queues()),
             STATUS_AND_SELECT => pair(u16::from(self.status), self.queue_select),
-            SIZE_AND_VECTOR => pair(queue.map_or(0, |q| q.size), common::NO_VECTOR),
-            common::QUEUE_ENABLE => queue.map_or(0, |q| u32::from(q.enabled)),
-            common::QUEUE_DESCRIPTORS => address(|q| q.descriptors, 0),
-            DESCRIPTORS_HIGH => address(|q| q.descriptors, 1),
-            common::QUEUE_AVAILABLE => address(|q| q.available, 0),
-            AVAILABLE_HIGH => address(|q| q.available, 1),
-            common::QUEUE_USED => address(|q| q.used, 0),
-            USED_HIGH => address(|q| q.used, 1),
+            SIZE_AND_VECTOR => pair(queue.map_or(0, Queue::size), common::NO_VECTOR),
+            common::QUEUE_ENABLE => queue.map_or(0, |q| u32::from(q.enabled())),
+            common::QUEUE_DESCRIPTORS => address(|q| q.rings().descriptors, 0),
+            DESCRIPTORS_HIGH => address(|q| q.rings().descriptors, 1),
+            common::QUEUE_AVAILABLE => address(|q| q.rings().available, 0),
+            AVAILABLE_HIGH => address(|q| q.rings().available, 1),
+            common::QUEUE_USED => address(|q| q.rings().used, 0),
+            USED_HIGH => address(|q| q.rings().used, 1),
             _ => 0,
         }
     }
@@ -283,7 +267,7 @@ impl VirtioDevice {
         if offset == NOTIFY_OFFSET && width == Width::Word {
             let queue = value as u16;
             let running = self.running();
-            if running && self.queue_mut(queue).is_some_and(|queue| queue.enabled) {
+            if running && self.queue_mut(queue).is_some_and(|queue| queue.enabled()) {
                 return Effect::QueueNotified {
                     device: usize::from(self.slot),
                     queue,
@@ -330,15 +314,15 @@ impl VirtioDevice {
         let negotiated = self.status & common::FEATURES_OK != 0;
         let Some(queue) = self
             .queue_mut(self.queue_select)
-            .filter(|queue| !queue.enabled)
+            .filter(|queue| !queue.enabled())
         else {
             return;
         };
+        let mut rings = queue.rings();
         let (address, base) = match register {
             common::QUEUE_SIZE => {
-                if width == Width::Word && value.is_power_of_two() && value <= u32::from(QUEUE_SIZE)
-                {
-                    queue.size = value as u16;
+                if width == Width::Word {
+                    queue.resize(value as u16);
                 }
                 return;
             }
@@ -349,16 +333,17 @@ impl VirtioDevice {
                 return;
             }
             common::QUEUE_DESCRIPTORS..common::QUEUE_AVAILABLE => {
-                (&mut queue.descriptors, common::QUEUE_DESCRIPTORS)
+                (&mut rings.descriptors, common::QUEUE_DESCRIPTORS)
             }
             common::QUEUE_AVAILABLE..common::QUEUE_USED => {
-                (&mut queue.available, common::QUEUE_AVAILABLE)
+                (&mut rings.available, common::QUEUE_AVAILABLE)
             }
-            _ if register >= common::QUEUE_USED => (&mut queue.used, common::QUEUE_USED),
+            _ if register >= common::QUEUE_USED => (&mut rings.used, common::QUEUE_USED),
             _ => return,
         };
         if width == Width::Long && register.is_multiple_of(4) {
             replace_half(address, (register - base) as u32 / 4, value);
+            queue.place(rings);
         }
     }
 
@@ -372,11 +357,7 @@ impl VirtioDevice {
             if !self.running() {
                 return None;
             }
-            let chain = match self
-                .queue_mut(queue)
-                .filter(|queue| queue.enabled)?
-                .take(memory)
-            {
+            let chain = match self.queue_mut(queue)?.take(memory) {
                 Ok(chain) => chain?,
                 Err(Broken) => {
                     self.fail();
@@ -412,28 +393,22 @@ impl VirtioDevice {
         };
         let (work, data) = match (self.device, queue) {
             (Device::Block { sectors, access }, _) => {
-                let (operation, data) = match read_block(memory, chain, &mut token)? {
-                    Ok(request) => request,
-                    Err(status) => return Ok((token, Err(status))),
-                };
-                let refused = match operation {
-                    BlockOperation::Read {
-                        sector,
-                        sectors: count,
-                    } => !fits(sector, count, data.bytes(), sectors),
-                    BlockOperation::Write {
-                        sector,
-                        sectors: count,
-                    } => {
-                        access == BlockAccess::ReadOnly
-                            || !fits(sector, count, data.bytes(), sectors)
-                    }
-                    BlockOperation::Identify => data.bytes() < IDENTITY_BYTES as u32,
-                    BlockOperation::Flush => false,
-                };
-                if refused {
-                    return Ok((token, Err(block::STATUS_ERROR)));
-                }
+                let Chain {
+                    mut readable,
+                    mut writable,
+                    ..
+                } = chain;
+                let mut header = [0; REQUEST_BYTES as usize];
+                readable.read(memory, 0, &mut header)?;
+                readable.skip(REQUEST_BYTES);
+                token.status = Some(writable.pop_last_byte().ok_or(Broken)?);
+                let header = u128::from_le_bytes(header);
+                let (kind, sector) = (header as u32, (header >> 64) as u64);
+                let (operation, data) =
+                    match request::block(kind, sector, readable, writable, (sectors, access)) {
+                        Ok(request) => request,
+                        Err(status) => return Ok((token, Err(status))),
+                    };
                 if matches!(
                     operation,
                     BlockOperation::Read { .. } | BlockOperation::Identify
@@ -477,14 +452,14 @@ impl VirtioDevice {
         Ok((token, Ok((work, data))))
     }
 
-    pub(crate) fn is_live(&self, token: &Token) -> bool {
+    fn is_live(&self, token: &Token) -> bool {
         token.epoch == self.epoch && self.running()
     }
 
     pub(crate) fn finish(&mut self, memory: &mut impl GuestMemory, token: Token, outcome: Outcome) {
         let (written, status) = match outcome {
             Outcome::Done { written } => (token.prefix + written.min(token.capacity), STATUS_OK),
-            Outcome::Failed => (0, block::STATUS_ERROR),
+            Outcome::Failed => (0, request::STATUS_ERROR),
         };
         self.settle(memory, token, written, status);
     }
@@ -513,51 +488,6 @@ impl VirtioDevice {
 
 // Either work for the monitor or the status that answers the driver at once.
 type Answer = Result<(Work, Buffers), u8>;
-
-fn read_block(
-    memory: &impl GuestMemory,
-    chain: Chain,
-    token: &mut Token,
-) -> Result<Result<(BlockOperation, Buffers), u8>, Broken> {
-    let Chain {
-        mut readable,
-        mut writable,
-        ..
-    } = chain;
-    let mut header = [0; REQUEST_BYTES as usize];
-    readable.read(memory, 0, &mut header)?;
-    readable.skip(REQUEST_BYTES);
-    token.status = Some(writable.pop_last_byte().ok_or(Broken)?);
-    let header = u128::from_le_bytes(header);
-    let sector = (header >> 64) as u64;
-    Ok(match header as u32 {
-        block::READ => Ok((
-            BlockOperation::Read {
-                sector,
-                sectors: writable.bytes() / SECTOR_BYTES,
-            },
-            writable,
-        )),
-        block::WRITE => Ok((
-            BlockOperation::Write {
-                sector,
-                sectors: readable.bytes() / SECTOR_BYTES,
-            },
-            readable,
-        )),
-        block::FLUSH => Ok((BlockOperation::Flush, Buffers::EMPTY)),
-        block::IDENTIFY => Ok((BlockOperation::Identify, writable)),
-        _ => Err(block::STATUS_UNSUPPORTED),
-    })
-}
-
-fn fits(sector: u64, count: u32, bytes: u32, sectors: u64) -> bool {
-    count > 0
-        && bytes.is_multiple_of(SECTOR_BYTES)
-        && sector
-            .checked_add(u64::from(count))
-            .is_some_and(|end| end <= sectors)
-}
 
 fn replace_half(value: &mut u64, select: u32, half: u32) {
     match select {

@@ -1159,11 +1159,12 @@ BAR, but a fixed port keeps its own device. The device kinds are block, network 
 
 After a queue notification the monitor calls `next_request` until it returns nothing. A request
 carries its operation, its data segments and a token. The model consumes the block header and the
-frame header, and answers malformed sector ranges and unsupported commands itself. `finish` takes
-tokens in any order. A reset of the device ends every outstanding token, and `is_live` tells the
-monitor to drop such a request before it writes data. The guest's processor stays stopped while
-`finish` runs. A frame is 14 to 1514 bytes, so a full frame with a VLAN tag is dropped. A chain holds at most 34 segments, and the
-block device advertises 32 for data.
+frame header, and answers malformed sector ranges and unsupported commands itself. `finish` consumes
+the token, so a request finishes at most once, in any order. A token from before a reset of the
+device completes nothing. The guest's processor stays stopped from `next_request` to `finish`. A
+frame is 14 to 1514 bytes, so a full frame with a VLAN tag is dropped. A chain holds at most 34
+segments, and the block device advertises 32 for data. Verus checks the rings, the walk of a chain,
+the mapping of each byte of a request to its guest address, and which disk requests are allowed.
 
 `write_acpi_tables` fills one page that belongs at guest physical `0xe0000`, inside the range the
 boot memory map reserves. Linux scans that range for the root pointer. The page holds the RSDP,

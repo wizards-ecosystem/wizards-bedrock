@@ -66,6 +66,7 @@ dependencies = [
  "pci-config",
  "virtio",
  "virtio-queue",
+ "vstd",
  "x86-pit",
 ]
 

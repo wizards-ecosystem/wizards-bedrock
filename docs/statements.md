@@ -337,8 +337,8 @@ in it.
   A ring index, head, link or indirect table out of range, a loop, or a head that is still in
   flight sets `DEVICE_NEEDS_RESET`, and the device yields no work until the guest resets it. The
   monitor sees a block transfer only when it is a whole number of sectors inside the disk, and
-  never a write to a read-only one. The monitor finishes each token once, and a token from before
-  a device reset completes nothing. A guest can lose its own interrupts, data or progress; it
+  never a write to a read-only one. A token finishes at most once, and one from before a device
+  reset completes nothing. A guest can lose its own interrupts, data or progress; it
   cannot name another box's.
 - **Network of a box.** A box sends frames only under its own address, and receives only frames for
   that address or for broadcast. No frame passes between boxes inside the machine.

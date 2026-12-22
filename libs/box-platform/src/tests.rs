@@ -277,7 +277,6 @@ fn block_requests_finish_out_of_order_through_the_registers() {
         .expect("the buffer is in RAM");
     let done = Outcome::Done { written: 1024 };
     guest.platform.finish(&mut guest.ram, read.token, done);
-    guest.platform.finish(&mut guest.ram, read.token, done);
 
     assert_eq!(guest.ram.take::<1>(DATA + 299), [1]);
     assert_eq!(guest.ram.take::<1>(DATA + 0x800), [2]);
