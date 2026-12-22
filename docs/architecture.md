@@ -1991,7 +1991,7 @@ wants fewer container runs from the killed box than it was given, and accepts no
 - a reseed, a ping and an identity of its own from each clone;
 - a refusal of an order under another key, of a replayed one and of a clone across trust groups.
 
-It prints the time of each clone from its `world-clone` record. With `--microvm` it first boots a
+It prints how long each clone took and how much of that it ran, from its `world-clone` record. With `--microvm` it first boots a
 Firecracker microVM with 128 MiB, the same initramfs and one processor on the same machine, takes a
 full snapshot and prints how long each of sixteen requests to load and resume it takes. The microVM
 runs directly on the host's KVM, one level of virtualisation above a box in the check. On a failure it writes the machine's

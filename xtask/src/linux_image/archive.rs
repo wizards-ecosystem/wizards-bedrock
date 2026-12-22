@@ -45,6 +45,16 @@ fn slice(bytes: &[u8], at: usize, length: usize) -> Result<&[u8]> {
 }
 
 fn number(field: &[u8], radix: u32) -> Result<u32> {
+    const BINARY: u8 = 1 << 7;
+    if let [first, digits @ .., a, b, c, d] = field
+        && first & BINARY != 0
+    {
+        ensure!(
+            *first == BINARY && digits.iter().all(|&digit| digit == 0),
+            "an archive number is too large"
+        );
+        return Ok(u32::from_be_bytes([*a, *b, *c, *d]));
+    }
     let text = core::str::from_utf8(field)?.trim_matches(['\0', ' ']);
     u32::from_str_radix(text, radix).with_context(|| format!("not an archive number: {text:?}"))
 }

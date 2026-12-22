@@ -337,12 +337,12 @@ fn judge(
         clones.len(),
         script.clones
     );
-    let (image, others) = clones.split_at(CLONES.into());
-    println!(
-        "[xtask] box clones from the frozen image (ns) {:?}, then of one to kill and the running box (ns) {:?}",
-        image.iter().map(|clone| clone.elapsed).collect::<Vec<_>>(),
-        others.iter().map(|clone| clone.elapsed).collect::<Vec<_>>(),
-    );
+    for clone in clones {
+        println!(
+            "[xtask] box clone in {} ns, {} ns of them on a processor",
+            clone.elapsed, clone.ran
+        );
+    }
     println!("[xtask] one Linux box booted, {CLONES} clones of it ran");
     Ok(())
 }
