@@ -1,8 +1,10 @@
 use native_abi::ring::{Opcode, Submission, status};
 use native_abi::{Call, PAGE_BYTES, message};
+use net_core::sequence::SequenceNumber;
 use net_core::stack::{self, FRAME_BYTES, Frame, Interface, STORAGE_BYTES, Stack, Storage};
-use net_core::wire::ethernet::MacAddress;
-use net_core::wire::ipv4::Ipv4Address;
+use net_core::wire::ethernet::{self, MacAddress};
+use net_core::wire::ipv4::{self, Ipv4Address};
+use net_core::wire::tcp;
 use witness_rt::{Data, Entry, Ring};
 
 use crate::boot_program::{Failure, Session};
@@ -91,6 +93,17 @@ pub(super) fn draw(session: &mut Session, data: &Data, into: &mut [u8]) -> Resul
 
 pub(super) fn stale(_: stack::Error) -> Failure {
     Failure::Child
+}
+
+// The number after the last byte of a stream that a frame carries, `None` when it carries none.
+pub(super) fn text_end(frame: &[u8]) -> Option<SequenceNumber> {
+    let (_, packet) = ethernet::parse(frame).ok()?;
+    let (addresses, segment) = ipv4::parse(packet).ok()?;
+    let (header, text) = tcp::parse(addresses, segment).ok()?;
+    let length = u32::try_from(text.len())
+        .ok()
+        .filter(|&length| length > 0)?;
+    Some(SequenceNumber(header.sequence).advance(length))
 }
 
 // Answers whether the peer's queue had room.

@@ -71,17 +71,12 @@ impl<'a> Client<'a> {
         Ok(self.is_waiting && self.filled + self.status()?.readable < ANSWER_BYTES)
     }
 
-    // Whether the server took the connection, before which no request leaves.
-    pub(super) fn is_open(&self) -> Result<bool, Failure> {
-        Ok(self.status()?.state != State::SynSent)
-    }
-
     pub(super) fn is_finished(&self) -> Result<bool, Failure> {
         Ok(self.status()?.state == State::TimeWait)
     }
 
-    // Takes what came and asks again if the answer is whole. Answers whether it asked.
-    pub(super) fn step(&mut self, program: &mut BootProgram, now: u64) -> Result<bool, Stop> {
+    // Takes what came and asks again if the answer is whole.
+    pub(super) fn step(&mut self, program: &mut BootProgram, now: u64) -> Result<(), Stop> {
         if self.status()?.end.is_some() {
             return Err(Stop::Found(Report::Reset(self.round)));
         }
@@ -90,7 +85,7 @@ impl<'a> Client<'a> {
             let read = self.stack.read(self.connection, into, self.storage);
             self.filled += read.map_err(stale)?;
             if self.filled < ANSWER_BYTES {
-                return Ok(false);
+                return Ok(());
             }
             if self.answer != self.tally.answer() {
                 return Err(Stop::Found(Report::WrongAnswer(self.round)));
@@ -103,10 +98,9 @@ impl<'a> Client<'a> {
         if self.asked == REQUESTS {
             let ended = self.stack.shutdown(now, self.connection);
             ended.map_err(stale)?;
-            return Ok(false);
+            return Ok(());
         }
-        self.ask(program, now)?;
-        Ok(true)
+        Ok(self.ask(program, now)?)
     }
 
     fn ask(&mut self, program: &mut BootProgram, now: u64) -> Result<(), Failure> {

@@ -2,12 +2,13 @@ use native_abi::replay::{Event, INBOUND_HEADER, RECORD_BYTES, Record};
 use native_abi::ring::{Opcode, Submission, status};
 use native_abi::witness::durable::{Loss, Report};
 use native_abi::{Call, PAGE_BYTES, wait, witness};
+use net_core::sequence::SequenceNumber;
 use net_core::stack::{FRAME_BYTES, Stack, Storage};
 use witness_rt::Entry;
 
 use crate::boot_program::{self, BootGrants, BootProgram, Child, Failure};
 use crate::durable_client::{Client, REQUESTS};
-use crate::durable_link::{STACK_PAGES, draw, place, put_frame, take_frame};
+use crate::durable_link::{STACK_PAGES, draw, place, put_frame, take_frame, text_end};
 use crate::recording::{FROZEN_FRAMES, digest};
 use crate::replaying::{self, Log, Run, Shape, end, parked, replay_from, start};
 use crate::{GATEWAY, SERVER};
@@ -169,7 +170,7 @@ fn lose_once(
         placed: 0,
         logged: 0,
         needed: 0,
-        is_asking: false,
+        sent_to: None,
         lost_after: 1 + (drawn >> u32::BITS) as u32 % (REQUESTS - STEPS as u32),
         steps: drawn % STEPS,
         lost: None,
@@ -228,12 +229,12 @@ struct Gateway<'a> {
     // The length of a client's frame that the last world had no room for.
     held: Option<usize>,
     copied: u64,
-    // Frames the primary was given, those the copied log holds, and those of the last request.
+    // Frames the primary was given, those the copied log holds, and those up to the first that held
+    // the last byte sent so far. An acknowledgement or an ARP reply may follow that one.
     placed: u32,
     logged: u32,
     needed: u32,
-    // Part of the last request is not placed yet, so `needed` is still that of the one before.
-    is_asking: bool,
+    sent_to: Option<SequenceNumber>,
     lost_after: u32,
     steps: u64,
     lost: Option<Loss>,
@@ -252,7 +253,7 @@ impl Gateway<'_> {
         let mut arriving = [0; FRAME_BYTES];
         loop {
             let now = self.now(until)?;
-            self.is_asking |= self.client.step(self.program, now)?;
+            self.client.step(self.program, now)?;
             loop {
                 if self.held.is_none() {
                     self.held = self.client.transmit(now, &mut sending);
@@ -264,14 +265,16 @@ impl Gateway<'_> {
                 }
                 self.held = None;
                 self.placed += 1;
+                if let Some(end) = text_end(&sending[..length])
+                    && self.sent_to.is_none_or(|sent_to| sent_to.is_before(end))
+                {
+                    self.sent_to = Some(end);
+                    self.needed = self.placed;
+                }
                 self.may_lose(None)?;
             }
             if self.held.is_none() && self.client.is_finished()? {
                 return Ok(());
-            }
-            if self.is_asking && self.held.is_none() && self.client.is_open()? {
-                self.needed = self.placed;
-                self.is_asking = false;
             }
             self.follow()?;
             while waits_for_log && self.lost.is_none() && self.logged < self.placed {
