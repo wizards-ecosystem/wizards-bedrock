@@ -2250,23 +2250,24 @@ again what it holds. A link that breaks is not opened again in that term. A mach
 does not follow yet then begins again with a new identity and the same address.
 
 **A wrong copy.** Each part of a snapshot names the digest the holder found. A standby that finds
-another drops the snapshot and ends the link before it relies on it, so what it has stays the base and
-the log since, which are right. The holder compares what the standby answers too. If that differs, it
-ends the link and claims at once, since its world is the one the clients saw. A standby whose replay
-and snapshot differ, or whose replay leaves the log, drops its copy and begins again with a new
-identity. One that has claimed cannot, because the next term may already be granted to the identity it
-has. It reports that and stops, and the service stops with it if the term is its own.
+another drops the snapshot and ends the link before it relies on it, so what it has stays the base
+and the log since, which are right. The holder compares what the standby answers too. If that
+differs, it ends the link and claims at once, since its world is the one the clients saw. A standby
+whose replay and snapshot differ, or whose replay leaves the log, drops its copy and begins again
+with a new identity. One that has claimed cannot, because the next term may already be granted to
+the identity it has. It reports that and stops, and the service stops with it if the term is its
+own.
 
 **Suspicion.** The holder and a standby that follows each say something at least every 200 ms. A
 standby claims after 2 seconds without a word. A primary claims after 3 seconds, or when a frame has
 waited that long for its acknowledgement, so of two that lost only the link the standby asks first.
-Each looks at the link before it judges. A joiner is silent while it imports, so it has 30 seconds, and each part of a
-snapshot that its stack acknowledges counts as a word. Nothing else waits for it: the holder drops a
-joiner that keeps the world at a checkpoint or lets the kept log grow to 6 MiB, and one that was
-silent for 3 seconds when another comes. On its own grant a standby cuts its kept log to what it
-told the primary it holds, takes its replay to the end of that, calls `LogTakeOver`, announces the
-address and serves alone. The lost holder may have asked for a checkpoint already, so the new one
-looks each millisecond whether its world is parked until it had its first.
+Each looks at the link before it judges. A joiner is silent while it imports, so it has 30 seconds,
+and each part of a snapshot that its stack acknowledges counts as a word. Nothing else waits for it:
+the holder drops a joiner that keeps the world at a checkpoint or lets the kept log grow to 6 MiB,
+and one that was silent for 3 seconds when another comes. On its own grant a standby cuts its kept
+log to what it told the primary it holds, takes its replay to the end of that, calls `LogTakeOver`,
+announces the address and serves alone. The lost holder may have asked for a checkpoint already, so
+the new one looks each millisecond whether its world is parked until it had its first.
 
 **The address.** A frame that an earlier holder sends late, or a lost announcement, can turn a switch
 to the wrong machine. So a holder with a live world announces the service's address each second and
