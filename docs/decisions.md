@@ -853,6 +853,10 @@ number and is added here, as one entry or as an amending id on the entry it chan
   its own for the case where a thread sleeps in `RingWait` while another submits. Three operations
   had that gap. The cost is one atomic add, one swap and a look at the wait list for each operation
   left pending.
+- **D-1022** `RingWait` takes the completion tail its caller last read and returns at once when it
+  has moved. The end of a process, a kill and a file open post from another thread, so a program
+  waiting for two of them could read the tail, miss a completion and sleep until the other. Polling
+  with a timer was the alternative.
 
 ## Processes
 
@@ -2160,6 +2164,35 @@ number and is added here, as one entry or as an amending id on the entry it chan
   peer could read one limit by using up the other and so find which ports are bound. A datagram
   whose neighbour is silent holds back no other, and at most 16 addresses are asked for at once, so
   forged peers cannot push out the real ones.
+- **D-1012** A shared ring has a sleeping word for each side, and each header line is written by one
+  side only. A program blocked on a full ring can then sleep as well as one blocked on an empty one,
+  and its peer raises it once. The geometry is compiled into both sides and never read from memory.
+- **D-1013** Shared memory is reached by aligned 32-bit loads and stores and bulk copies in
+  assembly, in an address window of its own from 2 to 3 GiB. A race with a hostile peer is then not
+  a data race in the language, and no image, first stack or kernel placement lies there.
+- **D-1014** A frame lost to a full ring is counted in that ring's header by its producer, so the
+  stack reads the count without a message or a kernel call. A frame for no tenant is dropped
+  uncounted, because it belongs to nobody.
+- **D-1015** The streaming VirtIO queue gives each network buffer its own state and takes buffers
+  back in any order, so one slow frame no longer holds a batch. It ignores the used length of a
+  transmit, drops a runt receive, and ends on a receive that is longer than its buffer or shorter
+  than its header.
+- **D-1016** Refines D-940. The box driver and the network driver share one adapter for each card,
+  one start and one handover, and the entry thread ends after the handover. A thread left in
+  `EventWait` would wake on every raise.
+- **D-1017** The network driver sleeps in one `RingWait` with a `NetworkInterrupt` and an
+  `EventRead` both pending, and each names the last count its own completion returned. A count taken
+  from the doorbell call could hide an arrival. The cost is one empty pass at the start.
+- **D-1018** With no room on the card the driver waits for the card alone and leaves the stack's
+  ring as it is, because a stack with frames queued cannot help and its raises would be wasted.
+- **D-1019** A bad index, length or message kind ends the side that finds it. The supervisor then
+  retires both worlds, names on the console which side ended and takes its exit status. It does not
+  restart them, because no caller needs that yet.
+- **D-1020** The supervisor sends one tenant table in one format to the driver and the stack, and
+  their greeting makes them agree on the version and the tenant count. Eight tenants is the limit,
+  which fixes the message size.
+- **D-1021** The image builder checks the form of all three witness binaries on every build, so a
+  program with no run command yet cannot rot.
 
 ## Extensions
 
