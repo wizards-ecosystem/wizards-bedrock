@@ -1,7 +1,7 @@
 use core::fmt::Write;
 use core::panic::PanicInfo;
 
-use panic_record::write_record;
+use panic_record::{COMPLETE_LINE, write_record};
 use wost::arch::current::{cpu, task};
 
 use crate::{crash, dev, theme, thread};
@@ -17,9 +17,13 @@ fn report(info: &PanicInfo<'_>) -> ! {
     } else {
         thread::current_name()
     };
-    crash::record(thread, info);
+    // A second fault while storing ends the report, so what serial can show goes out first.
     dev::try_with_uart(|uart| {
         let _ = write_record(uart, thread, info);
+    });
+    crash::record(thread, info);
+    dev::try_with_uart(|uart| {
+        let _ = writeln!(uart, "{COMPLETE_LINE}");
     });
 
     dev::try_with_console(|console| {

@@ -9,7 +9,7 @@ use crate::terminal::Console;
 
 const MAPPED: u64 = 0x4000_0000;
 
-// Prints the text of the last boot's panic if there is a console, and returns its SHA-256.
+// Prints the text of an earlier boot's panic if there is a console, and returns its SHA-256.
 pub(super) fn show(program: &mut BootProgram, object: u64) -> Result<[u8; 32], Failure> {
     let mut length = [0; TEXT_AT];
     program.session.map(0, object, MAPPED, 1, 0)?;
@@ -23,7 +23,7 @@ pub(super) fn show(program: &mut BootProgram, object: u64) -> Result<[u8; 32], F
 
     program.session.map(0, object, MAPPED, pages, 0)?;
     let mut hasher = Hasher::new();
-    print(program, "The last boot ended in a kernel panic:\n")?;
+    print(program, "An earlier boot ended in a kernel panic:\n")?;
     let mut at = TEXT_AT;
     while at < end {
         let mut chunk = [0; CONSOLE_BYTES];

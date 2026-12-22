@@ -13,7 +13,8 @@ pub use stored::{Stored, store};
 
 pub const OPEN_PREFIX: &str = "[error] KERNEL PANIC on thread '";
 
-const COMPLETE_MARKER: &str = "panic: terminal record complete v1";
+// The last line the reporter writes to serial, after the panic is stored.
+pub const COMPLETE_LINE: &str = "[error] panic: terminal record complete v1";
 
 #[derive(Debug)]
 struct SingleLine<'writer, W: fmt::Write> {
@@ -61,8 +62,7 @@ pub fn write_record(
         let mut record = SingleLine::new(&mut *writer);
         write!(record, "{OPEN_PREFIX}{thread}': {body}")?;
     }
-    writer.write_char('\n')?;
-    writeln!(writer, "[error] {COMPLETE_MARKER}")
+    writer.write_char('\n')
 }
 
 #[cfg(test)]

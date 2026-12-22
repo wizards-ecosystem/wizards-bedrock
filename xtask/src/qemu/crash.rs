@@ -4,7 +4,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail, ensure};
 use boot_record::{Record, RecoveredPanic};
 use native_abi::witness::{LOADER_AGREED, crash_log};
-use panic_record::OPEN_PREFIX;
+use panic_record::{COMPLETE_LINE, OPEN_PREFIX};
 
 use super::serial::{read_record, require_no_panic};
 use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Remapping};
@@ -34,11 +34,15 @@ pub(crate) fn crash_log_check(run: &RunDirectory) -> Result<()> {
 // The panic as the kernel stores it: the serial record without its level and completion.
 fn until_panic(machine: &mut Machine) -> Result<String> {
     let deadline = Instant::now() + BOOT_TIMEOUT;
+    let mut text = None;
     loop {
-        let line = next_line(machine, deadline, "panic")?;
+        let line = next_line(machine, deadline, "store its panic")?;
         if let Some((_, rest)) = line.split_once(OPEN_PREFIX) {
             ensure!(rest.contains(PROBE), "an unexpected panic: {line}");
-            return Ok(format!("thread '{rest}"));
+            text = Some(format!("thread '{rest}"));
+        }
+        if line == COMPLETE_LINE {
+            return text.context("the panic record ended before it began");
         }
         ensure!(
             !matches!(read_record(&line)?, Some(Record::RecoveredPanic(_))),

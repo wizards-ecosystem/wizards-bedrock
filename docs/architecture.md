@@ -626,21 +626,24 @@ and clear the held-rank words; otherwise no lock is forced. Then it calls the ke
 reporter (`kernel/src/panic.rs`) uses `try_lock` only, writes a framed record (`libs/panic-record`)
 to serial and a panic screen to the console, and halts the machine.
 
-Before serial, the reporter stores the panic in the crash log (`kernel/src/crash.rs`). It takes the
-region with one atomic swap, so it waits for nothing, allocates nothing, maps nothing and touches no
-device. The stored form (`panic_record::store`) is a SHA-256 digest, a magic, a version, a length, a
-sequence number and the thread and message on one line of printable ASCII, cut at the end of the
-region. The digest covers everything after it, so a store that a second fault or a reset cut short
-reads as no record. `commit` writes every line of the region back with `CLFLUSH` and a fence,
-because an INIT keeps the caches but a platform reset discards them. The record survives a reset
-that keeps memory powered and firmware that leaves the region alone, and nothing more.
+After the serial record and before its closing line, the reporter stores the panic in the crash log
+(`kernel/src/crash.rs`), so a second fault while storing still leaves the panic on serial and the
+closing line means that the store has ended. It takes the region with one atomic swap, so it waits
+for nothing, allocates nothing, maps nothing and touches no device. The stored form
+(`panic_record::store`) is a SHA-256 digest, a magic, a version, a length, a sequence number and the
+thread and message on one line of printable ASCII, cut at the end of the region. The digest covers
+everything after it, so a store that a second fault or a reset cut short reads as no record.
+`commit` writes every line of the region back with `CLFLUSH` and a fence, because an INIT keeps the
+caches but a platform reset discards them. The record survives a reset that keeps memory powered and
+firmware that leaves the region alone, and nothing more.
 
 The next boot treats the region as hostile bytes. Anything but a complete record is no record. A
 good one is written as a `recovered-panic` boot record and a `crash-log:` line and copied for ring 3
 (section 7). The region is then cleared, and only then can this boot's panics be stored. A panic
 before that point leaves the earlier record for the next boot. One after it replaces the earlier
-record, which by then is only in the serial log. The sequence number grows by one for each boot in a
-row that ended in a panic.
+record, which by then is only in the serial log. So the recovered panic is the latest one stored,
+which need not be the last boot's. The sequence number grows by one for each stored panic and starts
+again at 1 after a boot that stored none.
 
 The TSC is the clock and the local APIC timer is a one-shot alarm (`kernel/src/time.rs`). The alarm
 is armed only for the next slice end, sleeper deadline or world clock refresh, so an idle kernel

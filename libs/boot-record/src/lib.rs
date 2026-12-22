@@ -79,8 +79,8 @@ pub struct WorldClone {
     pub ran: u64,
 }
 
-// The panic of an earlier boot, read back from memory. `sequence` counts from 1 and grows by one
-// for each boot in a row that ended in one.
+// The latest stored panic, read back from memory. `sequence` counts the panics stored since the
+// last boot that stored none.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RecoveredPanic {
     pub sequence: u64,
