@@ -599,6 +599,17 @@ reused, whatever messages are lost, repeated, delayed or reordered.
 - **Messages.** A decoder accepts exactly the bytes an encoder writes for some value and refuses all
   others without a panic. A message's length is bounded before the receiver waits for it. The bytes
   of a snapshot or a log are never printed.
+- **`bedrock-takeover`.** The driver's ring gets a frame from the service's address only from the queue
+  of withheld frames, and only when `Member::release` allows the position it was queued with. That
+  position was read after the frame was taken from the world, so it is past every record the frame
+  depends on. Each position the program compares or sends is the end of a whole record. The queue
+  keeps the order of the frames.
+- **Its copy.** The kept log is the world's log, byte for byte, from the `Start` of its base on. A
+  machine replaces a base only with a snapshot whose `Start` the kept log holds. With a standby, the
+  holder first has the standby's digest of that snapshot, equal to its own.
+- **Its room.** A world that is asked for a checkpoint gets no more frames until it was there, and the
+  kept log then has room for more than it can still write. No standby and no peer can use up that
+  room, and a kernel's log that is full makes the world wait and loses nothing.
 
 ## Extensions
 

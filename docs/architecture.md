@@ -2141,7 +2141,7 @@ them at its start, and nobody reads them again.
 
 `libs/takeover` decides which machine answers for a recorded world when the one that runs it may be
 lost. It holds no clock, no address and no input or output: each call takes a message or a log
-position and answers from a few words of state. No program calls it yet.
+position and answers from a few words of state. `bedrock-takeover`, below, is the program that calls it.
 
 A `Member` is one machine. Its role is the only thing that says whether a frame may go out.
 
@@ -2200,6 +2200,73 @@ datagram of 32 bytes each. The link between two machines carries framed messages
 but `Hello` name their term. A decoder accepts exactly what an encoder writes. The forms carry no
 secret and no signature, and a log holds the world's key, so the machines and the arbiter need a
 network of their own.
+
+#### The program both machines run
+
+`witness/ring3` builds `bedrock-takeover` from `src/takeover_service.rs`. Every machine runs it, and
+together they keep one recorded world, the TCP server of `durable_server.rs`, through the loss of
+either. One program in the root world does the work and starts the rest: the card's driver in a
+fenced world, as `bedrock-network` does, the recorded world, and for each report a program that ends
+with it. The driver has two receivers. One is the service's address, 10.77.0.2, whose frames go to
+the recorded world. The other is the machine's own address, made of the first two bytes of its
+identity, where `net-core` runs the arbiter's datagrams and the link, one TCP connection to port
+7100 of the holder.
+
+**One copy.** Every machine that holds the world, live or not, holds the same two things. The base is
+a snapshot and where its `Start` lies in the whole log. The kept log (`takeover_history.rs`) is every
+byte from there on, 8 MiB at most, in the program's own memory. A holder moves each new byte of the
+kernel's log there and gives the kernel the room back at once. A standby puts what it receives there.
+A joiner, a standby that starts its replay late and the check at the end all begin from these two.
+All records pass the decoder of `native_abi::replay` as they come in, so the program knows where each
+whole one ends.
+
+**A frame out.** The program takes a frame from the world, then reads the log's position, copies the
+log up to there and queues the frame with that position. A frame leaves the queue for the card only
+when `Member::release` allows its position. The ARP announcement of a new holder takes the same way.
+The queue has 64 places, and a frame that finds none is lost as on a wire.
+
+**Checkpoints.** Once the kept log is 1 MiB long the holder leaves arriving frames on the driver's
+ring and sends the server an empty message. The server answers with an empty message and goes to a
+checkpoint. The holder freezes the world, copies the log's end, where the `Start` will lie, takes a
+snapshot and lets the world go on. If there is a standby, it gets the snapshot as an increment over
+the base, in parts that go out only while no log byte waits, and answers with its digest. Then the
+snapshot is the new base on both, and the log before it is dropped. A holder without a standby does so
+as soon as the world has sent something again. So the world's last checkpoint never becomes the base,
+and the replay at the end always runs from an earlier one.
+
+**Room.** Between its last frame in and the checkpoint a world can log no more than about 100 KiB: the
+at most 16 frames its channel holds, the empty message, and after each of them one window of answers.
+The kept log takes 1 MiB before a checkpoint is asked for. Frames also stay on the ring while less
+than 1 MiB of it is free, whatever a standby does. The kernel's log object has 4 MiB, and a world that
+fills it waits.
+
+**A standby.** It is drawn at each joining whether a standby replays the log as it receives it or only
+keeps it. The first asks for less time at a takeover and checks each checkpoint twice, by its own
+replay and by the snapshot it was sent. The holder sends its base and the kept log, and pairs when the
+joiner has the base with the same digest and lacks at most 64 KiB. After that message the joiner says
+again what it holds. A link that breaks is not opened again in that term. A machine that joined but
+does not follow yet then begins again with a new identity and the same address.
+
+**Suspicion.** Either side says something at least every 200 ms. A standby claims after 2 seconds
+without a word. A primary claims after 3 seconds, or when a frame has waited that long, so of two that
+lost only the link the standby asks first. On its own grant a standby cuts its kept log to what it
+told the primary it holds, takes its replay to the end of that, calls `LogTakeOver`, announces the
+address and serves alone. The lost holder may have asked for a checkpoint already, so the new one
+looks each millisecond whether its world is parked until it had its first.
+
+**The end.** When the server has ended and no frame of it waits, its holder replays base and kept log
+and reports the digest at the last checkpoint, which must be the one it reported before.
+
+**The loop.** One thread does all of this and sleeps in one batch of requests: the driver's event, the
+world's channel, its log and the nearest deadline. It cancels what is left of the batch before it
+does anything else, so nothing is pending on its ring while it works. Snapshots, digests, exports and
+imports run in the same thread, because only the process that made a snapshot can use it. Frames wait
+for them.
+
+A message from the link that is malformed, of another term or out of order ends the link. Whatever
+else a call refuses ends the program with a report that names the call, and the machine is then
+silent. That includes `WorldImport` on a processor of another kind, which cannot be a standby for
+this holder.
 
 ### The form of an extension
 
@@ -3446,12 +3513,11 @@ The world that took over has no standby, so its frames are released at once. A b
 gateway with a `native_abi::witness::durable` status that names it and the round.
 
 `cargo xtask takeover-check` is outside the gate and needs a Linux host with KVM. It builds one image
-with the kernel's `qemu-kvm` feature and the program `bedrock-takeover`, which `witness/ring3` does
-not have yet, so the check ends at the build until then. `tools/qemu/network-tap.py` makes a user,
-network and PID namespace with one TAP interface at 10.77.0.1/16, and xtask runs itself again inside
-it (`xtask/src/qemu/takeover.rs`). The machines are children of that process, which is the first of
-the PID namespace. When it or the xtask that started it ends in any way, the kernel kills them all,
-also one that is stopped.
+with the kernel's `qemu-kvm` feature and the program `bedrock-takeover`, which every machine runs.
+`tools/qemu/network-tap.py` makes a user, network and PID namespace with one TAP interface at
+10.77.0.1/16, and xtask runs itself again inside it (`xtask/src/qemu/takeover.rs`). The machines are
+children of that process, which is the first of the PID namespace. When it or the xtask that started
+it ends in any way, the kernel kills them all, also one that is stopped.
 
 - **Hub.** Each machine's card is a `-netdev dgram` on two loopback ports. The hub (`takeover/hub.rs`)
   forwards frames between the machines and the TAP interface one at a time and learns where an address
