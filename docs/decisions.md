@@ -836,6 +836,18 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-530** An `ArenaFrame` can back a shared mapping, so the ring page and buffer 0 are frames of
   the process's world. The mapping keeps the frame alive through the same keepalive a shared run
   uses until mapping records replace it.
+- **D-981** One process's event count can be named by a handle and raised from another world.
+  `EventOpen` gives a process a handle to its own event with `DUPLICATE TRANSFER WRITE`. The handle
+  is a weak name that may enter any world, and `EventRaise` through it returns no count. A raise
+  wakes one thread per wait queue, and that thread wakes the others in its own context, so the
+  raiser's cost does not depend on how many threads the target parked. `EventRead` waits for the
+  same count on the ring, and checks the count and takes its pending slot under the lock an advance
+  takes next. A service can then sleep in one place for every client and queue, without a pending
+  read for each. Amends D-852, whose count was process-local.
+- **D-982** An event handle cannot be withdrawn while its process lives, and raises are not limited
+  in rate, because the holder pays for them and the process's wakes are bounded by its own waits. A
+  process that holds an event handle cannot be captured in a snapshot, since the name would mean
+  another process in the copy.
 
 ## Processes
 
