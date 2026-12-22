@@ -1745,18 +1745,30 @@ image's feature set but never enters a guest.
 `libs/linux-boot` plans how a Linux kernel enters a guest through the 64-bit boot protocol entry.
 It accepts a relocatable x86-64 bzImage with boot protocol 2.12 to 2.15, a high-loaded 64-bit
 entry and a power-of-two kernel alignment. Guest RAM must be page-aligned, above 1 MiB and at most
-3 GiB. The crate has no EFI handover, follows no setup-data links and loads no separate initrd.
+3 GiB. The crate has no EFI handover and follows no setup-data links in the image.
 The protected-mode body, without the setup sectors, goes to the lowest address aligned to the
 kernel alignment at or above both 1 MiB and the image's preferred address. The image's whole
 `init_size` window from there must fit below the end of RAM and below 4 GiB. The guest low pages
 are fixed in `libs/linux-boot/src/layout.rs`: page 0 is unused, the zero page is at `0x1000`, the
-command page at `0x2000`, the boot GDT at `0x3000` and five identity-table pages run from `0x4000`
-to `0x9000`. `stage_boot` writes the zero page and the command page into caller pages. The zero
-page carries the image's setup header with `realmode_swtch`, the initrd and heap fields, the
-hardware subarchitecture and `setup_data` cleared. It sets loader type `0xff`, `code32_start`,
-the command-line pointer and a four-entry E820 map. That map reserves `0` to
-`0x9000`, gives `0x9000` to `0xa0000` as RAM, reserves `0xa0000` to 1 MiB and gives 1 MiB to the
-end of guest RAM as RAM. The command line holds no NUL and fits both the image's `cmdline_size` and
+command page at `0x2000`, the boot GDT at `0x3000`, five identity-table pages run from `0x4000`
+to `0x9000` and the setup-data page is at `0x9000`. `stage_boot` takes a `BootRequest` and writes
+the zero page, the command page and the setup-data page into the caller's `BootPages`. The zero
+page carries the image's setup header with `realmode_swtch`, the heap fields and the hardware
+subarchitecture cleared. It sets loader type `0xff`, `code32_start`, the command-line pointer, the
+initrd's address and size, the head of the setup-data list and an E820 map. That map reserves `0`
+to `0xa000`, gives `0xa000` to `0xa0000` as RAM, reserves `0xa0000` to 1 MiB and gives 1 MiB to the
+end of guest RAM as RAM.
+
+An initrd, when its size is not zero, goes to the highest page-aligned address that ends at or
+below both the end of RAM and the image's `initrd_addr_max`. It must start at or above the end of
+the kernel's `init_size` window. The caller can name a page-aligned range for ACPI tables and the
+address of their root pointer inside it. The range lies in one E820 region above the boot pages,
+clear of the kernel window. The map reserves it, `acpi_rsdp_addr` carries the root pointer, and an
+initrd that would overlap the range goes below it. The setup-data page holds one `SETUP_RNG_SEED`
+node with the caller's 32-byte seed, which Linux mixes into its random pool and erases. Each guest
+needs its own secret seed. The caller writes the initrd and the tables.
+
+The command line holds no NUL and fits both the image's `cmdline_size` and
 the page with its terminating NUL. The boot GDT page takes a flat 64-bit code descriptor at
 selector `0x10` and a flat data descriptor at `0x18`, with limit `0x1f`. The crate names both
 descriptors and writes no GDT page. `write_identity_tables` fills one
@@ -1764,9 +1776,37 @@ PML4, one PDPT and three page directories. They identity-map guest physical 0 up
 RAM rounded up to 2 MiB, using only 2 MiB supervisor read-write leaves. A directory that RAM does
 not reach stays empty and its PDPT entry stays not-present. The entry state is RIP at the
 kernel's load address plus `0x200`, RSI at the zero page, CR3 at `0x4000` and RFLAGS `0x2`.
-`stage_boot` checks everything before its first write, so a refusal leaves both pages unchanged.
-`cargo xtask linux-image-plan <bzImage> <RAM-MiB> [CMDLINE]` stages an image on the host and
-prints this plan. Nothing in the kernel loads a guest from it.
+`stage_boot` checks everything before its first write, so a refusal leaves every page unchanged.
+`cargo xtask linux-image-plan <bzImage> <RAM-MiB> [CMDLINE [INITRAMFS]]` stages an image on the
+host and prints this plan. Nothing in the kernel loads a guest from it.
+
+`cargo xtask linux-image` writes the reference image to `target/linux/`: `vmlinuz`, `initramfs` and
+`root.img`. `supply-chain/linux-image.txt` pins each input by URL and SHA-256. `curl` downloads an
+input into `target/linux-inputs/` once, and every run refuses one whose digest differs. The same
+inputs give the same bytes on any host. `vmlinuz` is Alpine's stock virtual-machine kernel. The
+initramfs is a newc cpio holding busybox, its C library, `/init` and the modules for virtio block,
+network and entropy devices, squashfs and overlayfs, in load order. The virtio PCI and generation
+identifier drivers are built into that kernel. `/init` mounts the first virtio block device
+read-only, puts a tmpfs overlay over it and starts `/usr/sbin/box` as process 1. `root.img` is an
+uncompressed squashfs holding the Alpine userland, `crun`, `jq`, that script and one small OCI image
+layout.
+
+The guest scripts are in `xtask/src/linux_image/guest/`. `box` turns off terminal echo, prints
+`box: ready` on `ttyS0` and then reads one command per line. The output of a tool may precede the
+answer, and the answer is one line that starts with `box: `.
+
+| Command | Does | Answer |
+|---|---|---|
+| `id` | draws 16 bytes from `/dev/urandom` at its first use and keeps them until power off | `box: id HEX` |
+| `net ADDRESS PEER` | gives `eth0` the address with a route to the peer and pings the peer once | `box: net ok` or `failed` |
+| `disk` | hashes the block device's first MiB past the page cache, then writes 1 MiB to the overlay and reads it back | `box: disk SHA256 ok` or `failed` |
+| `run` | unpacks the stored OCI image into a bundle and runs it with `crun` | `box: run ok` or `failed` |
+| `reseed` | looks in the kernel log for a reseed after a virtual machine fork | `box: reseed yes` or `no` |
+| `off` | powers the machine off | `box: off` |
+
+Any other line answers `box: unknown command`. Because `id` draws late, copies of a box frozen
+before its first `id` each draw their own value. `run` takes tar and gzip layers with whiteouts and
+the image's command, environment, directory and numeric user; it fails on a user given by name.
 
 The `selftest` feature builds the in-kernel checks in `kernel/src/selftest.rs`. They write a
 serial verdict and signal QEMU through its `isa-debug-exit` port. The shipped kernel omits them.

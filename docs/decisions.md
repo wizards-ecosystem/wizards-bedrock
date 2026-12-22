@@ -1900,6 +1900,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
   by 2 MiB pages. The decompressor reads the BIOS data area and places its trampoline in low
   memory while it still runs on the loader's tables, before it installs its own. Tables that map
   only the boot pages and the kernel window gain nothing, because the guest owns all of its RAM.
+- **D-922** The reference image's root is squashfs with every block stored uncompressed, written by
+  `xtask`. The kernel and its modules come from Alpine's netboot release directory, which keeps every
+  point release, while the package mirror drops a superseded `linux-virt` package. The modules
+  published there include squashfs but neither erofs nor ext4. The format is read-only by
+  construction, and stored blocks need no compressor in `xtask` and no inflation in the guest.
+  `crun` and `jq` are the static binaries of their projects' tagged releases for the same reason.
 
 ## Build, gate and release
 

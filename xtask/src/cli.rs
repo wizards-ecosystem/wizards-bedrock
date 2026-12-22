@@ -35,7 +35,8 @@ CHECK TASKS:
 NOT IN CI:
     world-check       qualify sixteen world clones and an NVMe resume on both block sizes
     world-probe       run the same functional checks and report times without qualification
-    linux-image-plan <bzImage> <RAM-MiB> [CMDLINE]
+    linux-image       build target/linux/ from pinned downloads: vmlinuz, initramfs, root.img
+    linux-image-plan <bzImage> <RAM-MiB> [CMDLINE [INITRAMFS]]
                       plan a Linux kernel load and stage its boot parameters
     vmx-smoke         run an opt-in nested VMX exit witness under KVM
     ipc-bench         generate a channel throughput machine, or run it in QEMU with --
@@ -106,10 +107,12 @@ pub enum Task {
     },
     WorldProbe,
     VmxSmoke,
+    LinuxImage,
     LinuxImagePlan {
         image: PathBuf,
         ram_mib: u32,
         command_line: String,
+        initramfs: Option<PathBuf>,
     },
     Vmware {
         kernel: Kernel,
@@ -176,9 +179,10 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
     }
 
     if name == "linux-image-plan" {
-        return match (args.next(), args.next(), args.next(), args.next()) {
-            (Some(help), None, None, None) if help == "--help" || help == "-h" => Ok(Task::Help),
-            (Some(image), Some(size), command_line, None) => {
+        let [image, size, command_line, initramfs, extra] = core::array::from_fn(|_| args.next());
+        return match (image, size, extra) {
+            (Some(help), None, None) if help == "--help" || help == "-h" => Ok(Task::Help),
+            (Some(image), Some(size), None) => {
                 let ram_mib = size
                     .to_str()
                     .and_then(|size| size.parse::<u32>().ok())
@@ -194,9 +198,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Task> {
                     image: image.into(),
                     ram_mib,
                     command_line,
+                    initramfs: initramfs.map(PathBuf::from),
                 })
             }
-            _ => bail!("usage: cargo xtask linux-image-plan <bzImage> <RAM-MiB> [CMDLINE]"),
+            _ => bail!(
+                "usage: cargo xtask linux-image-plan <bzImage> <RAM-MiB> [CMDLINE [INITRAMFS]]"
+            ),
         };
     }
 
@@ -314,6 +321,7 @@ fn task_named(name: &str, options: Options) -> Result<Task> {
         "store-check" => Task::StoreCheck,
         "world-check" => Task::WorldCheck { kvm: options.kvm },
         "world-probe" => Task::WorldProbe,
+        "linux-image" => Task::LinuxImage,
         "vmx-smoke" => Task::VmxSmoke,
         "vmware" => Task::Vmware { kernel },
         "qualify-vmware" => Task::QualifyVmware { kernel },

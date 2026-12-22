@@ -14,7 +14,10 @@ mod layout;
 mod offset;
 mod paging;
 
-pub use boot_params::{BootError, STAGING_PREFIX_BYTES, StagedBoot, stage_boot};
+pub use boot_params::{
+    AcpiTables, BootError, BootPages, BootRequest, RNG_SEED_BYTES, STAGING_PREFIX_BYTES,
+    StagedBoot, stage_boot,
+};
 pub use entry64::Entry64;
 pub use layout::{BOOT_PAGE_BYTES, IDENTITY_TABLE_PAGES};
 
@@ -80,6 +83,7 @@ struct KernelImage {
     preferred: u64,
     alignment: u64,
     init_size: u64,
+    initrd_limit: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,6 +153,7 @@ impl KernelImage {
             preferred: u64::from_le_bytes(field(h, offset::PREF_ADDRESS)),
             alignment: u64::from(alignment),
             init_size,
+            initrd_limit: u64::from(u32::from_le_bytes(field(h, offset::INITRD_ADDR_MAX))) + 1,
         })
     }
 

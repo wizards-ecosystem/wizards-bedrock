@@ -21,6 +21,7 @@ elf64.workspace = true
 fatfs.workspace = true
 fscommon.workspace = true
 linux-boot.workspace = true
+miniz_oxide.workspace = true
 native-abi.workspace = true
 nvme.workspace = true
 image-store.workspace = true

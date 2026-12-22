@@ -195,6 +195,7 @@ noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = 
 anyhow = "1"
 fatfs = { version = "0.3", default-features = false, features = ["std", "alloc"] }
 fscommon = "0.1"
+miniz_oxide = "0.9"
 
 proptest = { version = "1", default-features = false, features = ["std"] }
 # proptest's std feature reaches getrandom through rand; 0.3.2 and later need dlltool.exe too.

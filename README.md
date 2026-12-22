@@ -53,6 +53,7 @@ cargo xtask net-check          exchange Ethernet batches across a fenced driver 
 cargo xtask net-bench          compare four-processor VirtIO networking on Linux TAP
 cargo xtask vmware             generate vm/self-test/ (add --shipped for vm/shipped/)
 cargo xtask vmx-smoke          run real-mode and long-mode guests under QEMU with nested VMX
+cargo xtask linux-image        write the reference Linux kernel, initramfs and root to target/linux/
 cargo xtask linux-image-plan   plan a bzImage's guest load and 64-bit entry for a RAM size
 cargo xtask ipc-bench          generate vm/ipc-bench/ for cross-world channel throughput
 cargo xtask debug              open the debug kernel at kmain in GDB (`GDB`, or gdb on PATH)
@@ -128,7 +129,7 @@ boot/            limine.conf and the digest-pinned Limine UEFI binary
 models/          TLA+ models of rings, file work, calls, wakeup, shootdown, pins and re-homing
 tools/tla/       the digest-pinned TLC jar
 tools/verus/     the Verus pin `cargo xtask verify` checks and the recipe that builds it from source
-supply-chain/    license inventory, third-party notices and license texts
+supply-chain/    license inventory, pinned Linux image inputs, third-party notices and license texts
 docs/            architecture, conventions, roadmap and decisions
 ```
 
@@ -148,7 +149,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `frame-space` | the physical frame bitmap |
 | `handle-space` | handle encoding and quotas |
 | `image-store` | checksummed copy-on-write images on a bounded extent |
-| `linux-boot` | a bzImage's guest placement, boot parameters and 64-bit entry tables |
+| `linux-boot` | a bzImage's and initrd's guest placement, boot parameters and 64-bit entry tables |
 | `lock-order` | lock ranks checked by type, the equal-rank pair rule and the held-rank word |
 | `memory-map` | a bounded firmware memory map that refuses rather than truncates |
 | `memory-object` | memory object state words, code quotas, mapping records, mapper slots and placement |

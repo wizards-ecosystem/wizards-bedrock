@@ -4,6 +4,9 @@
   with the license reviewed for it from the closed list in `xtask/src/supply_chain.rs`.
 - `THIRD-PARTY-NOTICES.md`: the notices for the third-party components the shipped image
   contains.
+- `linux-image.txt`: one `name sha256 url source license` row for every input `cargo xtask
+  linux-image` downloads, with the place its source is published. Nothing here or in a release
+  redistributes those binaries, most of which are under the GPL, and neither may `target/linux/`.
 - `licenses/`: upstream license texts those notices cite.
 
 `Cargo.lock` stays the authority for exact resolution. When a dependency change adds, removes or

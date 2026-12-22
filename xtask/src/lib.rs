@@ -82,7 +82,9 @@ pub fn run(task: Task) -> Result<()> {
             image,
             ram_mib,
             command_line,
-        } => linux_image::report(&image, ram_mib, &command_line),
+            initramfs,
+        } => linux_image::report(&image, ram_mib, &command_line, initramfs.as_deref()),
+        Task::LinuxImage => linux_image::build(&paths),
         Task::VmxSmoke => qemu::vmx_smoke(&paths),
         Task::E1000eCheck { timings: false } => {
             exercise(&paths, Kernel::E1000eWitness, qemu::e1000e::exercise)

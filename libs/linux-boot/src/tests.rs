@@ -1,6 +1,7 @@
 use crate::{
-    BOOT_PAGE_BYTES, BootError, Entry64, HEADER_BYTES, IDENTITY_TABLE_PAGES, ImageError,
-    KernelImage, LoadPlan, STAGING_PREFIX_BYTES, field, offset, stage_boot,
+    AcpiTables, BOOT_PAGE_BYTES, BootError, BootPages, BootRequest, Entry64, HEADER_BYTES,
+    IDENTITY_TABLE_PAGES, ImageError, KernelImage, LoadPlan, RNG_SEED_BYTES, STAGING_PREFIX_BYTES,
+    StagedBoot, field, offset, stage_boot,
 };
 
 const MIB: u64 = 1 << 20;
@@ -28,7 +29,26 @@ fn header() -> [u8; HEADER_BYTES] {
     h[offset::XLOADFLAGS] = 1;
     put(&mut h, offset::PREF_ADDRESS, &(16 * MIB).to_le_bytes());
     put(&mut h, offset::INIT_SIZE, &(8u32 << 20).to_le_bytes());
+    put(
+        &mut h,
+        offset::INITRD_ADDR_MAX,
+        &0x7fff_ffffu32.to_le_bytes(),
+    );
     h
+}
+
+const SEED: [u8; RNG_SEED_BYTES] = [0x5e; RNG_SEED_BYTES];
+
+fn request<'a>(prefix: &'a [u8], ram_bytes: u64, command_line: &'a [u8]) -> BootRequest<'a> {
+    BootRequest {
+        prefix,
+        file_bytes: SETUP + PROTECTED,
+        ram_bytes,
+        command_line,
+        initrd_bytes: 0,
+        acpi: None,
+        rng_seed: &SEED,
+    }
 }
 
 fn staging_prefix() -> [u8; STAGING_PREFIX_BYTES] {
@@ -117,7 +137,6 @@ fn refusals_write_nothing_and_staging_scrubs_stale_fields() -> Result<(), BootEr
         offset::REALMODE_SWTCH..offset::START_SYS_SEG,
         offset::RAMDISK_IMAGE..offset::CMD_LINE_PTR,
         offset::HARDWARE_SUBARCH..offset::PAYLOAD_OFFSET,
-        offset::SETUP_DATA..offset::PREF_ADDRESS,
     ];
     let mut prefix = staging_prefix();
     for range in loader_fields.clone() {
@@ -127,56 +146,93 @@ fn refusals_write_nothing_and_staging_scrubs_stale_fields() -> Result<(), BootEr
 
     let mut params = [0xaa; BOOT_PAGE_BYTES];
     let mut command = [0x55; BOOT_PAGE_BYTES];
+    let mut setup = [0x33; BOOT_PAGE_BYTES];
+    let mut stage = |request: &BootRequest<'_>| {
+        stage_boot(
+            request,
+            BootPages {
+                parameters: &mut params,
+                command_line: &mut command,
+                setup_data: &mut setup,
+            },
+        )
+    };
     let page_limit = [b'x'; BOOT_PAGE_BYTES];
-    for (bytes, ram, text, refusal) in [
+    let whole = request(&prefix, 32 * MIB, b"ok");
+    let mut wide = prefix;
+    put(&mut wide, offset::CMDLINE_SIZE, &u32::MAX.to_le_bytes());
+    let tables = |reserved, root_pointer| AcpiTables {
+        reserved,
+        root_pointer,
+    };
+    let over_kernel = tables(20 * MIB..20 * MIB + 4096, 20 * MIB);
+    let root_past_end = tables(30 * MIB..30 * MIB + 4096, 30 * MIB + 4096 - 35);
+    let across_hole = tables(0x9_f000..0xa_1000, 0x9_f000);
+    let above_kernel = tables(24 * MIB..24 * MIB + 4096, 24 * MIB);
+    for (request, refusal) in [
         (
-            &prefix[..],
-            32 * MIB,
-            &b"x\0y"[..],
+            request(&prefix, 32 * MIB, b"x\0y"),
             BootError::InvalidCommandLine,
         ),
         (
-            &prefix[..],
-            32 * MIB,
-            &b"01234567890123456"[..],
+            request(&prefix, 32 * MIB, b"01234567890123456"),
             BootError::InvalidCommandLine,
         ),
         (
-            &prefix[..HEADER_BYTES],
-            32 * MIB,
-            &b"ok"[..],
+            request(&wide, 32 * MIB, &page_limit),
+            BootError::InvalidCommandLine,
+        ),
+        (
+            request(&prefix[..HEADER_BYTES], 32 * MIB, b"ok"),
             BootError::TruncatedSetupHeader,
         ),
         (
-            &prefix[..],
-            (3 << 30) + 4096,
-            &b"ok"[..],
+            request(&prefix, (3 << 30) + 4096, b"ok"),
             BootError::InvalidRam,
         ),
-    ] {
-        let result = stage_boot(
-            bytes,
-            SETUP + PROTECTED,
-            ram,
-            text,
-            &mut params,
-            &mut command,
-        );
-        assert_eq!(result, Err(refusal), "malformed inputs fail closed");
-    }
-    put(&mut prefix, offset::CMDLINE_SIZE, &u32::MAX.to_le_bytes());
-    assert_eq!(
-        stage_boot(
-            &prefix,
-            SETUP + PROTECTED,
-            32 * MIB,
-            &page_limit,
-            &mut params,
-            &mut command
+        (
+            BootRequest {
+                acpi: Some(&over_kernel),
+                ..whole
+            },
+            BootError::InvalidAcpiTables,
         ),
-        Err(BootError::InvalidCommandLine),
-        "the command page keeps its terminating NUL whatever the image declares"
-    );
+        (
+            BootRequest {
+                acpi: Some(&root_past_end),
+                ..whole
+            },
+            BootError::InvalidAcpiTables,
+        ),
+        (
+            BootRequest {
+                acpi: Some(&across_hole),
+                ..whole
+            },
+            BootError::InvalidAcpiTables,
+        ),
+        (
+            BootRequest {
+                initrd_bytes: 8 * MIB + 1,
+                ..whole
+            },
+            BootError::NoInitrdPlacement,
+        ),
+        (
+            BootRequest {
+                initrd_bytes: 8 * MIB,
+                acpi: Some(&above_kernel),
+                ..whole
+            },
+            BootError::NoInitrdPlacement,
+        ),
+    ] {
+        assert_eq!(
+            stage(&request),
+            Err(refusal),
+            "malformed inputs fail closed"
+        );
+    }
     assert!(
         params.iter().all(|&byte| byte == 0xaa),
         "parameter page unchanged"
@@ -185,15 +241,19 @@ fn refusals_write_nothing_and_staging_scrubs_stale_fields() -> Result<(), BootEr
         command.iter().all(|&byte| byte == 0x55),
         "command page unchanged"
     );
+    assert!(
+        setup.iter().all(|&byte| byte == 0x33),
+        "setup data page unchanged"
+    );
 
     let text = b"console=ttyS0";
     stage_boot(
-        &prefix,
-        SETUP + PROTECTED,
-        32 * MIB,
-        text,
-        &mut params,
-        &mut command,
+        &request(&prefix, 32 * MIB, text),
+        BootPages {
+            parameters: &mut params,
+            command_line: &mut command,
+            setup_data: &mut setup,
+        },
     )?;
     for range in loader_fields {
         assert!(
@@ -213,6 +273,86 @@ fn refusals_write_nothing_and_staging_scrubs_stale_fields() -> Result<(), BootEr
         command[text.len()..].iter().all(|&byte| byte == 0),
         "whole command-page padding is zero"
     );
+    Ok(())
+}
+
+#[test]
+fn places_the_initrd_high_and_describes_it_the_tables_and_the_seed() -> Result<(), BootError> {
+    let mut prefix = staging_prefix();
+    let mut params = [0; BOOT_PAGE_BYTES];
+    let mut setup = [0xff; BOOT_PAGE_BYTES];
+    let acpi = AcpiTables {
+        reserved: 31 * MIB..31 * MIB + 0x2000,
+        root_pointer: 31 * MIB + 0x40,
+    };
+    let mut stage = |prefix: &[u8], acpi| {
+        stage_boot(
+            &BootRequest {
+                initrd_bytes: MIB + 1,
+                acpi,
+                ..request(prefix, 32 * MIB, b"")
+            },
+            BootPages {
+                parameters: &mut params,
+                command_line: &mut [0; BOOT_PAGE_BYTES],
+                setup_data: &mut setup,
+            },
+        )
+    };
+    let top = 32 * MIB - 0x10_1000;
+    assert_eq!(stage(&prefix, None)?.initrd().start, top, "top of RAM");
+    put(
+        &mut prefix,
+        offset::INITRD_ADDR_MAX,
+        &(28u32 << 20).wrapping_sub(1).to_le_bytes(),
+    );
+    assert_eq!(
+        stage(&prefix, None)?.initrd().start,
+        28 * MIB - 0x10_1000,
+        "the last byte is at or below the image's limit"
+    );
+    put(&mut prefix, offset::INITRD_ADDR_MAX, &[0xff; 4]);
+    let initrd = 31 * MIB - 0x10_1000;
+    assert_eq!(
+        stage(&prefix, Some(&acpi))?.initrd(),
+        &(initrd..initrd + MIB + 1),
+        "below the tables it would overlap"
+    );
+
+    let word = |page: &[u8], at| u64::from_le_bytes(field(page, at));
+    assert_eq!(
+        word(&params, offset::RAMDISK_IMAGE),
+        initrd | (MIB + 1) << 32,
+        "initrd address and size"
+    );
+    assert_eq!(word(&params, 0x70), acpi.root_pointer, "root pointer");
+    let map: Vec<_> = (0..usize::from(params[offset::E820_ENTRIES]))
+        .map(|index| {
+            let entry = &params[offset::E820_TABLE + index * 20..];
+            let start = word(entry, 0);
+            (start, start + word(entry, 8), entry[16])
+        })
+        .collect();
+    assert_eq!(
+        map,
+        [
+            (0, 0xa000, 2),
+            (0xa000, 0xa_0000, 1),
+            (0xa_0000, MIB, 2),
+            (MIB, 31 * MIB, 1),
+            (31 * MIB, 31 * MIB + 0x2000, 2),
+            (31 * MIB + 0x2000, 32 * MIB, 1),
+        ],
+        "the tables are carved out of RAM"
+    );
+    assert_eq!(
+        word(&params, offset::SETUP_DATA),
+        StagedBoot::SETUP_DATA.start,
+        "setup data list head"
+    );
+    assert_eq!(word(&setup, 0), 0, "one node");
+    assert_eq!(word(&setup, 8), 9 | 32 << 32, "seed type and length");
+    assert_eq!(setup[16..48], SEED, "seed bytes");
     Ok(())
 }
 
@@ -240,12 +380,12 @@ fn translate(tables: &[[u8; BOOT_PAGE_BYTES]; IDENTITY_TABLE_PAGES], address: u6
 fn identity_maps_all_guest_ram_with_large_pages() -> Result<(), BootError> {
     let ram = (1 << 30) + 5 * MIB;
     let stage = stage_boot(
-        &staging_prefix(),
-        SETUP + PROTECTED,
-        ram,
-        b"",
-        &mut [0; BOOT_PAGE_BYTES],
-        &mut [0; BOOT_PAGE_BYTES],
+        &request(&staging_prefix(), ram, b""),
+        BootPages {
+            parameters: &mut [0; BOOT_PAGE_BYTES],
+            command_line: &mut [0; BOOT_PAGE_BYTES],
+            setup_data: &mut [0; BOOT_PAGE_BYTES],
+        },
     )?;
     let mut tables = vec![[0xff; BOOT_PAGE_BYTES]; IDENTITY_TABLE_PAGES];
     let tables: &mut [[u8; BOOT_PAGE_BYTES]; IDENTITY_TABLE_PAGES] =

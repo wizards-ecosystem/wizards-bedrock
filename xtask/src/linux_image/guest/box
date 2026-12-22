@@ -1,0 +1,104 @@
+#!/bin/sh
+set -e
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+image=/usr/share/box/image
+bundle=/run/box
+nonce=
+
+exec </dev/ttyS0 >/dev/ttyS0 2>&1
+stty -echo -onlcr
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs shm /dev/shm
+mount -t tmpfs -o mode=0755 run /run
+hostname box
+ip link set lo up
+set +e
+set -o pipefail
+
+answer() {
+	if [ "$2" = 0 ]; then echo "box: $1 ok"; else echo "box: $1 failed"; fi
+}
+
+blob() {
+	echo "$image/blobs/$(jq -er "$1" "$2" | tr : /)"
+}
+
+unpack() {
+	tar -tf "$1" | while read -r path; do
+		name=${path##*/}
+		parent=$bundle/rootfs/${path%"$name"}
+		case $name in
+		.wh..wh..opq) [ ! -d "$parent" ] || find "$parent" -mindepth 1 -delete ;;
+		.wh.*) rm -rf "$parent${name#.wh.}" ;;
+		esac
+	done &&
+		tar -xf "$1" -C "$bundle/rootfs" &&
+		find "$bundle/rootfs" -name '.wh.*' -delete
+}
+
+prepare() {
+	rm -rf "$bundle" &&
+		mkdir -p "$bundle/rootfs" &&
+		manifest=$(blob '.manifests[0].digest' "$image/index.json") &&
+		config=$(blob .config.digest "$manifest") &&
+		layers=$(jq -er '.layers[].digest' "$manifest") || return
+	for layer in $layers; do
+		unpack "$image/blobs/sha256/${layer#sha256:}" || return
+	done
+	crun spec --bundle "$bundle" &&
+		jq --slurpfile image "$config" '($image[0].config // {}) as $from
+			| .process.terminal = false
+			| .root.readonly = false
+			| .process.args = ($from.Entrypoint // []) + ($from.Cmd // [])
+			| .process.env = ($from.Env // .process.env)
+			| .process.cwd = (($from.WorkingDir // "") | if . == "" then "/" else . end)
+			| .process.user = (($from.User // "") | if . == "" then "0" else . end
+				| split(":") | map(tonumber) | {uid: .[0], gid: (.[1] // 0)})' \
+			"$bundle/config.json" >"$bundle/config" &&
+		mv "$bundle/config" "$bundle/config.json"
+}
+
+dmesg -n 1
+echo "box: ready"
+while read -r command address peer; do
+	case $command in
+	id)
+		[ -n "$nonce" ] || nonce=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+		echo "box: id $nonce"
+		;;
+	net)
+		ip link set eth0 up &&
+			ip addr flush dev eth0 &&
+			ip addr add "$address" peer "$peer" dev eth0 &&
+			ping -c 1 -W 5 "$peer" </dev/null
+		answer net $?
+		;;
+	disk)
+		sum=$(dd if=/dev/vda bs=1M count=1 iflag=direct 2>/dev/null | sha256sum) &&
+			wrote=$(dd if=/dev/urandom bs=1M count=1 2>/dev/null | tee /var/box.disk | sha256sum) &&
+			[ "$(sha256sum </var/box.disk)" = "$wrote" ]
+		answer "disk ${sum%% *}" $?
+		rm -f /var/box.disk
+		;;
+	run)
+		prepare && crun --cgroup-manager=cgroupfs run --bundle "$bundle" box </dev/null
+		answer run $?
+		;;
+	reseed)
+		if dmesg | grep -q 'crng reseeded due to virtual machine fork'; then
+			echo "box: reseed yes"
+		else
+			echo "box: reseed no"
+		fi
+		;;
+	off)
+		echo "box: off"
+		poweroff -f
+		;;
+	*) echo "box: unknown command" ;;
+	esac
+done

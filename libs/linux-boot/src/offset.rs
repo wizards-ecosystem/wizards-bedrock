@@ -1,3 +1,4 @@
+pub(crate) const ACPI_RSDP_ADDR: usize = 0x70;
 pub(crate) const E820_ENTRIES: usize = 0x1e8;
 pub(crate) const SETUP_SECTS: usize = 0x1f1;
 pub(crate) const SYSSIZE: usize = 0x1f4;
@@ -11,6 +12,8 @@ pub(crate) const TYPE_OF_LOADER: usize = 0x210;
 pub(crate) const LOADFLAGS: usize = 0x211;
 pub(crate) const CODE32_START: usize = 0x214;
 pub(crate) const RAMDISK_IMAGE: usize = 0x218;
+pub(crate) const RAMDISK_SIZE: usize = 0x21c;
+pub(crate) const RAMDISK_END: usize = 0x220;
 pub(crate) const CMD_LINE_PTR: usize = 0x228;
 pub(crate) const INITRD_ADDR_MAX: usize = 0x22c;
 pub(crate) const KERNEL_ALIGNMENT: usize = 0x230;

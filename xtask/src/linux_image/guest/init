@@ -1,0 +1,13 @@
+#!/bin/busybox sh
+set -e
+b=/bin/busybox
+$b mount -t devtmpfs dev /dev
+while read -r module; do
+	$b insmod "/modules/$module"
+done </modules/order
+$b mount -t squashfs -o ro /dev/vda /image
+$b mount -t tmpfs -o mode=0755 overlay /overlay
+$b mkdir /overlay/upper /overlay/work
+$b mount -t overlay -o lowerdir=/image,upperdir=/overlay/upper,workdir=/overlay/work overlay /root
+$b mount -o move /dev /root/dev
+exec $b switch_root /root /usr/sbin/box

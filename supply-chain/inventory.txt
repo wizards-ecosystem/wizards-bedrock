@@ -1,4 +1,5 @@
 # name version license: the reviewed license of every crates.io package in Cargo.lock
+adler2 2.0.1 MIT
 anyhow 1.0.104 MIT
 autocfg 1.5.1 MIT
 bitflags 1.3.2 MIT
@@ -15,6 +16,7 @@ indexmap 2.14.2 MIT
 libc 0.2.189 MIT
 limine 0.5.0 MIT
 log 0.4.33 MIT
+miniz_oxide 0.9.1 MIT
 noto-sans-mono-bitmap 0.3.2 MIT AND OFL-1.1
 num-traits 0.2.19 MIT
 ppv-lite86 0.2.21 MIT
