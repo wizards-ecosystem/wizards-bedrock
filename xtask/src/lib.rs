@@ -94,6 +94,7 @@ pub fn run(task: Task) -> Result<()> {
         Task::NvmeBench => exercise(&paths, Kernel::NvmeBench, qemu::nvme::bench),
         Task::NetCheck => exercise(&paths, Kernel::NetworkWitness, qemu::network::exercise),
         Task::CrashLogCheck => exercise(&paths, Kernel::CrashProbe, qemu::crash_log_check),
+        Task::ReplayCheck => qemu::replay::check(&paths),
         Task::QualifyVmware { machine } => vmware::qualify(&paths, machine),
         Task::Check { message_format } => tasks::check(&paths, message_format.as_deref()),
         Task::Clippy => tasks::clippy(&paths),

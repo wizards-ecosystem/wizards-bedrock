@@ -3,15 +3,15 @@ use core::num::NonZeroU64;
 use native_abi::limits::MESSAGE_BYTES;
 use native_abi::message::BYTES;
 use native_abi::replay::{Event, HEADER_BYTES, INBOUND_HEADER, LOG_BYTES, Record, Start};
-use native_abi::ring::{self, COMPLETION_BYTES, Completion, Opcode, Submission, flags, status};
+use native_abi::ring::{self, COMPLETION_BYTES, Opcode, Submission, flags, status};
 use native_abi::witness::{self, behaviour::RECORDED};
 use native_abi::{Call, PAGE_BYTES, Rights, entry, timepage, wait};
 use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
-use crate::checkpoint::{FROZEN_FRAMES, freeze};
 use crate::handoff;
 use crate::packet::{read_packet, send_packet};
+use crate::recording::{FROZEN_FRAMES, finish, freeze};
 use crate::supervisor::{retire_world, with_world};
 
 const LOG_PAGES: u32 = LOG_BYTES.div_ceil(PAGE_BYTES) as u32;
@@ -66,44 +66,17 @@ fn replay(
     })?;
     let (world, log) = (started.value, started.extra);
     let process = program.handle(Opcode::WorldProcess, world)?.value;
-    let mut after = 0;
-    let verdict = loop {
-        let answer = answered(
-            &mut program.session,
-            Submission {
-                second: after,
-                ..Submission::about(Opcode::LogAdvance, 0, log, recorded.bytes)
-            },
-        )?;
-        match answer.status {
-            status::OK if answer.value > after => after = answer.value,
-            status::DEAD => break (answer.value, answer.extra),
-            _ => return Err(Failure::Child),
-        }
-    };
+    let log_end = finish(&mut program.session, log, recorded.bytes)?;
     let ended = program.wait(process)?;
-    if verdict != (recorded.records, 0) || after != recorded.bytes || recorded.ending != Some(ended)
+    if (log_end.record, log_end.check) != (recorded.records, 0)
+        || log_end.bytes != recorded.bytes
+        || recorded.ending != Some(ended)
     {
         return Err(Failure::Child);
     }
     retire_world(program, world)?;
     program.handle(Opcode::Close, log)?;
     Ok(())
-}
-
-// A refusal with the words it came with, which `Session::submit` leaves out.
-fn answered(session: &mut Session, submission: Submission) -> Result<Completion, Failure> {
-    let first = session.publish(&[submission])?;
-    session.enter_and_wait(first);
-    let mut answers = [Completion {
-        token: 0,
-        status: 0,
-        value: 0,
-        extra: 0,
-    }];
-    session.collect(first, &mut answers)?;
-    let [answer] = answers;
-    Ok(answer)
 }
 
 fn record(program: &mut BootProgram, snapshot: u64, memory: u64) -> Result<Seen, Failure> {

@@ -6,12 +6,11 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
+use crate::recording::{FROZEN_FRAMES, freeze};
 use crate::supervisor::{CHILD_FRAMES, retire_world, usage, with_world, with_world_threads};
 
 const PROCESSES: usize = 4;
 const COPIES: usize = 16;
-// Each process of a machine with paired roots needs two sets of tables.
-pub(super) const FROZEN_FRAMES: u32 = 1024;
 const TIMEOUT_NS: u64 = 2_000_000_000;
 const ROLE_SHIFT: u32 = witness::DRAWN.trailing_zeros() - PROCESSES.ilog2();
 const SAMPLE_BITS: u32 = ROLE_SHIFT - u16::BITS;
@@ -305,19 +304,6 @@ fn reload(program: &mut BootProgram, receipt: u64, cohort: &Cohort) -> Result<()
         return Err(Failure::Child);
     }
     retired
-}
-
-pub(super) fn freeze(program: &mut BootProgram, world: u64, processes: u64) -> Result<(), Failure> {
-    let start = witness_rt::call(Call::Uptime, 0);
-    loop {
-        match program.handle(Opcode::WorldFreeze, world) {
-            Err(Failure::Refused(_, status::BUSY))
-                if witness_rt::call(Call::Uptime, 0).saturating_sub(start) < TIMEOUT_NS => {}
-            Err(error) => return Err(error),
-            Ok(done) if done.value == processes => return Ok(()),
-            Ok(_) => return Err(Failure::Child),
-        }
-    }
 }
 
 fn clone_all(

@@ -287,6 +287,7 @@ pub mod witness {
     pub const SUPERVISOR_NO_DIRECTORY: u64 = 0x5355_504e;
 
     pub mod boxes;
+    pub mod replayed;
 
     pub mod network {
         pub const DRIVER_AGREED: u64 = 0x4e45_5444;
@@ -656,6 +657,8 @@ pub mod witness {
         pub const SUPERVISOR_CRASH_LOG: u64 = 54;
         pub const POLICED: u64 = 70;
         pub const RECORDED: u64 = 90;
+        pub const STEADY: u64 = 91;
+        pub const FLAKY: u64 = 92;
         pub const METERED: u64 = 100;
         pub const TRACE_EXPORTER: u64 = 101;
     }

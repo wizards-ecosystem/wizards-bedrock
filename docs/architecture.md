@@ -2926,6 +2926,31 @@ record and log the same text with at least one trace record, and the supervisor 
 status made from the SHA-256 of all the text it read. The image builder refuses a shipped image that
 carries the feature's marker.
 
+`cargo xtask replay-check` is outside the gate. It boots the shipped kernel once with a third ring 3
+program, `bedrock-replay` (`witness/ring3/src/replay_service.rs`), in place of the witness. Its
+supervisor (`replay_supervisor.rs`) records two programs of `replay_programs.rs` and replays each
+log 100 times from the snapshot it was recorded from:
+
+- The steady program races a message against a timer eight times and draws random bytes after each.
+  It folds every answer, time and byte into one word, writes that word to a page it maps at an
+  address the kernel drew, and stops at a `Checkpoint`. The supervisor sends the messages after
+  random delays while it records. Every replay must reach the same `WorldDigest`, read the whole log
+  and exit with the same word.
+- The flaky program copies a drawn number of bytes to a drawn place in a slot and fails when they do
+  not fit, about one run in four. The supervisor records runs until one fails. Every replay of that
+  log must fail with the same draw.
+
+Then one byte of the steady log is changed at a time: in the value of a completion, in the value a
+call returned and in a sequence number. Each replay must stop before its checkpoint and name that
+record and that check. A changed message or random byte is not tried, since a log supplies those and
+does not compare them.
+
+The task counts the kernel's `exit` records: 101 equal ones from each program, and the supervisor's
+agreement. A supervisor that finds a claim broken exits with a `native_abi::witness::replayed`
+status that names it, and the task prints that. The log memory holds the whole stream beside the
+room the kernel keeps for a turn, so this check covers neither a log that wraps nor one handed over
+in parts.
+
 ## 12. Models
 
 `models/Clone.tla` checks two readers racing the last handle close and immediate slot

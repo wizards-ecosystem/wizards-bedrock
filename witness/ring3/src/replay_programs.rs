@@ -1,0 +1,122 @@
+use native_abi::message::{BYTE_CAPACITY, BYTES_AT};
+use native_abi::ring::{Completion, Opcode, Submission, flags, status};
+use native_abi::witness::{self, replayed};
+use native_abi::{PAGE_BYTES, timepage};
+use witness_rt::{Data, Entry};
+
+use crate::boot_program::{Failure, Session};
+use crate::describe;
+
+const ROUND_NS: u64 = 2_000_000;
+const DRAW_BYTES: usize = 32;
+const RESERVED_PAGES: u64 = 2;
+
+// Everything the kernel told the program so far, in order.
+struct Heard(u64);
+
+impl Heard {
+    fn word(&mut self, value: u64) {
+        self.0 = (self.0 ^ value)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(29);
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        for word in bytes.as_chunks::<8>().0 {
+            self.word(u64::from_le_bytes(*word));
+        }
+    }
+}
+
+// Every round races a message against a timer, so the order of the two answers, the times and the
+// draws differ from one recording to the next, and all of them end in memory and in the status.
+pub(super) fn steady(entry: &Entry) -> Result<u64, Failure> {
+    let (mut session, mut data, link) = begin(entry)?;
+    let now = || witness_rt::time_word(entry, timepage::NOW_NS);
+    let mut heard = Heard(0);
+    heard.word(
+        session
+            .submit(Submission::simple(Opcode::Echo, 0, replayed::ECHOED))?
+            .value,
+    );
+    for _ in 0..replayed::ROUNDS {
+        describe(&mut data, BYTE_CAPACITY, replayed::MESSAGE_BYTES);
+        let first = session.publish(&[
+            Submission::about(Opcode::ChannelRead, 0, link, 0),
+            Submission::simple(Opcode::Timer, 0, ROUND_NS),
+        ])?;
+        session.enter_and_wait(first);
+        let mut answers = [Completion {
+            token: 0,
+            status: 0,
+            value: 0,
+            extra: 0,
+        }; 2];
+        session.collect(first, &mut answers)?;
+        for answer in answers {
+            if answer.status != status::OK {
+                return Err(Failure::Child);
+            }
+            heard.word(answer.token.into());
+            heard.word(answer.value);
+        }
+        let mut message = [0; replayed::MESSAGE_BYTES];
+        data.read(BYTES_AT, &mut message);
+        heard.bytes(&message);
+        heard.word(now());
+        heard.bytes(&draw(&mut session, &data)?);
+    }
+    let reserved = session
+        .submit(Submission::simple(Opcode::Reserve, 0, RESERVED_PAGES))?
+        .value;
+    let kept = reserved + RESERVED_PAGES * PAGE_BYTES as u64;
+    let memory = session.memory(1)?;
+    session.map(0, memory, kept, 1, flags::MAP_WRITE)?;
+    heard.word(kept);
+    Data::mapped(kept).write(0, &heard.0.to_le_bytes());
+    if witness_rt::checkpoint() != 0 {
+        return Err(Failure::Child);
+    }
+    heard.word(now());
+    heard.bytes(&draw(&mut session, &data)?);
+    Ok(replayed::Report::Steady(heard.0).encode())
+}
+
+const SLOT_BYTES: usize = 64;
+const LONGEST: usize = 32;
+const GUARD: u8 = 0xA5;
+
+// Copies a drawn number of bytes to a drawn place in a slot and never checks that they fit, so about
+// one run in four writes past the slot. The check after it finds that and fails the run.
+pub(super) fn flaky(entry: &Entry) -> Result<u64, Failure> {
+    let (mut session, data, _) = begin(entry)?;
+    let drawn = draw(&mut session, &data)?;
+    let start = usize::from(drawn[0]) % SLOT_BYTES;
+    let length = usize::from(drawn[1]) % LONGEST;
+    let mut memory = [GUARD; SLOT_BYTES + LONGEST];
+    memory[start..start + length].copy_from_slice(&drawn[..length]);
+    if memory[SLOT_BYTES..].iter().all(|&byte| byte == GUARD) {
+        return Ok(witness::AGREED);
+    }
+    let mut detail = [0; 8];
+    detail.copy_from_slice(&drawn[..8]);
+    Ok(replayed::Report::Failing(u64::from_le_bytes(detail)).encode())
+}
+
+fn begin(entry: &Entry) -> Result<(Session, Data, u64), Failure> {
+    let session = Session::open(entry)?;
+    let data = Data::take(entry).ok_or(Failure::Entry)?;
+    let bootstrap = entry.bootstrap_handle();
+    if witness_rt::checkpoint() == 0 {
+        return Err(Failure::Child);
+    }
+    let link = bootstrap ^ session.rekey_delta();
+    Ok((session, data, link))
+}
+
+fn draw(session: &mut Session, data: &Data) -> Result<[u8; DRAW_BYTES], Failure> {
+    session.submit(Submission::simple(Opcode::Random, 0, 0).bytes(0, 0, DRAW_BYTES as u32))?;
+    let mut drawn = [0; DRAW_BYTES];
+    data.read(0, &mut drawn);
+    Ok(drawn)
+}

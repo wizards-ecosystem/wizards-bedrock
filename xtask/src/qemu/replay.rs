@@ -1,0 +1,112 @@
+use core::time::Duration;
+use std::time::Instant;
+
+use anyhow::{Result, bail, ensure};
+use boot_record::{Exit, Record};
+use native_abi::witness::replayed::{REPLAYS, Report};
+use native_abi::witness::{LOADER_AGREED, SUPERVISOR_AGREED};
+
+use super::{BlockFixture, Control, Event, Installation, Machine, Processors, Remapping, serial};
+use crate::cargo::Profile;
+use crate::image::{self, Kernel};
+use crate::paths::{Paths, REPLAY_BINARY, RunDirectory};
+
+const DEADLINE: Duration = Duration::from_secs(180);
+const REQUIRED: &[Record] = &[
+    serial::FULL_PROTECTIONS,
+    Record::Exit(Exit {
+        status: SUPERVISOR_AGREED,
+    }),
+];
+
+pub(crate) fn check(paths: &Paths) -> Result<()> {
+    let run = RunDirectory::create(paths)?;
+    image::build_with_program(
+        paths,
+        Profile::Release,
+        Kernel::Shipped,
+        REPLAY_BINARY,
+        &run.image(),
+        None,
+    )?;
+    let command = Installation::locate()?.command(
+        &run,
+        Remapping::Present,
+        Processors::Four,
+        BlockFixture::ReadOnly,
+    )?;
+    println!("[xtask] recording two programs and replaying each {REPLAYS} times");
+    let mut machine = Machine::launch(command, Control::Qmp)?;
+    observe(&mut machine)
+}
+
+// The kernel's own exit records count the runs; the supervisor compares what no exit shows.
+fn observe(machine: &mut Machine) -> Result<()> {
+    let deadline = Instant::now() + DEADLINE;
+    let mut records = serial::Records::new(REQUIRED);
+    let (mut steady, mut failing) = (Vec::new(), Vec::new());
+    loop {
+        let line = match machine.next(deadline)? {
+            Event::Line(line) => line,
+            Event::Exited(status) => bail!("QEMU exited during the replays ({status})"),
+            Event::TimedOut => {
+                machine.report_hang();
+                bail!(
+                    "the replays did not finish within {} seconds",
+                    DEADLINE.as_secs()
+                );
+            }
+        };
+        serial::require_no_panic(&line, "replay")?;
+        let Some(record) = serial::read_record(&line)? else {
+            continue;
+        };
+        records.observe(record);
+        let Record::Exit(exit) = record else {
+            continue;
+        };
+        if exit.status == LOADER_AGREED {
+            break;
+        }
+        match Report::decode(exit.status) {
+            Some(Report::Steady(state)) => steady.push(state),
+            Some(Report::Failing(draw)) => failing.push(draw),
+            Some(Report::DigestDiffers(replay)) => {
+                bail!("replay {replay} reached the checkpoint with another digest")
+            }
+            Some(Report::Strayed(replay)) => {
+                bail!("replay {replay} did not follow the log it was recorded in")
+            }
+            Some(Report::Accepted(record)) => {
+                bail!("a replay accepted the log with record {record} altered")
+            }
+            Some(Report::Misplaced(record)) => {
+                bail!("a replay did not report the altered record {record} as the one that failed")
+            }
+            Some(Report::Mended(replay)) => {
+                bail!("replay {replay} of the failing run did not fail as it had")
+            }
+            Some(Report::Unfailing) => bail!("the flaky program never failed"),
+            None => {}
+        }
+    }
+    records.require_all("replay")?;
+    require_repeats("steady", &steady)?;
+    require_repeats("failing", &failing)?;
+    println!("[xtask] every replay ended as recorded and every altered record was found");
+    Ok(())
+}
+
+fn require_repeats(program: &str, endings: &[u64]) -> Result<()> {
+    let runs = REPLAYS as usize + 1;
+    ensure!(
+        endings.len() == runs,
+        "the {program} program ended {} times, not {runs}",
+        endings.len()
+    );
+    ensure!(
+        endings.iter().all(|ending| *ending == endings[0]),
+        "the {program} program ended in different states: {endings:012x?}"
+    );
+    Ok(())
+}

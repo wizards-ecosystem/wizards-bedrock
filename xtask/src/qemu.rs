@@ -4,6 +4,7 @@ mod crash;
 pub(crate) mod e1000e;
 pub(crate) mod network;
 pub(crate) mod nvme;
+pub(crate) mod replay;
 mod selftest;
 pub(crate) mod serial;
 pub(crate) mod storage;
