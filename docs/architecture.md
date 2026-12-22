@@ -1039,12 +1039,12 @@ that read and the call ends the wait at once.
 | 10 | `BufferRegister` | makes the shareable memory object `handle` (`READ WRITE`) buffer `argument`, 1 to 15 (`BAD_BUFFER` otherwise); a sealable object answers `DENIED`, a registered index `BUSY` |
 | 11 | `MemoryCreate` | makes an object of `argument` zeroed pages in the caller's world. Flag bit 0 makes it shareable. Flag bit 1 lets the root create a shareable VirtIO block loan with ten pages per queue, and completes with `extra = 1` for a writable device. Bits 2, 3 and 4 select root-created VirtIO network (36 pages per pair), 82574L (66 pages) and NVMe (32 pages) loans respectively. The field `second` gives a shareable object that many mapper slots, at most 64 (`limits::MAPPERS`, `LIMIT` past it, `DENIED` on a sealable object), paid for by the caller. The handle carries `TRANSFER READ WRITE MAP`, plus `DUPLICATE` for shareable objects |
 | 12 | `MemoryCopy` | copies `length` bytes from object `second` at byte `argument` into object `handle` at byte `offset`, including overlapping ranges of one object as if through a temporary buffer; needs `READ` and `WRITE`, and both ranges inside their objects (`BAD_BUFFER` otherwise) |
-| 13 | `MemorySeal` | with flag bit 0, seals the sealable object `handle` read-only, or with bit 1 for execution against the code quota `second` (`MODIFY`, `NO_QUOTA` past it); needs `WRITE` and no writer (`BUSY`), and a writable mapping is a writer. Completes with the new handle `DUPLICATE TRANSFER READ MAP`; the old value is gone |
+| 13 | `MemorySeal` | with flag bit 0, seals the sealable object `handle` read-only, or with bit 1 for execution against the caller's own code quota, which `second` names (`MODIFY`, `NO_QUOTA` past it); needs `WRITE` and no writer (`BUSY`), and a writable mapping is a writer. Completes with the new handle `DUPLICATE TRANSFER READ MAP`; the old value is gone |
 | 14 | `SpaceCreate` | makes an empty staged space in the caller's world; completes with a handle `TRANSFER MAP` that `Reserve`, `Map`, `Unmap` and `ProcessSpawn` name. `NO_MEMORY` when the arena cannot cover its tables |
 | 15 | `Reserve` | records `argument` pages in space `handle` (0 for the caller's, `MAP`). A zero `offset` chooses a seeded range aligned to 2 to the power of `flags` pages (at most 9). A nonzero `offset` supplies a page-aligned address and requires zero `flags`. Returns the address or `NO_ADDRESS` |
 | 16 | `Map` | maps `length` pages of object `second` from byte `offset` (page aligned) at address `argument` in space `handle` (0 for the caller's, else a staged space with `MAP`); flag bit 0 `WRITE` takes a writer, bit 1 `EXECUTE` needs a sealed executable object, its `EXECUTE` right and lands inside a `Reserved` record, which it carves. Flag bit 2 `PRIVATE_WRITE` stages one page from a local sealed read-only initializer at offset 0 for a descendant spawn. Needs `MAP` and `READ`; rights are checked before state and address. Completes with the address, or `NO_ADDRESS` when the range is taken or not user memory, `LIMIT` past 64 records. An object of another world maps through one of its mapper slots: `LIMIT` when none is free, `DEAD` when the object or its world is ending |
 | 17 | `Unmap` | removes the whole mapping record at `argument` of `length` pages (`NOT_FOUND` otherwise) and completes after the flush that cleared its translations; only then does a writable record's writer go |
-| 18 | `WorldCreate` | makes a child of the caller's world from the 40-byte world descriptor in buffer 0 at `at` (8-byte aligned): version 2, frames per colour, colour mask (0 for the parent's), descendants, threads and handles per table, flags (bit 0 grants the raw time right) and precision in nanoseconds (`u64` at 32, 0 for the parent's). Completes with a world handle `DUPLICATE TRANSFER INSPECT SPAWN KILL FREEZE`; `NO_MEMORY` when the parent cannot donate the frames, `LIMIT` past a budget, the depth, the parent's mask, or a precision finer than the parent's or not the root's times a power of two, `DENIED` for an unknown flag or a raw grant from a world without the right, `DEAD` when an ancestor is dying |
+| 18 | `WorldCreate` | makes a child of the caller's world from the 48-byte world descriptor in buffer 0 at `at` (8-byte aligned): version 3, frames per colour, colour mask (0 for the parent's), descendants, threads and handles per table, flags (bit 0 grants the raw time right), precision in nanoseconds (`u64` at 32, 0 for the parent's), code pages (at 40) and a zero word. Code pages come from the caller's own code quota, which `second` names (`MODIFY`); both are zero or neither is. Completes with a world handle `DUPLICATE TRANSFER INSPECT SPAWN KILL FREEZE` and, for code pages, a handle to the child's quota `TRANSFER MODIFY` as `extra`; `NO_QUOTA` when the caller's quota cannot cover the pages, `NO_MEMORY` when the parent cannot donate the frames, `LIMIT` past a budget, the depth, the parent's mask, or a precision finer than the parent's or not the root's times a power of two, `DENIED` for an unknown flag, another world's quota or a raw grant from a world without the right, `DEAD` when an ancestor is dying |
 | 19 | `WorldKill` | needs `KILL`; completes once the world is gone and its frames are its heir's, after its descendants detach; `DEAD` for a world already dying, `DENIED` for the root, `NO_ROOM` past 8 waiting kills of one world. A cancel ends the wait, not the kill |
 | 20 | `WorldInspect` | `handle` names a world (`INSPECT`) or is 0 for the caller's; completes with reserved and used frames. With `WORLD_SERVICE` (bit 0), the root alone can read subtree CPU nanoseconds rounded down to its clock precision and `extra` holds submitted NVMe reads from file service and driver batches in 512-byte units |
 | 21 | `ProcessSpawn` | spawns a process from the 64-byte spawn descriptor in buffer `buffer` at `at` (8-byte aligned, `native_abi::spawn`) into the caller's world or a descendant (`SPAWN`); consumes the staged space and moves the bootstrap endpoint (both `TRANSFER`). Completes with a process handle `DUPLICATE TRANSFER WAIT INSPECT`; `DENIED` for a bad start or stack, `NO_QUOTA`, `NO_MEMORY`, `LIMIT`, `DEAD` |
@@ -1114,12 +1114,11 @@ The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HAND
 (4), `CANCELLED` (5), `NOT_FOUND` (6, no matching operation, mapping or image), `NO_ROOM` (7),
 `BAD_BUFFER` (8), `NO_ENTRY` (9), `BAD_PATH` (10), `UNAVAILABLE` (11), `IO` (12, a device or
 volume failure), `NO_MEMORY` (13, the caller's arena cannot cover the operation), `BUSY` (14),
-`NO_QUOTA` (15, a code quota cannot cover an execute seal or an extension), `NO_ADDRESS` (16), `DEAD` (17, the
-object or its world is gone or dying), `FULL` (18), `PEER_CLOSED` (19), `ABANDONED` (20),
-`TIMED_OUT` (21), `TOO_SMALL` (22) and `LIMIT` (23, a world limit or a fixed per-object limit).
-A pending operation stays
-in its slot until its completion is posted, and ring pages are reclaimed only once the queue is
-quiet. Cancellation is advisory.
+`NO_QUOTA` (15, a code quota cannot cover an execute seal, an extension or a child's code pages),
+`NO_ADDRESS` (16), `DEAD` (17, the object or its world is gone or dying), `FULL` (18), `PEER_CLOSED`
+(19), `ABANDONED` (20), `TIMED_OUT` (21), `TOO_SMALL` (22) and `LIMIT` (23, a world limit or a fixed
+per-object limit). A pending operation stays in its slot until its completion is posted, and ring
+pages are reclaimed only once the queue is quiet. Cancellation is advisory.
 
 `OpenAt`, `Read`, `ReadDirectory` and `Random` move data through buffer 0, so the kernel validates
 no user pointer for them. A file opened from a directory gets `READ` plus the directory's universal
@@ -2272,7 +2271,13 @@ ring's abandon) gives back its slot and that reference.
 
 `MemorySeal` with flag bit 1 seals for execution against the code quota its `second` handle names
 (`MODIFY`). A code quota handle names a world's quota weakly and enters only that world or an
-ancestor. `process::spawn_loader` (`kernel/src/process/loader.rs`) starts the loader in the root
+ancestor, and only that world can seal against it. The root starts with 65536 pages. Every other
+world's quota is what `WorldCreate` took from its parent's, and none unless the parent named its own
+quota there. The pages stay charged to the parent for the child's life. They go back when the creation
+fails or when the child leaves its parent's set, by which time every object charged to the child's
+quota has ended. A clone gets no quota of its own: the kernel charges its executable copies to the
+root, as it does those of the snapshot, and a world that still holds a quota handle cannot be
+captured. `process::spawn_loader` (`kernel/src/process/loader.rs`) starts the loader in the root
 world: it copies the loader module into an object sealed for execution, mapped whole at
 `address::LOADER` and entered at its first byte, gives it a stack, and posts one bootstrap message
 (`native_abi::bootstrap`) into an endpoint with no peer. Each image role carries a sealed

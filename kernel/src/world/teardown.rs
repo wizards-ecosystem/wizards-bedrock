@@ -210,6 +210,12 @@ fn detach(node: NodeRef) -> Progress {
                 .nearest(distance)
                 .and_then(|ancestor| registry::pin(ancestor, Admission::Teardown))
             {
+                // The parent, which outlives this step; all that was charged here is gone.
+                if distance == 0
+                    && let Some(grant) = world.donation
+                {
+                    ancestor.code.credit(grant.code_pages);
+                }
                 let removed = ancestor.life.lock_leaf().descendants.remove(node.node);
                 assert!(
                     removed.is_ok(),

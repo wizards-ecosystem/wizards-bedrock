@@ -111,6 +111,7 @@ fn child(
             counter: CounterAccess::Trapped,
             recording: None,
         },
+        code_pages: 0,
     };
     let node = world::create(context, root, request).map_err(|_| "could not reserve a world")?;
     worlds.push(node);

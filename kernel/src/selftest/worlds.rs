@@ -15,6 +15,9 @@ const LIMITS: Limits = Limits {
     handles: 16,
 };
 
+// Enough for the programs of every test, which the kernel loads into the child itself.
+const CODE_PAGES: u32 = 4096;
+
 const SAMPLES: u32 = 4;
 
 // The parent's precision, and no raw time right.
@@ -58,6 +61,7 @@ fn child_with(
         mask,
         limits: LIMITS,
         time,
+        code_pages: CODE_PAGES,
     };
     world::create(context, parent, request).ok()
 }
@@ -131,6 +135,7 @@ fn tree_child(
             ..LIMITS
         },
         time: INHERITED,
+        code_pages: 0,
     };
     world::create(context, parent, request).ok()
 }

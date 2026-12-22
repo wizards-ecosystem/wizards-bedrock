@@ -1351,7 +1351,12 @@ impl Fields {
                 length: true,
                 ..none
             },
-            Opcode::WorldCreate | Opcode::ProcessSpawn => Self {
+            Opcode::WorldCreate => Self {
+                second: true,
+                buffer: true,
+                ..none
+            },
+            Opcode::ProcessSpawn => Self {
                 buffer: true,
                 ..none
             },

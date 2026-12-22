@@ -24,6 +24,8 @@ const RIGHTS: Rights = Rights::DUPLICATE
     .union(Rights::FREEZE)
     .union(Rights::KILL);
 
+const QUOTA_RIGHTS: Rights = Rights::TRANSFER.union(Rights::MODIFY);
+
 pub(super) fn snapshot(mut process: Process<'_, '_>, submission: Submission) -> Completion {
     let token = submission.token;
     if crate::world::root() != Some(process.here.world) {
@@ -311,7 +313,7 @@ pub(super) fn control(
 // The new world is a child of the caller's, and the handle is the only way back to it.
 pub(super) fn create(
     queue: &Queue,
-    process: Process<'_, '_>,
+    mut process: Process<'_, '_>,
     submission: Submission,
 ) -> Completion {
     let token = submission.token;
@@ -326,8 +328,18 @@ pub(super) fn create(
     let word =
         |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     let double = |at: usize| u64::from(word(at)) | u64::from(word(at + 4)) << 32;
-    if word(offset::VERSION) != VERSION || word(offset::FLAGS) & !flags::RAW_TIME != 0 {
+    let code_pages = word(offset::CODE_PAGES);
+    if word(offset::VERSION) != VERSION
+        || word(offset::FLAGS) & !flags::RAW_TIME != 0
+        || word(offset::RESERVED) != 0
+        || (code_pages == 0) != (submission.second == 0)
+    {
         return refuse(token, status::DENIED);
+    }
+    if code_pages != 0
+        && let Err(code) = memory::code_quota(&mut process, submission.second)
+    {
+        return refuse(token, code);
     }
     let request = Request {
         per_colour: word(offset::FRAMES_PER_COLOUR),
@@ -346,8 +358,12 @@ pub(super) fn create(
             },
             recording: None,
         },
+        code_pages,
     };
-    let Ok(reservation) = process.table_ref.reserve_slot() else {
+    let reserve = || process.table_ref.reserve_slot();
+    let (Ok(reservation), Ok(quota_slot)) =
+        (reserve(), (code_pages != 0).then(reserve).transpose())
+    else {
         return refuse(token, status::NO_HANDLE_SLOT);
     };
     let node = match crate::world::create(process.context, process.here.world, request) {
@@ -356,14 +372,29 @@ pub(super) fn create(
         Err(Refusal::Limit) => return refuse(token, status::LIMIT),
         Err(Refusal::Denied) => return refuse(token, status::DENIED),
         Err(Refusal::Dead) => return refuse(token, status::DEAD),
+        Err(Refusal::NoQuota) => return refuse(token, status::NO_QUOTA),
+    };
+    let quota = ObjectRef::CodeQuota(node);
+    let granted = quota_slot
+        .map(|slot| slot.install(process.context, quota, Allowed::minted(QUOTA_RIGHTS)))
+        .transpose();
+    let Ok(granted) = granted else {
+        crate::world::kill(node);
+        return refuse(token, status::BAD_HANDLE);
     };
     match reservation.install(
         process.context,
         ObjectRef::World(node),
         Allowed::minted(RIGHTS),
     ) {
-        Ok(handle) => answer(token, handle),
+        Ok(handle) => Completion {
+            extra: granted.unwrap_or(0),
+            ..answer(token, handle)
+        },
         Err(_) => {
+            if let Some(handle) = granted {
+                let _ = process.table.close(process.context, process.world, handle);
+            }
             crate::world::kill(node);
             refuse(token, status::BAD_HANDLE)
         }

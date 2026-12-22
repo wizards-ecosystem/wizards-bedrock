@@ -44,6 +44,7 @@ const MARGIN_DIVISOR: u32 = 32;
 
 const ROOT_HANDLES: u32 = 64;
 
+// The root's code quota, from which every other world's is taken.
 const CODE_PAGES: u32 = 65536;
 
 const WORDS: usize = pool::capacity().div_ceil(u64::BITS) as usize;
@@ -90,6 +91,7 @@ struct Life {
 struct Donation {
     mask: ColourMask,
     per_colour: u32,
+    code_pages: u32,
 }
 
 pub(crate) struct World {
@@ -190,7 +192,7 @@ impl World {
             unshared: AtomicBool::new(false),
             doomed_spaces: AtomicU64::new(crate::space::staged::NO_SPACE),
             staged_queued: AtomicBool::new(false),
-            code: CodeQuota::new(CODE_PAGES),
+            code: CodeQuota::new(donation.map_or(CODE_PAGES, |grant| grant.code_pages)),
             tables: Pool::new(),
             queues: Pool::new(),
             files: FileQueue::new(),

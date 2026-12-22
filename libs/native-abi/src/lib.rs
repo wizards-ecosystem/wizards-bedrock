@@ -90,8 +90,8 @@ pub const CONSOLE_BYTES: usize = 256;
 
 // The world descriptor `WorldCreate` reads from a buffer, 8-byte aligned.
 pub mod world {
-    pub const VERSION: u32 = 2;
-    pub const BYTES: usize = 40;
+    pub const VERSION: u32 = 3;
+    pub const BYTES: usize = 48;
 
     pub mod offset {
         pub const VERSION: usize = 0;
@@ -104,6 +104,9 @@ pub mod world {
         pub const FLAGS: usize = 28;
         // A `u64`; 0 asks for the parent's precision, and a finer one is refused.
         pub const PRECISION_NS: usize = 32;
+        // Pages taken from the caller's code quota for the child's whole life; the rest is zero.
+        pub const CODE_PAGES: usize = 40;
+        pub const RESERVED: usize = 44;
     }
 
     pub mod flags {

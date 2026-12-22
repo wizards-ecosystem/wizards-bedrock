@@ -12,13 +12,15 @@ use crate::trace::{self, Kind};
 use crate::{random, timepage};
 
 // What a parent gives a child: frames of each colour in the mask (0 for the parent's), limits,
-// a precision (0 for the parent's) on the root's ladder and counter access no wider than its own.
+// a precision (0 for the parent's) on the root's ladder, counter access no wider than its own and
+// pages of its code quota.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Request {
     pub(crate) per_colour: u32,
     pub(crate) mask: u64,
     pub(crate) limits: Limits,
     pub(crate) time: Time,
+    pub(crate) code_pages: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,6 +29,32 @@ pub(crate) enum Refusal {
     Limit,
     Denied,
     Dead,
+    NoQuota,
+}
+
+// Pages taken from the parent's code quota, given back unless the child is published. The end of a
+// published child gives them back.
+struct CodeGrant {
+    parent: NodeRef,
+    pages: u32,
+}
+
+impl CodeGrant {
+    fn take(parent: &World, pages: u32) -> Result<Self, Refusal> {
+        parent.code.debit(pages).map_err(|_| Refusal::NoQuota)?;
+        Ok(Self {
+            parent: parent.node(),
+            pages,
+        })
+    }
+}
+
+impl Drop for CodeGrant {
+    fn drop(&mut self) {
+        if let Some(parent) = registry::hold(self.parent) {
+            parent.code.credit(self.pages);
+        }
+    }
 }
 
 impl From<CreationRefusal> for Refusal {
@@ -68,7 +96,7 @@ pub(super) fn create_keyed(
     request: Request,
     key: Option<&[u8; 32]>,
 ) -> Result<NodeRef, Refusal> {
-    let (path, mask, time, policy) = {
+    let (path, mask, time, policy, mut code) = {
         let world = registry::pin(parent, Admission::Live).ok_or(Refusal::Dead)?;
         let path = world.path.child(parent).map_err(|_| Refusal::Limit)?;
         let mask = match request.mask {
@@ -96,7 +124,8 @@ pub(super) fn create_keyed(
             .map(Policy::share)
             .transpose()
             .map_err(|_| Refusal::Limit)?;
-        (path, mask, time, policy)
+        let code = CodeGrant::take(&world, request.code_pages)?;
+        (path, mask, time, policy, code)
     };
     let Some(mut creation) = Creation::new(&path) else {
         panic!("a child path is never the root path");
@@ -131,6 +160,7 @@ pub(super) fn create_keyed(
                 return Err(cause.into());
             }
             CreationStep::Published => {
+                code.pages = 0;
                 trace::record(
                     Kind::WorldCreated,
                     child.node().node.into(),
@@ -207,6 +237,7 @@ impl Child<'_> {
             Some(Donation {
                 mask: self.mask,
                 per_colour: self.request.per_colour,
+                code_pages: self.request.code_pages,
             }),
             self.request.limits,
             self.time,

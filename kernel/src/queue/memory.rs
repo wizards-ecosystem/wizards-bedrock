@@ -206,14 +206,6 @@ pub(super) fn register(
     answer(token, 0)
 }
 
-pub(super) fn code_quota(process: &mut Process<'_, '_>, handle: u64) -> Result<NodeRef, u32> {
-    match process.table.resolve(process.context, handle) {
-        Ok((ObjectRef::CodeQuota(node), held)) if held.contains(Rights::MODIFY) => Ok(node),
-        Ok(_) => Err(status::DENIED),
-        Err(error) => Err(unresolved(error)),
-    }
-}
-
 // A strong reference and a writer, so neither a close nor a seal ends an object the kernel writes
 // after this operation; `memory::unpin` gives both back.
 pub(super) fn pin(world: &World, local: Local<MemoryObject>, kind: Kind) -> Result<(), u32> {
@@ -231,6 +223,19 @@ pub(super) fn pin(world: &World, local: Local<MemoryObject>, kind: Kind) -> Resu
         return Err(status::BAD_HANDLE);
     }
     Ok(())
+}
+
+// Only the quota of the caller's own world, so everything charged to a quota ends before its world.
+pub(super) fn code_quota(process: &mut Process<'_, '_>, handle: u64) -> Result<NodeRef, u32> {
+    match process.table.resolve(process.context, handle) {
+        Ok((ObjectRef::CodeQuota(node), held))
+            if held.contains(Rights::MODIFY) && node == process.here.world =>
+        {
+            Ok(node)
+        }
+        Ok(_) => Err(status::DENIED),
+        Err(error) => Err(unresolved(error)),
+    }
 }
 
 // The object's single handle becomes one new handle without `WRITE`; a refusal leaves both alone.

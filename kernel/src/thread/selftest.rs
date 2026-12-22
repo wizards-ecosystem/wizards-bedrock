@@ -51,6 +51,7 @@ fn child(context: &mut ThreadContext, parent: NodeRef, branches: u32) -> Option<
                 counter: CounterAccess::Trapped,
                 recording: None,
             },
+            code_pages: 0,
         },
     )
     .ok()

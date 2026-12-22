@@ -163,6 +163,7 @@ pub(crate) fn capture(
             counter: world.counter(),
             recording: None,
         },
+        code_pages: 0,
     };
     let mut last = None;
     let processes = Set::build(
@@ -384,6 +385,7 @@ impl Image {
                 counter,
                 recording: None,
             },
+            code_pages: 0,
         };
         let processes = Set::build(context, owner, count, limits, |context, index, set| {
             Frozen::load(context, owner, input, limits.handles, set.preceding(index)?)
@@ -439,6 +441,7 @@ impl Image {
             super::Refusal::Limit => status::LIMIT,
             super::Refusal::Denied => status::DENIED,
             super::Refusal::Dead => status::DEAD,
+            super::Refusal::NoQuota => status::NO_QUOTA,
         })?;
         let identity = self
             .restore(context, owner, node, endpoint, start)
