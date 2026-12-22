@@ -1,5 +1,6 @@
 use box_order::wire::{Denial, Order, Verb};
 use box_order::{Key, Refusal, Verifier};
+use box_platform::frame;
 use native_abi::ring::{Opcode, Submission, status};
 use native_abi::witness::boxes::{Reason, Report, read_step};
 use native_abi::{PAGE_BYTES, wait, witness};
@@ -25,13 +26,6 @@ const ANSWER_NS: u64 = 90_000 * MILLISECOND;
 const TURN: usize = 32;
 // Console lines after which a box's turn ends, and the most shown of one message.
 const LINES: usize = 32;
-
-const BROADCAST: [u8; 6] = [0xff; 6];
-const HEADER_BYTES: usize = 14;
-const IPV4: [u8; 2] = [0x08, 0x00];
-const ARP: [u8; 2] = [0x08, 0x06];
-const ARP_SENDER: usize = HEADER_BYTES + 8;
-const ARP_TARGET: usize = HEADER_BYTES + 18;
 
 struct Running {
     subject: u16,
@@ -482,8 +476,7 @@ impl Manager {
             return Ok(());
         };
         let address = running.address();
-        if frame.get(6..12) != Some(ADDRESS.as_slice()) || !translate(frame, 6, ARP_SENDER, address)
-        {
+        if !frame::send(frame, ADDRESS, address) {
             return Ok(());
         }
         let (session, data) = (&mut self.program.session, &mut self.program.data);
@@ -492,23 +485,13 @@ impl Manager {
 
     // A full box loses the frame, as a full switch port does.
     fn route(&mut self, frame: &mut [u8]) -> Result<(), Failure> {
-        let Some(&target) = frame.first_chunk::<6>() else {
-            return Ok(());
-        };
+        let broadcast = frame::is_broadcast(frame);
         for running in self.boxes.iter().flatten() {
-            if target == BROADCAST {
-                if ![IPV4, ARP]
-                    .iter()
-                    .any(|kind| frame.get(12..14) == Some(kind))
-                {
-                    return Ok(());
+            if broadcast || frame::deliver(frame, ADDRESS, running.address()) {
+                post(&mut self.program, running.channel, FRAME, frame)?;
+                if !broadcast {
+                    break;
                 }
-            } else if target != running.address() || !translate(frame, 0, ARP_TARGET, ADDRESS) {
-                continue;
-            }
-            post(&mut self.program, running.channel, FRAME, frame)?;
-            if target != BROADCAST {
-                break;
             }
         }
         Ok(())
@@ -631,23 +614,4 @@ fn unfit<T>(result: Result<T, Failure>) -> Result<Result<T, Reason>, Failure> {
 
 fn hex_word(text: &str, index: usize) -> Option<u32> {
     u32::from_str_radix(text.get(index * 8..index * 8 + 8)?, 16).ok()
-}
-
-// Puts `address` in place of the one at `at`, in the Ethernet header and in the ARP body.
-fn translate(frame: &mut [u8], at: usize, arp_at: usize, address: [u8; 6]) -> bool {
-    let Some(kind) = frame.get(12..HEADER_BYTES) else {
-        return false;
-    };
-    let arp = kind == ARP;
-    if !arp && kind != IPV4 {
-        return false;
-    }
-    if arp {
-        let Some(field) = frame.get_mut(arp_at..arp_at + 6) else {
-            return false;
-        };
-        field.copy_from_slice(&address);
-    }
-    frame[at..at + 6].copy_from_slice(&address);
-    true
 }

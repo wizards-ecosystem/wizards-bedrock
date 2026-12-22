@@ -14,6 +14,7 @@ mod aml;
 mod buffers;
 #[cfg_attr(verus_only, verifier::external)]
 mod cmos;
+pub mod frame;
 #[cfg_attr(verus_only, verifier::external)]
 mod pci;
 #[cfg_attr(verus_only, verifier::external)]

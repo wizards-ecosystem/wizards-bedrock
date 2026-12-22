@@ -1255,7 +1255,7 @@ and the boxes, and no box has a channel to another. Every guest has the same Eth
 because a clone keeps the one its image booted with. The manager gives each box its own address on
 the network and rewrites the Ethernet header and the ARP body in both directions. It passes only
 IPv4 and ARP, drops a frame that does not come from the guest's address, and gives a box only frames
-for its own address or for broadcast.
+for its own address or for broadcast. Verus checks that filter (`box_platform::frame`).
 
 The manager types text into a box as console bytes and reads whole lines back. It shows them on the
 framebuffer and turns each `box: ` answer into a report (`witness::boxes::Report`). A report is the
