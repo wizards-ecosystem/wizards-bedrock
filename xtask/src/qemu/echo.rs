@@ -1,13 +1,20 @@
 use core::net::{Ipv4Addr, SocketAddr};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Error, Result, anyhow, bail, ensure};
-use boot_record::Record;
+use boot_record::{Exit, Fault, Record};
+use native_abi::witness::echoed::{
+    BAIT, BREACH_PORT, Breach, Count, ECHO_PORT, FLOOD, FLOOD_PORT, MARKER, Report, SEARCHED,
+    SESSION_BASE, STOP, TERM,
+};
+use native_abi::witness::{LOADER_AGREED, SUPERVISOR_AGREED};
 use net_core::stack::RECEIVE_BYTES;
 use socket_abi::{AREAS, TEXT_BYTES};
 
@@ -19,7 +26,9 @@ use crate::image::{self, Kernel};
 use crate::paths::{NETWORK_BINARY, Paths, RunDirectory};
 
 const TENANTS: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 0, 2, 65), Ipv4Addr::new(10, 0, 2, 66)];
-const ECHO_PORT: u16 = 7;
+// Its filter passes the echo port alone, so another port stays silent instead of refusing.
+const SILENT: Ipv4Addr = TENANTS[1];
+const HOSTILE: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 67);
 const CLOSED_PORT: u16 = 9;
 
 // For one machine, from its launch to its last connection.
@@ -32,6 +41,8 @@ const SETTLE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(200);
 // QEMU ends a connection that the guest leaves unanswered after 75 seconds, which is no refusal.
 const REFUSAL: Duration = Duration::from_secs(30);
+// Long enough for the answer of a guest that gives one.
+const SILENCE: Duration = Duration::from_secs(3);
 
 const SEGMENT_BYTES: usize = 1460;
 // More than the guest and QEMU hold for one connection.
@@ -52,7 +63,26 @@ const SIZES: [usize; 10] = [
 // 128 KiB QEMU buffers one way, because QEMU asserts when a reset finds that buffer full.
 const UNREAD_BYTES: usize = 3 * RECEIVE_BYTES;
 const WORKERS: usize = 4;
+// Every whole stretch this long of what an echoing tenant is sent starts with the marker.
+const MARKED_BYTES: usize = 1 << 10;
+
+const PAGE_FAULT: u64 = 14;
+// By a program that read where nothing is mapped.
+const USER_READ: u64 = 4;
 const CROWD: usize = AREAS + AREAS / 2;
+
+// Connections that stay open while the listener moves, and those that come one after another.
+const HELD: usize = 8;
+const NEWCOMERS: usize = 48;
+// The connection that waited for the service is one more.
+const _: () = assert!(
+    1 + HELD < TERM && TERM < 1 + HELD + NEWCOMERS,
+    "the listener does not move while the newcomers connect"
+);
+
+// Beside one other, a busy tenant keeps half of the card and nearly half of the stack's turns, so its
+// traffic takes about twice as long. The rest allows for longer waits per window and for emulation.
+const MOST_SLOWDOWN: u32 = 8;
 
 type Scenario = fn(&[Tenant], Instant) -> Result<()>;
 const SCENARIOS: [(&str, Scenario); 6] = [
@@ -60,7 +90,7 @@ const SCENARIOS: [(&str, Scenario); 6] = [
     ("half closes", half_closes),
     ("resets", resets),
     ("refusals", refusals),
-    ("both tenants at once", both_at_once),
+    ("both echoing tenants at once", both_at_once),
     ("more connections than areas", crowds),
 ];
 
@@ -70,6 +100,78 @@ struct Tenant {
     guest: Ipv4Addr,
     echo: SocketAddr,
     closed: SocketAddr,
+}
+
+// The two ports of the tenant that attacks the service, and how each of its programs breaks the
+// protocol in the end.
+struct Hostile {
+    flood: SocketAddr,
+    breach: SocketAddr,
+    flooder: Breach,
+    breaker: Breach,
+}
+
+// An end that the check waits for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum End {
+    HandedOn,
+    // A program read a session that the stack had ended.
+    SessionGone,
+    Contained,
+    Stopped,
+    Supervisor,
+    Loader,
+}
+
+// What the supervisor counted until one program's end, by `Count`.
+#[derive(Clone, Copy)]
+struct Sample([u64; Count::ALL.len()]);
+
+impl Sample {
+    const fn of(self, count: Count) -> u64 {
+        self.0[count as usize]
+    }
+
+    // What came after `earlier`.
+    fn since(self, earlier: Self) -> Self {
+        let mut counts = self.0;
+        for (count, before) in counts.iter_mut().zip(earlier.0) {
+            *count = count.saturating_sub(before);
+        }
+        Self(counts)
+    }
+}
+
+// What the kernel's records tell the traffic: which programs ended, and the counts after each.
+struct Guest {
+    ends: Receiver<End>,
+    samples: Receiver<Sample>,
+    deadline: Instant,
+}
+
+impl Guest {
+    // Waits for exactly these ends, in any order.
+    fn expect(&self, ends: &[End]) -> Result<()> {
+        let mut due = ends.to_vec();
+        while !due.is_empty() {
+            let end = self
+                .ends
+                .recv_timeout(left(self.deadline))
+                .map_err(|_| anyhow!("no program ended as expected: {due:?}"))?;
+            let place = due.iter().position(|it| *it == end);
+            let place = place.with_context(|| format!("{end:?} came where {due:?} was due"))?;
+            due.swap_remove(place);
+        }
+        Ok(())
+    }
+
+    // The counts that follow the end of one program.
+    fn expect_program(&self, end: End) -> Result<Sample> {
+        self.expect(&[end])?;
+        self.samples
+            .recv_timeout(left(self.deadline))
+            .map_err(|_| anyhow!("no counts came after {end:?}"))
+    }
 }
 
 pub(crate) fn check(paths: &Paths) -> Result<()> {
@@ -82,17 +184,26 @@ pub(crate) fn check(paths: &Paths) -> Result<()> {
         &run.image(),
         None,
     )?;
-    for (card, nic) in [("VirtIO", Nic::Virtio), ("82574L", Nic::E1000e)] {
-        exercise(&run, nic).with_context(|| format!("echoing over the {card} card"))?;
-        println!("[xtask] both tenants echoed every byte over the {card} card");
+    // Each program breaks the protocol in one way for each card, so two cards see all four.
+    for (card, nic, flooder, breaker) in [
+        ("VirtIO", Nic::Virtio, Breach::Index, Breach::Kind),
+        ("82574L", Nic::E1000e, Breach::Length, Breach::Form),
+    ] {
+        exercise(&run, nic, flooder, breaker)
+            .with_context(|| format!("echoing over the {card} card"))?;
+        println!("[xtask] two tenants echoed every byte beside a hostile one over the {card} card");
     }
     Ok(())
 }
 
-fn exercise(run: &RunDirectory, nic: Nic) -> Result<()> {
+fn exercise(run: &RunDirectory, nic: Nic, flooder: Breach, breaker: Breach) -> Result<()> {
     let mut backend = "user,id=wizardnet,ipv6=off,restrict=on".to_owned();
-    for guest in TENANTS {
-        for port in [ECHO_PORT, CLOSED_PORT] {
+    for (guest, ports) in [
+        (TENANTS[0], [ECHO_PORT, CLOSED_PORT]),
+        (TENANTS[1], [ECHO_PORT, CLOSED_PORT]),
+        (HOSTILE, [FLOOD_PORT, BREACH_PORT]),
+    ] {
+        for port in ports {
             // QEMU binds a free host port for zero, so two checks at once cannot collide.
             backend.push_str(&format!(",hostfwd=tcp:127.0.0.1:0-{guest}:{port}"));
         }
@@ -116,8 +227,26 @@ fn exercise(run: &RunDirectory, nic: Nic) -> Result<()> {
             closed: forwarded(&forwards, guest, CLOSED_PORT)?,
         });
     }
-    let traffic = std::thread::spawn(move || converse(&tenants, deadline));
-    watch(&mut machine, traffic, deadline)
+    let hostile = Hostile {
+        flood: forwarded(&forwards, HOSTILE, FLOOD_PORT)?,
+        breach: forwarded(&forwards, HOSTILE, BREACH_PORT)?,
+        flooder,
+        breaker,
+    };
+    let (ended, ends) = mpsc::channel();
+    let (counted, samples) = mpsc::channel();
+    let guest = Guest {
+        ends,
+        samples,
+        deadline,
+    };
+    let records = Records {
+        ended,
+        counted,
+        counts: [None; Count::ALL.len()],
+    };
+    let traffic = std::thread::spawn(move || converse(&tenants, &hostile, &guest));
+    watch(&mut machine, traffic, records, deadline)
 }
 
 fn forwarded(forwards: &str, guest: Ipv4Addr, port: u16) -> Result<SocketAddr> {
@@ -138,26 +267,92 @@ fn forwarded(forwards: &str, guest: Ipv4Addr, port: u16) -> Result<SocketAddr> {
         .with_context(|| format!("QEMU lists no host port for {guest}:{port}: {forwards}"))
 }
 
-// Nothing in the guest ends by itself, so any ending is a failure and the host ends the machine.
-fn watch(machine: &mut Machine, traffic: JoinHandle<Result<()>>, deadline: Instant) -> Result<()> {
+// Sorts what the kernel records of programs that end.
+struct Records {
+    ended: Sender<End>,
+    counted: Sender<Sample>,
+    counts: [Option<u64>; Count::ALL.len()],
+}
+
+impl Records {
+    fn take(&mut self, record: Record) -> Result<()> {
+        let end = match record {
+            Record::Exit(Exit { status }) => match (Report::decode(status), status) {
+                (Some(Report::Count(count, value)), _) => return self.count(count, value),
+                (Some(Report::HandedOn), _) => End::HandedOn,
+                (Some(Report::Contained), _) => End::Contained,
+                (Some(Report::Stopped), _) => End::Stopped,
+                (Some(Report::Leaked), _) => {
+                    bail!("a hostile program found bytes in its session that only others were sent")
+                }
+                (Some(Report::Blind), _) => {
+                    bail!("a hostile program did not find in its session what it was sent itself")
+                }
+                (Some(Report::Admitted), _) => {
+                    bail!("the stack took a claim or a port that it had to refuse")
+                }
+                (Some(Report::Outlived), _) => {
+                    bail!("a program could still read its session after the stack had ended it")
+                }
+                (None, SUPERVISOR_AGREED) => End::Supervisor,
+                (None, LOADER_AGREED) => End::Loader,
+                (None, _) => bail!("a program ended with {status:#x}"),
+            },
+            Record::Fault(Fault {
+                vector: PAGE_FAULT,
+                error: USER_READ,
+                address: SESSION_BASE,
+                ..
+            }) => End::SessionGone,
+            Record::Fault(fault) => bail!("a program faulted: {fault:x?}"),
+            _ => return Ok(()),
+        };
+        self.ended
+            .send(end)
+            .map_err(|_| anyhow!("{end:?} came after the last connection"))
+    }
+
+    fn count(&mut self, count: Count, value: u64) -> Result<()> {
+        let earlier = self.counts[count as usize].replace(value);
+        ensure!(earlier.is_none(), "{count:?} was counted twice");
+        if self.counts.iter().all(Option::is_some) {
+            let sample = Sample(self.counts.map(Option::unwrap_or_default));
+            self.counts = [None; Count::ALL.len()];
+            self.counted
+                .send(sample)
+                .map_err(|_| anyhow!("counts came after the last connection"))?;
+        }
+        Ok(())
+    }
+}
+
+fn watch(
+    machine: &mut Machine,
+    traffic: JoinHandle<Result<()>>,
+    mut records: Records,
+    deadline: Instant,
+) -> Result<()> {
     let mut until = deadline + GRACE;
-    let mut settling = false;
+    let mut traffic = Some(traffic);
     loop {
-        if !settling && traffic.is_finished() {
-            settling = true;
+        if let Some(finished) = traffic.take_if(|traffic| traffic.is_finished()) {
+            finished
+                .join()
+                .map_err(|_| anyhow!("the traffic thread panicked"))?
+                .inspect_err(|_| machine.report_hang())?;
             until = Instant::now() + SETTLE;
         }
         match machine.next(until.min(Instant::now() + POLL))? {
             Event::Line(line) => {
                 serial::require_no_panic(&line, "network service")?;
                 ensure!(!line.contains("iommu: fault"), "{line}");
-                if let Some(Record::Exit(_) | Record::Fault(_)) = serial::read_record(&line)? {
-                    bail!("a program of the network service ended: {line}");
+                if let Some(record) = serial::read_record(&line)? {
+                    records.take(record)?;
                 }
             }
             Event::Exited(status) => bail!("QEMU exited while the tenants served ({status})"),
             Event::TimedOut if Instant::now() < until => {}
-            Event::TimedOut if settling => break,
+            Event::TimedOut if traffic.is_none() => return Ok(()),
             Event::TimedOut => {
                 machine.report_hang();
                 bail!(
@@ -167,45 +362,250 @@ fn watch(machine: &mut Machine, traffic: JoinHandle<Result<()>>, deadline: Insta
             }
         }
     }
-    traffic
-        .join()
-        .map_err(|_| anyhow!("the traffic thread panicked"))?
-        .inspect_err(|_| machine.report_hang())
 }
 
-fn converse(tenants: &[Tenant], deadline: Instant) -> Result<()> {
+fn converse(tenants: &[Tenant], hostile: &Hostile, guest: &Guest) -> Result<()> {
+    let deadline = guest.deadline;
     for tenant in tenants {
-        wait_for_service(tenant, deadline)
+        engage(tenant.echo, &[1], deadline)
+            .and_then(|peer| peer.expect(&[1]).and_then(|()| peer.finish()))
             .with_context(|| format!("waiting for {} to serve", tenant.guest))?;
     }
+    let moved = timed("a listener that moves", || {
+        hand_on(&tenants[0], deadline)?;
+        guest.expect_program(End::HandedOn)
+    })?;
     for (name, scenario) in SCENARIOS {
-        let started = Instant::now();
-        scenario(tenants, deadline).with_context(|| format!("trying {name}"))?;
-        println!(
-            "[xtask] echo: {name} in {} ms",
-            started.elapsed().as_millis()
-        );
+        timed(name, || scenario(tenants, deadline))?;
     }
-    Ok(())
+    let attacked = timed("a hostile tenant", || {
+        beside_hostile(tenants, hostile, guest)
+    })?;
+    ensure!(
+        attacked.since(moved).of(Count::Refused) != 0,
+        "the filter of {SILENT} refused no frame"
+    );
+    timed("counts", || count(tenants, guest))?;
+    guest.expect(&[End::Supervisor, End::Loader])
 }
 
-// The guest does not tell when its listener opens, and refuses every connection until then.
-fn wait_for_service(tenant: &Tenant, deadline: Instant) -> Result<()> {
+fn timed<T>(name: &str, scenario: impl FnOnce() -> Result<T>) -> Result<T> {
+    let started = Instant::now();
+    let answer = scenario().with_context(|| format!("trying {name}"))?;
+    println!(
+        "[xtask] echo: {name} in {} ms",
+        started.elapsed().as_millis()
+    );
+    Ok(answer)
+}
+
+// A connection that has answered. The guest does not tell when a listener opens, and refuses every
+// connection until then.
+fn engage(to: SocketAddr, sent: &[u8], deadline: Instant) -> Result<Peer> {
     while Instant::now() < deadline {
-        let peer = Peer::connect(tenant.echo, deadline)?;
-        let sent = [1];
-        let mut answer = [0];
-        let read = (&peer.stream)
-            .write_all(&sent)
-            .and_then(|()| peer.read(&mut answer));
-        if !is_ended(&read) {
-            read.map_err(|error| explain(error, "waiting for the first byte"))?;
-            ensure!(answer == sent, "the first byte came back as {}", answer[0]);
-            return peer.finish();
+        let peer = Peer::connect(to, deadline)?;
+        peer.stream.set_read_timeout(Some(left(deadline)))?;
+        let waiting = (&peer.stream)
+            .write_all(sent)
+            .and_then(|()| peer.stream.peek(&mut [0]));
+        if !is_ended(&waiting) {
+            waiting.map_err(|error| explain(error, "waiting for the first byte"))?;
+            return Ok(peer);
         }
         std::thread::sleep(RETRY);
     }
     bail!("the guest refused every connection")
+}
+
+// The first program's listener goes to the second while connections arrive without a pause. Those
+// already open stay with the first, which ends with the last of them.
+fn hand_on(tenant: &Tenant, deadline: Instant) -> Result<()> {
+    let mut held = Vec::new();
+    for _ in 0..HELD {
+        let peer = Peer::connect(tenant.echo, deadline)?;
+        let body = peer.pattern(2 * TEXT_BYTES);
+        peer.send(&body[..TEXT_BYTES])?;
+        peer.expect(&body[..TEXT_BYTES])?;
+        held.push((peer, body));
+    }
+    let tenant = *tenant;
+    let arrived = on_threads((0..AREAS - HELD).map(|_| {
+        move || {
+            (0..NEWCOMERS / (AREAS - HELD)).try_for_each(|_| echo(&tenant, RECEIVE_BYTES, deadline))
+        }
+    }));
+    for _ in HELD..AREAS {
+        next_of(&arrived)?;
+    }
+    for (peer, body) in &held {
+        peer.send(&body[TEXT_BYTES..])?;
+        peer.expect(&body[TEXT_BYTES..])?;
+        peer.finish()?;
+    }
+    Ok(())
+}
+
+// Whole bodies there and back on every worker's connection at once.
+fn load(tenant: Tenant, deadline: Instant) -> Result<Duration> {
+    let started = Instant::now();
+    let ended = on_threads((0..WORKERS).map(|_| move || echo(&tenant, LONG_BYTES, deadline)));
+    for _ in 0..WORKERS {
+        next_of(&ended)?;
+    }
+    Ok(started.elapsed())
+}
+
+// The bytes a hostile program waits for: its breach, and what it must find in its session.
+fn orders(breach: Breach) -> Vec<u8> {
+    [&[breach as u8], &BAIT[..]].concat()
+}
+
+fn beside_hostile(tenants: &[Tenant], hostile: &Hostile, guest: &Guest) -> Result<Sample> {
+    let deadline = guest.deadline;
+    let alone = load(tenants[0], deadline)?;
+    let flood = Arc::new(engage(hostile.flood, &orders(hostile.flooder), deadline)?);
+    let taken = Arc::new(AtomicUsize::new(0));
+    let reader = {
+        let (flood, taken) = (Arc::clone(&flood), Arc::clone(&taken));
+        std::thread::spawn(move || drain(&flood, &taken))
+    };
+    // Their claims fill the endpoint that the flooder never reads again.
+    let unread = (0..AREAS)
+        .map(|_| Peer::connect(hostile.flood, deadline))
+        .collect::<Result<Vec<_>>>()?;
+
+    let before = taken.load(Ordering::Relaxed);
+    let beside = load(tenants[0], deadline).context("beside the flood")?;
+    let flooded = taken.load(Ordering::Relaxed) - before;
+    println!(
+        "[xtask] echo: {} bytes each way in {} ms alone and in {} ms beside {flooded} bytes of flood",
+        WORKERS * LONG_BYTES,
+        alone.as_millis(),
+        beside.as_millis()
+    );
+    ensure!(
+        flooded >= LONG_BYTES / 4,
+        "the flood stood still, so nothing was shared"
+    );
+    ensure!(
+        beside <= alone * MOST_SLOWDOWN,
+        "a hostile tenant took more than its share"
+    );
+
+    let (breach, sent) = (hostile.breach, orders(hostile.breaker));
+    let breaker = std::thread::spawn(move || engage(breach, &sent, deadline));
+    while !breaker.is_finished() {
+        for tenant in tenants {
+            echo(tenant, RECEIVE_BYTES, deadline).context("beside forged claims")?;
+        }
+    }
+    let breaker = breaker
+        .join()
+        .map_err(|_| anyhow!("the thread of the rule breaker panicked"))?
+        .context("waiting for the rule breaker")?;
+    breaker.expect(&[SEARCHED])?;
+    breaker.stop_sending()?;
+    breaker.expect_any_end()?;
+    guest.expect_program(End::SessionGone)?;
+
+    let before = taken.load(Ordering::Relaxed);
+    while taken.load(Ordering::Relaxed) - before < LONG_BYTES / 4 {
+        ensure!(
+            Instant::now() < deadline && !reader.is_finished(),
+            "the flood stopped when the other session of its tenant ended"
+        );
+        std::thread::sleep(POLL);
+    }
+    flood.stop_sending()?;
+    reader
+        .join()
+        .map_err(|_| anyhow!("the thread that reads the flood panicked"))??;
+    let sample = guest.expect_program(End::Contained)?;
+    for peer in &unread {
+        peer.expect_any_end().context("a claim nobody read")?;
+    }
+    Ok(sample)
+}
+
+// Reads the flood until its connection ends.
+fn drain(flood: &Peer, taken: &AtomicUsize) -> Result<()> {
+    let mut buffer = [0; 16 << 10];
+    loop {
+        let read = flood.read(&mut buffer);
+        if is_ended(&read) {
+            return Ok(());
+        }
+        let count = read.map_err(|error| explain(error, "reading the flood"))?;
+        ensure!(
+            buffer[..count].iter().all(|byte| *byte == FLOOD),
+            "the flood carried a byte that its program did not send"
+        );
+        taken.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+// Ends both echoing tenants. Between their ends only the first has traffic, all of it known here.
+fn count(tenants: &[Tenant], guest: &Guest) -> Result<()> {
+    let stopped = |tenant: &Tenant| {
+        stop(tenant, guest.deadline)
+            .and_then(|()| guest.expect_program(End::Stopped))
+            .with_context(|| format!("stopping {}", tenant.guest))
+    };
+    let earlier = stopped(&tenants[1])?;
+    load(tenants[0], guest.deadline)?;
+    let spent = stopped(&tenants[0])?.since(earlier);
+
+    let bytes = (WORKERS * LONG_BYTES) as u64;
+    let (sent, received) = (
+        spent.of(Count::TextBytesFromPrograms),
+        spent.of(Count::TextBytesToPrograms),
+    );
+    ensure!(
+        sent == bytes && received == bytes + STOP.len() as u64,
+        "the stack copied {received} bytes to the program and {sent} from it for {bytes} echoed"
+    );
+    let (frames_in, frames_out) = (spent.of(Count::FramesIn), spent.of(Count::FramesOut));
+    let (bytes_in, bytes_out) = (
+        spent.of(Count::FrameBytesIn),
+        spent.of(Count::FrameBytesOut),
+    );
+    ensure!(
+        bytes_in > bytes && bytes_out > bytes,
+        "the frames of {bytes} echoed bytes held {bytes_in} in and {bytes_out} out"
+    );
+    let frames = frames_in + frames_out;
+    let each = |count: u64| count as f64 / frames as f64;
+    println!(
+        "[xtask] echo: {bytes} bytes each way took {frames_in} frames of {bytes_in} bytes in and \
+         {frames_out} of {bytes_out} bytes out"
+    );
+    for (world, calls) in [
+        ("driver", Count::DriverCalls),
+        ("stack", Count::StackCalls),
+        ("echo program", Count::EchoCalls),
+    ] {
+        let calls = spent.of(calls);
+        ensure!(calls != 0, "the {world} never entered the kernel");
+        println!(
+            "[xtask] echo: {calls} kernel entries of the {world}, {:.3} per frame",
+            each(calls)
+        );
+    }
+    let copies = frames + spent.of(Count::TextsFromPrograms) + spent.of(Count::TextsToPrograms);
+    let copied = bytes_in + bytes_out + sent + received;
+    println!(
+        "[xtask] echo: {copies} copies of {copied} bytes by the stack, {:.3} copies and {:.0} bytes \
+         per frame",
+        each(copies),
+        each(copied)
+    );
+    Ok(())
+}
+
+fn stop(tenant: &Tenant, deadline: Instant) -> Result<()> {
+    let peer = Peer::connect(tenant.echo, deadline)?;
+    peer.send(&STOP)?;
+    peer.expect_any_end()
 }
 
 fn every_size(tenants: &[Tenant], deadline: Instant) -> Result<()> {
@@ -250,13 +650,17 @@ fn resets(tenants: &[Tenant], deadline: Instant) -> Result<()> {
 // QEMU accepts for the guest, so a refusal shows as an end before any byte.
 fn refusals(tenants: &[Tenant], deadline: Instant) -> Result<()> {
     for tenant in tenants {
-        let peer = Peer::connect(tenant.closed, deadline.min(Instant::now() + REFUSAL))?;
+        let silent = tenant.guest == SILENT;
+        let patience = if silent { SILENCE } else { REFUSAL };
+        let peer = Peer::connect(tenant.closed, deadline.min(Instant::now() + patience))?;
         let read = peer.read(&mut [0]);
-        if !is_ended(&read) {
-            read.map_err(|error| explain(error, "waiting for a refusal"))
-                .and_then(|_| bail!("a port without a listener sent a byte"))
-                .with_context(|| format!("connecting to {} port {CLOSED_PORT}", tenant.guest))?;
-        }
+        let answered = is_ended(&read);
+        let waited = read.as_ref().is_err_and(is_late);
+        ensure!(
+            if silent { waited } else { answered },
+            "{} port {CLOSED_PORT} answered a connection with {read:?}",
+            tenant.guest
+        );
     }
     Ok(())
 }
@@ -372,6 +776,9 @@ impl Peer {
             bytes.extend((mixed ^ (mixed >> 27)).to_le_bytes());
         }
         bytes.truncate(length);
+        for chunk in bytes.chunks_exact_mut(MARKED_BYTES) {
+            chunk[..MARKER.len()].copy_from_slice(&MARKER);
+        }
         bytes
     }
 
@@ -435,6 +842,13 @@ impl Peer {
         Ok(())
     }
 
+    // The end of a connection that carried no more bytes, however the guest ended it.
+    fn expect_any_end(&self) -> Result<()> {
+        let read = self.read(&mut [0]);
+        ensure!(is_ended(&read), "no end came, but {read:?}");
+        Ok(())
+    }
+
     fn finish(&self) -> Result<()> {
         self.stop_sending()?;
         self.expect_end()
@@ -460,11 +874,17 @@ fn is_ended(read: &io::Result<usize>) -> bool {
     }
 }
 
+fn is_late(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
 fn explain(error: io::Error, doing: &str) -> Error {
-    match error.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-            anyhow!("{doing}: the connection hung until its deadline")
-        }
-        _ => Error::new(error).context(doing.to_owned()),
+    if is_late(&error) {
+        anyhow!("{doing}: the connection hung until its deadline")
+    } else {
+        Error::new(error).context(doing.to_owned())
     }
 }

@@ -11,6 +11,7 @@ mod network_client;
 mod network_driver;
 mod network_echo;
 mod network_filter;
+mod network_hostile;
 mod network_link;
 mod network_poll;
 mod network_session;
@@ -22,9 +23,11 @@ mod network_supervisor;
 mod nic;
 mod packet;
 mod queue_pages;
+mod world_metrics;
 mod worlds;
 
 use native_abi::witness::behaviour::SUPERVISOR;
+use native_abi::witness::echoed::Report;
 use witness_rt::Entry;
 
 use boot_program::Failure;
@@ -39,6 +42,8 @@ const STACK: u64 = 0x4e45_5403;
 const ECHO: u64 = 0x4e45_5404;
 const FIRST_ECHO: u64 = 0x4e45_5405;
 const NEXT_ECHO: u64 = 0x4e45_5406;
+const FLOOD: u64 = 0x4e45_5407;
+const BREACH: u64 = 0x4e45_5408;
 
 fn start(entry: &Entry) -> u64 {
     let result = match entry.argument() {
@@ -48,6 +53,10 @@ fn start(entry: &Entry) -> u64 {
         ECHO => network_echo::run(entry),
         FIRST_ECHO => network_echo::run_first(entry),
         NEXT_ECHO => network_echo::run_next(entry),
+        FLOOD => network_hostile::flood(entry),
+        BREACH => network_hostile::break_rules(entry),
+        // A program the supervisor started only to say this.
+        report if Report::decode(report).is_some() => Ok(report),
         _ => Err(Failure::Entry),
     };
     result.unwrap_or_else(Failure::exit_status)

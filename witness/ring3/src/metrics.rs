@@ -1,4 +1,4 @@
-use native_abi::metrics::{BYTES, Metrics};
+use native_abi::metrics::Metrics;
 use native_abi::ring::{Opcode, Submission, status};
 use native_abi::witness::behaviour::METERED;
 use native_abi::{Call, message, wait, witness};
@@ -7,24 +7,13 @@ use witness_rt::{Data, Entry};
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::packet::read_packet;
 use crate::supervisor::with_world;
+use crate::world_metrics::read;
 use crate::worlds::CHILD_FRAMES;
 
 const REQUEST_BYTES: usize = 40;
 const REPLY_BYTES: usize = 24;
 const ECHOES: u64 = 5;
 const READS: u64 = 2;
-
-// Handle 0 names the caller's own world.
-pub(super) fn read(session: &mut Session, data: &Data, world: u64) -> Result<Metrics, Failure> {
-    let written = session
-        .submit(Submission::about(Opcode::WorldMetrics, 0, world, 0).bytes(0, 0, BYTES as u32))?
-        .value;
-    let mut bytes = [0; BYTES];
-    data.read(0, &mut bytes);
-    Metrics::decode(&bytes)
-        .filter(|_| written == BYTES as u64)
-        .ok_or(Failure::Child)
-}
 
 // Each sample is taken while the child's one thread waits for the reply, so it is exact.
 pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {

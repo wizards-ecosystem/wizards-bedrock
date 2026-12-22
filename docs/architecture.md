@@ -1732,10 +1732,11 @@ The supervisor runs in the root world. It takes the fenced VirtIO card, or the 8
 none, and starts two worlds. The driver's world has the loan of the card. The other world runs the
 network stack of every tenant, and the card is never lent to it. The supervisor then starts up to two
 programs for each tenant, each in a world of its own. Its table `TOPOLOGY` holds each tenant's
-addresses and programs, and the TCP ports its packet filter lets through if it has one. Today both
+addresses and programs, and the TCP ports its packet filter lets through if it has one. The first two
 tenants run an echo server on TCP port 7 (`network_echo.rs`). The first tenant has a second program
 that takes over its listener. Each has a filter: the first tenant's passes ports 7 to 9 and is written
-in eBPF, and the second's passes port 7 alone and is written in the form.
+in eBPF, and the second's passes port 7 alone and is written in the form. The third tenant has no
+filter, and its two programs attack the service (`network_hostile.rs`).
 
 The supervisor first gives the driver the filters (`network_filter.rs`). The programs are assembled
 or translated at build time. They lie in a shareable object of its own world with one mapper,
@@ -1801,8 +1802,12 @@ A side that finds a bad index, length or message kind ends itself. When the stac
 object is revoked. The driver then faults on the next touch, or its raise answers `DEAD`, and it
 ends. When the driver dies the stack keeps its object and its raise answers `DEAD`, which it
 ignores. The supervisor waits for every process. Once the driver or the stack ends it retires every
-world and ends with the exit status of the first. Any failure on the way retires what was started. A
-program that ends takes only its own world and session with it, and the last one of a tenant ends the
+world and ends with the exit status of the first. Any failure on the way retires what was started. It
+retires the programs' worlds first, then the driver's and the stack's last, so a live driver never
+touches the memory of a dead stack. An echo server that reads the message `STOP`
+(`native_abi::witness::echoed`) closes that connection, serves the others it has to their end and
+ends. Once the last program has ended the supervisor retires the rest and ends with
+`SUPERVISOR_AGREED`. A program that ends takes only its own world and session with it, and the last one of a tenant ends the
 tenant. Nothing is started again, so no session's place is opened twice. A session the stack cannot
 open ends its program, which finds the channel closed.
 
@@ -1872,9 +1877,12 @@ on one.
 | Nobody holds a listener's endpoint | the listener ends and its unadopted connections are reset, at the next connection, the next refused `listen` of the tenant or the end of a session, whichever comes first |
 
 The stack knows that a program has ended when a raise answers `DEAD` or when the supervisor says so. The
-supervisor first retires the program's world, then sends the order to end the session, and shows the
-counts the stack answers with: the messages and bytes of every copy between shared memory and its own.
-Beside them it shows the frames each filter has refused, which it reads from the driver's slots.
+supervisor first retires the program's world, then sends the order to end the session. The stack
+answers with its counts: the messages and bytes of every copy between shared memory and its own. To
+these the supervisor adds the kernel entries of the driver's world, the stack's and the first
+tenant's second program (`WorldMetrics`), and the frames that the second tenant's filter has refused,
+from the driver's slot. It reports each number as the exit status of a program that does nothing
+else, so the kernel records it.
 Ending a session unmaps its object, which is its last reference, so a program that still runs faults
 at its next access.
 
@@ -3159,14 +3167,19 @@ room the kernel keeps for a turn, so this check covers neither a log that wraps 
 in parts.
 
 `cargo xtask echo-check` is outside the gate and needs no privileges. It boots the shipped kernel
-with `bedrock-network` twice, on the VirtIO card and on the 82574L, and talks to both echo tenants
+with `bedrock-network` twice, on the VirtIO card and on the 82574L, and talks to all three tenants
 from the host's own TCP stack (`xtask/src/qemu/echo.rs`). QEMU's user network joins the two. It
-forwards two host ports on `127.0.0.1` to each tenant's address, one to the echo port and one to a
-port without a listener. QEMU binds the host ports itself and the check asks it which they are, so
+forwards two host ports on `127.0.0.1` to each tenant's address: to the echo port and a port without
+a listener, or to the hostile tenant's two programs. QEMU binds the host ports itself and the check asks it which they are, so
 several checks can run at once. For an address QEMU has not seen, it asks by ARP and holds the
 packet, so a tenant need not announce itself. The guest does not say when it is ready. The check
-retries a refused connection to each tenant until one byte comes back, and after that every
+retries a refused connection to each program until one byte comes back, and after that every
 failure counts.
+
+First the listener of the first tenant moves. Eight connections are half echoed and stay open while
+48 more come from eight threads without a pause, and the first program accepts 16 in all. Every byte
+must come back, the held connections must finish, and the first program's exit status must say that
+it gave the listener away.
 
 The connections carry bodies of 1 byte to over 1 MiB, with sizes around a segment, a message of an
 area and a receive buffer. Each has bytes of its own and is compared byte for byte. The scenarios
@@ -3174,11 +3187,39 @@ are every size in turn, a body read only after the host has closed its sending s
 host with an answer unread, a connection to the port without a listener, both tenants from eight
 threads, and 24 connections to one tenant, of which 16 stay open until every area is in use. QEMU
 accepts a connection before the guest answers, so a refusal shows as an end before the first byte.
-It must come within 30 seconds, since QEMU itself gives up after 75.
+It must come within 30 seconds, since QEMU itself gives up after 75. The second tenant's filter
+drops the frame instead, so that connection must neither end nor bring a byte for 3 seconds, and the
+count of frames the filter refused must have grown.
 
-A panic record, an IOMMU fault, the end of any program, a wrong or missing byte and a connection
-that hangs each fail the check. One deadline of 300 seconds covers each machine. Two seconds after
-the last connection the host ends the machine, because the service does not end by itself.
+Then the hostile tenant works beside the others. One of its programs takes one connection, floods it
+for as long as the host reads, raises the stack without pause, returns no slot of what it is sent and
+leaves 16 more claims unread. The other asks for ports it cannot have, tries a claim with a wrong
+word, its own claim twice, and guessed generations of every place in the table. All must be refused.
+Each then searches its whole session for a marker that the host puts into every KiB for the other
+tenants, and for bytes it was sent itself, without which the search would prove nothing. At last each
+breaks the protocol in the way the host names: an unknown request, a short one, an index outside its
+ring or a length over its slot, two for each card. Its session must end. The flooder says so in its
+exit status, and the other reads on and must fault at the first byte of the session. The flood must
+go on when that session ends, and ends itself when the host closes its sending side.
+
+The host times 4 MiB each way through the first tenant alone and beside the flood and prints both.
+Beside it they may take 8 times as long. By the shares a tenant with one busy rival keeps half of
+the card and nearly half of the stack's turns, which is a little over twice as long, and the rest is
+room for longer waits in each window and for emulation. The flood must have moved a quarter of a MiB
+meanwhile.
+
+The host then stops the second tenant, sends the same 4 MiB through the first and stops that. What
+the counts grew by between the two ends belongs to this traffic. The bytes the stack copied for the
+program must be exactly those sent, and the frames must hold more. The check prints the frames and
+bytes each way, the kernel entries of the three worlds per frame and the stack's copies per frame. It
+holds none of these to a target. The driver copies each frame between the card's buffer, its own
+memory and the ring as well, which the numbers leave out.
+
+The check reads the ends of programs from the kernel's `exit` and `fault` records. Each expected end
+must come where it is due and once, up to the supervisor's and the loader's agreement. Any other end
+or fault, a panic record, an IOMMU fault, a wrong or missing byte and a connection that hangs each
+fail the check. One deadline of 300 seconds covers each machine. The host ends it two seconds after
+the last program.
 
 ## 12. Models
 

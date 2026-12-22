@@ -53,8 +53,8 @@ NOT IN CI:
     net-bench         compare kernel and fenced multiqueue VirtIO network drivers
     nvme-bench        compare four kernel and fenced NVMe hardware queues
     net-check         exchange Ethernet frames with two fenced VirtIO driver generations
-    echo-check        echo TCP connections from this host through two tenants' stacks, on a
-                      VirtIO card and then on an 82574L; needs no privileges
+    echo-check        echo TCP connections from this host through two tenants' stacks beside a
+                      hostile one, on a VirtIO card and then on an 82574L; needs no privileges
     crash-log-check   panic, reset the machine and require the next boot to report the panic
     replay-check      record two programs, replay each 100 times to the same digest or failure,
                       and require an altered log to stop at the altered record

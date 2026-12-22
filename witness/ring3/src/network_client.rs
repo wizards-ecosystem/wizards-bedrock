@@ -42,21 +42,18 @@ pub(super) enum Read {
     Broken,
 }
 
-// A program's side of its session with the stack.
-pub(super) struct Client {
-    session: Session,
-    data: Data,
-    channel: u64,
-    stack: u64,
-    requests: Producer<Shared>,
-    events: Consumer<Shared>,
-    slots: [Slot; AREAS],
-    seen: u64,
+// What a program holds once it and the stack have greeted each other.
+pub(super) struct Joined {
+    pub(super) session: Session,
+    pub(super) data: Data,
+    pub(super) channel: u64,
+    pub(super) stack: u64,
+    pub(super) object: SharedMemory,
 }
 
-impl Client {
+impl Joined {
     // Takes the session whose channel the program started with.
-    pub(super) fn open(entry: &Entry) -> Result<Self, Failure> {
+    fn open(entry: &Entry) -> Result<Self, Failure> {
         let session = Session::open(entry)?;
         let data = Data::take(entry).ok_or(Failure::Entry)?;
         Self::greet(session, data, entry.bootstrap_handle())
@@ -88,6 +85,46 @@ impl Client {
             data,
             channel,
             stack,
+            object,
+        })
+    }
+}
+
+// A program's side of its session with the stack.
+pub(super) struct Client {
+    session: Session,
+    data: Data,
+    channel: u64,
+    stack: u64,
+    requests: Producer<Shared>,
+    events: Consumer<Shared>,
+    slots: [Slot; AREAS],
+    seen: u64,
+}
+
+impl Client {
+    pub(super) fn open(entry: &Entry) -> Result<Self, Failure> {
+        Joined::open(entry).map(Self::over)
+    }
+
+    pub(super) fn open_paired(entry: &Entry) -> Result<(Self, u64), Failure> {
+        let (joined, other) = Joined::open_paired(entry)?;
+        Ok((Self::over(joined), other))
+    }
+
+    fn over(joined: Joined) -> Self {
+        let Joined {
+            session,
+            data,
+            channel,
+            stack,
+            object,
+        } = joined;
+        Self {
+            session,
+            data,
+            channel,
+            stack,
             requests: producer(&object, REQUESTS),
             events: consumer(&object, EVENTS),
             slots: Area::ALL.map(|area| Slot {
@@ -98,7 +135,7 @@ impl Client {
                 full: false,
             }),
             seen: 0,
-        })
+        }
     }
 
     // The endpoint that connections to `port` come to. Whoever holds it can accept them.

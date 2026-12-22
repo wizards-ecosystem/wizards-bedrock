@@ -1,6 +1,8 @@
 use core::fmt::{self, Write};
 
 use native_abi::ring::{Completion, Opcode, Submission, status};
+use native_abi::witness::SUPERVISOR_AGREED;
+use native_abi::witness::echoed::{Count, Report};
 use native_abi::{CONSOLE_BYTES, Call, wait};
 use net_core::stack::Interface;
 use net_core::wire::ethernet::MacAddress;
@@ -11,12 +13,13 @@ use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES};
 use crate::network_client::PAIRED;
 use crate::network_filter::{self, Offered, Program, Source};
 use crate::network_link;
-use crate::network_setup::{self, COPIES_BYTES, Copies, ENDPOINT, Order, Place, Tally};
+use crate::network_setup::{self, COPIES_BYTES, Copies, ENDPOINT, Order, Place};
 use crate::network_stack::{self, HANDLES, SESSIONS};
 use crate::nic::{self, E1000e, Virtio};
 use crate::packet::{read_packet, send_packet};
+use crate::world_metrics;
 use crate::worlds::{CHILD_FRAMES, create_world, create_world_holding, retire_world};
-use crate::{E1000E_DRIVER, ECHO, FIRST_ECHO, NEXT_ECHO, STACK, VIRTIO_DRIVER};
+use crate::{BREACH, E1000E_DRIVER, ECHO, FIRST_ECHO, FLOOD, NEXT_ECHO, STACK, VIRTIO_DRIVER};
 
 // A tenant and the programs that serve on its address, each in a world and a session of its own. Two
 // programs of one tenant start with a channel between them.
@@ -27,7 +30,7 @@ struct Row {
     filter: Option<(Source, u16, u16)>,
 }
 
-const TOPOLOGY: [Row; 2] = [
+const TOPOLOGY: [Row; 3] = [
     row(
         1,
         65,
@@ -35,7 +38,17 @@ const TOPOLOGY: [Row; 2] = [
         Some((Source::Ebpf, 7, 9)),
     ),
     row(2, 66, [Some(ECHO), None], Some((Source::Form, 7, 7))),
+    // Its programs attack the service, and no filter stands in their way.
+    row(3, 67, [Some(FLOOD), Some(BREACH)], None),
 ];
+
+// The echo program whose entries into the kernel are counted.
+const METERED: Place = Place {
+    tenant: 0,
+    session: 1,
+};
+// The tenant whose filter refuses what the check sends to a port without a listener.
+const SILENT: usize = 1;
 
 const fn row(
     number: u8,
@@ -78,8 +91,8 @@ const _: () = assert!(
     "one ring cannot wait for every process at once"
 );
 
-// Runs until the driver or the stack ends, since neither can serve without the other, and answers
-// the exit status of the one that did.
+// Runs until every program has ended, or the driver or the stack has, since neither can serve
+// without the other. Answers the exit status of the one of these two that ended.
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
     // Each filter's code takes one page.
@@ -88,57 +101,79 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         None => nic::start::<E1000e>(&mut program, E1000E_DRIVER, code_pages)?,
         started => started,
     };
-    let Some((world, quota, driver, channel)) = started else {
+    let Some((world, quota, process, channel)) = started else {
         show(&mut program, format_args!("network: no card\n"))?;
         return Err(Failure::Refused(Opcode::MemoryCreate, status::UNAVAILABLE));
     };
-    retiring(&mut program, world, |program| {
-        let (session, data) = (&mut program.session, &mut program.data);
-        let filters = Offered::send(session, data, channel, &FILTERS, quota)?;
-        let frames = network_stack::frames(TOPOLOGY.len());
-        let (world, _) = create_world_holding(program, frames, 1, HANDLES, 0)?;
-        retiring(program, world, |program| {
-            let stack = join(program, channel, world)?;
-            let mut programs = [const { [const { None }; SESSIONS] }; TOPOLOGY.len()];
-            let ended = supervise(program, driver, &stack, &filters, &mut programs);
-            let mut retired = Ok(());
-            for running in programs.into_iter().flatten().flatten() {
-                retired = retired.and(retire_world(program, running.world));
-            }
-            let ended = ended?;
-            retired?;
-            Ok(ended)
-        })
-    })
-}
-
-// Ends `world` whatever `with` answers, since a world outlives the last handle to it.
-fn retiring<T>(
-    program: &mut BootProgram,
-    world: u64,
-    with: impl FnOnce(&mut BootProgram) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    let answer = with(program);
-    let retired = retire_world(program, world);
-    let answer = answer?;
+    let driver = Running { world, process };
+    let mut stack = None;
+    let mut programs = [const { [const { None }; SESSIONS] }; TOPOLOGY.len()];
+    let ended = serve(
+        &mut program,
+        driver,
+        quota,
+        channel,
+        &mut stack,
+        &mut programs,
+    );
+    let mut retired = Ok(());
+    let programs = programs.iter().flatten().flatten();
+    // The driver goes before the stack, since it faults on the memory of a stack that is gone.
+    for world in programs
+        .map(|running| running.world)
+        .chain([driver.world])
+        .chain(stack)
+    {
+        retired = retired.and(retire_world(&mut program, world));
+    }
+    let ended = ended?;
     retired?;
-    Ok(answer)
+    Ok(ended)
 }
 
-struct Stack {
-    process: u64,
-    control: u64,
+fn serve(
+    program: &mut BootProgram,
+    driver: Running,
+    quota: u64,
+    channel: u64,
+    stack: &mut Option<u64>,
+    programs: &mut Programs,
+) -> Result<u64, Failure> {
+    let (session, data) = (&mut program.session, &mut program.data);
+    let filters = Offered::send(session, data, channel, &FILTERS, quota)?;
+    let frames = network_stack::frames(TOPOLOGY.len());
+    let (world, _) = create_world_holding(program, frames, 1, HANDLES, 0)?;
+    *stack = Some(world);
+    let (process, control) = join(program, channel, world)?;
+    let mut service = Service {
+        driver,
+        stack: Running { world, process },
+        control,
+        filters,
+        echo_calls: 0,
+    };
+    supervise(program, &mut service, programs)
 }
 
+#[derive(Clone, Copy)]
 struct Running {
     world: u64,
     process: u64,
 }
 
+struct Service {
+    driver: Running,
+    stack: Running,
+    control: u64,
+    filters: Offered,
+    // What the metered program had made when it was last looked at.
+    echo_calls: u64,
+}
+
 // Every program that runs, by tenant and session.
 type Programs = [[Option<Running>; SESSIONS]; TOPOLOGY.len()];
 
-fn join(program: &mut BootProgram, driver: u64, world: u64) -> Result<Stack, Failure> {
+fn join(program: &mut BootProgram, driver: u64, world: u64) -> Result<(u64, u64), Failure> {
     let (process, control) = program.spawn_connected(Child {
         world,
         argument: STACK,
@@ -151,50 +186,55 @@ fn join(program: &mut BootProgram, driver: u64, world: u64) -> Result<Stack, Fai
         let (session, data) = (&mut program.session, &mut program.data);
         network_setup::send(session, data, channel, &tenants, end)?;
     }
-    Ok(Stack { process, control })
+    Ok((process, control))
 }
 
-// Starts each program once the stack runs, and ends with the driver or the stack. A program that
-// ends takes only its session and its world with it, and the last one of a tenant the tenant.
+// Starts each program once the stack runs. A program that ends takes only its session and its
+// world with it, and the last one of a tenant the tenant.
 fn supervise(
     program: &mut BootProgram,
-    driver: u64,
-    stack: &Stack,
-    filters: &Offered,
+    service: &mut Service,
     programs: &mut Programs,
 ) -> Result<u64, Failure> {
     let mut event = None;
-    let started = start_all(program, stack, filters, &mut event, programs);
+    let started = start_all(program, service, &mut event, programs);
     while_stack_lives(started)?;
     loop {
-        let mut processes = [Some(driver); PROCESSES];
-        processes[1] = Some(stack.process);
+        let mut processes = [Some(service.driver.process); PROCESSES];
+        processes[1] = Some(service.stack.process);
         for (process, running) in processes[2..].iter_mut().zip(programs.as_flattened()) {
-            *process = running.as_ref().map(|running| running.process);
+            *process = running.map(|running| running.process);
         }
         let index = wait_for_one(program, processes)?;
         let (ended, line) = match index {
-            0 => (driver, "network: the driver ended\n"),
-            1 => (stack.process, "network: the stack ended\n"),
+            0 => (service.driver, "network: the driver ended\n"),
+            1 => (service.stack, "network: the stack ended\n"),
             _ => {
-                let (tenant, session) = ((index - 2) / SESSIONS, (index - 2) % SESSIONS);
-                if let Some(running) = programs[tenant][session].take() {
-                    let ended = program.wait(running.process);
-                    let retired = retire_world(program, running.world);
-                    let ended = ended?;
-                    retired?;
-                    if let Some(event) = event {
-                        let place = Place { tenant, session };
-                        let last = programs[tenant].iter().all(Option::is_none);
-                        let ended = end(program, stack, filters, event, place, last, ended);
-                        while_stack_lives(ended)?;
+                let place = Place {
+                    tenant: (index - 2) / SESSIONS,
+                    session: (index - 2) % SESSIONS,
+                };
+                if let Some(running) = programs[place.tenant][place.session]
+                    && let Some(event) = event
+                {
+                    if let Some(metered) = programs[METERED.tenant][METERED.session] {
+                        service.echo_calls = calls(program, metered)?;
                     }
+                    let ended = program.wait(running.process)?;
+                    programs[place.tenant][place.session] = None;
+                    retire_world(program, running.world)?;
+                    let last = programs[place.tenant].iter().all(Option::is_none);
+                    let ended = end(program, service, event, place, last, ended);
+                    if ended.is_ok() && programs.as_flattened().iter().all(Option::is_none) {
+                        return Ok(SUPERVISOR_AGREED);
+                    }
+                    while_stack_lives(ended)?;
                 }
                 continue;
             }
         };
         show(program, format_args!("{line}"))?;
-        return match program.wait(ended)? {
+        return match program.wait(ended.process)? {
             (wait::EXITED, failure) => Ok(failure),
             _ => Err(Failure::Child),
         };
@@ -211,16 +251,15 @@ fn while_stack_lives(result: Result<(), Failure>) -> Result<(), Failure> {
 
 fn start_all(
     program: &mut BootProgram,
-    stack: &Stack,
-    filters: &Offered,
+    service: &Service,
     event: &mut Option<u64>,
     programs: &mut Programs,
 ) -> Result<(), Failure> {
     let (session, data) = (&mut program.session, &mut program.data);
-    let ([], [opened]) = read_packet(session, data, stack.control)?;
+    let ([], [opened]) = read_packet(session, data, service.control)?;
     *event = Some(opened);
     for (tenant, (row, running)) in TOPOLOGY.iter().zip(programs).enumerate() {
-        if filters.is_unfit(tenant) {
+        if service.filters.is_unfit(tenant) {
             show(
                 program,
                 format_args!("network: the filter of tenant {tenant} was refused\n"),
@@ -236,7 +275,16 @@ fn start_all(
             if let Some(role) = role {
                 let place = Place { tenant, session };
                 let running = &mut running[session];
-                start(program, stack, opened, place, role, ends[session], running)?;
+                let control = service.control;
+                start(
+                    program,
+                    control,
+                    opened,
+                    place,
+                    role,
+                    ends[session],
+                    running,
+                )?;
             }
         }
     }
@@ -246,7 +294,7 @@ fn start_all(
 // The program's one channel becomes its session with the stack.
 fn start(
     program: &mut BootProgram,
-    stack: &Stack,
+    control: u64,
     event: u64,
     place: Place,
     role: u64,
@@ -277,16 +325,15 @@ fn start(
         session.simple(Opcode::Close, other)?;
     }
     let handles = [(channel, ENDPOINT)];
-    send_packet(session, data, stack.control, &order.encode(), &handles)?;
+    send_packet(session, data, control, &order.encode(), &handles)?;
     network_link::raise(event)
 }
 
-// Ends the session of a program whose world is gone, and shows what the stack has copied and the
-// filters have refused until now.
+// Ends the session of a program whose world is gone, and tells the host what has been counted until
+// now.
 fn end(
     program: &mut BootProgram,
-    stack: &Stack,
-    filters: &Offered,
+    service: &Service,
     event: u64,
     place: Place,
     last: bool,
@@ -294,12 +341,12 @@ fn end(
 ) -> Result<(), Failure> {
     let order = Order::End(place);
     let (session, data) = (&mut program.session, &mut program.data);
-    send_packet(session, data, stack.control, &order.encode(), &[])?;
+    send_packet(session, data, service.control, &order.encode(), &[])?;
     network_link::raise(event)?;
-    let (bytes, []) = read_packet::<COPIES_BYTES, 0>(session, data, stack.control)?;
+    let (bytes, []) = read_packet::<COPIES_BYTES, 0>(session, data, service.control)?;
     if last {
         let order = Order::Retire(place.tenant);
-        send_packet(session, data, stack.control, &order.encode(), &[])?;
+        send_packet(session, data, service.control, &order.encode(), &[])?;
         network_link::raise(event)?;
     }
     let Place { tenant, session } = place;
@@ -310,26 +357,44 @@ fn end(
         ),
     )?;
     let copies = Copies::decode(&bytes);
-    for (name, Tally { messages, bytes }) in [
-        ("frames in", copies.frames_in),
-        ("frames out", copies.frames_out),
-        ("from programs", copies.from_programs),
-        ("to programs", copies.to_programs),
+    let refused = service.filters.refused(SILENT).unwrap_or(0);
+    for (count, value) in [
+        (Count::DriverCalls, calls(program, service.driver)?),
+        (Count::StackCalls, calls(program, service.stack)?),
+        (Count::EchoCalls, service.echo_calls),
+        (Count::FramesIn, copies.frames_in.messages),
+        (Count::FrameBytesIn, copies.frames_in.bytes),
+        (Count::FramesOut, copies.frames_out.messages),
+        (Count::FrameBytesOut, copies.frames_out.bytes),
+        (Count::TextsFromPrograms, copies.from_programs.messages),
+        (Count::TextBytesFromPrograms, copies.from_programs.bytes),
+        (Count::TextsToPrograms, copies.to_programs.messages),
+        (Count::TextBytesToPrograms, copies.to_programs.bytes),
+        (Count::Refused, refused.into()),
     ] {
-        show(
-            program,
-            format_args!("network: {name}: {messages} copies of {bytes} bytes\n"),
-        )?;
-    }
-    for tenant in 0..TOPOLOGY.len() {
-        if let Some(refused) = filters.refused(tenant) {
-            show(
-                program,
-                format_args!("network: the filter of tenant {tenant} refused {refused} frames\n"),
-            )?;
-        }
+        tell(program, Report::Count(count, value))?;
     }
     Ok(())
+}
+
+fn calls(program: &mut BootProgram, of: Running) -> Result<u64, Failure> {
+    Ok(world_metrics::read(&mut program.session, &program.data, of.world)?.calls)
+}
+
+// The host reads a report as the exit status of a program that does nothing else.
+fn tell(program: &mut BootProgram, report: Report) -> Result<(), Failure> {
+    let child = Child {
+        world: 0,
+        argument: report.encode(),
+        stack_pages: STACK_PAGES,
+        grants: None,
+    };
+    let (process, channel) = program.spawn_with_initializer(child, true, &[])?;
+    program.handle(Opcode::Close, channel)?;
+    match program.wait(process)? {
+        (wait::EXITED, status) if status == report.encode() => Ok(()),
+        _ => Err(Failure::Child),
+    }
 }
 
 // Answers the index of a process that has ended. Nothing stays pending on the ring.

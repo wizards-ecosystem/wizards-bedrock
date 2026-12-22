@@ -30,6 +30,7 @@ mod supervisor;
 mod terminal;
 mod tmpfs;
 mod trace;
+mod world_metrics;
 mod worlds;
 
 use core::sync::atomic::{AtomicU64, Ordering};

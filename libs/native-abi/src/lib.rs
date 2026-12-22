@@ -290,6 +290,7 @@ pub mod witness {
     pub const SUPERVISOR_NO_DIRECTORY: u64 = 0x5355_504e;
 
     pub mod boxes;
+    pub mod echoed;
     pub mod replayed;
 
     pub mod network {
