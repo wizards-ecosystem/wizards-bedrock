@@ -523,6 +523,7 @@ impl Held {
             next.lock_leaf().bytes[done..done + run.len()].copy_from_slice(run);
             done += run.len();
         }
+        mm::wipe(&mut chunk);
         let sequence = {
             let next = next.lock_leaf();
             Record::read(&next.bytes[..length])
