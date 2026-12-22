@@ -6,6 +6,7 @@
 
 use core::arch::asm;
 use core::cell::Cell;
+use core::ops::Range;
 use core::panic::PanicInfo;
 use core::ptr;
 use core::sync::atomic::{Ordering, compiler_fence};
@@ -583,6 +584,106 @@ impl Data {
             // SAFETY: the tail lies inside the same checked range.
             *byte = unsafe { source.read_volatile() };
             source = source.wrapping_add(1);
+        }
+    }
+}
+
+// Memory that a peer, or a second mapping in this program, may change at any time. Every access is an
+// instruction in `asm`, so no race with it is a data race between Rust accesses.
+#[derive(Debug)]
+pub struct SharedMemory {
+    base: usize,
+    bytes: usize,
+}
+
+impl SharedMemory {
+    // No Rust object lies here: an image ends below it, and the first stack and the kernel's
+    // placements lie above it.
+    pub const WINDOW: Range<u64> = 0x8000_0000..0xc000_0000;
+
+    pub fn mapped(base: u64, bytes: usize) -> Option<Self> {
+        let end = base.checked_add(bytes as u64)?;
+        (base >= Self::WINDOW.start
+            && end <= Self::WINDOW.end
+            && base.is_multiple_of(align_of::<u32>() as u64))
+        .then_some(Self {
+            base: base as usize,
+            bytes,
+        })
+    }
+
+    fn address(&self, at: usize, length: usize) -> usize {
+        assert!(
+            at <= self.bytes && length <= self.bytes - at,
+            "access outside shared memory"
+        );
+        self.base + at
+    }
+
+    fn word_address(&self, at: usize) -> usize {
+        assert!(
+            at.is_multiple_of(align_of::<u32>()),
+            "unaligned shared word"
+        );
+        self.address(at, size_of::<u32>())
+    }
+
+    pub fn load(&self, at: usize) -> u32 {
+        let address = self.word_address(at);
+        let value;
+        // SAFETY: the word lies in the window, where a load reads shared memory or faults.
+        unsafe {
+            asm!(
+                "mov {value:e}, dword ptr [{address}]",
+                address = in(reg) address,
+                value = out(reg) value,
+                options(nostack, preserves_flags),
+            );
+        }
+        value
+    }
+
+    pub fn store(&mut self, at: usize, value: u32) {
+        let address = self.word_address(at);
+        // SAFETY: the word lies in the window, which holds no Rust object, so the store changes
+        // shared memory or faults.
+        unsafe {
+            asm!(
+                "mov dword ptr [{address}], {value:e}",
+                address = in(reg) address,
+                value = in(reg) value,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    pub fn read(&self, at: usize, into: &mut [u8]) {
+        let source = self.address(at, into.len());
+        // SAFETY: the source range lies in the window, the target is `into`, and the direction flag
+        // is clear on entry to `asm`.
+        unsafe {
+            asm!(
+                "rep movsb",
+                inout("rcx") into.len() => _,
+                inout("rsi") source => _,
+                inout("rdi") into.as_mut_ptr() => _,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    pub fn write(&mut self, at: usize, bytes: &[u8]) {
+        let target = self.address(at, bytes.len());
+        // SAFETY: the target range lies in the window, which holds no Rust object, the source is
+        // `bytes`, and the direction flag is clear on entry to `asm`.
+        unsafe {
+            asm!(
+                "rep movsb",
+                inout("rcx") bytes.len() => _,
+                inout("rsi") bytes.as_ptr() => _,
+                inout("rdi") target => _,
+                options(nostack, preserves_flags),
+            );
         }
     }
 }

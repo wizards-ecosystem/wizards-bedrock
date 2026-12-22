@@ -37,6 +37,7 @@ members = [
     "libs/nvme-queue",
     "libs/object-pool",
     "libs/order-tree",
+    "libs/packet-ring",
     "libs/panic-record",
     "libs/path-walk",
     "libs/pci-config",
@@ -105,6 +106,7 @@ default-members = [
     "libs/nvme-queue",
     "libs/object-pool",
     "libs/order-tree",
+    "libs/packet-ring",
     "libs/panic-record",
     "libs/path-walk",
     "libs/pci-config",
@@ -176,6 +178,7 @@ nvme = { path = "libs/nvme" }
 nvme-queue = { path = "libs/nvme-queue" }
 object-pool = { path = "libs/object-pool" }
 order-tree = { path = "libs/order-tree" }
+packet-ring = { path = "libs/packet-ring" }
 panic-record = { path = "libs/panic-record" }
 path-walk = { path = "libs/path-walk" }
 tmpfs = { path = "libs/tmpfs" }

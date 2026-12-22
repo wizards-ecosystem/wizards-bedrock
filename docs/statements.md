@@ -410,6 +410,17 @@ in it.
 - **Network of a box.** A box sends frames only under its own address, and receives only frames for
   that address or for broadcast. No frame passes between boxes inside the machine.
 
+## Shared rings
+
+- **Hostile peer.** Whatever the peer writes, a side reads and writes only inside the ring, copies
+  each message out once and hands on no message longer than its slot. A peer index is used only when
+  it lies between what this side last did and one ring length from there. Any other index or length
+  ends the use of the ring with an error.
+- **Order.** Between two sides that keep the protocol, each message is read once, whole and in order,
+  and a slot is written again only after its consumer released it.
+- **Wake.** When one side sleeps on a ring and the other publishes or releases, either the sleeper
+  sees the new index before it sleeps or the other side sees the sleeper's word and raises its event.
+
 ## Extensions
 
 - **Form.** Each program has one encoding: decoding an accepted program and encoding it again gives

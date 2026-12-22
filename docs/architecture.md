@@ -1508,6 +1508,38 @@ A box's turn ends after 32 messages or once it has ended 32 console lines, and a
 one message are shown. A box earns a report for its first `box: ready` and for one answer to each
 command typed into it. The manager ignores any other.
 
+### Message rings in shared memory
+
+`libs/packet-ring` carries messages one way between two programs that share memory and do not trust
+each other. A ring has one producer, one consumer and a fixed number of equal slots, a power of two.
+Both sides fix the slot count and the slot size when they are built, and neither reads them from
+memory. A ring of zeros is empty.
+
+| Offset | Written by | Contents |
+|---|---|---|
+| 0 | producer | messages published, `u32` |
+| 4 | producer | not zero while the producer sleeps for room |
+| 8 | producer | messages it lost because the ring was full, `u32` |
+| 64 | consumer | messages released, `u32` |
+| 68 | consumer | not zero while the consumer sleeps for a message |
+| 128 | producer | the slots: length (`u16`), kind (`u16`), bytes |
+
+Indices run freely and wrap at 2^32. Each side keeps its own index privately and reads the peer's
+once per refresh. A peer index that is behind what this side already took, or more than the slot
+count ahead, is a typed error, and so is a length above the slot. The consumer copies a message out
+before anything looks at it, and reads no byte twice.
+
+Both sides work in batches. `publish` and `release` store one index for many messages, pass a full
+fence, and then read whether the peer sleeps. Only then does the caller raise the peer's event. A
+side that finds nothing to do sets its own word, passes the same fence, reads the peer's index again
+and sleeps only if that is unchanged. It clears its word when it wakes. The raise is not lost before
+the sleep either, because the sleeper names the event count it saw before its last look.
+
+A program reaches a ring through `SharedMemory` in `witness/rt`, with aligned 32-bit loads and
+stores and bulk copies written in `asm`. It covers addresses from 2 GiB to 3 GiB only. No image,
+first stack or kernel placement lies there, so no caller can alias a Rust object with it, and two
+mappings of one page are sound.
+
 ### The form of an extension
 
 An extension is a small program that answers one question for the system, such as whether a request

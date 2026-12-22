@@ -178,6 +178,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `nvme-queue` | queue geometry, completion decoding and batch retirement |
 | `object-pool` | object slot indices, generations that retire, strong counts and page arithmetic |
 | `order-tree` | an intrusive augmented AVL tree over records the caller stores, with a one-descent pick; it requires the keys in one tree to be strictly ordered, so wrapping deadlines must lie within half the ring |
+| `packet-ring` | one-way message rings in memory shared with an untrusted peer, and when to wake it |
 | `panic-record` | escaped, framed panic records and the checksummed form that survives a reset |
 | `path-walk` | paths that cannot name an ancestor |
 | `pci-config` | configuration-space addresses, capability lists, BARs, claims, topology and which function a guest may own |
