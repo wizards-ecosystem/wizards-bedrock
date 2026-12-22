@@ -1,6 +1,6 @@
 [package]
 name = "world-tree"
-description = "World and process state machines, paths, descendant sets, budgets and teardown order"
+description = "World clock arithmetic, world and process state machines, paths, descendant sets, budgets and teardown order"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

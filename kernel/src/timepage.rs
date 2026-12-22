@@ -1,7 +1,8 @@
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use native_abi::timepage::{Constants, NOW_NS, constants, mode};
 use ring_proto::SharedLayout;
+use world_tree::Epoch;
 use wost::mm::pool::ArenaFrame;
 use wost::mm::{SharedFrame, SharedRing};
 use wost::sync::{Leaf, SpinLock};
@@ -27,8 +28,7 @@ type PageWords = SharedRing<2>;
 // One per registry entry: started when its world is prepared and stopped before its arena goes.
 #[derive(Debug)]
 pub(crate) struct WorldClock {
-    // Host time at which this world's time is zero, a multiple of the precision: one grid origin.
-    origin_ns: AtomicU64,
+    epoch: AtomicI64,
     precision_ns: AtomicU64,
     served_ns: AtomicU64,
     page: SpinLock<Leaf, Option<PageWords>>,
@@ -37,7 +37,7 @@ pub(crate) struct WorldClock {
 impl WorldClock {
     pub(crate) const fn new() -> Self {
         Self {
-            origin_ns: AtomicU64::new(0),
+            epoch: AtomicI64::new(0),
             precision_ns: AtomicU64::new(PRECISION_NS),
             served_ns: AtomicU64::new(0),
             page: SpinLock::new(None),
@@ -71,11 +71,9 @@ impl WorldClock {
         };
         write(&mut page, 0, &constants.encode());
 
-        let now = time::now_ns();
         self.precision_ns.store(precision_ns, Ordering::Release);
         self.served_ns.store(0, Ordering::Release);
-        self.origin_ns
-            .store(now - now % precision_ns, Ordering::Release);
+        self.resume_at(0);
         *self.page.lock_leaf() = Some(page);
         Ok(())
     }
@@ -89,9 +87,7 @@ impl WorldClock {
 
     // Rounded down to the precision and raised by a maximum, so no reader sees time go back.
     pub(crate) fn now_ns(&self) -> u64 {
-        let precision = self.precision_ns();
-        let world = self.to_world_ns(time::now_ns());
-        let rounded = world - world % precision;
+        let rounded = self.to_world_ns(time::now_ns());
         let served = self.served_ns.load(Ordering::Acquire);
         if rounded <= served {
             return served;
@@ -107,23 +103,17 @@ impl WorldClock {
         served
     }
 
-    // Rounded up, so a clone that starts from it reads no time before its origin's last reading.
     pub(crate) fn captured_ns(&self) -> u64 {
-        self.to_world_ns(time::now_ns())
-            .next_multiple_of(self.precision_ns())
+        self.epoch().captured(time::now_ns(), self.precision_ns())
     }
 
     // The only way a world time becomes host time: rounded up to a served value, `u64::MAX` kept.
     pub(crate) fn to_host_ns(&self, world_ns: u64) -> u64 {
-        let precision = self.precision_ns();
-        world_ns
-            .div_ceil(precision)
-            .saturating_mul(precision)
-            .saturating_add(self.origin_ns.load(Ordering::Acquire))
+        self.epoch().due(world_ns, self.precision_ns())
     }
 
     pub(crate) fn to_world_ns(&self, host_ns: u64) -> u64 {
-        host_ns.saturating_sub(self.origin_ns.load(Ordering::Acquire))
+        self.epoch().read(host_ns, self.precision_ns())
     }
 
     pub(crate) fn inherit(&self, elapsed: u64, identity: u64) {
@@ -134,10 +124,17 @@ impl WorldClock {
                 .unwrap_or_else(|| panic!("a new world has no clock page"));
             write(page, constants::GENERATION, &identity.to_le_bytes());
         }
-        let now = time::now_ns();
-        let origin = (now - now % self.precision_ns()).saturating_sub(elapsed);
-        self.origin_ns.store(origin, Ordering::Release);
+        self.resume_at(elapsed);
         self.now_ns();
+    }
+
+    fn resume_at(&self, elapsed: u64) {
+        let Epoch(steps) = Epoch::resume(time::now_ns(), self.precision_ns(), elapsed);
+        self.epoch.store(steps, Ordering::Release);
+    }
+
+    fn epoch(&self) -> Epoch {
+        Epoch(self.epoch.load(Ordering::Acquire))
     }
 
     pub(crate) fn refresh_interval_ns(&self) -> u64 {

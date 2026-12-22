@@ -40,8 +40,9 @@ against them. A statement changes only together with the code it governs.
 - **Served time.** The time a world is served never goes backwards. In normal mode it is a multiple
   of the world's precision. All worlds' grids share one origin and every precision is the root's
   times a power of two, so worlds that compare readings resolve nothing finer than the finest
-  precision among them. In recorded mode it changes only inside a kernel entry and equals the
-  logged value.
+  precision among them. A clone or a loaded world starts at the captured time and never reads below
+  it, however short this boot has been. In recorded mode it changes only inside a kernel entry
+  and equals the logged value.
 - **Limit.** A processor cannot trap `RDRAND`, `RDSEED` or `RDPID` outside a virtual machine, and a
   world with two threads or a device can count time. Only the software in a guest whose world lacks
   the raw time right is denied every such source, and only its replay is exact by construction.

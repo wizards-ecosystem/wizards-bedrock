@@ -3,6 +3,7 @@
 
 pub mod archive;
 mod budgets;
+pub mod clock;
 mod creation;
 mod descendants;
 // The crate's only unverified code: Verus cannot check formatting.
@@ -22,6 +23,7 @@ use vstd::prelude::*;
 use vstd::prelude::{proof, verus_spec, verus_verify};
 
 pub use budgets::{Budget, BudgetRefusal, Budgets, Limits};
+pub use clock::Epoch;
 pub use creation::{Creation, CreationEvent, CreationRefusal, CreationStep};
 pub use descendants::{DescendantRefusal, Descendants};
 pub use freeze::{Barrier, Installation};

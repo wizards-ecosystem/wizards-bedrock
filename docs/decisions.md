@@ -699,6 +699,11 @@ number and is added here, as one entry or as an amending id on the entry it chan
   and queues resolve it by node and generation without holding the record.
   A child's precision is its parent's or a coarser one its creator asks for in the version 2 world
   descriptor; a finer one is refused `LIMIT`.
+- **D-971** A world's clock origin is a signed count of precision steps from host time 0 (amends
+  D-504). A world loaded after a restart has run longer than the machine, so its origin lies before
+  the boot; an origin held at 0 made such a world read less than its captured time. Counting in
+  steps keeps any captured time in range, so a restore has no clock refusal, and one word needs no
+  lock where an origin beside a base would.
 - **D-505** The raw time right is a world's counter access, fixed at creation. The root holds it, so
   a grant has a source, and a child holds it only when its creator holds it and asks; a grant from a
   world without it is refused `DENIED`. Spawn binds a space with its world's access, each thread's
