@@ -100,8 +100,9 @@ against them. A statement changes only together with the code it governs.
   unparsable or unknown record fails it. Only the kernel writes records, and no bytes a program
   controls can form one.
 - **Unsafe.** Outside `wost`, `unsafe` appears only in the ring 3 runtime `witness/rt`. Each of its
-  exports is sound for any caller, except that `Ring::mapped` and `Data::mapped` take the caller's
-  word that the program mapped such a page at that address for its life.
+  exports is sound for any caller that keeps three rules. The address given to `Ring::mapped` or
+  `Data::mapped` holds such a page for the program's life. One thread at a time uses a ring. A
+  submission names no address of the program's own image or stacks.
 
 ## Worlds
 
@@ -306,14 +307,15 @@ in it.
   for execution only with quota that covers its pages. A write reference is released only after
   every TLB that may hold its translation has been flushed. Success consumes the handle and returns
   exactly one new one; a refusal changes nothing.
-- **Execute.** The execute right exists only on a handle that a seal for execution produced, or on
-  a narrowed copy of one. The live sealed executable pages charged to a quota, those of extensions
+- **Execute.** The execute right exists only on a handle that a seal for execution produced, or on a
+  narrowed copy of one. The live sealed executable pages charged to a quota, those of extensions
   included, never exceed its limit, together with the pages it has granted to living children. A
-  program seals or loads only against its own world's quota. A child's limit is what its creation
-  took from its parent, zero without a grant, and goes back exactly once: when the creation fails,
-  or when the child ends and nothing is charged to it. A descendant may reuse executable frames only
-  with zero writers, a completed seal, compatible colours and a separate debit for the full object
-  to the same payer. Aliases share one debit until the last mapping has been flushed.
+  program seals or loads only against its own world's quota, and only a handle that descends from
+  the root's first one can load code for ring 0. A child's limit is what its creation took from its
+  parent, zero without a grant, and goes back exactly once: when the creation fails, or when the
+  child ends and nothing is charged to it. A descendant may reuse executable frames only with zero
+  writers, a completed seal, compatible colours and a separate debit for the full object to the same
+  payer. Aliases share one debit until the last mapping has been flushed.
 - **Mappings.** Every present user page-table entry is the image of one mapping record. Unmap and
   protect only remove permission. A frame returns to its arena only when its object has no handle,
   mapping or pin and every flush that covers its removed translations has completed.

@@ -397,7 +397,7 @@ impl BootGrants {
             (
                 role::CODE_QUOTA,
                 self.quota,
-                Rights::TRANSFER.union(Rights::MODIFY),
+                Rights::TRANSFER.union(Rights::MODIFY).union(Rights::WRITE),
             ),
             (
                 role::ROOT_DIRECTORY,

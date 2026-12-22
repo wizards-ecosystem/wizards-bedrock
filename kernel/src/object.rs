@@ -57,7 +57,7 @@ impl ObjectType {
             Self::Space => Rights::MAP,
             Self::Process => Rights::NONE,
             Self::Snapshot => Rights::SPAWN.union(Rights::INSPECT),
-            Self::CodeQuota => Rights::MODIFY,
+            Self::CodeQuota => Rights::MODIFY.union(Rights::WRITE),
             Self::Guest => Rights::READ.union(Rights::WRITE).union(Rights::EXECUTE),
         }
     }

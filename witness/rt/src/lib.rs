@@ -171,7 +171,7 @@ pub fn call_with(call: Call, arguments: [u64; 5]) -> u64 {
     if call.number() == Call::ThreadBase.number() && arguments[0] < NONCANONICAL {
         fault_with(arguments[0]);
     }
-    if [Call::GuestRead, Call::GuestWrite].contains(&call) {
+    if [Call::GuestRead, Call::GuestWrite].contains(&Call::decode(call.number())) {
         fault_with(call.number());
     }
     if call.number() == Call::Checkpoint.number() {

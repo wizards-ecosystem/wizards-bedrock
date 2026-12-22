@@ -226,10 +226,14 @@ pub(super) fn pin(world: &World, local: Local<MemoryObject>, kind: Kind) -> Resu
 }
 
 // Only the quota of the caller's own world, so everything charged to a quota ends before its world.
-pub(super) fn code_quota(process: &mut Process<'_, '_>, handle: u64) -> Result<NodeRef, u32> {
+pub(super) fn code_quota(
+    process: &mut Process<'_, '_>,
+    handle: u64,
+    rights: Rights,
+) -> Result<NodeRef, u32> {
     match process.table.resolve(process.context, handle) {
         Ok((ObjectRef::CodeQuota(node), held))
-            if held.contains(Rights::MODIFY) && node == process.here.world =>
+            if held.contains(rights) && node == process.here.world =>
         {
             Ok(node)
         }
@@ -251,7 +255,7 @@ pub(super) fn seal(mut process: Process<'_, '_>, submission: Submission) -> Comp
     };
     let quota = match kind {
         Seal::Read => None,
-        Seal::Execute => match code_quota(&mut process, submission.second) {
+        Seal::Execute => match code_quota(&mut process, submission.second, Rights::MODIFY) {
             Ok(node) => match registry::hold(node) {
                 Some(world) => Some((node, world)),
                 None => return refuse(token, status::DEAD),

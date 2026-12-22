@@ -8,6 +8,9 @@ use crate::object::ObjectRef;
 use crate::policy::Allowed;
 use crate::world::registry;
 
+// `WRITE` on a quota is what lets its pages hold code for ring 0. A world granted pages has none.
+const KERNEL_CODE: Rights = Rights::MODIFY.union(Rights::WRITE);
+
 pub(super) fn load(
     queue: &Queue,
     mut process: Process<'_, '_>,
@@ -17,7 +20,7 @@ pub(super) fn load(
     let Ok(reservation) = process.table_ref.reserve_slot() else {
         return refuse(token, status::NO_HANDLE_SLOT);
     };
-    let quota = match memory::code_quota(&mut process, submission.handle) {
+    let quota = match memory::code_quota(&mut process, submission.handle, KERNEL_CODE) {
         Ok(quota) => quota,
         Err(code) => return refuse(token, code),
     };

@@ -1080,7 +1080,7 @@ that read and the call ends the wait at once.
 | 61 | `NetworkInterrupt` | completes with the interrupt sequence of the network queue `handle`, of either card, once it differs from `second`, at once when it already does. Needs `READ` and the bound process. It has no deadline and accepts cancellation. Answers `DEAD` once the loan has ended and `NO_ROOM` without a free pending slot |
 | 62 | `EventOpen` | completes with a handle `DUPLICATE TRANSFER WRITE` to the calling process's own event |
 | 63 | `EventRead` | completes with the calling process's event count once it differs from `argument`, at once when it already does. It has no deadline and accepts cancellation. Answers `LIMIT` at the last count and `NO_ROOM` without a free pending slot |
-| 64 | `ExtensionLoad` | checks and emits the rights program of `length` bytes at `at` in buffer 0, and charges its pages to the code quota `handle` (`MODIFY`). Completes with an extension handle `TRANSFER WRITE`. Answers `DENIED` for a program the checker refuses, `NO_QUOTA`, `LIMIT` past 8 live extensions of the world, `BUSY` while another load of the world runs, and `UNAVAILABLE` before the random generator is seeded |
+| 64 | `ExtensionLoad` | checks and emits the rights program of `length` bytes at `at` in buffer 0, and charges its pages to the caller's own code quota `handle` (`MODIFY WRITE`). Completes with an extension handle `TRANSFER WRITE`. Answers `DENIED` for a program the checker refuses, `NO_QUOTA`, `LIMIT` past 8 live extensions of the world, `BUSY` while another load of the world runs, and `UNAVAILABLE` before the random generator is seeded |
 | 65 | `ExtensionAttach` | makes the extension `second` (`WRITE`) of the caller's world the rights policy of the world `handle` (`KILL`), a descendant of the caller's that never had a process. Completes with 0. Answers `DENIED` for any other world, one that has a policy or one that began a spawn, `DEAD` for a world that is gone or dying and `BUSY` while another operation holds the world's record |
 | 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). With flag bit 0 `REPLAY` it instead replays the log whose `Start` the object already holds at byte 0, and `second` is zero. Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover and for a `Start` of another snapshot or ABI, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
 | 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument`, or in a replay hands over the bytes written before it, and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the root cannot have reached, `DEAD` once the log has ended at `second`, with the last record's number in `value` and in `extra` why a replay stopped (`replay::check`, 0 for no fault), and `NO_ROOM` without a free pending slot |
@@ -1737,7 +1737,7 @@ tenants run an echo server on TCP port 7 (`network_echo.rs`). The first tenant h
 that takes over its listener, and the second has a filter for that port alone.
 
 The supervisor first gives the driver the filters (`network_filter.rs`). The programs are assembled
-at build time. They lie in a shareable object of its own world with one mapper, because two of them
+at build time. They lie in a shareable object of its own world with one mapper, because three of them
 would fill a channel's 2304 bytes. The message that carries the object holds the version, 1 (`u32`).
 When any tenant has a filter a second message without bytes carries the code quota of the driver's
 world. The object has a slot of 1024 bytes for each of 8 tenants:
@@ -1755,9 +1755,9 @@ it refuses costs that tenant its service: the driver gives it no frames, and the
 and does not start its program. The other tenants run. A refusal by the kernel ends the driver.
 
 The driver's world gets its quota from the root world's when it is created, one page for each filter
-in the table, and none without filters. The filters use all of it. A driver that turned hostile
-before then could seal that many pages of its own code, run them in its own world and do nothing
-with them that its image cannot do already, since it holds every frame anyway.
+in the table, and none without filters. A program that is refused leaves its page unused. A driver
+that turned hostile before then could seal that many pages of its own code, run them in its own
+world and do nothing with them that its image cannot do already, since it holds every frame anyway.
 
 One further message from the supervisor tells each side the tenants, and carries one end of the
 channel that joins the two (`network_setup.rs`). Integers are little endian and addresses are in
@@ -2112,10 +2112,11 @@ and the IBPB at a change of user root cover it, as they cover the kernel's other
 
 `ExtensionLoad` (`kernel/src/queue/extension.rs`, `kernel/src/extension.rs`) copies the program out
 of buffer 0 once, draws the random word from the kernel's generator, which gives it to nobody, and
-charges the pages to the code quota that `handle` names. So only a holder of a code quota can bring
-code into ring 0, as only a holder can make code for ring 3. An extension is an object of the
-loader's world with one handle, and it never enters another world. Its last reference releases the
-code first and credits the quota after that. A snapshot refuses a world in which a handle names one.
+charges the pages to the code quota that `handle` names. `MODIFY` on a quota makes code for ring 3,
+and `WRITE` beside it code for ring 0. Only the root's handle is made with `WRITE`, so a world that
+was granted code pages cannot bring code into the kernel. An extension is an object of the loader's
+world with one handle, and it never enters another world. Its last reference releases the code first
+and credits the quota after that. A snapshot refuses a world in which a handle names one.
 
 ### The rights policy of a world
 

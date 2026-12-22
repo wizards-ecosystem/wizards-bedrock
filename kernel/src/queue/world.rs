@@ -337,7 +337,7 @@ pub(super) fn create(
         return refuse(token, status::DENIED);
     }
     if code_pages != 0
-        && let Err(code) = memory::code_quota(&mut process, submission.second)
+        && let Err(code) = memory::code_quota(&mut process, submission.second, Rights::MODIFY)
     {
         return refuse(token, code);
     }

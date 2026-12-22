@@ -25,7 +25,7 @@ const WORLD_RIGHTS: Rights = Rights::DUPLICATE
     .union(Rights::INSPECT)
     .union(Rights::SPAWN);
 
-const QUOTA_RIGHTS: Rights = Rights::TRANSFER.union(Rights::MODIFY);
+const QUOTA_RIGHTS: Rights = Rights::TRANSFER.union(Rights::MODIFY).union(Rights::WRITE);
 const DIRECTORY_RIGHTS: Rights = Rights::TRANSFER
     .union(Rights::ENUMERATE)
     .union(Rights::TRAVERSE);
