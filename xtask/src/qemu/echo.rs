@@ -288,7 +288,8 @@ struct Records {
 }
 
 impl Records {
-    fn take(&mut self, record: Record) -> Result<()> {
+    // Answers whether the traffic still listens, which it does until it ends.
+    fn take(&mut self, record: Record) -> Result<bool> {
         let end = match record {
             Record::Exit(Exit { status }) => match (Report::decode(status), status) {
                 (Some(Report::Count(count, value)), _) => return self.count(count, value),
@@ -318,24 +319,20 @@ impl Records {
                 ..
             }) => End::SessionGone,
             Record::Fault(fault) => bail!("a program faulted: {fault:x?}"),
-            _ => return Ok(()),
+            _ => return Ok(true),
         };
-        self.ended
-            .send(end)
-            .map_err(|_| anyhow!("{end:?} came after the last connection"))
+        Ok(self.ended.send(end).is_ok())
     }
 
-    fn count(&mut self, count: Count, value: u64) -> Result<()> {
+    fn count(&mut self, count: Count, value: u64) -> Result<bool> {
         let earlier = self.counts[count as usize].replace(value);
         ensure!(earlier.is_none(), "{count:?} was counted twice");
         if self.counts.iter().all(Option::is_some) {
             let sample = Sample(self.counts.map(Option::unwrap_or_default));
             self.counts = [None; Count::ALL.len()];
-            self.counted
-                .send(sample)
-                .map_err(|_| anyhow!("counts came after the last connection"))?;
+            return Ok(self.counted.send(sample).is_ok());
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -349,18 +346,21 @@ fn watch(
     let mut traffic = Some(traffic);
     loop {
         if let Some(finished) = traffic.take_if(|traffic| traffic.is_finished()) {
-            finished
-                .join()
-                .map_err(|_| anyhow!("the traffic thread panicked"))?
-                .inspect_err(|_| machine.report_hang())?;
+            conclude(finished, machine)?;
             until = Instant::now() + SETTLE;
         }
         match machine.next(until.min(Instant::now() + POLL))? {
             Event::Line(line) => {
                 serial::require_no_panic(&line, "network service")?;
                 ensure!(!line.contains("iommu: fault"), "{line}");
-                if let Some(record) = serial::read_record(&line)? {
-                    records.take(record)?;
+                if let Some(record) = serial::read_record(&line)?
+                    && !records.take(record)?
+                {
+                    // Its own failure says more than the program that ended after it.
+                    if let Some(ending) = traffic.take() {
+                        conclude(ending, machine)?;
+                    }
+                    bail!("a program ended after the last connection: {line}");
                 }
             }
             Event::Exited(status) => bail!("QEMU exited while the tenants served ({status})"),
@@ -375,6 +375,13 @@ fn watch(
             }
         }
     }
+}
+
+fn conclude(traffic: JoinHandle<Result<()>>, machine: &mut Machine) -> Result<()> {
+    traffic
+        .join()
+        .map_err(|_| anyhow!("the traffic thread panicked"))?
+        .inspect_err(|_| machine.report_hang())
 }
 
 fn converse(tenants: &[Tenant], hostile: &Hostile, guest: &Guest) -> Result<()> {
