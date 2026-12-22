@@ -367,9 +367,9 @@ Phase 10:
   Explicit bandwidth reservations remain open.
 
 Built and compiled, not yet booted:
-Phases 13, 14 and 15 and part of Phase 18 are written, reviewed and compiled. None of this code has
-run on any machine, in QEMU or elsewhere, and no test of it has run. None of these phases is
-complete. Each needs its witness, the boot smoke check and a VMware boot, and the milestone needs
+Phases 13, 14 and 15 and parts of Phases 16 and 18 are written, reviewed and compiled. None of this
+code has run on any machine, in QEMU or elsewhere, and no test of it has run. None of these phases
+is complete. Each needs its witness, the boot smoke check and a VMware boot, and the milestone needs
 its proofs.
 
 Phase 13:
@@ -411,6 +411,14 @@ Phase 15:
   hundred times and requires equal digests and endings and the exact record of each altered byte.
 - Open in the phase: a log that wraps or is handed over in parts has no witness, and a log replays
   only while the machine still holds the snapshot it began from.
+
+Phase 16, the kernel's half on one machine:
+- A recorded world hands over every input it read before anything that depends on one leaves it, and
+  `LogTakeOver` lets a replay go on live where the handed log ends, with a new peer behind its
+  outside endpoint and the same log (`kernel/src/world/recording/replay.rs`). The loader's program
+  kills a world in the middle of a conversation, takes over and replays the joined log.
+- Open in the phase: its witness, a transport for snapshots and logs between hosts, snapshots in
+  increments, the fence for a dead primary, placement and the measured cost of the commit mark.
 
 Phase 18:
 - A panic, with the newest trace records of each processor, goes to a reserved region that the next

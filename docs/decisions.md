@@ -2499,6 +2499,32 @@ number and is added here, as one entry or as an amending id on the entry it chan
   sequence number, and requires the divergence at that record for that reason. A replay does not
   compare the bytes a log supplies, so one with a drawn byte changed must instead reach the
   checkpoint with a digest of its own, without which a digest that covers nothing would pass.
+- **D-1087** A recorded world hands over every record it wrote before a message, call, reply or
+  close takes effect outside it, before it gives up a call at its deadline or in a kill, and before
+  it may sleep. A dying recorded world sends nothing. A root that holds the log up to an output it
+  sees therefore holds every input that led to it. What a read shows outside, room in a queue or a
+  call taken, is not held back, since holding it would wake the root for every read.
+- **D-1088** `LogTakeOver` makes the handed log final and completes with its end. The replay's own
+  thread goes on live at its first need of a record the log does not have, and writes the same log
+  from the next sequence number. A switch the root made at a moment of its choosing would have had
+  to stop the thread where the log ends, which only the thread can see. A log that has ended takes
+  no further record, taken over or not.
+- **D-1089** The world's outside endpoint keeps its handle, its rights and its frame, and takes over
+  the queue and the peer of the endpoint the root gives. Amends D-1028: the outside peer of a replay
+  has no peer until a takeover gives it one. Reply rights from before the switch answer
+  `PEER_CLOSED`, since their callers went with the lost world.
+- **D-1090** A call the log leaves open is sent to the new peer with what is left of its deadline.
+  One whose wait the log shows past its deadline is not sent again and answers `TIMED_OUT` with
+  `DELIVERED`, because the lost peer may have seen it end and may have taken it.
+- **D-1091** World time goes on from the last time the log served. Ring timers and the deadlines of
+  synchronous calls are kept in world time, in every world, so what was left of them is left still.
+- **D-1092** A replay that takes over keeps its recording's world key, now with a live endpoint and
+  after the recording is gone. Amends D-1027, which allowed the shared key because a replay holds
+  nothing live. The key scatters handles and addresses and names nothing in another world, and the
+  random stream does not come from it.
+- **D-1093** A refused `LogTakeOver` leaves the log, the world and the endpoint as they were, so the
+  root can ask again. The one frame the step needs is lent by the caller's world, because a world
+  that had used all of its own could otherwise never be taken over.
 
 ## Build, gate and release
 
