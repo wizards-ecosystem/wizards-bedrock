@@ -18,7 +18,7 @@ ABI and its Rust ring 3 programs.
 | Crate | `unsafe` | Holds |
 |---|---|---|
 | `wost/` | yes | instructions, registers, raw pointers and locks, behind safe APIs |
-| `witness/rt/` | yes, beside `wost` | `_start`, the call gate, ring access and probes for ring 3 witnesses |
+| `witness/rt/` | yes, beside `wost` | `_start`, the call gate, ring access, probes and the door to packet filters for ring 3 programs |
 | `kernel/` | no (`#![deny(unsafe_code)]`) | the kernel binary |
 | `witness/ring3/` | no (`#![deny(unsafe_code)]`) | the ring 3 witness program |
 | `libs/*` | no (`#![forbid(unsafe_code)]`) | hardware-free `no_std` logic, tested on the host |

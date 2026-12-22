@@ -1718,7 +1718,8 @@ the sleep either, because the sleeper names the event count it saw before its la
 A program reaches a ring through `SharedMemory` in `witness/rt`, with aligned 32-bit loads and
 stores and bulk copies written in `asm`. It covers addresses from 2 GiB to 3 GiB only. No image,
 first stack or kernel placement lies there, so no caller can alias a Rust object with it, and two
-mappings of one page are sound.
+mappings of one page are sound. The next 256 pages belong to the code of packet filters (The door to
+a packet filter).
 
 ### The network service
 
@@ -1730,11 +1731,35 @@ The supervisor runs in the root world. It takes the fenced VirtIO card, or the 8
 none, and starts two worlds. The driver's world has the loan of the card. The other world runs the
 network stack of every tenant, and the card is never lent to it. The supervisor then starts one
 program for each tenant, in a world of its own. Its table `TOPOLOGY` holds each tenant's addresses
-and program. Today both tenants run an echo server on TCP port 7 (`network_echo.rs`).
+and program, and the TCP ports its packet filter lets through if it has one. Today both tenants run
+an echo server on TCP port 7 (`network_echo.rs`), and the second has a filter for that port alone.
 
-One message from the supervisor tells each side the tenants, and carries one end of the channel
-that joins the two (`network_setup.rs`). Integers are little endian and addresses are in network
-order.
+The supervisor first gives the driver the filters (`network_filter.rs`). The programs are assembled
+at build time. They lie in a shareable object of its own world with one mapper, because two of them
+would fill a channel's 2304 bytes. The message that carries the object holds the version, 1 (`u32`).
+When any tenant has a filter a second message without bytes carries the code quota of the driver's
+world. The object has a slot of 1024 bytes for each of 8 tenants:
+
+| Offset | Written by | Contents |
+|---|---|---|
+| 0 | driver | 1 once the filter runs, 2 if its program was refused (`u32`) |
+| 4 | driver | frames the filter refused, modulo 2^32 (`u32`) |
+| 8 | supervisor | bytes of the program, or zero for no filter (`u32`) |
+| 16 | supervisor | the program, at most 1008 bytes |
+
+The driver copies each program out once, checks and emits the copy itself with a random word of its
+own, and maps the code (The door to a packet filter). It then closes the quota's handle. A program
+it refuses costs that tenant its service: the driver gives it no frames, and the supervisor says so
+and does not start its program. The other tenants run. A refusal by the kernel ends the driver.
+
+The driver's world gets its quota from the root world's when it is created, one page for each filter
+in the table, and none without filters. The filters use all of it. A driver that turned hostile
+before then could seal that many pages of its own code, run them in its own world and do nothing
+with them that its image cannot do already, since it holds every frame anyway.
+
+One further message from the supervisor tells each side the tenants, and carries one end of the
+channel that joins the two (`network_setup.rs`). Integers are little endian and addresses are in
+network order.
 
 | Offset | Contents |
 |---|---|
@@ -1753,10 +1778,14 @@ page of its own, 49 pages after the last. Every message is one Ethernet frame, o
 
 The driver's pinned thread (`network_driver.rs`) works in passes. It copies each arrival into the
 ring of the tenant whose address it bears, or into every tenant's for a broadcast. Any other frame
-is dropped. A frame for a full ring is dropped and counted in that ring's header. The driver then
-moves frames from the stack's ring to the card while the card has room, rings the doorbell once and
-raises the stack's event at most once. It does not check source addresses, which are the stack's
-to choose.
+is dropped. Between the choice of the tenant and that copy the tenant's filter decides on the
+driver's private copy of the frame, which neither the card nor another process can write. A frame it
+refuses is counted and nobody answers it. A tenant without a filter takes every frame. The filter of
+today passes ARP, and IPv4 to the tenant's address that is an ICMP echo request or TCP to a port of
+the range. It drops the rest, with every fragment and every header that has options. A frame for a
+full ring is dropped and counted in that ring's header. The driver then moves frames from the
+stack's ring to the card while the card has room, rings the doorbell once and raises the stack's
+event at most once. It does not check source addresses, which are the stack's to choose.
 
 A pass that moved nothing ends in one sleep. `RingWait` returns for the card's interrupt or for the
 process's event, since a `NetworkInterrupt` and an `EventRead` both stay pending on the ring. Each
@@ -1839,6 +1868,7 @@ The stack reads channels after a raise and otherwise at most every 10 ms, and ne
 The stack knows that a program has ended when a raise answers `DEAD` or when the supervisor says so. The
 supervisor first retires the program's world, then sends the order to end the session, and shows the
 counts the stack answers with: the messages and bytes of every copy between shared memory and its own.
+Beside them it shows the frames each filter has refused, which it reads from the driver's slots.
 Ending a session unmaps its object, which is its last reference, so a program that still runs faults
 at its next access.
 
@@ -1859,7 +1889,8 @@ raise and its sleep.
 
 An extension is a small program that answers one question for the system, such as whether a request
 for a right is refused. `libs/extension-form` defines its binary form, the checker that decides
-whether it may run in ring 0, and an assembler that builds it in a caller's array.
+whether it may run, and an assembler that builds it in a caller's array. The kernel runs programs of
+the `RIGHTS` hook in ring 0, and the network driver runs those of the `INGRESS` hook in ring 3.
 
 A program is a 20-byte header and at most 448 instructions of 8 bytes. The header holds the magic
 `WZXF`, the version (1), the hook, the declared effects, the register count, the declared cost
@@ -2066,6 +2097,25 @@ reference never meets one. A world gives up its policy before it leaves its ance
 is the loader, and a world closes only after its descendants leave. A creation that unwinds gives it
 up later, but its thread runs in a descendant of the loader, which cannot close before that thread
 is done. So the code outlives every world that runs it.
+
+### The door to a packet filter
+
+`IngressFilter` in `witness/rt` (`ingress.rs`) lets a program in ring 3 run code it made, and only
+code this emitter wrote. `load` checks the bytes for the `INGRESS` hook and emits them into one page.
+A program whose code is longer is refused. It writes the page through a mapping at the end of the
+shared window, unmaps that, seals the object for execution with the caller's code quota, maps it for
+execution in its slot and closes the handle. It then reads the page back and compares it with what
+it emitted. The answer therefore does not depend on the completions of a ring that another thread
+might also use.
+
+The 256 slots lie just above the shared window, where only sealed pages are ever mapped. No code is
+unmapped before the program ends. `Ring::submit` refuses a `Map`, `Unmap`, `Reserve` or
+`ThreadCreate` that names one of those addresses in the caller's own space, after it has decoded the
+submission as the kernel will.
+
+`passes` takes the frame as a slice and answers whether the verdict was to pass. A frame of 8 bytes
+or fewer is copied to 8 zeroed bytes first, since a load past a mispredicted branch may touch 8
+bytes from the start.
 
 ### Entry block and time page
 

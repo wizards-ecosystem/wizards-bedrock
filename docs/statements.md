@@ -473,6 +473,9 @@ in it.
 - **Tenant arrivals.** The driver gives a frame only to the tenant whose Ethernet address is its
   destination, or to every tenant when that is the broadcast address. A full ring loses and counts
   frames of its own tenant only and delays no other.
+- **Tenant filters.** A frame reaches the ring of a tenant that has a filter only if that filter
+  passed the same bytes, and each frame it refused is counted once. A filter sees only frames for
+  its own tenant or for all. A refused program stops only its own tenant.
 - **One card owner.** Only the driver's world holds the loan. The stack's world reaches the card
   through the shared rings alone, and the driver holds no handle to their memory.
 - **Driver sleep.** An arrival, or a frame the stack published while the card has room, is either
@@ -549,6 +552,10 @@ in it.
   snapshot holds a world that has one.
 - **Life of a policy.** The code of a policy stays mapped and charged to its quota while a world has it,
   whatever becomes of the loader's handle.
+- **Filter code in ring 3.** An `IngressFilter` exists only once its page has been read back equal to
+  what the emitter wrote for a checked program. That page is sealed, so its bytes never change. No
+  submission through a `Ring` unmaps it, maps over it or starts a thread in it, and only `passes`
+  enters it.
 
 ## Storage
 
