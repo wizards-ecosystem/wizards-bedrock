@@ -14,10 +14,9 @@ use crate::takeover_world::{Checkpoint, Digest, World};
 
 // So much of the kept log after its base makes the next checkpoint worth its time.
 const LONG: u64 = 1 << 20;
-// More than the world can still log once it is given no more frames: it reads the 16 messages a
-// channel holds at most and the one that asks for the checkpoint, and at each it sends no more than
-// the two windows of 32 KiB that its one connection can have on the way, in frames that are logged
-// with 100 bytes or fewer each.
+// Ten times what the world can still log once it is given no more frames: it reads the 16 messages
+// of 2304 bytes together that its channel can hold and the one that asks for the checkpoint, and
+// after each it sends its connection's 32 KiB at most once, in 23 frames logged with 104 bytes each.
 pub(super) const RESERVE: u64 = 1 << 20;
 const _: () = assert!(
     LONG + 2 * RESERVE <= takeover_history::BYTES as u64,
@@ -370,8 +369,10 @@ impl Machine {
             self.link.send(now, &mut self.host, message)?;
             self.sign_at = now + SIGN_NS;
         }
-        // A peer that has not said who it is gets no answer.
-        self.sign_at = self.sign_at.max(now + 1);
+        // What is on its way already is a sign, and a peer that has not said who it is gets none.
+        if now >= self.sign_at {
+            self.sign_at = now + SIGN_NS;
+        }
         Ok(())
     }
 }
