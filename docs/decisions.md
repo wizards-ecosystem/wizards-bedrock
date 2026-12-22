@@ -2222,6 +2222,23 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-1069** `echo-check` retries refused connections only until each tenant has echoed one byte.
   The service says nothing on serial when it listens, and a line for the check alone would be an
   interface nobody else reads. Any later refusal is a failure.
+- **D-1074** The stack service shares by credit in bytes. In each pass a tenant has one turn at its
+  arrivals, one for each session and one at the ring to the card. A turn adds 32 KiB, a frame or
+  message takes its length but at least 256 bytes and a request 4096, debt carries over and unused
+  credit is lost. One rule then bounds the card and the service's thread, and a tenant's share does
+  not depend on how much it asks for. The floor is there because a short frame takes a ring place
+  and a copy like a long one.
+- **D-1075** A tenant has no weight and no budget beside its fixed tables. Every table and buffer is
+  already per tenant, so a full one refuses its own tenant only, and a weight nobody sets is one
+  more value to check.
+- **D-1076** A listener is handed on by moving its endpoint between two programs of one tenant, and
+  the stack takes no part. Unread claims move with it, a claim that meets a moving or full endpoint
+  is offered again every 10 ms until its connection is 10 seconds old, and the giver lives until the
+  taker answers. Amends the rule that a claim the endpoint did not take reset its connection.
+- **D-1077** A tenant is dead when its last program has ended, and only the supervisor says so. The
+  stack then resets every connection, those already closed by their program included, sends the
+  resets in the tenant's normal turns and drops it. Its memory stays with the stack's world, which
+  holds a fixed amount for each tenant, and nothing is started again.
 
 ## Extensions
 
@@ -2307,6 +2324,25 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-1064** A world has one extension load at a time and another answers `BUSY`. A draft takes 32
   KiB of kernel heap that no world pays for, and a flag for each world bounds that without letting
   one world delay another.
+- **D-1070** `WorldCreate` takes a number of code pages and the caller's own code quota, moves the
+  pages from that quota to the child for the child's life, and returns a handle to the child's
+  quota. The pages are the child's whole limit, and a world created without them can seal nothing
+  for execution. A child that makes code needs authority for it, and lending the parent's quota
+  would let the child spend all of it. Amends the rule that only the root world has a code quota
+  handle.
+- **D-1071** A program seals for execution only against the quota of its own world. A grant returns
+  to the parent when the child ends, so pages that another world had charged to it would outlive
+  their charge. Amends the seal rule, which accepted any quota handle with `MODIFY`.
+- **D-1072** `ExtensionLoad` needs `WRITE` on the code quota beside `MODIFY`, and only the root's
+  quota handle is made with it. Without the second right, a grant of pages for code in ring 3 would
+  also let the child bring code into ring 0. Amends D-1054.
+- **D-1073** A tenant's packet filter runs inside the network driver's process, on the driver's
+  private copy of a frame, between the choice of the tenant and the copy into its ring. The driver
+  checks and emits the program itself and gets code pages for exactly the filters in the
+  supervisor's table. The driver already sees every frame, so the filter adds no reach, and a
+  refused frame costs neither a wake nor a copy. A refused program stops only its own tenant. Ring 3
+  enters such a page only through `IngressFilter` in `witness/rt`, which reads the sealed page back
+  before it is ever called.
 
 ## Operability
 
