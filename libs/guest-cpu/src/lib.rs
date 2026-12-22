@@ -7,6 +7,7 @@ pub mod control;
 pub mod cpuid;
 #[cfg_attr(verus_only, verifier::external)]
 pub mod event;
+pub mod injection;
 pub mod msr;
 pub mod nested;
 pub mod proof;

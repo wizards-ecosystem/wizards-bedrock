@@ -69,6 +69,14 @@ pub enum Read {
 }
 
 #[verus_spec(r => ensures
+    match r {
+        Read::Value(_) => index == 0x17 || index == 0x8b || index == 0x10a || index == 0x1a0
+            || index == 0x1d9,
+        Read::Counter => index == 0x10,
+        Read::Efer => index == 0xc000_0080,
+        Read::PageAttributes => index == 0x277,
+        Read::Fault => true,
+    },
     r matches Read::Value(value) ==> value == 0 || value == 0x1801
         || (speculation matches Some(bits) && value == bits & 0x0d10_e179),
 )]
@@ -103,9 +111,11 @@ pub enum Write {
 
 #[verus_spec(r => ensures
     match r {
-        Write::Ignore | Write::Fault => true,
-        Write::Efer(kept) => proof::enterable_efer(kept),
-        Write::PageAttributes(kept) => proof::page_attributes(kept),
+        Write::Fault => true,
+        Write::Ignore => index == 0x1a0 || (index == 0x8b || index == 0x1d9) && value == 0,
+        Write::Efer(kept) => index == 0xc000_0080 && proof::enterable_efer(kept),
+        Write::PageAttributes(kept) => index == 0x277 && kept == value
+            && proof::page_attributes(kept),
         Write::Listed(at, kept) => at < LISTED.len() && LISTED[at as int] == index
             && proof::loadable(index, kept),
     },

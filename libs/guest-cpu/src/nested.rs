@@ -77,10 +77,11 @@ proof fn lemma_bits()
         EXECUTE == 4,
         WRITE_BACK == 0x30,
         IGNORE_GUEST_TYPE == 0x40,
+        READ | WRITE | EXECUTE == 7,
         SHARED == 0x0010_0000_0000_0000,
 {
     assert(1u64 << 0 == 1 && 1u64 << 1 == 2 && 1u64 << 2 == 4 && 6u64 << 3 == 0x30
-        && 1u64 << 6 == 0x40 && 1u64 << 52 == 0x0010_0000_0000_0000) by (bit_vector);
+        && 1u64 << 6 == 0x40 && 1u64 | 2 | 4 == 7 && 1u64 << 52 == 0x0010_0000_0000_0000) by (bit_vector);
 }
 
 proof fn lemma_entry(address: u64)
@@ -89,10 +90,15 @@ proof fn lemma_entry(address: u64)
             == State::Owned(proof::frame(address)),
         Entry((address & ADDRESS) | READ | WRITE | EXECUTE | WRITE_BACK | IGNORE_GUEST_TYPE)
             .spec_state() == State::Owned(proof::frame(address)),
+        (address & ADDRESS) | READ | WRITE | EXECUTE == proof::frame(address) | 0x7,
+        (address & ADDRESS) | READ | WRITE | EXECUTE | WRITE_BACK | IGNORE_GUEST_TYPE
+            == proof::frame(address) | 0x77,
 {
     lemma_bits();
     let kept = address & 0x000f_ffff_ffff_f000;
     assert(kept == address & 0x000f_ffff_ffff_f000 ==> {
+        &&& kept | 1 | 2 | 4 == kept | 0x7
+        &&& kept | 1 | 2 | 4 | 0x30 | 0x40 == kept | 0x77
         &&& (kept | 1 | 2 | 4) & 1 == 1
         &&& (kept | 1 | 2 | 4) & 0x0010_0000_0000_0000 == 0
         &&& (kept | 1 | 2 | 4) & 0x000f_ffff_ffff_f000 == kept
@@ -136,7 +142,10 @@ impl Entry {
 
 #[verus_verify]
 impl Entry {
-    #[verus_spec(r => ensures r.spec_state() == State::Owned(proof::frame(address)))]
+    #[verus_spec(r => ensures
+        r.spec_state() == State::Owned(proof::frame(address)),
+        r.spec_bits() == proof::frame(address) | 0x7,
+    )]
     pub const fn table(address: u64) -> Self {
         proof! {
             lemma_entry(address);
@@ -144,7 +153,10 @@ impl Entry {
         Self(address & ADDRESS | READ | WRITE | EXECUTE)
     }
 
-    #[verus_spec(r => ensures r.spec_state() == State::Owned(proof::frame(address)))]
+    #[verus_spec(r => ensures
+        r.spec_state() == State::Owned(proof::frame(address)),
+        r.spec_bits() == proof::frame(address) | 0x77,
+    )]
     pub const fn page(address: u64) -> Self {
         proof! {
             lemma_entry(address);
@@ -238,6 +250,12 @@ impl Level {
 }
 
 // Write-back walks of four levels, with accessed and dirty bits off.
+#[verus_spec(r => ensures r == proof::frame(root) | 0x1e)]
 pub const fn pointer(root: u64) -> u64 {
+    proof! {
+        assert(3u64 << 3 == 0x18) by (bit_vector);
+        assert(root & 0x000f_ffff_ffff_f000 | 0x18 | 6 == root & 0x000f_ffff_ffff_f000 | 0x1e)
+            by (bit_vector);
+    }
     root & ADDRESS | 3 << 3 | 6
 }

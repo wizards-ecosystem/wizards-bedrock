@@ -3,7 +3,8 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use guest_cpu::control::{self, Cr0Write};
-use guest_cpu::event::{self, DebugRegisters, Injection, PortAccess};
+use guest_cpu::event::{self, DebugRegisters, PortAccess};
+use guest_cpu::injection::{self, Injection};
 use guest_cpu::nested::{self, PAGE_BYTES};
 use guest_cpu::{cpuid, msr};
 use native_abi::guest::{Event, Exit, MAX_RAM, Resume, Width};
@@ -492,7 +493,8 @@ impl Guest {
 
     fn program(&mut self, root: &mut Root) {
         let capabilities = &self.capabilities;
-        let exceptions = 1 << event::DEBUG | 1 << event::ALIGNMENT | 1u64 << event::MACHINE_CHECK;
+        let exceptions =
+            1 << injection::DEBUG | 1 << injection::ALIGNMENT | 1u64 << injection::MACHINE_CHECK;
         let gs_slot = msr::LISTED.len();
         let fixed = [
             (field::PIN_CONTROLS, u64::from(capabilities.pin)),
@@ -625,7 +627,7 @@ impl Guest {
             }
             // INVD and WBINVD: guest memory stays coherent without either.
             13 | 54 => advance(root),
-            15 => self.fault(event::PROTECTION),
+            15 => self.fault(Injection::protection()),
             16 | 51 => {
                 let value = guest_counter(clock);
                 self.answer(value);
@@ -636,7 +638,7 @@ impl Guest {
             }
             // GETSEC, the VMX instructions, MONITOR, MWAIT, XSETBV and the random sources.
             11 | 18..=27 | 36 | 39 | 50 | 53 | 55 | 57 | 59 | 61 => {
-                self.fault(event::INVALID_OPCODE);
+                self.fault(Injection::invalid_opcode());
             }
             28 => return self.control_register(root),
             29 => self.debug_register(root),
@@ -662,8 +664,8 @@ impl Guest {
         Step::Again
     }
 
-    fn fault(&mut self, vector: u8) {
-        self.processor.injection = Some(Injection::exception(vector));
+    fn fault(&mut self, exception: Injection) {
+        self.processor.injection = Some(exception);
     }
 
     fn exception(&mut self, root: &mut Root) {
@@ -675,15 +677,18 @@ impl Guest {
         ) else {
             panic!("a guest exception exit names no exception");
         };
-        if found.vector() == event::NON_MASKABLE && crate::panic::is_panicking() {
+        if found.vector() == injection::NON_MASKABLE && crate::panic::is_panicking() {
             percpu::acknowledge_stop();
         }
         assert!(
-            !matches!(found.vector(), event::NON_MASKABLE | event::MACHINE_CHECK),
+            !matches!(
+                found.vector(),
+                injection::NON_MASKABLE | injection::MACHINE_CHECK
+            ),
             "vector {} arrived while a guest ran",
             found.vector()
         );
-        if found.vector() == event::DEBUG {
+        if found.vector() == injection::DEBUG {
             self.processor
                 .debug
                 .report(root.current.read(field::QUALIFICATION));
@@ -747,7 +752,7 @@ impl Guest {
                     write_guest(root, field::CR0_SHADOW, shadow);
                 }
                 Cr0Write::Fault => {
-                    self.fault(event::PROTECTION);
+                    self.fault(Injection::protection());
                     return Step::Again;
                 }
                 Cr0Write::LeavesLongMode => return Step::Report(Event::Shutdown),
@@ -755,7 +760,7 @@ impl Guest {
             (8, 0) => {
                 let value = self.general(root, register);
                 if value > 0xf {
-                    self.fault(event::PROTECTION);
+                    self.fault(Injection::protection());
                     return Step::Again;
                 }
                 self.processor.task_priority = value;
@@ -766,7 +771,7 @@ impl Guest {
             }
             // Only a change to a bit the guest may not have exits here.
             (4, 0) => {
-                self.fault(event::PROTECTION);
+                self.fault(Injection::protection());
                 return Step::Again;
             }
             _ => return unsupported(28),
@@ -786,7 +791,7 @@ impl Guest {
         } else {
             let value = self.general(root, register);
             if !self.processor.debug.write(debug, value) {
-                self.fault(event::PROTECTION);
+                self.fault(Injection::protection());
                 return;
             }
         }
@@ -819,7 +824,7 @@ impl Guest {
             msr::Read::Counter => guest_counter(clock),
             msr::Read::Efer => root.current.read(field::EFER),
             msr::Read::PageAttributes => self.processor.attributes,
-            msr::Read::Fault => return self.fault(event::PROTECTION),
+            msr::Read::Fault => return self.fault(Injection::protection()),
         };
         self.answer(value);
         advance(root);
@@ -833,7 +838,7 @@ impl Guest {
             msr::Write::Efer(value) => write_guest(root, field::EFER, value),
             msr::Write::PageAttributes(value) => self.processor.attributes = value,
             msr::Write::Listed(slot, value) => self.state.set_listed(slot, value),
-            msr::Write::Fault => return self.fault(event::PROTECTION),
+            msr::Write::Fault => return self.fault(Injection::protection()),
         }
         advance(root);
     }
@@ -935,9 +940,13 @@ fn write_guest(root: &mut Root, at: u64, value: u64) {
 }
 
 fn inject(root: &mut Root, injection: Injection) {
-    write_guest(root, field::ENTRY_EVENT_CODE, u64::from(injection.code));
-    write_guest(root, field::ENTRY_EVENT_LENGTH, u64::from(injection.length));
-    write_guest(root, field::ENTRY_EVENT, u64::from(injection.information));
+    write_guest(root, field::ENTRY_EVENT_CODE, u64::from(injection.code()));
+    write_guest(
+        root,
+        field::ENTRY_EVENT_LENGTH,
+        u64::from(injection.length()),
+    );
+    write_guest(root, field::ENTRY_EVENT, u64::from(injection.information()));
 }
 
 fn takes_interrupts(root: &Root) -> bool {

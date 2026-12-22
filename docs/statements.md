@@ -162,7 +162,8 @@ in it.
 - **Control state.** Whatever the guest writes to `CR0`, `CR4`, `EFER`, the page attribute table or
   a listed register, the state it runs with is state the processor accepts at an entry: paged
   protected long mode, caching on, native errors, canonical addresses and defined memory types. No
-  guest write turns off a bit the host holds.
+  guest write turns off a bit the host holds. An interrupt or exception given to a guest has the form
+  the processor accepts at an entry, one cut short by an exit included.
 - **Interval.** A processor holds a guest only inside one interval with interrupts off. When the
   interval ends no control structure is current, VMX is off and the host's registers, extended state
   and descriptor tables hold what they held before. The exceptions are `CR2` and the syscall
