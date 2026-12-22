@@ -43,8 +43,8 @@ against them. A statement changes only together with the code it governs.
   precision among them. In recorded mode it changes only inside a kernel entry and equals the
   logged value.
 - **Limit.** A processor cannot trap `RDRAND`, `RDSEED` or `RDPID` outside a virtual machine, and a
-  world with two threads or a device can count time. Only a world on a virtual processor is denied
-  every such source, and only such a world's replay is exact by construction.
+  world with two threads or a device can count time. Only the software in a guest whose world lacks
+  the raw time right is denied every such source, and only its replay is exact by construction.
 
 ## Kernel entry
 
