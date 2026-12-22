@@ -271,7 +271,7 @@ impl Image {
             }
             let backing = match target {
                 Target::Object { memory, first } => {
-                    if let Some(position) = alias(space, memory, position) {
+                    if let Some(position) = space.records().first_of(memory.to_bits(), position) {
                         Backing::Alias { position, first }
                     } else {
                         let source = from.memories.hold(memory).ok_or(status::DEAD)?;
@@ -282,15 +282,18 @@ impl Image {
                         if state == ObjectState::Writable {
                             exclusive(context, from, permit, space, memory)?;
                         }
-                        let seal = Origin::Object(state).seal();
-                        let private = state == ObjectState::Writable
-                            && record.value.access == UserAccess::Write
-                            && first == 0
-                            && source.pages() == 1
-                            && source.foreign_capacity() == 0
-                            && record.extent.pages() == 1
+                        let alone = source.foreign_capacity() == 0
                             && from.memories.strong_count(memory) == Some(1);
-                        if private {
+                        let origin = Origin::captured(
+                            state,
+                            permission(record.value.access),
+                            first,
+                            record.extent.pages(),
+                            source.pages(),
+                            alone,
+                        );
+                        let seal = origin.seal();
+                        if origin == Origin::Initializer {
                             Backing::Private(duplicate(
                                 context, from, owner, memory, 1, seal, owner,
                             )?)
@@ -486,7 +489,7 @@ impl Drop for Image {
 
 impl Space {
     pub(crate) fn memory_record(&mut self, memory: Local<MemoryObject>) -> Option<u8> {
-        u8::try_from(alias(self, memory, RECORDS)?).ok()
+        u8::try_from(self.records().first_of(memory.to_bits(), RECORDS)?).ok()
     }
 
     pub(crate) fn record_memory(&mut self, index: u8) -> Option<Local<MemoryObject>> {
@@ -496,15 +499,6 @@ impl Space {
         };
         (self.memory_record(memory)? == index).then_some(memory)
     }
-}
-
-fn alias(space: &mut Space, memory: Local<MemoryObject>, before: usize) -> Option<usize> {
-    let records = space.records();
-    (0..before.min(records.count())).find(|&i| {
-        records.get(i).is_some_and(
-            |record| matches!(record.value.target, Target::Object { memory: m, .. } if m == memory),
-        )
-    })
 }
 
 fn exclusive(
@@ -526,7 +520,7 @@ fn exclusive(
         }
         let shared = process
             .with_space(context, permit, |_, other| {
-                alias(other, memory, RECORDS).is_some()
+                other.memory_record(memory).is_some()
             })
             .ok_or(status::BUSY)?;
         if shared {

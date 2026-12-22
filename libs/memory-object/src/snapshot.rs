@@ -80,6 +80,39 @@ pub fn admits(state: ObjectState, access: Access, first: u32, pages: u64, availa
 
 #[verus_verify]
 impl Origin {
+    // `alone` says that nothing but this mapping refers to the object. Its one page then restores
+    // as a page of its own, and any other object keeps its state.
+    #[verus_spec(r =>
+        ensures
+            match r {
+                Origin::Initializer => alone && state == ObjectState::Writable,
+                Origin::Object(kept) => kept == state,
+            },
+            crate::proof::snapshot_mapping(state, access, first, pages, available)
+                ==> crate::proof::restorable_mapping(
+                    r, crate::proof::snapshot_seal(r), access, first, pages, available,
+                ),
+    )]
+    pub fn captured(
+        state: ObjectState,
+        access: Access,
+        first: u32,
+        pages: u64,
+        available: u32,
+        alone: bool,
+    ) -> Self {
+        if alone
+            && matches!((state, access), (ObjectState::Writable, Access::Write))
+            && first == 0
+            && pages == 1
+            && available == 1
+        {
+            Self::Initializer
+        } else {
+            Self::Object(state)
+        }
+    }
+
     #[verus_spec(r =>
         ensures
             r == crate::proof::snapshot_seal(self),

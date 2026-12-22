@@ -93,6 +93,20 @@ impl<T: Copy> Clone for Record<T> {
     }
 }
 
+verus! {
+
+// Names the object a record maps, if it is one that another record can map too.
+pub trait Backed {
+    spec fn backing(&self) -> Option<u64>;
+
+    fn object(&self) -> (r: Option<u64>)
+        ensures
+            r == self.backing(),
+    ;
+}
+
+} // verus!
+
 #[verus_verify]
 #[derive(PartialEq, Eq, Debug)]
 pub struct Records<T> {
@@ -311,6 +325,35 @@ impl<T: Copy> Records<T> {
 }
 
 verus! {
+
+impl<T: Copy + Backed> Records<T> {
+    // The first record of an object below `before`. A record that has one is an alias of it, and
+    // the one it names has none.
+    pub fn first_of(&self, object: u64, before: usize) -> (r: Option<usize>)
+        ensures
+            match r {
+                Some(at) => at < before && at < self.spec_records().len()
+                    && self.spec_records()[at as int].value.backing() == Some(object)
+                    && crate::proof::none_maps(self.spec_records(), object, at as int),
+                None => crate::proof::none_maps(self.spec_records(), object, before as int),
+            },
+    {
+        let mut at = 0;
+        while at < before
+            invariant
+                at <= before,
+                crate::proof::none_maps(self.spec_records(), object, at as int),
+            decreases before - at,
+        {
+            let record = self.get(at)?;
+            if matches!(record.value.object(), Some(found) if found == object) {
+                return Some(at);
+            }
+            at += 1;
+        }
+        None
+    }
+}
 
 impl<T: Copy> Records<T> {
     #[verifier::loop_isolation(false)]

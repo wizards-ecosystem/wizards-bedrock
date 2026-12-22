@@ -1037,7 +1037,9 @@ A snapshot holds the process continuations, event counters, sealed backing objec
 bitmaps, handle slots, ring contents and buffer 0 in the root arena. It admits one thread per
 process, no registered buffers and no foreign or cross-process writable mappings. A live handle may
 name four things. A writable sealable object must be mapped by its process, and the snapshot
-records its first mapping. An object sealed read-only needs no mapping. Its contents are kept once
+records its first mapping. Verus checks that search: a later mapping of an object becomes an alias
+of its first record, which is never an alias itself, and `Restore` admits each origin the capture
+chooses. An object sealed read-only needs no mapping. Its contents are kept once
 per process image, and a clone whose colours can host them gets a read-only object of its own over
 the same frames, so it copies nothing; a recapture of that clone keeps the same frames again. One
 handle of the world may name its guest. One handle of each process may name an endpoint, whose

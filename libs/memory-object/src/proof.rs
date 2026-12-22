@@ -600,6 +600,15 @@ pub open spec fn none_covers<T>(records: Seq<crate::Record<T>>, extent: crate::E
         0 <= i < records.len() ==> !extent_contains(#[trigger] records[i].extent, extent)
 }
 
+pub open spec fn none_maps<T: crate::Backed>(
+    records: Seq<crate::Record<T>>,
+    object: u64,
+    before: int,
+) -> bool {
+    forall|i: int| 0 <= i < before && i < records.len()
+        ==> (#[trigger] records[i]).value.backing() != Some(object)
+}
+
 pub open spec fn placed_free<T>(
     records: Seq<crate::Record<T>>,
     range: crate::Extent,

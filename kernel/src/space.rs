@@ -1,5 +1,5 @@
 use memory_object::{
-    Extent, ObjectState, PLACEMENT_SAMPLES, Record, RecordRefusal, Records, place,
+    Backed, Extent, ObjectState, PLACEMENT_SAMPLES, Record, RecordRefusal, Records, place,
 };
 use native_abi::limits::{PLACEMENT_START, USER_MAPPING_END};
 use world_tree::NodeRef;
@@ -74,6 +74,15 @@ pub(crate) enum Page {
 pub(crate) struct Mapping {
     pub(crate) access: UserAccess,
     pub(crate) target: Target,
+}
+
+impl Backed for Mapping {
+    fn object(&self) -> Option<u64> {
+        match self.target {
+            Target::Object { memory, .. } => Some(memory.to_bits()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
