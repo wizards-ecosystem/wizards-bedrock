@@ -193,15 +193,14 @@ impl Instruction {
     pub const fn cost(self) -> u32 {
         match self {
             Self::EndIf => 0,
+            Self::Move { .. } | Self::Input { .. } | Self::Else | Self::Repeat { .. } => 1,
             Self::Constant { .. }
-            | Self::Move { .. }
-            | Self::Input { .. }
-            | Self::Else
-            | Self::Repeat { .. } => 1,
-            Self::If { .. } | Self::EndRepeat | Self::DecideConstant { .. } => 2,
-            Self::ConstantHigh { .. } => 3,
+            | Self::If { .. }
+            | Self::EndRepeat
+            | Self::DecideConstant { .. } => 2,
             Self::Decide { .. } => 4,
-            Self::Load { .. } => 16,
+            Self::ConstantHigh { .. } => 5,
+            Self::Load { .. } => 17,
             Self::Binary { operation, .. } => match operation {
                 Operation::Add
                 | Operation::Multiply

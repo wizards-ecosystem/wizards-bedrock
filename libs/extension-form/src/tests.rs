@@ -166,17 +166,20 @@ fn a_cost_that_wraps_is_refused() {
         offset: 0,
         width: Width::One,
     };
-    let one = Constant { to: word, value: 0 };
+    let copy = Move {
+        to: word,
+        from: word,
+    };
     let padding = |cost: usize| {
-        let mut code = vec![load; cost / 16];
-        code.extend(vec![one; cost % 16]);
+        let mut code = vec![load; cost / 17];
+        code.extend(vec![copy; cost % 17]);
         code
     };
-    assert_eq!(load.cost(), 16, "the padding assumes the cost of a load");
-    assert_eq!(one.cost(), 1, "the padding assumes the cost of a constant");
+    assert_eq!(load.cost(), 17, "the padding assumes the cost of a load");
+    assert_eq!(copy.cost(), 1, "the padding assumes the cost of a move");
 
     // The outer body with its loop control costs 2^24, so 256 passes come to 2^32 exactly.
-    let mut code = vec![one, Repeat { count: 256 }];
+    let mut code = vec![Constant { to: word, value: 0 }, Repeat { count: 256 }];
     code.extend(padding(253));
     code.push(Repeat { count: 256 });
     code.extend(padding(252));

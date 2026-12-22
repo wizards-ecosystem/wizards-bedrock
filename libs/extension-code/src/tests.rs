@@ -93,7 +93,13 @@ fn a_filter_becomes_exactly_these_bytes() {
     let length = assembler.finish().expect("the program is well formed");
     let checked = check(&program[..length], Hook::Ingress).expect("the program is accepted");
     let mut code = [0; 256];
-    let length = emit(&checked, &mut code).expect("the code fits").length();
+    let length = emit(&checked, 0x0102_0304, &mut code)
+        .expect("the code fits")
+        .length();
+    assert!(
+        code[length..].iter().all(|&byte| byte == 0xCC),
+        "traps fill the rest"
+    );
     assert_code(
         &code[..length],
         &[
@@ -102,7 +108,7 @@ fn a_filter_becomes_exactly_these_bytes() {
             ("push r14", &[0x41, 0x56]),
             ("push r15", &[0x41, 0x57]),
             ("sub rsp, 72", &[0x48, 0x83, 0xEC, 72]),
-            ("jmp body", &[0xE9, 19, 0, 0, 0]),
+            ("jmp body", &[0xE9, 20, 0, 0, 0]),
             ("closed: mov eax, 0", &[0x40, 0xB8, 0, 0, 0, 0]),
             ("leave: add rsp, 72", &[0x48, 0x83, 0xC4, 72]),
             ("pop r15", &[0x41, 0x5F]),
@@ -110,18 +116,21 @@ fn a_filter_becomes_exactly_these_bytes() {
             ("pop r13", &[0x41, 0x5D]),
             ("pop r12", &[0x41, 0x5C]),
             ("ret", &[0xC3]),
-            ("body: mov r8d, 12", &[0x41, 0xB8, 12, 0, 0, 0]),
+            ("trap", &[0xCC]),
+            ("body: mov r8d, 12 ^ blind", &[0x41, 0xB8, 8, 3, 2, 1]),
+            ("xor r8d, blind", &[0x41, 0x81, 0xF0, 4, 3, 2, 1]),
             ("mov rax, r8", &[0x4C, 0x89, 0xC0]),
-            ("mov ecx, 0x80000000", &[0x40, 0xB9, 0, 0, 0, 0x80]),
+            ("mov ecx, 0x80000000 ^ blind", &[0x40, 0xB9, 4, 3, 2, 0x81]),
+            ("xor ecx, blind", &[0x40, 0x81, 0xF1, 4, 3, 2, 1]),
             ("add rax, rcx", &[0x48, 0x01, 0xC8]),
-            ("jb closed", &[0x0F, 0x82, 0xD5, 0xFF, 0xFF, 0xFF]),
+            ("jb closed", &[0x0F, 0x82, 0xC6, 0xFF, 0xFF, 0xFF]),
             ("cmp rax, rdx", &[0x48, 0x39, 0xD0]),
-            ("jae closed", &[0x0F, 0x83, 0xCC, 0xFF, 0xFF, 0xFF]),
+            ("jae closed", &[0x0F, 0x83, 0xBD, 0xFF, 0xFF, 0xFF]),
             ("sbb rcx, rcx", &[0x48, 0x19, 0xC9]),
             ("and rax, rcx", &[0x48, 0x21, 0xC8]),
             ("lea rcx, [rax + 2]", &[0x48, 0x8D, 0x48, 2]),
             ("cmp rdx, rcx", &[0x48, 0x39, 0xCA]),
-            ("jb closed", &[0x0F, 0x82, 0xB9, 0xFF, 0xFF, 0xFF]),
+            ("jb closed", &[0x0F, 0x82, 0xAA, 0xFF, 0xFF, 0xFF]),
             ("sbb rcx, rcx", &[0x48, 0x19, 0xC9]),
             ("not rcx", &[0x48, 0xF7, 0xD1]),
             ("and rax, rcx", &[0x48, 0x21, 0xC8]),
@@ -130,19 +139,23 @@ fn a_filter_becomes_exactly_these_bytes() {
                 &[0x44, 0x0F, 0xB7, 0x04, 0x06],
             ),
             ("rol r8w, 8", &[0x66, 0x41, 0xC1, 0xC0, 8]),
-            ("mov r9d, 0x800", &[0x41, 0xB9, 0, 8, 0, 0]),
+            ("mov r9d, 0x800 ^ blind", &[0x41, 0xB9, 4, 0x0B, 2, 1]),
+            ("xor r9d, blind", &[0x41, 0x81, 0xF1, 4, 3, 2, 1]),
             ("cmp r8, r9", &[0x4D, 0x39, 0xC8]),
             ("sete al", &[0x40, 0x0F, 0x94, 0xC0]),
             ("movzx r10d, al", &[0x44, 0x0F, 0xB6, 0xD0]),
             ("test r10, r10", &[0x4D, 0x85, 0xD2]),
-            ("je else", &[0x0F, 0x84, 16, 0, 0, 0]),
+            ("je else", &[0x0F, 0x84, 17, 0, 0, 0]),
             ("mov eax, 1", &[0x40, 0xB8, 1, 0, 0, 0]),
-            ("jmp leave", &[0xE9, 0x87, 0xFF, 0xFF, 0xFF]),
-            ("jmp end", &[0xE9, 21, 0, 0, 0]),
+            ("jmp leave", &[0xE9, 0x71, 0xFF, 0xFF, 0xFF]),
+            ("trap", &[0xCC]),
+            ("jmp end", &[0xE9, 22, 0, 0, 0]),
             ("else: mov rax, r8", &[0x4C, 0x89, 0xC0]),
             ("cmp rax, 2", &[0x48, 0x81, 0xF8, 2, 0, 0, 0]),
-            ("jae closed", &[0x0F, 0x83, 0x6C, 0xFF, 0xFF, 0xFF]),
-            ("jmp leave", &[0xE9, 0x6D, 0xFF, 0xFF, 0xFF]),
+            ("jae closed", &[0x0F, 0x83, 0x55, 0xFF, 0xFF, 0xFF]),
+            ("jmp leave", &[0xE9, 0x56, 0xFF, 0xFF, 0xFF]),
+            ("trap", &[0xCC]),
+            ("end: trap", &[0xCC]),
         ],
     );
 }

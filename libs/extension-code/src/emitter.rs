@@ -3,12 +3,12 @@ use extension_form::{
     Width,
 };
 
+use crate::EmitError;
 use crate::encoder::{Arithmetic, Branch, Condition, Encoder, Label, Shift};
-use crate::register::{FRAME_LENGTH, MASK, SAVED, VALUE, home};
-use crate::{EmitError, MAX_CODE_BYTES};
+use crate::register::{FRAME_LENGTH, MASK, MachineRegister, SAVED, VALUE, home};
 
-pub(crate) const FRAMING_BYTES: usize = 36;
-pub(crate) const LONGEST_OPERATION_BYTES: usize = 65;
+pub(crate) const FRAMING_BYTES: usize = 38;
+pub(crate) const LONGEST_OPERATION_BYTES: usize = 72;
 
 const COUNTER_BYTES: usize = 8;
 // The extra word aligns the stack to 16 bytes after the return address and the saved registers.
@@ -25,14 +25,14 @@ impl Emitted {
     }
 }
 
-// The code starts at the front of the array. On an error the array holds no usable code.
-pub const fn emit(program: &Checked<'_>, code: &mut [u8]) -> Result<Emitted, EmitError> {
-    let code = if code.len() > MAX_CODE_BYTES {
-        code.split_at_mut(MAX_CODE_BYTES).0
-    } else {
-        code
-    };
-    let mut emitter = match Emitter::enter(code, program.hook().descriptor()) {
+// The code starts at the front of the array and traps fill the rest. On an error the array holds no
+// usable code. `blind` is random, so that whoever wrote the program cannot choose bytes of its code.
+pub const fn emit(
+    program: &Checked<'_>,
+    blind: u32,
+    code: &mut [u8],
+) -> Result<Emitted, EmitError> {
+    let mut emitter = match Emitter::enter(code, blind, program.hook().descriptor()) {
         Ok(emitter) => emitter,
         Err(error) => return Err(error),
     };
@@ -52,6 +52,7 @@ pub const fn emit(program: &Checked<'_>, code: &mut [u8]) -> Result<Emitted, Emi
     if emitter.depth != 0 {
         return Err(EmitError::Program);
     }
+    emitter.encoder.trap();
     match emitter.encoder.finish() {
         Ok(length) => Ok(Emitted { length }),
         Err(error) => Err(error),
@@ -68,6 +69,7 @@ enum Block {
 #[derive(Debug)]
 struct Emitter<'a> {
     encoder: Encoder<'a>,
+    blind: u32,
     blocks: [Option<Block>; MAX_NESTING],
     depth: usize,
     hook: Descriptor,
@@ -77,7 +79,7 @@ struct Emitter<'a> {
 
 impl<'a> Emitter<'a> {
     // Both exits come before the body, so every branch to them goes back to a known place.
-    const fn enter(code: &'a mut [u8], hook: Descriptor) -> Result<Self, EmitError> {
+    const fn enter(code: &'a mut [u8], blind: u32, hook: Descriptor) -> Result<Self, EmitError> {
         if hook.verdicts > i32::MAX as u32 {
             return Err(EmitError::VerdictRange);
         }
@@ -102,6 +104,7 @@ impl<'a> Emitter<'a> {
             encoder.pop(SAVED[index]);
         }
         encoder.return_to_caller();
+        encoder.trap();
         if let Err(error) = encoder.charge(EXIT_COST) {
             return Err(error);
         }
@@ -110,6 +113,7 @@ impl<'a> Emitter<'a> {
         encoder.point(body, start);
         Ok(Self {
             encoder,
+            blind,
             blocks: [const { None }; MAX_NESTING],
             depth: 0,
             hook,
@@ -120,10 +124,11 @@ impl<'a> Emitter<'a> {
 
     const fn instruction(&mut self, instruction: Instruction) -> Result<(), EmitError> {
         match instruction {
-            Instruction::Constant { to, value } => self.encoder.move_immediate(home(to), value),
+            Instruction::Constant { to, value } => self.move_blinded(home(to), value),
             Instruction::ConstantHigh { to, from, value } => {
                 self.encoder.move_low_half(home(to), home(from));
-                self.encoder.move_wide_immediate(MASK, (value as u64) << 32);
+                self.move_blinded(MASK, value);
+                self.encoder.shift_left_32(MASK);
                 self.encoder.arithmetic(Arithmetic::Or, home(to), MASK);
             }
             Instruction::Move { to, from } => {
@@ -287,7 +292,7 @@ impl<'a> Emitter<'a> {
     // The masks come from the comparisons, so past a mispredicted branch the offset is in range or 0.
     const fn load(&mut self, to: Register, base: Register, offset: u32, width: Width) {
         self.encoder.arithmetic(Arithmetic::Move, VALUE, home(base));
-        self.encoder.move_immediate(MASK, offset);
+        self.move_blinded(MASK, offset);
         self.encoder.arithmetic(Arithmetic::Add, VALUE, MASK);
         self.close_if(Condition::Below);
         self.encoder
@@ -306,6 +311,11 @@ impl<'a> Emitter<'a> {
         self.encoder.swap_bytes(home(to), width);
     }
 
+    const fn move_blinded(&mut self, to: MachineRegister, value: u32) {
+        self.encoder.move_immediate(to, value ^ self.blind);
+        self.encoder.xor_immediate(to, self.blind);
+    }
+
     const fn mask_value_with_carry(&mut self) {
         self.encoder
             .arithmetic(Arithmetic::SubtractBorrow, MASK, MASK);
@@ -320,6 +330,7 @@ impl<'a> Emitter<'a> {
     const fn leave(&mut self) {
         let branch = self.encoder.jump();
         self.encoder.point(branch, self.leave);
+        self.encoder.trap();
     }
 
     const fn open(&mut self, block: Block) -> Result<(), EmitError> {

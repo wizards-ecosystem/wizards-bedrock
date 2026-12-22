@@ -1422,8 +1422,8 @@ program. A register is a `Word` (`u64`) or a `Flag` (0 or 1) for the whole progr
 
 | Instruction | Meaning | Cost |
 |---|---|---:|
-| `constant` | `a = imm` | 1 |
-| `constant high` | `a = imm << 32` with the low half of `b` | 3 |
+| `constant` | `a = imm` | 2 |
+| `constant high` | `a = imm << 32` with the low half of `b` | 5 |
 | `move` | `a = b` | 1 |
 | `add`, `multiply` | wrapping | 2 |
 | `subtract` | wrapping | 3 |
@@ -1431,7 +1431,7 @@ program. A register is a `Word` (`u64`) or a `Flag` (0 or 1) for the whole progr
 | `shift left`, `shift right` | `b` by `c`; 0 when `c` is 64 or more | 7 |
 | `equal`, `less` | the flag `b == c`, or `b < c` unsigned | 3 |
 | `input` | `a` = word `imm` of the hook's context | 1 |
-| `load` | `a` = `c` bytes (1, 2, 4 or 8) of the frame at `b + imm`, in network byte order | 16 |
+| `load` | `a` = `c` bytes (1, 2, 4 or 8) of the frame at `b + imm`, in network byte order | 17 |
 | `if` | runs the first arm when the flag `b` is 1, else the second | 2 |
 | `else` | starts the second arm; without it that arm is empty | 1 |
 | `end if` | | 0 |
@@ -1519,6 +1519,13 @@ takes the closed exit when it is outside.
 `rsp`. The emitter counts the machine instructions it writes for the entry, the exits and each
 instruction of the form, and refuses the program when a count is over the cost in the table above.
 The code of one instruction has no loop inside it, so that count bounds what it executes.
+
+The author of a program must not choose bytes of ring 0 code. `emit` therefore takes a random word,
+and writes every 32-bit value of the program as the value xor that word and an instruction that
+undoes it. A trap follows every jump to an exit, the return and the last instruction, and fills the
+rest of the array, so a processor that runs straight on past a jump finds no code there. No path
+executes a trap, so none is counted. The array must be the whole mapping, or what else the mapping
+holds must be traps too.
 
 ### Entry block and time page
 

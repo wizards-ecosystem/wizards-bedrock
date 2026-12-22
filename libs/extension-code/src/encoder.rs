@@ -7,6 +7,7 @@ const REX: u8 = 0x40;
 const REX_W: u8 = 0x48;
 const OPERAND_16: u8 = 0x66;
 const TWO_BYTE: u8 = 0x0F;
+const TRAP: u8 = 0xCC;
 
 const STACK_POINTER: u8 = 4;
 const SIB_FOLLOWS: u8 = 4;
@@ -82,11 +83,24 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    pub(crate) const fn finish(&self) -> Result<usize, EmitError> {
+    // Fills what the code leaves of the array with traps, so no older bytes follow the code.
+    pub(crate) const fn finish(&mut self) -> Result<usize, EmitError> {
         if self.full {
-            Err(EmitError::ArrayFull)
-        } else {
-            Ok(self.length)
+            return Err(EmitError::ArrayFull);
+        }
+        let mut index = self.length;
+        while index < self.code.len() {
+            self.code[index] = TRAP;
+            index += 1;
+        }
+        Ok(self.length)
+    }
+
+    // Not counted, because no path executes it. It ends what a processor runs speculatively when it
+    // goes straight on past a jump or a return.
+    pub(crate) const fn trap(&mut self) {
+        if self.write(self.length, [TRAP]) {
+            self.length += 1;
         }
     }
 
@@ -143,20 +157,13 @@ impl<'a> Encoder<'a> {
         self.instruction([rex_rm(REX, to), 0xB8 | to.low(), i0, i1, i2, i3]);
     }
 
-    pub(crate) const fn move_wide_immediate(&mut self, to: MachineRegister, value: u64) {
-        let [i0, i1, i2, i3, i4, i5, i6, i7] = value.to_le_bytes();
-        self.instruction([
-            rex_rm(REX_W, to),
-            0xB8 | to.low(),
-            i0,
-            i1,
-            i2,
-            i3,
-            i4,
-            i5,
-            i6,
-            i7,
-        ]);
+    pub(crate) const fn xor_immediate(&mut self, to: MachineRegister, value: u32) {
+        let [i0, i1, i2, i3] = value.to_le_bytes();
+        self.instruction([rex_rm(REX, to), 0x81, direct(6, to), i0, i1, i2, i3]);
+    }
+
+    pub(crate) const fn shift_left_32(&mut self, register: MachineRegister) {
+        self.instruction([rex_rm(REX_W, register), 0xC1, direct(4, register), 32]);
     }
 
     pub(crate) const fn multiply(&mut self, to: MachineRegister, by: MachineRegister) {
