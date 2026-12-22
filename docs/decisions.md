@@ -2239,6 +2239,27 @@ number and is added here, as one entry or as an amending id on the entry it chan
   stack then resets every connection, those already closed by their program included, sends the
   resets in the tenant's normal turns and drops it. Its memory stays with the stack's world, which
   holds a fixed amount for each tenant, and nothing is started again.
+- **D-1081** The network service ends when its last program has ended. The supervisor retires the
+  programs' worlds first, then the driver's, then the stack's, because a live driver faults on the
+  memory of a dead stack.
+- **D-1082** The network supervisor reports counts as the exit statuses of programs that do nothing
+  else. The kernel records them, so the host reads no console text and the kernel gains no
+  operation.
+- **D-1083** The echo check has a hostile tenant without a filter. Its programs look for a marker
+  that only other tenants are sent, and for bait of their own that proves the search works. Each
+  session ends by a breach the host names. The stack counts frames that bear another tenant's
+  hardware address, and that count must stay zero.
+- **D-1084** Beside a flood the first tenant's traffic may take 8 times as long as alone. This shows
+  that a flood does not starve another tenant, and not how the two share. The service lets one
+  tenant use what another leaves idle, so a tight bound would fail a correct one. The other counts
+  are printed and held to no target.
+- **D-1085** Amends D-1069: `echo-check` also retries refused connections to the two ports of the
+  hostile tenant, each until its program has sent one byte. Those programs start after the echo
+  servers and say nothing on serial either. Any later refusal is a failure, as for the echoing
+  tenants.
+- **D-1086** An expired neighbour address still serves while it is asked for again, for at most
+  three seconds. Without it, everything to that neighbour would wait for an answer once a minute,
+  and a reset sent then would be lost.
 
 ## Extensions
 

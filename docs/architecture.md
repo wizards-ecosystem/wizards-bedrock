@@ -1667,7 +1667,7 @@ object of its own and seals it. The driver world ends once the media is read. Wh
 answers `UNAVAILABLE` for the block queue's memory, the manager reads the same bytes from
 `BOXES.IMG` in the boot directory instead. Sector 0 holds the key, the wall time and the sizes, each
 following sector holds one signed order and the text to type into the box, and the images follow.
-The text carries no authority. An order listener on a network is Phase 13 work.
+The text carries no authority. There is no order listener on a network yet.
 
 A second driver world drives the fenced VirtIO network device with one queue pair, or the 82574L
 where the machine has no VirtIO one. Its worker thread is pinned to the queue's processor and takes
@@ -1803,14 +1803,14 @@ A side that finds a bad index, length or message kind ends itself. When the stac
 object is revoked. The driver then faults on the next touch, or its raise answers `DEAD`, and it
 ends. When the driver dies the stack keeps its object and its raise answers `DEAD`, which it
 ignores. The supervisor waits for every process. Once the driver or the stack ends it retires every
-world and ends with the exit status of the first. Any failure on the way retires what was started. It
-retires the programs' worlds first, then the driver's and the stack's last, so a live driver never
-touches the memory of a dead stack. An echo server that reads the message `STOP`
+world and ends with the exit status of the first. Any failure on the way retires what was started.
+It retires the programs' worlds first, then the driver's and the stack's last, so a live driver
+never touches the memory of a dead stack. An echo server that reads the message `STOP`
 (`native_abi::witness::echoed`) closes that connection, serves the others it has to their end and
 ends. Once the last program has ended the supervisor retires the rest and ends with
-`SUPERVISOR_AGREED`. A program that ends takes only its own world and session with it, and the last one of a tenant ends the
-tenant. Nothing is started again, so no session's place is opened twice. A session the stack cannot
-open ends its program, which finds the channel closed.
+`SUPERVISOR_AGREED`. A program that ends takes only its own world and session with it, and the last
+one of a tenant ends the tenant. Nothing is started again, so no session's place is opened twice. A
+session the stack cannot open ends its program, which finds the channel closed.
 
 ### Sockets
 

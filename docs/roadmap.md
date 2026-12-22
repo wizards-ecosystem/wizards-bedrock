@@ -244,8 +244,8 @@ Phase 7:
 - Each process has one fixed ring and timers expire only on kernel entry (`kernel/src/queue.rs`).
   Each world has its own clock page, precision, raw time right and random stream
   (`kernel/src/timepage.rs`, `kernel/src/world.rs`). The durable block writer and its replacement
-  use the sequenced replay record in `native_abi::replay` (D-883). Recording time and randomness
-  uses the stream in Phase 15.
+  use the sequenced replay record in `native_abi::replay` (D-883). A recorded world's log uses
+  the stream too.
 - Channels carry messages and moved handles between endpoints in one world or across worlds,
   re-homing a moved endpoint into its reader's world (`kernel/src/channel.rs`), and a ring
   `ChannelCall` is answered once by a single-use reply right (`kernel/src/queue/call.rs`). Registered buffers
@@ -366,6 +366,60 @@ Phase 10:
   admission. Direct NVMe reads and file turns charge the same device service tree.
   Explicit bandwidth reservations remain open.
 
+Built and compiled, not yet booted:
+Phases 13, 14 and 15 and part of Phase 18 are written, reviewed and compiled. None of this code has
+run on any machine, in QEMU or elsewhere, and no test of it has run. None of these phases is
+complete. Each needs its witness, the boot smoke check and a VMware boot, and the milestone needs
+its proofs.
+
+Phase 13:
+- A receive and transmit pair of a card is a handle a driver's world can hold, its interrupt
+  completes a ring operation, and one `RingWait` covers it beside a process-local event
+  (`kernel/src/queue/network.rs`, `kernel/src/queue/event.rs`).
+- `libs/net-core` is the protocol core: Ethernet, ARP, IPv4, ICMP echo, UDP and TCP, with no unsafe
+  code, no allocation and one state value for each tenant. `libs/packet-ring` carries frames and
+  stream bytes between programs that do not trust each other.
+- `bedrock-network` runs the fenced VirtIO card or the 82574L in one world and every tenant's stack
+  in another. Programs in worlds of their own hold sessions and use TCP listeners and connections
+  (`libs/socket-abi`). Tenants share the card and the service by credit in bytes, a listener moves
+  from one program to the next with its unread claims, and a tenant ends with its last program.
+- `cargo xtask echo-check` is the witness: TCP from the host to two tenants on each card, a listener
+  handed on under load, and a third tenant whose programs flood, forge and break the protocol and
+  look for the others' bytes. It counts kernel entries and copies per frame.
+- Open in the phase: outgoing connections and datagram sockets for programs, SYN cookies, user
+  interrupts, vmxnet3 and cloud cards. The witness runs on QEMU only.
+
+Phase 14:
+- `libs/extension-form` holds the typed form, its checker and an assembler, and
+  `libs/extension-code` its emitter. A program's running time is bounded by its type, and the
+  emitter refuses a program whose machine code could run longer than the checker allowed.
+- `ExtensionLoad` turns a checked program into sealed ring 0 code charged to a code quota, and
+  `ExtensionAttach` makes it the rights policy of a world. Every derivation of a handle in that
+  world asks it (`kernel/src/policy.rs`).
+- The network driver runs a tenant's packet filter at ingress, in ring 3, on its private copy of the
+  frame. Its world gets code pages out of its parent's quota (`witness/rt/src/ingress.rs`).
+- `libs/ebpf-form` translates a subset of eBPF into the form at build time or later. The rights
+  policy and the packet filter each exist in both, and nothing downstream trusts the translation.
+- Open in the phase: the proof of the checker's rules.
+
+Phase 15:
+- `WorldRecord` makes a clone of a snapshot whose every outside input goes to a log in the format of
+  `native_abi::replay`, time and randomness included, and with a flag replays such a log.
+  `LogAdvance` hands the log over in parts, as a standby would take it. A recorded world has one
+  process and one thread, and none of the operations a log cannot cover.
+- `WorldDigest` hashes a snapshot. `cargo xtask replay-check` records two programs, replays each a
+  hundred times and requires equal digests and endings and the exact record of each altered byte.
+- Open in the phase: a log that wraps or is handed over in parts has no witness, and a log replays
+  only while the machine still holds the snapshot it began from.
+
+Phase 18:
+- A panic, with the newest trace records of each processor, goes to a reserved region that the next
+  boot reads, reports and hands to its first program. `cargo xtask crash-log-check` is its witness.
+- Each processor keeps its last 1024 events in a ring that never stops (`libs/trace-ring`), and a
+  ring 3 program reads them with `TraceRead`. `WorldMetrics` counts gate calls, switches, faults and
+  channel traffic for each world.
+- Not started: A/B boot and kernel-to-kernel boot.
+
 Later phases:
 - The platform is two hypervisors gated by a private `WZDH` table and their CPUID identity, with one
   DRHD, no RMRR and two VMware devices admitted by id (`kernel/src/iommu.rs`,
@@ -389,7 +443,7 @@ Later phases:
 | Who draws the screen: a small Bedrock compositor showing one world at a time, or the GPU passed to one Linux world that is then trusted with every pixel | Before Phase 19's display work | The laptop's display path and what a passed-through GPU can show of other worlds |
 | Who owns input, and whether one key always reaches Bedrock whatever a world does | Before Phase 19's input work | The laptop's I2C-HID and i8042 paths |
 | The control system's protocol: wire format, versioning, key type, how the key is installed and rotated, and what a refused order answers (D-744) | Before the world manager takes remote orders | Phase 13's stack service and the key types `wost` can check |
-| Which queue the world manager holds on the stack service to hear the control system, and how its listener is limited | At Phase 13 | The stack service's socket interface |
+| Which queue the world manager holds on the stack service to hear the control system, and how its listener is limited | Before the world manager takes remote orders | The stack service's socket interface |
 | How general writable block grants preserve zero-on-reuse (D-748) | Before issuing writable block grants | The store provides zero-on-read through sparse manifests and retires both old roots before reusing blocks (D-833). Raw grants need a separate admission and reuse policy |
 | Cloud NICs (virtio-net, ENA, gVNIC) | At a named deployment | That deployment |
 | Service across processors | Before worlds of different owners share processors | How weights derive from budgets and how simultaneous activity on several CPUs shares one budget |
