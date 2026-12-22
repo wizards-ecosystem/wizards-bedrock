@@ -2273,6 +2273,14 @@ number and is added here, as one entry or as an amending id on the entry it chan
   like one, and a new SYN then ended an old connection. QEMU listens with a backlog of one, so the
   check connects again only once Linux shows that the last connection has been taken. That makes a
   Linux host a requirement.
+- **D-1101** A tenant's ring of arrivals has 256 slots, the ring to the card keeps 128. Four
+  connections with 32 KiB windows can have 184 frames on their way to a tenant, data and
+  acknowledgments together, and beside a flood the stack left up to 183 unread. With 128 slots the
+  driver dropped the rest. QEMU's TCP leaves recovery at the first answer that covers part of a
+  window, so two losses in one window cost it its retransmission timer, a second or more. More
+  connections can still fill the ring, and then the drop is TCP's sign to slow down. A smaller
+  window would have cost every connection its rate, and a ring for every window a tenant can offer 2
+  MiB and more.
 
 ## Extensions
 

@@ -1854,8 +1854,9 @@ shared object and a handle to its event. The driver maps the object, closes the 
 its own event and raises the stack's. Both then close the channel.
 
 The object belongs to the stack's world and has one mapper. It holds one ring from the stack to the
-card and one ring of arrivals for each tenant. Each ring has 128 slots of 1536 bytes and starts at a
-page of its own, 49 pages after the last. Every message is one Ethernet frame, of kind 1.
+card and one ring of arrivals for each tenant. A slot has 1536 bytes. The ring to the card has 128
+of them in 49 pages, a ring of arrivals 256 in 97 pages, and each starts at a page of its own. Every
+message is one Ethernet frame, of kind 1.
 
 The driver's pinned thread (`network_driver.rs`) works in passes. It copies each arrival into the
 ring of the tenant whose address it bears, or into every tenant's for a broadcast. Any other frame

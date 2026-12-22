@@ -36,7 +36,8 @@ const _: () = assert!(
 // The frames of a world for the stack of this many tenants, with every session open.
 pub(super) const fn frames(tenants: usize) -> u32 {
     let tenant = TENANT_AT + size_of::<Tenant>() as u64 + SESSIONS as u64 * SPAN;
-    2048 + tenants as u32 * (tenant.div_ceil(PAGE_BYTES as u64) as u32 + 256)
+    let tenant = tenant.div_ceil(PAGE_BYTES as u64) as u32 + 208;
+    2048 + network_link::pages(tenants) + tenants as u32 * tenant
 }
 
 // How long a busy stack leaves its channels unread. After a raise it looks at once.

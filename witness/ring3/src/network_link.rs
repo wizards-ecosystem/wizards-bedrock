@@ -12,13 +12,20 @@ use crate::packet::{read_packet, send_packet};
 
 // The object the stack's world owns and shares with the driver: the ring from the stack to the
 // card, then one ring of arrivals for each tenant, each from a page of its own.
-const RING: Layout = Layout::new(128, 1536);
-const RING_PAGES: usize = RING.bytes().div_ceil(PAGE_BYTES);
+const DEPARTURES: Layout = Layout::new(128, 1536);
+// Room for four connections with 32 KiB on its way in and as much being acknowledged, 184 frames.
+const ARRIVALS: Layout = Layout::new(256, 1536);
+const DEPARTURE_PAGES: usize = DEPARTURES.bytes().div_ceil(PAGE_BYTES);
+const ARRIVAL_PAGES: usize = ARRIVALS.bytes().div_ceil(PAGE_BYTES);
 const BASE: u64 = SharedMemory::WINDOW.start;
 // The first address of the window past the widest link.
 pub(super) const END: u64 = BASE + pages(TENANTS) as u64 * PAGE_BYTES as u64;
 
-pub(super) const MESSAGE_BYTES: usize = RING.message_bytes();
+pub(super) const MESSAGE_BYTES: usize = DEPARTURES.message_bytes();
+const _: () = assert!(
+    ARRIVALS.message_bytes() == MESSAGE_BYTES,
+    "the two kinds of ring hold different frames"
+);
 // The kind of every message on the link.
 pub(super) const FRAME: u16 = 1;
 
@@ -46,17 +53,23 @@ impl Memory for Shared {
     }
 }
 
-fn ring(index: usize) -> Result<Shared, Failure> {
+fn departures() -> Result<Shared, Failure> {
+    SharedMemory::mapped(BASE, DEPARTURES.bytes())
+        .map(Shared)
+        .ok_or(Failure::Child)
+}
+
+fn arrivals(tenant: usize) -> Result<Shared, Failure> {
     SharedMemory::mapped(
-        BASE + (index * RING_PAGES * PAGE_BYTES) as u64,
-        RING.bytes(),
+        BASE + u64::from(pages(tenant)) * PAGE_BYTES as u64,
+        ARRIVALS.bytes(),
     )
     .map(Shared)
     .ok_or(Failure::Child)
 }
 
-const fn pages(tenants: usize) -> u32 {
-    ((1 + tenants) * RING_PAGES) as u32
+pub(super) const fn pages(tenants: usize) -> u32 {
+    (DEPARTURE_PAGES + tenants * ARRIVAL_PAGES) as u32
 }
 
 fn greeting(tenants: usize) -> [u8; GREETING_BYTES] {
@@ -133,12 +146,12 @@ impl StackSide {
         let mut incoming = [const { None }; TENANTS];
         for (index, (port, tenant)) in incoming.iter_mut().zip(tenants).enumerate() {
             if let Some(tenant) = tenant {
-                *port = Some((tenant, Consumer::new(ring(1 + index)?, RING)));
+                *port = Some((tenant, Consumer::new(arrivals(index)?, ARRIVALS)));
             }
         }
         Ok(Self {
             driver,
-            outgoing: Producer::new(ring(0)?, RING),
+            outgoing: Producer::new(departures()?, DEPARTURES),
             incoming,
         })
     }
@@ -176,12 +189,12 @@ impl DriverSide {
         let mut incoming = [const { None }; TENANTS];
         for (index, (port, tenant)) in incoming.iter_mut().zip(tenants).enumerate() {
             if let Some(tenant) = tenant {
-                *port = Some((tenant, Producer::new(ring(1 + index)?, RING)));
+                *port = Some((tenant, Producer::new(arrivals(index)?, ARRIVALS)));
             }
         }
         Ok(Self {
             stack,
-            outgoing: Consumer::new(ring(0)?, RING),
+            outgoing: Consumer::new(departures()?, DEPARTURES),
             incoming,
         })
     }
