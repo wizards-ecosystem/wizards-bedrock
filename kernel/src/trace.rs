@@ -24,9 +24,13 @@ const _: () = assert!(
 static RINGS: [Ring<RECORDS>; MAX_PROCESSORS] = [const { Ring::new() }; MAX_PROCESSORS];
 
 pub(crate) fn record(kind: Kind, first: u64, second: u64) {
+    let excluded = interrupt::disable();
     record_as(thread::current(), kind, first, second);
+    excluded.restore();
 }
 
+// The caller has interrupts off, so neither a switch nor an interrupt comes between choosing the
+// ring and ending the record. No exception handler records either, so a ring has one writer.
 pub(crate) fn record_as(thread: Option<ThreadRef>, kind: Kind, first: u64, second: u64) {
     let (world, thread) = thread.map_or(NOBODY, |thread| {
         (
@@ -34,9 +38,6 @@ pub(crate) fn record_as(thread: Option<ThreadRef>, kind: Kind, first: u64, secon
             (thread.id() >> u32::BITS) as u32,
         )
     });
-    // Neither a switch nor an interrupt can come between choosing the ring and ending the record,
-    // and no exception handler records, so this ring has one writer.
-    let excluded = interrupt::disable();
     let processor = percpu::processor();
     RINGS[processor].push(Record {
         kind,
@@ -47,7 +48,6 @@ pub(crate) fn record_as(thread: Option<ThreadRef>, kind: Kind, first: u64, secon
         first,
         second,
     });
-    excluded.restore();
 }
 
 // A thread or process by its world's node and its place in that world's pool.

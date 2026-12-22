@@ -2456,6 +2456,12 @@ number and is added here, as one entry or as an amending id on the entry it chan
 - **D-1048** The trace exporter is an ordinary process of the root world that runs 3 rounds and
   prints counts and the newest few records. Printing every record would fill the trace again, and
   the console is shared with the terminal.
+- **D-1102** Amends D-1043 and D-1047. `wost` passes the number of a gate call to a fifth function
+  in `Handlers` before it sets the interrupt flag, and the kernel records the call there. Interrupts
+  and switches are recorded with interrupts off too, so none of the three turns them off a second
+  time. The exclusion and its ledger were most of a record. On four hosted machines the trace had
+  cost the cheapest call, 600 to 1200 ns long, another 29 to 50 ns. Recording only some calls would
+  have cost less still, but a stall is explained only by a trace that misses nothing.
 
 ## Replay
 

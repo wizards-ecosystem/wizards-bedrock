@@ -263,6 +263,9 @@ impl TrapExit {
     }
 }
 
+// Takes the number of a gate call while interrupts are still off, before the call is served.
+pub type UserCallHandler = fn(u64);
+
 pub type UserEntryHandler = fn(&mut ThreadContext, &mut UserRegisters<'_>, UserEntry);
 
 pub type InvalidReturnHandler = fn(&mut ThreadContext, &UserRegisters<'_>, UserReturnError) -> !;
@@ -273,6 +276,7 @@ pub type SlowFlushHandler = fn(u64);
 #[derive(Debug)]
 pub struct Handlers {
     on_trap: Handler,
+    on_user_call: UserCallHandler,
     on_user_entry: UserEntryHandler,
     on_invalid_return: InvalidReturnHandler,
     pub(super) on_slow_flush: SlowFlushHandler,
@@ -281,12 +285,14 @@ pub struct Handlers {
 impl Handlers {
     pub const fn new(
         on_trap: Handler,
+        on_user_call: UserCallHandler,
         on_user_entry: UserEntryHandler,
         on_invalid_return: InvalidReturnHandler,
         on_slow_flush: SlowFlushHandler,
     ) -> Self {
         Self {
             on_trap,
+            on_user_call,
             on_user_entry,
             on_invalid_return,
             on_slow_flush,
@@ -823,6 +829,9 @@ fn hand_off(handlers: &Handlers, raw: *mut RawTrapFrame, entry: UserEntry) {
         raw: frame,
         stays_here: PhantomData,
     };
+    if matches!(entry, UserEntry::Call) {
+        (handlers.on_user_call)(registers.rax());
+    }
     let mut context = ThreadContext::mint();
     enable();
     (handlers.on_user_entry)(&mut context, &mut registers, entry);

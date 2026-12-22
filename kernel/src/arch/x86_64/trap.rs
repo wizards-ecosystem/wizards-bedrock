@@ -30,6 +30,7 @@ pub(crate) use selftest::{
 
 static HANDLERS: interrupt::Handlers = interrupt::Handlers::new(
     on_trap,
+    on_user_call,
     on_user_entry,
     refuse_invalid_user_return,
     on_slow_flush,
@@ -37,6 +38,11 @@ static HANDLERS: interrupt::Handlers = interrupt::Handlers::new(
 
 pub(crate) fn init() {
     interrupt::init(&HANDLERS, Some(vector::SYSCALL));
+}
+
+// Recorded here because interrupts are still off.
+fn on_user_call(number: u64) {
+    trace::record_as(thread::current(), Kind::Call, number, 0);
 }
 
 fn on_user_entry(context: &mut ThreadContext, registers: &mut UserRegisters<'_>, entry: UserEntry) {
@@ -54,7 +60,6 @@ fn on_user_entry(context: &mut ThreadContext, registers: &mut UserRegisters<'_>,
     }
     match entry {
         UserEntry::Call => {
-            trace::record(Kind::Call, registers.rax(), 0);
             #[cfg(feature = "selftest")]
             observe_syscall_entry(registers);
             crate::user::call(context, registers);
@@ -106,7 +111,8 @@ fn on_trap(frame: &TrapFrame) -> TrapExit {
     let cause = TrapCause::decode(frame.vector(), frame.error_code());
     // Only a maskable vector records here, which no record in progress on this processor admits.
     if let TrapCause::Interrupt(vector) = cause {
-        trace::record(Kind::Interrupt, vector.into(), frame.is_from_user().into());
+        let from_user = frame.is_from_user().into();
+        trace::record_as(thread::current(), Kind::Interrupt, vector.into(), from_user);
     }
     match cause {
         TrapCause::Fault(trap_cause::Fault::Breakpoint) => TrapExit::resume(),

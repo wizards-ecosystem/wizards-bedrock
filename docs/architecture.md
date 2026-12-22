@@ -242,8 +242,9 @@ fault on IST1.
 
 A frame from ring 3 is handed to the thread it interrupted. An interrupt first runs `on_trap` as
 above for its acknowledgement and clock work. Then the trap depth is zero again, and `dispatch`
-mints a `ThreadContext`, wraps the frame in `UserRegisters`, sets the interrupt flag and calls
-`on_user_entry` with `UserEntry::Call` (the `0x80` gate), `UserEntry::Fault(cause)` or
+wraps the frame in `UserRegisters`. It passes the number of a gate call to `on_user_call`, which
+records it in the trace while interrupts are still off. It then mints a `ThreadContext`, sets the
+interrupt flag and calls `on_user_entry` with `UserEntry::Call` (the `0x80` gate), `UserEntry::Fault(cause)` or
 `UserEntry::Interrupted`. The handler runs as that thread on its own kernel stack, with the
 frame at the stack top: it may allocate, block and be preempted. `UserRegisters` reads `rax`,
 `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, the vector, `RIP`, `RFLAGS` and `RSP`, and
@@ -641,14 +642,16 @@ process ended.
 A translation shootdown, a stop request and a fault in ring 0 leave no record. The first would fill
 the rings, and the panic report covers the other two.
 
-A processor's ring has one writer. `trace::record` turns interrupts off, chooses the ring, reads the
-counter, writes and restores the flag. So the thread cannot move to another processor between the
-choice and the write, and no interrupt handler can write in between. Exception handlers do not
-record: a ring 3 fault is recorded by the thread that took it, once it runs with interrupts on. Gate
-calls are the most frequent event, so a world that makes many cheap calls soon fills the ring of its
-processor with them. A record takes no lock, allocates nothing and writes only its own processor's
-lines and the interrupt ledger of its thread. In a release build it is about 170 instructions from a
-thread and 140 from an interrupt or a switch, with one `LFENCE` and one `RDTSC` among them.
+A processor's ring has one writer. A record chooses the ring, reads the counter and writes with
+interrupts off. So the thread cannot move to another processor between the choice and the write, and
+no interrupt handler can write in between. Exception handlers do not record: a ring 3 fault is
+recorded by the thread that took it, once it runs with interrupts on. Gate calls are the most
+frequent event, so a world that makes many cheap calls soon fills the ring of its processor with
+them. A record takes no lock, allocates nothing and writes only its own processor's lines. Gate
+calls, interrupts and switches are recorded where interrupts are off anyway (`trace::record_as`). In
+a release build that is about 50 instructions, one `LFENCE` and one `RDTSC` among them. For the
+rarer events `trace::record` turns interrupts off itself, which takes about 120 more and writes the
+interrupt ledger of its thread.
 
 A reader never stops the writer. The writer publishes how many records it has begun before it touches
 a slot, and how many it has ended after. A reader takes the ended count, copies, and then reads the
