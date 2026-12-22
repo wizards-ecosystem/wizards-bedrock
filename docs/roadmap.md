@@ -204,8 +204,9 @@ four clones. Compiling the image does not exercise VMX. The phase qualifies when
 guest engine only while the Windows hypervisor is off.
 
 At `ee00c91c` `cargo xtask qualify-vmware` accepted fresh Workstation boots of the self-test, 46/46,
-and of the shipped machine. At `1d9c6d21` the self-tests, the four-CPU boot, the boot, degraded, store, recovery and world checks
-and all six driver checks passed on hosted QEMU machines, and Verus checked every proven crate with
+and of the shipped machine. The self-tests, the four-CPU boot and the boot, degraded, store,
+recovery and world checks passed there on hosted QEMU machines, and all six driver checks passed at
+`de4a9033`. Verus checked every proven crate with
 nothing assumed. TLC classified every model configuration as expected. The proofs of milestones 2
 and 3 cover the rules in `libs/`. The kernel code that calls them is reviewed and booted, not proved,
 and a store that stops answering during a world save has not been exercised.

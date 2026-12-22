@@ -1781,6 +1781,9 @@ number and is added here, as one entry or as an amending id on the entry it chan
   hosted machines still spread by about five percent around 1.05, so one run in six left the band
   with the fenced driver the faster. More samples narrow the spread. A wider or one-sided band would
   have hidden a slow kernel baseline. The check takes a minute longer.
+- **D-973** Correct the measurement in D-972. Fourteen hosted runs of fifteen boots have medians from
+  0.92 to 1.04 and one of 0.99 over all 840 samples, so the two paths are even and the lean to 1.05
+  was chance. Of the seventy groups of three boots inside those runs, five leave the band.
 - **D-842** The 82574L comparison uses the same controller and exchange code for both paths.
   It serializes one active queue pair across four pinned workers per mode. Each worker
   exchanges eight warmup batches and 256 timed batches of 32 frames with one isolated peer.
