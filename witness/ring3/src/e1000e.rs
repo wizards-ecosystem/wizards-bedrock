@@ -12,7 +12,7 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::supervisor::{CHILD_FRAMES_PER_COLOUR, with_world_threads};
+use crate::supervisor::{CHILD_FRAMES, with_world_threads};
 
 const MAPPED: u64 = 0x4000_0000;
 const STACK_BASE: u64 = 0x4010_0000;
@@ -37,7 +37,7 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<u64, Failure> {
     let mut supervisor_sample = 0;
     for cpu in 0..GENERATIONS {
         let (generation, process, channel) =
-            with_world_threads(program, CHILD_FRAMES_PER_COLOUR, 2, |program, world| {
+            with_world_threads(program, CHILD_FRAMES, 2, |program, world| {
                 let generation = program
                     .session
                     .submit(Submission {

@@ -1,3 +1,5 @@
+use core::num::NonZeroU32;
+
 use elf64::{Elf, Segment, SegmentKind};
 use native_abi::bootstrap::{self, offset, role};
 use native_abi::limits::{self, MESSAGE_BYTES, MESSAGE_HANDLES};
@@ -47,6 +49,7 @@ pub(super) struct BootProgram {
     image: BootImage,
     templates: Templates,
     pub(super) grants: BootGrants,
+    pub(super) colours: Option<NonZeroU32>,
 }
 
 impl BootProgram {
@@ -60,6 +63,7 @@ impl BootProgram {
             image: BootImage { image, quota, size },
             templates: Templates::default(),
             grants,
+            colours: None,
         })
     }
 

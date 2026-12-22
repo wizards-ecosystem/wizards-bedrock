@@ -7,7 +7,7 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::supervisor::{CHILD_FRAMES_PER_COLOUR, usage, with_world};
+use crate::supervisor::{CHILD_FRAMES, usage, with_world};
 
 const READ: u64 = 1;
 const WRITE: u64 = 2;
@@ -35,8 +35,8 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
             return Err(Failure::Child);
         }
     }
-    with_world(program, CHILD_FRAMES_PER_COLOUR, |program, first| {
-        with_world(program, CHILD_FRAMES_PER_COLOUR, |program, second| {
+    with_world(program, CHILD_FRAMES, |program, first| {
+        with_world(program, CHILD_FRAMES, |program, second| {
             let writer = program.spawn_connected(child(first))?;
             let reader = program.spawn_connected(child(second))?;
             for channel in [writer.1, reader.1] {

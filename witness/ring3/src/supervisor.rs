@@ -1,3 +1,5 @@
+use core::num::NonZeroU32;
+
 use native_abi::ring::{Opcode, Submission, flags, status};
 use native_abi::witness::behaviour::{ECHO, FAULT};
 use native_abi::{wait, witness, world};
@@ -7,8 +9,9 @@ use crate::boot_program::{BootGrants, BootProgram, Child, Failure, STACK_PAGES};
 use crate::handoff;
 use crate::{block_driver, boot_directory};
 
-pub(super) const CHILD_FRAMES_PER_COLOUR: u32 = 128;
-const SMALL_FRAMES_PER_COLOUR: u32 = 8;
+pub(super) const CHILD_FRAMES: u32 = 8192;
+const SMALL_FRAMES: u32 = 512;
+const PROBE_FRAMES_PER_COLOUR: u32 = 8;
 const INVALID_OPCODE_VECTOR: u64 = 6;
 
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
@@ -31,13 +34,13 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     if entry.argument() == witness::behaviour::SUPERVISOR_NET_BENCH {
         return crate::network::exercise(&mut program, true);
     }
-    with_world(&mut program, CHILD_FRAMES_PER_COLOUR, |program, sibling| {
-        with_world(program, SMALL_FRAMES_PER_COLOUR, |program, constrained| {
+    with_world(&mut program, CHILD_FRAMES, |program, sibling| {
+        with_world(program, SMALL_FRAMES, |program, constrained| {
             refuse_overfill(program, constrained, sibling)
         })?;
         observe(program, sibling, ECHO, (wait::EXITED, witness::AGREED))
     })?;
-    with_world(&mut program, CHILD_FRAMES_PER_COLOUR, |program, child| {
+    with_world(&mut program, CHILD_FRAMES, |program, child| {
         observe(
             program,
             child,
@@ -47,12 +50,10 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     })?;
     crate::private_page::exercise(&mut program)?;
     crate::checkpoint::exercise(&mut program)?;
-    let endpoints = with_world(&mut program, CHILD_FRAMES_PER_COLOUR, handoff::take)?;
-    with_world(
-        &mut program,
-        CHILD_FRAMES_PER_COLOUR,
-        |program, successor| handoff::give(program, successor, endpoints),
-    )?;
+    let endpoints = with_world(&mut program, CHILD_FRAMES, handoff::take)?;
+    with_world(&mut program, CHILD_FRAMES, |program, successor| {
+        handoff::give(program, successor, endpoints)
+    })?;
     crate::tmpfs::exercise(&mut program)?;
     let block = block_driver::exercise(&mut program)?;
     let verdict = if let Some(handle) = program.grants.directory {
@@ -94,19 +95,19 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
 
 pub(super) fn with_world<T>(
     program: &mut BootProgram,
-    frames_per_colour: u32,
+    frames: u32,
     run: impl FnOnce(&mut BootProgram, u64) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    with_world_threads(program, frames_per_colour, 1, run)
+    with_world_threads(program, frames, 1, run)
 }
 
 pub(super) fn with_world_threads<T>(
     program: &mut BootProgram,
-    frames_per_colour: u32,
+    frames: u32,
     threads: u32,
     run: impl FnOnce(&mut BootProgram, u64) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let child = create_world(program, frames_per_colour, threads)?;
+    let child = create_world(program, frames, threads)?;
     let result = run(program, child);
     let retired = retire_world(program, child);
     let value = result?;
@@ -115,6 +116,27 @@ pub(super) fn with_world_threads<T>(
 }
 
 pub(super) fn create_world(
+    program: &mut BootProgram,
+    frames: u32,
+    threads: u32,
+) -> Result<u64, Failure> {
+    let colours = match program.colours {
+        Some(colours) => colours,
+        None => {
+            let probe = request_world(program, PROBE_FRAMES_PER_COLOUR, 1)?;
+            let reserved = usage(program, probe).map(|(reserved, _)| reserved);
+            retire_world(program, probe)?;
+            let colours = u32::try_from(reserved? / u64::from(PROBE_FRAMES_PER_COLOUR))
+                .ok()
+                .and_then(NonZeroU32::new)
+                .ok_or(Failure::Child)?;
+            *program.colours.insert(colours)
+        }
+    };
+    request_world(program, frames.div_ceil(colours.get()), threads)
+}
+
+fn request_world(
     program: &mut BootProgram,
     frames_per_colour: u32,
     threads: u32,

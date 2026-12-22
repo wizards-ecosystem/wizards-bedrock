@@ -4,7 +4,7 @@ use native_abi::{PAGE_BYTES, wait, witness};
 use witness_rt::Entry;
 
 use crate::boot_program::{BootGrants, BootProgram, Child, Failure, STACK_PAGES};
-use crate::supervisor::{CHILD_FRAMES_PER_COLOUR, service, with_world};
+use crate::supervisor::{CHILD_FRAMES, service, with_world};
 
 pub(super) fn exercise(program: &mut BootProgram, store: u64) -> Result<u64, Failure> {
     let open = image_open(store);
@@ -19,7 +19,7 @@ pub(super) fn exercise(program: &mut BootProgram, store: u64) -> Result<u64, Fai
     }
     program.data.write(0, &DATA_DIGEST);
     let image = program.session.submit(open)?.value;
-    with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
+    with_world(program, CHILD_FRAMES, |program, world| {
         let before = service(program, world)?.1;
         let child = program.spawn(Child {
             world,

@@ -12,7 +12,7 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, Session};
 use crate::handoff;
-use crate::supervisor::{CHILD_FRAMES_PER_COLOUR, with_world};
+use crate::supervisor::{CHILD_FRAMES, with_world};
 
 const LIMIT: usize = CAPACITY;
 type Store = Tmpfs<1, FILES, PAYLOAD, CAPACITY>;
@@ -180,7 +180,7 @@ fn expect(
 }
 
 pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
-    with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
+    with_world(program, CHILD_FRAMES, |program, world| {
         let server = Child {
             world,
             argument: witness::behaviour::TMPFS,
@@ -259,7 +259,7 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         expect(program, channel, WRITE, second, 0, b"second", (6, OK))?;
         expect(program, channel, WRITE, third, 0, b"third", (5, OK))?;
         expect(program, channel, WRITE, fourth, 0, b"fourth", (6, OK))?;
-        with_world(program, CHILD_FRAMES_PER_COLOUR, |program, other_world| {
+        with_world(program, CHILD_FRAMES, |program, other_world| {
             let (other, other_channel) = program.spawn_connected(Child {
                 world: other_world,
                 argument: witness::behaviour::TMPFS,

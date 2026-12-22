@@ -12,9 +12,7 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::supervisor::{
-    CHILD_FRAMES_PER_COLOUR, create_world, retire_world, with_world, with_world_threads,
-};
+use crate::supervisor::{CHILD_FRAMES, create_world, retire_world, with_world, with_world_threads};
 
 pub(super) mod bench;
 mod durable;
@@ -218,7 +216,7 @@ pub(super) fn exercise_bench(program: &mut BootProgram) -> Result<u64, Failure> 
     };
     let sample = with_world_threads(
         program,
-        CHILD_FRAMES_PER_COLOUR,
+        CHILD_FRAMES,
         block_bench::LANES as u32,
         |program, world| {
             let child = spawn(program, world, memory, BLOCK_BENCH)?;
@@ -236,7 +234,7 @@ pub(super) fn exercise_bench(program: &mut BootProgram) -> Result<u64, Failure> 
 }
 
 fn exercise_reads(program: &mut BootProgram, memory: u64) -> Result<(), Failure> {
-    let first = with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
+    let first = with_world(program, CHILD_FRAMES, |program, world| {
         let first = spawn(program, world, memory, BLOCK_PENDING)?;
         handoff::receive::<0>(
             &mut program.session,
@@ -250,7 +248,7 @@ fn exercise_reads(program: &mut BootProgram, memory: u64) -> Result<(), Failure>
         return Err(Failure::Child);
     }
     program.handle(Opcode::Close, first.channel)?;
-    with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
+    with_world(program, CHILD_FRAMES, |program, world| {
         let replacement = spawn(program, world, memory, BLOCK_REPLAY)?;
         if !replacement.replaces(first) {
             return Err(Failure::Child);
@@ -280,7 +278,7 @@ struct Writer {
 
 impl Writer {
     fn start(program: &mut BootProgram, argument: u64) -> Result<Self, Failure> {
-        let world = create_world(program, CHILD_FRAMES_PER_COLOUR, 1)?;
+        let world = create_world(program, CHILD_FRAMES, 1)?;
         let result = program.spawn_connected(Child {
             world,
             argument,
@@ -511,7 +509,7 @@ fn connect(
 }
 
 fn verify_foreign_mapping_denied(program: &mut BootProgram, memory: u64) -> Result<(), Failure> {
-    with_world(program, CHILD_FRAMES_PER_COLOUR, |program, world| {
+    with_world(program, CHILD_FRAMES, |program, world| {
         let (process, channel) = program.spawn_connected(Child {
             world,
             argument: BLOCK_PENDING,

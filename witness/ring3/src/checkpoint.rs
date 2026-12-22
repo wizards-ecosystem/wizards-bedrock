@@ -6,12 +6,11 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::supervisor::{
-    CHILD_FRAMES_PER_COLOUR, retire_world, usage, with_world, with_world_threads,
-};
+use crate::supervisor::{CHILD_FRAMES, retire_world, usage, with_world, with_world_threads};
 
 const PROCESSES: usize = 4;
 const COPIES: usize = 16;
+const FROZEN_FRAMES: u32 = 512;
 const TIMEOUT_NS: u64 = 2_000_000_000;
 const ROLE_SHIFT: u32 = witness::DRAWN.trailing_zeros() - PROCESSES.ilog2();
 const SAMPLE_BITS: u32 = ROLE_SHIFT - u16::BITS;
@@ -181,11 +180,6 @@ struct Cohort {
 }
 
 pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
-    let (reserved, _) = with_world(program, CHILD_FRAMES_PER_COLOUR, usage)?;
-    let colours = u32::try_from(reserved / u64::from(CHILD_FRAMES_PER_COLOUR))
-        .ok()
-        .filter(|&count| count != 0)
-        .ok_or(Failure::Child)?;
     let mut cohort = Cohort {
         copies: [None; COPIES],
         samples: [[0; PROCESSES]; COPIES + 1],
@@ -193,7 +187,7 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
     let mut saved = None;
     let captured = with_world_threads(
         program,
-        (PROCESSES as u32 * CHILD_FRAMES_PER_COLOUR).div_ceil(colours),
+        FROZEN_FRAMES,
         PROCESSES as u32 + 1,
         |program, world| {
             let child = Child {
@@ -241,7 +235,7 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
     );
     let mut result = if let Some(receipt) = saved {
         let loaded = captured.and_then(|()| {
-            with_world(program, CHILD_FRAMES_PER_COLOUR, |program, sibling| {
+            with_world(program, CHILD_FRAMES, |program, sibling| {
                 let reserved = usage(program, sibling)?;
                 reload(program, receipt, &cohort)?;
                 if usage(program, sibling)? != reserved {

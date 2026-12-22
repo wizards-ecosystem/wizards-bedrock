@@ -1,6 +1,6 @@
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::supervisor::{CHILD_FRAMES_PER_COLOUR, service, with_world_threads};
+use crate::supervisor::{CHILD_FRAMES, service, with_world_threads};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use native_abi::ring::{Opcode, Submission, flags, status};
 use native_abi::witness::behaviour::NVME_DRIVER;
@@ -37,11 +37,8 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<u64, Failure> {
     let mut sample = 0;
     for measure in [false, true] {
         let (_, before) = service(program, 0)?;
-        let (process, channel, charged) = with_world_threads(
-            program,
-            CHILD_FRAMES_PER_COLOUR,
-            LANES as u32 + 1,
-            |program, world| {
+        let (process, channel, charged) =
+            with_world_threads(program, CHILD_FRAMES, LANES as u32 + 1, |program, world| {
                 let (process, channel) = program.spawn_connected(Child {
                     world,
                     argument: NVME_DRIVER,
@@ -94,8 +91,7 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<u64, Failure> {
                     return Err(Failure::Child);
                 }
                 Ok((process, channel, expected))
-            },
-        )?;
+            })?;
         if !measure && program.wait(process)?.0 != wait::KILLED {
             return Err(Failure::Child);
         }
