@@ -96,6 +96,14 @@ pub(super) fn receive<'mail>(
         status::CANCELLED => return Ok(None),
         code => return Err(Failure::Refused(Opcode::ChannelRead, code)),
     }
+    let mut reply = [0; 8];
+    data.read(message::REPLY, &mut reply);
+    let reply = u64::from_le_bytes(reply);
+    // No peer here calls, and each call received leaves a reply right in this program's table.
+    if reply != 0 {
+        session.simple(Opcode::Close, reply)?;
+        return Err(Failure::Refused(Opcode::ChannelRead, status::DENIED));
+    }
     let mail = mail
         .get_mut(..answer.value as usize)
         .ok_or(Failure::Child)?;
