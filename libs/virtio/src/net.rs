@@ -5,6 +5,10 @@ pub use virtio_queue::{MAX_FRAME, MIN_FRAME, SLOTS as DEPTH};
 
 use crate::split::{self, DESCRIPTOR_BYTES, Memory, USED_ELEMENT_BYTES};
 
+mod stream;
+
+pub use stream::{Received, Stream};
+
 pub const CONTROL_QUEUE: u64 = 1 << 17;
 pub const MULTIQUEUE: u64 = 1 << 22;
 pub const MAX_QUEUE_PAIRS: u32 = 8;
@@ -287,17 +291,23 @@ impl Queue {
             return Err(Error::Queue);
         }
         let frame = buffer.get_mut(..packet.bytes).ok_or(Error::Memory)?;
-        let (page, offset) = self.direction.buffer(usize::from(packet.head));
-        let mut offloads = [0; 2];
-        if !memory.read(page, offset, &mut offloads) {
-            return Err(Error::Memory);
-        }
-        if offloads != [0; 2] {
-            return Err(Error::Completion);
-        }
-        memory
-            .read(page, offset + HEADER_BYTES, frame)
-            .then_some(frame as &[u8])
-            .ok_or(Error::Memory)
+        read_payload(memory, usize::from(packet.head), frame)?;
+        Ok(frame)
     }
+}
+
+// Copies a received frame out, once its header names no offload, since none was negotiated.
+fn read_payload(memory: &impl Memory, head: usize, frame: &mut [u8]) -> Result<(), Error> {
+    let (page, offset) = Direction::Receive.buffer(head);
+    let mut offloads = [0; 2];
+    if !memory.read(page, offset, &mut offloads) {
+        return Err(Error::Memory);
+    }
+    if offloads != [0; 2] {
+        return Err(Error::Completion);
+    }
+    memory
+        .read(page, offset + HEADER_BYTES, frame)
+        .then_some(())
+        .ok_or(Error::Memory)
 }

@@ -388,6 +388,10 @@ in it.
   member and reports a length valid for its direction. Rejection leaves the
   pending set unchanged. Retirement requires every member and successful
   status for every block operation.
+- **VirtIO stream.** A buffer is free, offered or held by the device. A completion is accepted only
+  for a published buffer the device holds, at most once each time it is given, and a used index past
+  the published count is refused. A receive longer than its buffer or shorter than the header is an
+  error, and one too short for an Ethernet header is dropped.
 - **NVMe completion.** For a batch of 32 reads, an accepted completion names its queue and
   one still-pending command. The submission head can only advance through submitted entries,
   including across wrap. It must have passed the named command. Rejection changes no batch

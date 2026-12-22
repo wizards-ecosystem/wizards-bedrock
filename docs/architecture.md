@@ -2128,6 +2128,13 @@ process of that world to ask for an address is bound to every pair of the loan. 
 process or world answers `DENIED`, so two pairs of one loan cannot serve two worlds. A process with
 such a handle in its table cannot be captured in a snapshot.
 
+`virtio::net` drives a pair in two ways. `Queue` posts a batch and takes it back only once all of it
+is done, which the benchmarks use. `Stream` posts and takes back buffers one by one, in whatever
+order the device returns them, and shows the device many with one index and one doorbell. It asks for
+an interrupt only through `arm`: that names the next completion as the used event, passes a full
+fence and reads the used index again, so a completion that came first is seen without an interrupt.
+While a driver stays busy, a device with `EVENT_IDX` sends it none.
+
 A driver can wait for its card on the ring beside its channels, its event and a timer.
 `NetworkInterrupt` (61) takes the last sequence a doorbell, tail or wait returned. Any thread of the
 bound process may submit it and any may take its completion in `RingWait`; the doorbells and the
