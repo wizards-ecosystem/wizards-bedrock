@@ -62,8 +62,8 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
     let (mut session, mut data, grants) = BootGrants::open(entry)?;
     let trace = grants.trace.ok_or(Failure::Bootstrap)?;
     let mut readers = [Reader::default(); TRACE_RINGS as usize];
-    let mut entered = false;
     for round in 0..ROUNDS {
+        let mut entered = false;
         if round != 0 {
             session.submit(Submission::simple(Opcode::Timer, 0, PERIOD_NS))?;
         }
@@ -87,9 +87,12 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
                 )?;
             }
         }
+        // The timer and each read enter through the gate, so a trace that still records shows one.
+        if !entered {
+            return Err(Failure::Child);
+        }
     }
-    // Each read enters through the gate, so the trace of this program's own processor shows it.
-    entered.then_some(()).ok_or(Failure::Child)
+    Ok(())
 }
 
 fn drain(

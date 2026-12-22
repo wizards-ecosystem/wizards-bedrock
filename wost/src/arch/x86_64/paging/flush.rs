@@ -65,11 +65,13 @@ impl Flush {
         let start = cpu::timestamp();
         let mut reported = false;
         loop {
+            // Read first, so whoever is still behind after it is late itself.
+            let is_late = cpu::timestamp().wrapping_sub(start) > SLOW_TICKS;
             let laggards = self.laggards();
             if laggards == 0 {
                 return;
             }
-            if !reported && cpu::timestamp().wrapping_sub(start) > SLOW_TICKS {
+            if is_late && !reported {
                 reported = true;
                 (interrupt::handlers().on_slow_flush)(laggards);
             }

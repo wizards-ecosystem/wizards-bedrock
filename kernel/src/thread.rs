@@ -928,8 +928,6 @@ impl RunQueue {
 
     // `next` leaves the queue and is claimed, so no other processor can pick it or free it.
     fn switch_in(&mut self, cpu: usize, next: Resolved, now: u64) -> Claimed {
-        let left = current().map_or(0, |left| trace::named(left.world, left.id()));
-        trace::record_as(Some(next.at), Kind::Switch, left, self.ready as u64);
         self.active = if self.is_idle(next.at) {
             None
         } else {
@@ -940,6 +938,8 @@ impl RunQueue {
             self.accounts.activate(account, &path);
             Some(account)
         };
+        let left = current().map_or(0, |left| trace::named(left.world, left.id()));
+        trace::record_as(Some(next.at), Kind::Switch, left, self.ready as u64);
         sched(&next, |sched| {
             sched.started = now;
             sched.cpu = cpu;

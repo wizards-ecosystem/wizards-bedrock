@@ -622,7 +622,7 @@ process ended.
 
 | Kind | Event | First | Second | What it tells |
 |---:|---|---|---|---|
-| 1 | context switch, by the thread that comes in | name of the thread that leaves | threads ready on the queue | who holds a processor, and who waits for it |
+| 1 | context switch, by the thread that comes in | name of the thread that leaves | threads still ready on the queue | who holds a processor, and who waits for it |
 | 2 | gate call from ring 3 | call number | 0 | the last thing a stuck or dead thread asked for |
 | 3 | fault in ring 3 | vector, with the error code from bit 32 | address of a page fault | why a program died, or why it is slow |
 | 4 | interrupt | vector | 1 if it met ring 3 | a storm, or a device or timer that went quiet |
@@ -638,11 +638,12 @@ the rings, and the panic report covers the other two.
 
 A processor's ring has one writer. `trace::record` turns interrupts off, chooses the ring, reads the
 counter, writes and restores the flag. So the thread cannot move to another processor between the
-choice and the write, and no interrupt handler can write in between. Exception handlers do not record:
-a ring 3 fault is recorded by the thread that took it, once it runs with interrupts on. A record
-takes no lock, allocates nothing and writes only its own processor's lines and the interrupt ledger
-of its thread. In a release build it is about 170 instructions from a thread and 140 from an interrupt
-or a switch, with one `LFENCE` and one `RDTSC` among them.
+choice and the write, and no interrupt handler can write in between. Exception handlers do not
+record: a ring 3 fault is recorded by the thread that took it, once it runs with interrupts on. Gate
+calls are the most frequent event, so a world that makes many cheap calls soon fills the ring of its
+processor with them. A record takes no lock, allocates nothing and writes only its own processor's
+lines and the interrupt ledger of its thread. In a release build it is about 170 instructions from a
+thread and 140 from an interrupt or a switch, with one `LFENCE` and one `RDTSC` among them.
 
 A reader never stops the writer. The writer publishes how many records it has begun before it touches
 a slot, and how many it has ended after. A reader takes the ended count, copies, and then reads the
@@ -2182,7 +2183,7 @@ The supervisor gives the trace to an exporter (`witness/ring3/src/trace.rs`), a 
 world that holds only that handle and a duplicate of the console's. The exporter drains every
 processor's ring three times, 10 ms apart, and prints for each the records read, the records lost and
 the newest four records. Printing them all would fill the trace again. It fails if a record names
-another processor, goes back in time or is malformed, or if its own calls are missing.
+another processor, goes back in time or is malformed, or if a round shows no `RingEnter` call.
 
 The loader hands the supervisor the boot directory with rights to enumerate it and to open what it
 holds. The supervisor enumerates the directory when it is mounted. It starts a ring 3 terminal with
