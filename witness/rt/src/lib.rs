@@ -165,6 +165,9 @@ pub fn call_with(call: Call, arguments: [u64; 5]) -> u64 {
     if call.number() == Call::ThreadBase.number() && arguments[0] < NONCANONICAL {
         fault_with(arguments[0]);
     }
+    if [Call::GuestRead, Call::GuestWrite].contains(&call) {
+        fault_with(call.number());
+    }
     if call.number() == Call::Checkpoint.number() {
         return checkpoint();
     }
@@ -208,6 +211,22 @@ pub extern "sysv64" fn checkpoint() -> u64 {
         gate = const GATE_VECTOR,
         set = const ALIGNMENT_CHECK,
         clear = const !ALIGNMENT_CHECK.cast_signed(),
+    )
+}
+
+pub fn guest_read(guest: u64, address: u64, into: &mut [u8]) -> u64 {
+    let target = into.as_mut_ptr().expose_provenance() as u64;
+    gate(
+        Call::GuestRead,
+        [guest, address, target, into.len() as u64, 0],
+    )
+}
+
+pub fn guest_write(guest: u64, address: u64, bytes: &[u8]) -> u64 {
+    let source = bytes.as_ptr().expose_provenance() as u64;
+    gate(
+        Call::GuestWrite,
+        [guest, address, source, bytes.len() as u64, 0],
     )
 }
 
@@ -401,6 +420,13 @@ impl Ring {
         (!entry.ring_taken.replace(true)).then_some(Self {
             base: entry.ring as usize,
         })
+    }
+
+    // The ring at `base`, handed to a thread by the one that took it.
+    pub fn mapped(base: u64) -> Self {
+        Self {
+            base: base as usize,
+        }
     }
 
     fn at<T>(&self, offset: usize) -> *mut T {

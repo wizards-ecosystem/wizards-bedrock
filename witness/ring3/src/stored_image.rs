@@ -4,7 +4,8 @@ use native_abi::{PAGE_BYTES, wait, witness};
 use witness_rt::Entry;
 
 use crate::boot_program::{BootGrants, BootProgram, Child, Failure, STACK_PAGES};
-use crate::supervisor::{CHILD_FRAMES, service, with_world};
+use crate::supervisor::{service, with_world};
+use crate::worlds::CHILD_FRAMES;
 
 pub(super) fn exercise(program: &mut BootProgram, store: u64) -> Result<u64, Failure> {
     let open = image_open(store);

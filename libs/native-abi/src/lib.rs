@@ -274,6 +274,8 @@ pub mod witness {
     pub const SUPERVISOR_BLOCK_RESTART_AGREED: u64 = 0x5355_424c;
     pub const SUPERVISOR_NO_DIRECTORY: u64 = 0x5355_504e;
 
+    pub mod boxes;
+
     pub mod network {
         pub const DRIVER_AGREED: u64 = 0x4e45_5444;
         pub const SUPERVISOR_AGREED: u64 = 0x4e45_5453;

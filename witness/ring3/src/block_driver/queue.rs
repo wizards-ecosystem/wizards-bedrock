@@ -1,11 +1,11 @@
+use native_abi::Call;
 use native_abi::ring::{Opcode, Submission};
-use native_abi::{Call, PAGE_BYTES};
 use virtio::block;
 use virtio::block::queue::{self, Batch, PAIRS, REQUESTS, Slot, verify_batch, verify_data};
-use virtio::split::{self, Memory};
-use witness_rt::Data;
+use virtio::split::Memory;
 
 use crate::boot_program::{Failure, Session};
+use crate::queue_pages::QueuePages;
 
 pub(super) use virtio::block::queue::Operation;
 
@@ -88,14 +88,14 @@ impl Queue {
     ) -> Result<Posted, Failure> {
         let batch = self
             .queue
-            .submit(&mut Pages(self.shard as usize), operations, interrupt)
+            .submit(&mut pages(self.shard as usize), operations, interrupt)
             .ok_or(Failure::Child)?;
         let sequence = notify(self.generation, self.shard)?;
         Ok(Posted { sequence, batch })
     }
 
     pub(super) fn complete(&mut self, posted: Posted) -> Result<(), Failure> {
-        let memory = Pages(self.shard as usize);
+        let memory = pages(self.shard as usize);
         let mut ready = || self.queue.poll(&memory, posted.batch).ok_or(Failure::Child);
         if ready()? {
             return Ok(());
@@ -137,7 +137,7 @@ impl Queue {
             .ok_or(Failure::Child)?
             .payload();
         let mut bytes = [0; SECTOR_BYTES];
-        Pages(self.shard as usize).read(pair * 2 + 1, offset, &mut bytes);
+        pages(self.shard as usize).read(pair * 2 + 1, offset, &mut bytes);
         Ok(bytes)
     }
 
@@ -148,7 +148,7 @@ impl Queue {
         expected: &[u8; SECTOR_BYTES],
     ) -> Result<(), Failure> {
         let slot = posted.batch.read_slot(member).ok_or(Failure::Child)?;
-        verify_data(&Pages(self.shard as usize), slot, expected)
+        verify_data(&pages(self.shard as usize), slot, expected)
             .then_some(())
             .ok_or(Failure::Child)
     }
@@ -177,7 +177,7 @@ fn call(call: Call, opcode: Opcode, arguments: [u64; 5]) -> Result<u64, Failure>
 }
 
 pub(super) fn verify_read_batch(shard: usize) -> Result<(), Failure> {
-    let memory = Pages(shard);
+    let memory = pages(shard);
     if memory.read_index(1) != Some(REQUESTS as u16) {
         return Err(Failure::Child);
     }
@@ -194,31 +194,6 @@ pub(super) fn verify_read_batch(shard: usize) -> Result<(), Failure> {
     Ok(())
 }
 
-struct Pages(usize);
-
-impl Pages {
-    fn page(&self, index: usize) -> Data {
-        Data::mapped(super::queue_base(self.0) + (index * PAGE_BYTES) as u64)
-    }
-}
-
-impl Memory for Pages {
-    fn write(&mut self, page: usize, offset: usize, bytes: &[u8]) -> bool {
-        self.page(page).write(offset, bytes);
-        true
-    }
-
-    fn write_index(&mut self, page: usize, offset: usize, value: u16) -> bool {
-        self.page(page).write_u16(offset, value);
-        true
-    }
-
-    fn read_index(&self, page: usize) -> Option<u16> {
-        Some(self.page(page).read_u16(split::RING_INDEX))
-    }
-
-    fn read(&self, page: usize, offset: usize, bytes: &mut [u8]) -> bool {
-        self.page(page).read(offset, bytes);
-        true
-    }
+fn pages(shard: usize) -> QueuePages {
+    QueuePages(super::queue_base(shard))
 }

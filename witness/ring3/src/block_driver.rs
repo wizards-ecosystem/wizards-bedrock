@@ -12,7 +12,9 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::supervisor::{CHILD_FRAMES, create_world, retire_world, with_world, with_world_threads};
+use crate::packet;
+use crate::supervisor::{with_world, with_world_threads};
+use crate::worlds::{CHILD_FRAMES, create_world, retire_world};
 
 pub(super) mod bench;
 mod durable;
@@ -122,7 +124,7 @@ impl Journal {
     }
 
     fn resume(&mut self, program: &mut BootProgram, channel: u64) -> Result<u16, Failure> {
-        let (message, []) = handoff::read_packet::<RESUME_BYTES, 0>(
+        let (message, []) = packet::read_packet::<RESUME_BYTES, 0>(
             &mut program.session,
             &mut program.data,
             channel,
@@ -496,7 +498,7 @@ fn connect(
         let (generation, acknowledged) = grant.split_at_mut(size_of::<u64>());
         generation.copy_from_slice(&attached.value.to_le_bytes());
         acknowledged.copy_from_slice(&journal.acknowledged.to_le_bytes());
-        handoff::offer_packet(program, channel, &grant, [queue, (journal.handle, rights)])?;
+        packet::offer_packet(program, channel, &grant, [queue, (journal.handle, rights)])?;
     } else {
         handoff::offer(program, channel, generation, [queue])?;
     }
@@ -547,7 +549,7 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let count = queue_count(mode & !WRITE_MODE)?;
     let (generation, memory, acknowledged) = if mode & WRITE_MODE != 0 {
         let (grant, [memory, journal]) =
-            handoff::read_packet::<WRITE_GRANT_BYTES, 2>(&mut session, &mut data, channel)?;
+            packet::read_packet::<WRITE_GRANT_BYTES, 2>(&mut session, &mut data, channel)?;
         let (generation, acknowledged) = grant.split_at(size_of::<u64>());
         let generation = u64::from_le_bytes(generation.try_into().map_err(|_| Failure::Child)?);
         let acknowledged = u16::from_le_bytes(acknowledged.try_into().map_err(|_| Failure::Child)?);

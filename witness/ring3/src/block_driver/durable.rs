@@ -12,6 +12,7 @@ use super::queue::{Operation, Posted, Queue, SECTOR_BYTES};
 use super::{COMMITTED, Cut, FINISH, FOUND_RECEIPT, INTENT_BYTES, journal_page, shard};
 use crate::boot_program::{Failure, Session};
 use crate::handoff;
+use crate::packet;
 
 pub(super) fn run(
     session: &mut Session,
@@ -23,7 +24,7 @@ pub(super) fn run(
     if acknowledged == 0 {
         let mut message = [0; super::RESUME_BYTES];
         acknowledged = resume(queues, &mut message)?;
-        handoff::send_packet(session, data, channel, &message, &[])?;
+        packet::send_packet(session, data, channel, &message, &[])?;
     } else {
         let batch = next(acknowledged)?;
         let intent = Intent::read(batch)?;

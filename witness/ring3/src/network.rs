@@ -5,12 +5,13 @@ use native_abi::witness::behaviour::NETWORK;
 use native_abi::witness::network::{self, BATCH, LANES, ROUNDS};
 use native_abi::{Call, PAGE_BYTES, Rights, wait, witness};
 use virtio::net::{CompletionSignal, Direction, ExchangeError, PAGES, PAIRS, Pair};
-use virtio::split::{self, Memory};
 use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::supervisor::{CHILD_FRAMES, with_world_threads};
+use crate::queue_pages::QueuePages;
+use crate::supervisor::with_world_threads;
+use crate::worlds::CHILD_FRAMES;
 
 const MAPPED: u64 = 0x4000_0000;
 const STACK_BASE: u64 = 0x4010_0000;
@@ -208,7 +209,7 @@ pub(super) fn thread(shard: usize) -> u64 {
         ]
     });
     let mut pair = Pair::new(addresses);
-    let mut pages = Pages(shard);
+    let mut pages = QueuePages(MAPPED + (shard * PAGES * PAGE_BYTES) as u64);
     let mut signal = Signal {
         generation,
         shard,
@@ -250,7 +251,7 @@ pub(super) fn thread(shard: usize) -> u64 {
 
 fn batches(
     pair: &mut Pair,
-    pages: &mut Pages,
+    pages: &mut QueuePages,
     signal: &mut Signal,
     rounds: core::ops::Range<usize>,
 ) -> Result<u64, Failure> {
@@ -337,34 +338,5 @@ fn call(call: Call, arguments: [u64; 5]) -> Result<u64, Failure> {
             Opcode::VirtioNetworkQueue,
             answer.unsigned_abs() as u32,
         ))
-    }
-}
-
-struct Pages(usize);
-
-impl Pages {
-    fn page(&self, index: usize) -> Data {
-        Data::mapped(MAPPED + ((self.0 * PAGES + index) * PAGE_BYTES) as u64)
-    }
-}
-
-impl Memory for Pages {
-    fn write(&mut self, page: usize, offset: usize, bytes: &[u8]) -> bool {
-        self.page(page).write(offset, bytes);
-        true
-    }
-
-    fn write_index(&mut self, page: usize, offset: usize, value: u16) -> bool {
-        self.page(page).write_u16(offset, value);
-        true
-    }
-
-    fn read_index(&self, page: usize) -> Option<u16> {
-        Some(self.page(page).read_u16(split::RING_INDEX))
-    }
-
-    fn read(&self, page: usize, offset: usize, bytes: &mut [u8]) -> bool {
-        self.page(page).read(offset, bytes);
-        true
     }
 }

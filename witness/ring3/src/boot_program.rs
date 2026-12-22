@@ -41,6 +41,9 @@ pub(super) struct Child {
     pub(super) grants: Option<BootGrants>,
 }
 
+// A sealed object, where a child sees it and its pages. A descendant gets the mapping, no handle.
+pub(super) type View = (u64, u64, u32);
+
 pub(super) struct BootProgram {
     pub(super) session: Session,
     pub(super) data: Data,
@@ -70,16 +73,23 @@ impl BootProgram {
     }
 
     pub(super) fn spawn_connected(&mut self, child: Child) -> Result<(u64, u64), Failure> {
-        self.spawn_with_initializer(child, child.world != 0)
+        self.spawn_with_initializer(child, child.world != 0, &[])
     }
 
     pub(super) fn spawn_with_initializer(
         &mut self,
         child: Child,
         private: bool,
+        views: &[View],
     ) -> Result<(u64, u64), Failure> {
         let templates = private.then_some(&mut self.templates);
-        let (space, entry) = prepare(&mut self.session, self.image, child.stack_pages, templates)?;
+        let (space, entry) = prepare(
+            &mut self.session,
+            self.image,
+            child.stack_pages,
+            views,
+            templates,
+        )?;
         let endpoints = match self.session.simple(Opcode::ChannelCreate, 0) {
             Ok(endpoints) => endpoints,
             Err(failure) => {
@@ -152,6 +162,7 @@ fn prepare(
     session: &mut Session,
     boot: BootImage,
     stack_pages: u32,
+    views: &[View],
     mut templates: Option<&mut Templates>,
 ) -> Result<(u64, u64), Failure> {
     let stack_bytes = u64::from(stack_pages) * PAGE;
@@ -201,6 +212,9 @@ fn prepare(
         let closed = session.simple(Opcode::Close, stack);
         mapped?;
         closed?;
+        for &(object, address, pages) in views {
+            session.map(space, object, address, pages, 0)?;
+        }
         Ok((space, elf.entry()))
     })();
     if result.is_err() {
@@ -545,11 +559,19 @@ pub(super) struct Session {
 impl Session {
     pub(super) fn open(entry: &Entry) -> Result<Self, Failure> {
         let ring = Ring::take(entry).ok_or(Failure::Ring)?;
-        let session = Self { ring, next: 0 };
+        let session = Self::over(ring);
         if session.ring.version() != ring::VERSION || session.rekey_delta() != 0 {
             return Err(Failure::Ring);
         }
         Ok(session)
+    }
+
+    // Takes over a ring nothing is pending on.
+    pub(super) fn over(ring: Ring) -> Self {
+        Self {
+            next: ring.submission_head(),
+            ring,
+        }
     }
 
     pub(super) fn rekey_delta(&self) -> u64 {
@@ -579,6 +601,14 @@ impl Session {
         }
         self.ring.publish_submission_tail(self.next);
         Ok(first)
+    }
+
+    // Enters the published requests and waits until one of them has completed.
+    pub(super) fn enter_and_wait(&self, first: u32) {
+        witness_rt::call(Call::RingEnter, 0);
+        if self.ring.completion_tail() == first {
+            witness_rt::call(Call::RingWait, 0);
+        }
     }
 
     pub(super) fn collect(
@@ -632,10 +662,7 @@ impl Session {
         let capacity = ring::SUBMISSIONS as usize;
         for (batch, out) in requests.chunks(capacity).zip(answers.chunks_mut(capacity)) {
             let first = self.publish(batch)?;
-            witness_rt::call(Call::RingEnter, 0);
-            if N == 1 && self.ring.completion_tail() == first {
-                witness_rt::call(Call::RingWait, 0);
-            }
+            self.enter_and_wait(first);
             self.collect(first, out)?;
             for (index, (answer, request)) in out.iter().zip(batch).enumerate() {
                 if answer.token != first.wrapping_add(index as u32) {

@@ -1,6 +1,7 @@
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::supervisor::{CHILD_FRAMES, service, with_world_threads};
+use crate::supervisor::{service, with_world_threads};
+use crate::worlds::CHILD_FRAMES;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use native_abi::ring::{Opcode, Submission, flags, status};
 use native_abi::witness::behaviour::NVME_DRIVER;

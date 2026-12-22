@@ -12,7 +12,8 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::supervisor::{CHILD_FRAMES, with_world_threads};
+use crate::supervisor::with_world_threads;
+use crate::worlds::CHILD_FRAMES;
 
 const MAPPED: u64 = 0x4000_0000;
 const STACK_BASE: u64 = 0x4010_0000;

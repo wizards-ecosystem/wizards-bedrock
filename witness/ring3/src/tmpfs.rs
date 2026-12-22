@@ -11,8 +11,9 @@ use native_abi::{
 use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, Session};
-use crate::handoff;
-use crate::supervisor::{CHILD_FRAMES, with_world};
+use crate::packet;
+use crate::supervisor::with_world;
+use crate::worlds::CHILD_FRAMES;
 
 const LIMIT: usize = CAPACITY;
 type Store = Tmpfs<1, FILES, PAYLOAD, CAPACITY>;
@@ -44,12 +45,12 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
     data.read(0, &mut seed);
     let mut handles = Handles::<HANDLES>::new(u64::from_le_bytes(seed));
     loop {
-        let (request, []) =
-            match handoff::read_packet::<PACKET, 0>(&mut session, &mut data, channel) {
-                Ok(packet) => packet,
-                Err(Failure::Refused(Opcode::ChannelRead, status::PEER_CLOSED)) => break,
-                Err(error) => return Err(error),
-            };
+        let (request, []) = match packet::read_packet::<PACKET, 0>(&mut session, &mut data, channel)
+        {
+            Ok(packet) => packet,
+            Err(Failure::Refused(Opcode::ChannelRead, status::PEER_CLOSED)) => break,
+            Err(error) => return Err(error),
+        };
         let mut reply = [0; PACKET];
         let mut shutdown = false;
         let result: Result<(), Error> = (|| {
@@ -104,7 +105,7 @@ pub(super) fn run(entry: &Entry) -> Result<(), Failure> {
             COMMAND_AT,
             (VERSION << VERSION_SHIFT) | if result.is_ok() { OK } else { REFUSED },
         );
-        match handoff::send_packet(&mut session, &mut data, channel, &reply, &[]) {
+        match packet::send_packet(&mut session, &mut data, channel, &reply, &[]) {
             Ok(()) => {}
             Err(Failure::Refused(Opcode::ChannelWrite, status::PEER_CLOSED)) => break,
             Err(error) => return Err(error),
@@ -150,7 +151,7 @@ fn request(
         _ => return Err(Failure::Child),
     };
     let packet = request.encode().map_err(|_| Failure::Child)?;
-    handoff::send_packet(
+    packet::send_packet(
         &mut program.session,
         &mut program.data,
         channel,
@@ -158,7 +159,7 @@ fn request(
         &[],
     )?;
     let (reply, []) =
-        handoff::read_packet::<PACKET, 0>(&mut program.session, &mut program.data, channel)?;
+        packet::read_packet::<PACKET, 0>(&mut program.session, &mut program.data, channel)?;
     Response::decode(&reply, request).map_err(|_| Failure::Child)?;
     Ok(reply)
 }
@@ -218,18 +219,15 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
             put(&mut malformed, COMMAND_AT, command);
             put(&mut malformed, TOKEN_AT, file);
             put(&mut malformed, LENGTH_AT, length);
-            handoff::send_packet(
+            packet::send_packet(
                 &mut program.session,
                 &mut program.data,
                 channel,
                 &malformed,
                 &[],
             )?;
-            let (reply, []) = handoff::read_packet::<PACKET, 0>(
-                &mut program.session,
-                &mut program.data,
-                channel,
-            )?;
+            let (reply, []) =
+                packet::read_packet::<PACKET, 0>(&mut program.session, &mut program.data, channel)?;
             if word(&reply, COMMAND_AT) != (VERSION << VERSION_SHIFT) | REFUSED {
                 return Err(Failure::Child);
             }

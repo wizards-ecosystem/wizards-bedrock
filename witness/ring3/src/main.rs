@@ -13,11 +13,14 @@ mod handoff;
 mod nested_ipc;
 mod network;
 mod nvme_driver;
+mod packet;
 mod private_page;
+mod queue_pages;
 mod stored_image;
 mod supervisor;
 mod terminal;
 mod tmpfs;
+mod worlds;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 

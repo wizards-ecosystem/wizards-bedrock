@@ -7,7 +7,8 @@ use witness_rt::{Data, Entry};
 
 use crate::boot_program::{BootProgram, Child, Failure, STACK_PAGES, Session};
 use crate::handoff;
-use crate::supervisor::{CHILD_FRAMES, usage, with_world};
+use crate::supervisor::with_world;
+use crate::worlds::{CHILD_FRAMES, usage};
 
 const READ: u64 = 1;
 const WRITE: u64 = 2;
@@ -26,7 +27,7 @@ pub(super) fn exercise(program: &mut BootProgram) -> Result<(), Failure> {
         stack_pages: STACK_PAGES,
         grants: None,
     };
-    match program.spawn_with_initializer(child(0), true) {
+    match program.spawn_with_initializer(child(0), true, &[]) {
         Err(Failure::Refused(Opcode::ProcessSpawn, status::DENIED)) => {}
         Err(error) => return Err(error),
         Ok((process, channel)) => {
