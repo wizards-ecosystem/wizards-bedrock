@@ -223,6 +223,10 @@ impl Installation {
             ])
             .args(["-cpu", cpu, "-m", "512M"])
             .args(["-smp", &processors.count().to_string()]);
+        if self.acceleration == Acceleration::Kvm {
+            // Host faults on untouched guest memory would count against the kernel's timings.
+            command.arg("-mem-prealloc");
+        }
         if remapping == Remapping::Present {
             // Caching mode caches not-present DMA entries, so every mapping change is invalidated.
             command.args(["-device", "intel-iommu,intremap=on,eim=on,caching-mode=on"]);
