@@ -271,6 +271,10 @@ impl<B: Blank> Pages<B> {
         Self { directory }
     }
 
+    pub(crate) fn count(&self) -> u32 {
+        self.directory.fresh
+    }
+
     pub(crate) fn get(&self, index: u32) -> Option<&B> {
         if index >= self.directory.fresh {
             return None;

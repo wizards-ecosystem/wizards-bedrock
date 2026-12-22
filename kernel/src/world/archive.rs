@@ -1,7 +1,7 @@
 use bedrock_sha256::Hasher;
 use image_store::Error;
 use memory_object::archive::{self, Dictionary, Source, WAYS};
-use memory_object::sparse::{self, CHUNK};
+use memory_object::sparse::{self, CHUNK, Store};
 use native_abi::PAGE_BYTES;
 use native_abi::ring::status;
 use wost::mm::pool;
@@ -75,7 +75,6 @@ impl Write for Size {
     }
 }
 
-const SPARSE: &[u8; 8] = b"WZSPARS1";
 const _: () = assert!(
     archive::PAGE == PAGE_BYTES && PAGE_BYTES <= CHUNK * 2,
     "a dictionary page spans at most three archive chunks"
@@ -91,6 +90,55 @@ struct Chunk([u8; CHUNK]);
 
 impl Blank for Chunk {
     const BLANK: Self = Self([0; CHUNK]);
+}
+
+fn part(at: u64, len: usize) -> Option<(u32, core::ops::Range<usize>)> {
+    let page = u32::try_from(at / CHUNK as u64).ok()?;
+    let start = (at % CHUNK as u64) as usize;
+    Some((page, start..start + len.min(CHUNK - start)))
+}
+
+// From an offset inside a chunk, `chunk` gives the part before the chunk's end.
+impl Store for Pages<Chunk> {
+    fn capacity(&self) -> u64 {
+        u64::from(self.count()) * CHUNK as u64
+    }
+
+    fn chunk(&self, at: u64, len: usize) -> Option<&[u8]> {
+        let (page, span) = part(at, len)?;
+        Some(&self.get(page)?.0[span])
+    }
+
+    fn chunk_mut(&mut self, at: u64, len: usize) -> Option<&mut [u8]> {
+        let (page, span) = part(at, len)?;
+        Some(&mut self.get_mut(page)?.0[span])
+    }
+
+    fn read(&self, mut at: u64, mut into: &mut [u8]) -> bool {
+        while !into.is_empty() {
+            let Some(from) = self.chunk(at, into.len()) else {
+                return false;
+            };
+            let (now, rest) = into.split_at_mut(from.len());
+            now.copy_from_slice(from);
+            at += now.len() as u64;
+            into = rest;
+        }
+        true
+    }
+
+    fn write(&mut self, mut at: u64, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            let Some(into) = self.chunk_mut(at, bytes.len()) else {
+                return false;
+            };
+            let (now, rest) = bytes.split_at(into.len());
+            into.copy_from_slice(now);
+            at += now.len() as u64;
+            bytes = rest;
+        }
+        true
+    }
 }
 
 pub(super) fn admit_store() -> Result<(), u32> {
@@ -127,18 +175,16 @@ impl Archive {
         })
     }
 
-    fn span(&self, at: u64, len: usize) -> Result<(u32, core::ops::Range<usize>), u32> {
+    fn check(&self, at: u64, len: usize) -> Result<(), u32> {
         if at > self.bytes || self.bytes - at < len as u64 {
             return Err(status::BAD_BUFFER);
         }
-        let page = u32::try_from(at / CHUNK as u64).map_err(|_| status::LIMIT)?;
-        let start = (at % CHUNK as u64) as usize;
-        Ok((page, start..start + len.min(CHUNK - start)))
+        Ok(())
     }
 
     fn prefix(&self, at: u64, len: usize) -> Result<&[u8], u32> {
-        let (page, span) = self.span(at, len)?;
-        Ok(&self.pages.get(page).ok_or(status::BAD_BUFFER)?.0[span])
+        self.check(at, len)?;
+        self.pages.chunk(at, len).ok_or(status::BAD_BUFFER)
     }
 
     fn fragments(&self, at: u64) -> Result<[&[u8]; 3], u32> {
@@ -194,104 +240,10 @@ impl Archive {
         Ok(hash.finish())
     }
 
-    fn pack(&mut self) -> Result<(), u32> {
-        let mut buffer = [0u8; CHUNK];
-        let mut last = 0u32;
-        let mut at = 0;
-        self.cursor = 0;
-        while at < self.bytes {
-            let len = (self.bytes - at).min(CHUNK as u64) as usize;
-            let source = self.prefix(at, len)?;
-            let (mask, n) = if len == CHUNK {
-                sparse::encode(source, &mut buffer).ok_or(status::BAD_BUFFER)?
-            } else {
-                buffer[..len].copy_from_slice(source);
-                (0, len)
-            };
-            let next =
-                sparse::placement(at, len, self.cursor, n, mask).ok_or(status::BAD_BUFFER)?;
-            Write::bytes(self, &buffer[..n])?;
-            if mask != 0 {
-                Write::u32(self, last)?;
-                Write::u32(self, n as u32)?;
-                Write::u64(self, mask)?;
-                last = u32::try_from(at / CHUNK as u64 + 1).map_err(|_| status::LIMIT)?;
-            }
-            if self.cursor != next {
-                return Err(status::BAD_BUFFER);
-            }
-            at += len as u64;
-        }
-        if last != 0 {
-            Write::bytes(self, SPARSE)?;
-            Write::u64(self, self.bytes)?;
-            Write::u32(self, last)?;
-        }
-        self.bytes = self.cursor;
-        Ok(())
-    }
-
-    fn unpack(&mut self, expanded: u64) -> Result<(), u32> {
-        let mut end = self
-            .bytes
-            .checked_sub(sparse::FOOTER)
-            .ok_or(status::BAD_BUFFER)?;
-        self.cursor = end;
-        let mut magic = [0; 8];
-        Read::bytes(self, &mut magic)?;
-        if &magic != SPARSE || Read::u64(self)? != expanded {
-            return Err(status::BAD_BUFFER);
-        }
-        let mut last = Read::u32(self)?;
-        if last == 0 || u64::from(last) > expanded / CHUNK as u64 {
-            return Err(status::BAD_BUFFER);
-        }
-        let mut buffer = [0u8; CHUNK];
-        let mut raw = expanded;
-        while raw > 0 {
-            let len = ((raw - 1) % CHUNK as u64 + 1) as usize;
-            let at = raw - len as u64;
-            let page = u32::try_from(at / CHUNK as u64).map_err(|_| status::LIMIT)?;
-            let (payload, n, mask) = if last == page + 1 {
-                let trailer = end.checked_sub(sparse::TRAILER).ok_or(status::BAD_BUFFER)?;
-                self.cursor = trailer;
-                let previous = Read::u32(self)?;
-                let n = Read::u32(self)? as usize;
-                let mask = Read::u64(self)?;
-                if mask == 0 || previous >= last {
-                    return Err(status::BAD_BUFFER);
-                }
-                last = previous;
-                (trailer, n, mask)
-            } else {
-                (end, len, 0)
-            };
-            let start = payload.checked_sub(n as u64).ok_or(status::BAD_BUFFER)?;
-            if sparse::placement(at, len, start, n, mask) != Some(end) {
-                return Err(status::BAD_BUFFER);
-            }
-            self.cursor = start;
-            Read::bytes(self, &mut buffer[..n])?;
-            let dst = &mut self.pages.get_mut(page).ok_or(status::BAD_BUFFER)?.0[..len];
-            if mask == 0 {
-                dst.copy_from_slice(&buffer[..n]);
-            } else if !sparse::decode(mask, &buffer[..n], dst) {
-                return Err(status::BAD_BUFFER);
-            }
-            raw = at;
-            end = start;
-        }
-        if end != 0 || last != 0 {
-            return Err(status::BAD_BUFFER);
-        }
-        self.bytes = expanded;
-        Ok(())
-    }
-
     pub(super) fn publish(mut self) -> Result<Receipt, u32> {
         self.finished()?;
         let expanded = self.bytes;
-        self.pack()?;
+        self.bytes = sparse::pack(&mut self.pages, expanded).map_err(|_| status::BAD_BUFFER)?;
         let digest = self.digest()?;
         crate::nvme::save_world(self.bytes, digest, |offset, into| {
             self.cursor = offset;
@@ -325,7 +277,9 @@ impl Archive {
         .map_err(|_| status::IO)?;
         archive.finished()?;
         if receipt.bytes < receipt.expanded {
-            archive.unpack(receipt.expanded)?;
+            sparse::unpack(&mut archive.pages, receipt.bytes, receipt.expanded)
+                .map_err(|_| status::BAD_BUFFER)?;
+            archive.bytes = receipt.expanded;
         }
         archive.cursor = 0;
         Ok(archive)
@@ -333,15 +287,12 @@ impl Archive {
 }
 
 impl Write for Archive {
-    fn bytes(&mut self, mut data: &[u8]) -> Result<(), u32> {
-        while !data.is_empty() {
-            let (page, span) = self.span(self.cursor, data.len())?;
-            let into = &mut self.pages.get_mut(page).ok_or(status::BAD_BUFFER)?.0[span];
-            let n = into.len();
-            into.copy_from_slice(&data[..n]);
-            data = &data[n..];
-            self.cursor += n as u64;
+    fn bytes(&mut self, data: &[u8]) -> Result<(), u32> {
+        self.check(self.cursor, data.len())?;
+        if !self.pages.write(self.cursor, data) {
+            return Err(status::BAD_BUFFER);
         }
+        self.cursor += data.len() as u64;
         Ok(())
     }
 
@@ -374,14 +325,12 @@ impl Write for Archive {
 }
 
 impl Read for Archive {
-    fn bytes(&mut self, mut data: &mut [u8]) -> Result<(), u32> {
-        while !data.is_empty() {
-            let from = self.prefix(self.cursor, data.len())?;
-            let n = from.len();
-            data[..n].copy_from_slice(from);
-            data = &mut data[n..];
-            self.cursor += n as u64;
+    fn bytes(&mut self, data: &mut [u8]) -> Result<(), u32> {
+        self.check(self.cursor, data.len())?;
+        if !self.pages.read(self.cursor, data) {
+            return Err(status::BAD_BUFFER);
         }
+        self.cursor += data.len() as u64;
         Ok(())
     }
 

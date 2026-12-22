@@ -92,6 +92,23 @@ pub open spec fn expand_lines(mask: int, data: Seq<u8>, lines: int) -> Option<Se
     }
 }
 
+pub(crate) proof fn lemma_dense_lines(data: Seq<u8>, lines: int)
+    requires
+        0 <= lines,
+        data.len() == 64 * lines,
+    ensures
+        expand_lines(0, data, lines) == Some(data),
+    decreases lines,
+{
+    if lines > 0 {
+        let cut = data.len() - 64;
+        lemma_dense_lines(data.take(cut), lines - 1);
+        assert(data.take(cut) + data.skip(cut) =~= data);
+    } else {
+        assert(data =~= seq![]);
+    }
+}
+
 impl crate::archive::Dictionary {
     pub open(crate) spec fn view(&self) -> Seq<u64> {
         self.slots@

@@ -926,6 +926,11 @@ partial chunk stay verbatim. A shorter stream ends with `WZSPARS1`, expanded
 length (u64) and last sparse chunk number (u32). Restore validates both digest
 levels before expanding backward in the space the receipt reserved.
 
+Verus checks both passes of `memory_object::sparse` over any store of bytes that keeps the `Store`
+contract. Expanding a packed stream gives back the original bytes. Neither pass overwrites a byte
+it has not read or writes past the expanded length, and a malformed stream is refused. The kernel's
+arena pages meet that contract by review.
+
 The statuses are `OK` (0), `UNKNOWN_OPCODE` (1), `NO_HANDLE_SLOT` (2), `BAD_HANDLE` (3), `DENIED`
 (4), `CANCELLED` (5), `NOT_FOUND` (6, no matching operation, mapping or image), `NO_ROOM` (7),
 `BAD_BUFFER` (8), `NO_ENTRY` (9), `BAD_PATH` (10), `UNAVAILABLE` (11), `IO` (12, a device or

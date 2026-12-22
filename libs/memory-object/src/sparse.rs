@@ -4,12 +4,18 @@ use crate::proof::{expand_lines, join_lines, mask_limit, zero_line};
 use vstd::prelude::*;
 use vstd::prelude::{proof, verus, verus_spec, verus_verify};
 
+mod stream;
+
+pub use stream::{MAGIC, Refusal, Store, pack, unpack};
+#[cfg(verus_only)]
+pub use stream::{expand, long, splice, unframe, word};
+
 #[verus_verify]
 pub const CHUNK: usize = 3968;
 #[verus_verify]
-pub const TRAILER: u64 = 16;
+const TRAILER: u64 = 16;
 #[verus_verify]
-pub const FOOTER: u64 = 20;
+const FOOTER: u64 = 20;
 #[verus_verify]
 const LINE: usize = 64;
 
@@ -26,7 +32,7 @@ const LINE: usize = 64;
             &&& mask != 0 || encoded + FOOTER < at ==> next + FOOTER < at + len
         },
 )]
-pub fn placement(at: u64, len: usize, encoded: u64, bytes: usize, mask: u64) -> Option<u64> {
+fn placement(at: u64, len: usize, encoded: u64, bytes: usize, mask: u64) -> Option<u64> {
     if encoded > at || len == 0 || len > CHUNK || len as u64 > u64::MAX - at {
         return None;
     }
@@ -84,7 +90,7 @@ fn empty(line: &[u8]) -> (r: bool)
     true
 }
 
-pub fn encode(src: &[u8], dst: &mut [u8; CHUNK]) -> (r: Option<(u64, usize)>)
+fn encode(src: &[u8], dst: &mut [u8; CHUNK]) -> (r: Option<(u64, usize)>)
     ensures
         r.is_some() == (src.len() == CHUNK),
         r matches Some((mask, n)) ==> {
@@ -131,7 +137,7 @@ pub fn encode(src: &[u8], dst: &mut [u8; CHUNK]) -> (r: Option<(u64, usize)>)
     Some((mask, n))
 }
 
-pub fn decode(bits: u64, src: &[u8], dst: &mut [u8]) -> (r: bool)
+fn decode(bits: u64, src: &[u8], dst: &mut [u8]) -> (r: bool)
     ensures
         final(dst).len() == old(dst).len(),
         r == (old(dst).len() == CHUNK && expand_lines(bits as int, src@, 62).is_some()),
