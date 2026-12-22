@@ -189,12 +189,18 @@ impl Installation {
 
         let code = self.code_firmware.to_string_lossy().replace(',', ",,");
         let mut command = Command::new(&self.emulator);
-        let (acceleration, cpu) = match self.acceleration {
+        let (acceleration, machine, cpu) = match self.acceleration {
             Acceleration::Tcg => (
                 "tcg",
+                MACHINE_TYPE.to_owned(),
                 "max,hypervisor=on,tcg-cpuid=on,x-vendor-cpuid-only=off",
             ),
-            Acceleration::Kvm => ("kvm", "host,hypervisor=on,vmx=on"),
+            // Interrupt remapping needs the I/O APIC in QEMU.
+            Acceleration::Kvm => (
+                "kvm",
+                format!("{MACHINE_TYPE},kernel-irqchip=split"),
+                "host,hypervisor=on,vmx=on",
+            ),
         };
         command
             .current_dir(run.path())
@@ -203,7 +209,7 @@ impl Installation {
                 "-accel",
                 acceleration,
                 "-machine",
-                MACHINE_TYPE,
+                &machine,
             ])
             .args(["-cpu", cpu, "-m", "512M"])
             .args(["-smp", &processors.count().to_string()]);
