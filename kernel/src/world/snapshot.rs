@@ -418,13 +418,14 @@ impl Image {
             return Err(status::DENIED);
         }
         let mut start = recording.map_or(Ok(None), Recording::begin)?;
-        if let Some(start) = &start
+        if let Some(start) = &mut start
             && (start.snapshot != self.identity
                 || start.origin_ns < self.elapsed
                 || !start.origin_ns.is_multiple_of(time.precision_ns)
                 || endpoint.is_some()
                 || (start.is_connected && self.processes.get(0)?.reconnect_slot().is_none()))
         {
+            wost::mm::wipe(&mut start.key);
             return Err(status::DENIED);
         }
         let request = Request {
