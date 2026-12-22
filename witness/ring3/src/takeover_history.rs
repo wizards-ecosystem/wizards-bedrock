@@ -5,11 +5,11 @@ pub(super) const BYTES: usize = 8 << 20;
 // Bytes that cannot follow what is kept: they are no records, or there is no room.
 pub(super) struct Misfit;
 
-// The kept log: every byte of the world's one log from `start` to `end`. Positions count from the
-// log's first byte, and `whole` is where the last whole record ends.
+// The world's one log from `start` to `end`, counted from its first byte.
 pub(super) struct History {
     bytes: &'static mut [u8; BYTES],
     start: u64,
+    // The end of the last whole record.
     pub(super) whole: u64,
     pub(super) end: u64,
 }

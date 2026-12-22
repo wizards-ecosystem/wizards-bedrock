@@ -6,8 +6,6 @@ use witness_rt::Data;
 use crate::boot_program::{Failure, Session};
 use crate::packet::offer_room;
 
-// What a machine waits for: its own event, and as it has them its world's channel and its world's
-// log.
 pub(super) struct Awaited {
     pub(super) event: u64,
     pub(super) channel: Option<u64>,
@@ -31,8 +29,7 @@ const VACANT: Completion = Completion {
     extra: 0,
 };
 
-// Everything that is there within `patience` nanoseconds, once anything is. Nothing stays pending on
-// the ring, so any other request can follow, and what comes later is found by the next call.
+// Leaves nothing pending on the ring, so any other request can follow.
 pub(super) fn wait(
     session: &mut Session,
     data: &mut Data,

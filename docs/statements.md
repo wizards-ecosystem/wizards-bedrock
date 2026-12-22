@@ -607,9 +607,11 @@ reused, whatever messages are lost, repeated, delayed or reordered.
 - **Its copy.** The kept log is the world's log, byte for byte, from the `Start` of its base on. A
   machine replaces a base only with a snapshot whose `Start` the kept log holds. With a standby, the
   holder first has the standby's digest of that snapshot, equal to its own.
-- **Its room.** A world that is asked for a checkpoint gets no more frames until it was there, and the
-  kept log then has room for more than it can still write. No standby and no peer can use up that
-  room, and a kernel's log that is full makes the world wait and loses nothing.
+- **Its room.** A world gets no frames from the request for a checkpoint until it was there, none
+  after a takeover until its first checkpoint, and none while the kept log has less than 1 MiB free.
+  What it logs of the messages it already had is at most a tenth of that. If the kept log fills all
+  the same, the kernel's log does too, and then the world waits and nothing is lost.
+- **A wrong copy.** A machine that finds its copy to differ from the holder's serves nobody from it.
 
 ## Extensions
 

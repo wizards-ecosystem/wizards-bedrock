@@ -106,8 +106,7 @@ impl Stream {
         Some(part)
     }
 
-    // Takes the next bytes on their way in. Answers whether they were the last, and `None` for a
-    // part that does not follow the one before.
+    // Answers whether these were the last bytes, and `None` if they do not follow those before.
     pub(super) fn take(&mut self, part: &Part<'_>) -> Option<bool> {
         let heading = Heading {
             snapshot: part.snapshot,

@@ -11,8 +11,7 @@ pub(super) struct Entry {
     pub(super) since: u64,
 }
 
-// The frames from the service's address in the order the world sent them, each with the end of the
-// log when it was taken.
+// Frames in the order the world sent them, each with the end of the log when it was taken.
 pub(super) struct Withheld {
     frames: &'static mut [Frame],
     entries: [Entry; SLOTS],

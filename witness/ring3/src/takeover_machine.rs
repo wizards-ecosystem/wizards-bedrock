@@ -35,20 +35,21 @@ const MILLISECOND: u64 = 1_000_000;
 const ASK_NS: u64 = 100 * MILLISECOND;
 // How long nothing else must have been said before a sign of life is.
 pub(super) const SIGN_NS: u64 = 200 * MILLISECOND;
-// How long a standby waits for a word. A primary waits longer, so of two that lost only the link the
-// one that can take the world over asks first.
+// Shorter than a primary's, so of two that lost only the link the standby asks first.
 const STANDBY_NS: u64 = 2_000 * MILLISECOND;
-const PRIMARY_NS: u64 = 3_000 * MILLISECOND;
+pub(super) const PRIMARY_NS: u64 = 3_000 * MILLISECOND;
+// A joiner says nothing while it imports a whole snapshot.
+const JOINER_NS: u64 = 30_000 * MILLISECOND;
+pub(super) const ANNOUNCE_NS: u64 = 1_000 * MILLISECOND;
 const JOIN_NS: u64 = 500 * MILLISECOND;
-const PROBE_NS: u64 = MILLISECOND;
+const RETRY_NS: u64 = MILLISECOND;
 
 // What this machine keeps in mind about the one at the other end of the link.
 #[derive(Default)]
 pub(super) struct Peer {
     // Of the one that joined this holder, once it has said.
     pub(super) identity: Option<Identity>,
-    // Up to where the kept log was sent, once the first part of the base was. For a standby, where
-    // the log it is sent begins.
+    // Up to where the kept log was sent, or for a standby where the log it is sent begins.
     pub(super) sent: Option<u64>,
     pub(super) held: u64,
     pub(super) is_offered: bool,
@@ -91,6 +92,7 @@ pub(super) struct Machine {
     pub(super) sign_at: u64,
     ask_at: u64,
     join_at: u64,
+    pub(super) announce_at: u64,
     event: u64,
     speaker: Option<u64>,
 }
@@ -146,27 +148,30 @@ fn serve(entry: &Entry) -> Result<Infallible, Failure> {
         sign_at: 0,
         ask_at: 0,
         join_at: 0,
+        announce_at: 0,
         event: 0,
         speaker: None,
     };
     loop {
         let now = witness_rt::call(Call::Uptime, 0);
         machine.take_arrivals(now)?;
-        machine.consult_arbiter(now)?;
+        machine.hear_arbiter(now)?;
         if machine.member.grant().is_some() {
             machine.serve_world(now)?;
             machine.serve_peer(now)?;
         } else {
             machine.meet_holder(now)?;
         }
+        // Only now, since a word of the peer's can have waited while this machine was held up.
+        machine.suspect(now)?;
+        machine.ask_arbiter(now)?;
         machine.send(now)?;
         machine.sleep()?;
     }
 }
 
 impl Machine {
-    // The host reads a report as the exit status of a program that does nothing else. One ends
-    // before the next starts, so they are read in order.
+    // One program ends before the next starts, so the host reads their statuses in order.
     pub(super) fn tell(&mut self, report: Report) -> Result<(), Failure> {
         if let Some(last) = self.speaker.take() {
             self.program.wait(last)?;
@@ -211,11 +216,14 @@ impl Machine {
         }
     }
 
-    fn consult_arbiter(&mut self, now: u64) -> Result<(), Failure> {
+    fn hear_arbiter(&mut self, now: u64) -> Result<(), Failure> {
         while let Some(grant) = self.host.granted()? {
             self.learn(now, grant)?;
         }
-        self.suspect(now)?;
+        Ok(())
+    }
+
+    fn ask_arbiter(&mut self, now: u64) -> Result<(), Failure> {
         if self.asks() && now >= self.ask_at {
             self.host.ask(self.member.ask())?;
             self.ask_at = now + ASK_NS;
@@ -224,13 +232,20 @@ impl Machine {
     }
 
     fn asks(&self) -> bool {
-        matches!(
-            self.member.role(),
-            Role::Founding
-                | Role::Idle { .. }
-                | Role::Paired { claims: true, .. }
-                | Role::Following { claims: true, .. }
-        )
+        self.claims() || matches!(self.member.role(), Role::Idle { .. })
+    }
+
+    pub(super) const fn claims(&self) -> bool {
+        self.member.ask().term != 0
+    }
+
+    // Asks for the next term without a wait.
+    pub(super) fn claim(&mut self, now: u64) -> bool {
+        let claims = self.member.claim();
+        if claims {
+            self.ask_at = now;
+        }
+        claims
     }
 
     // Until when this machine goes on without a word from the other one.
@@ -240,7 +255,7 @@ impl Machine {
                 let waiting = self.withheld.first().map(|(_, held)| held.since);
                 Some(waiting.unwrap_or(u64::MAX).min(self.heard_at) + PRIMARY_NS)
             }
-            Role::Alone { .. } if self.peer.is_some() => Some(self.heard_at + PRIMARY_NS),
+            Role::Alone { .. } if self.peer.is_some() => Some(self.heard_at + JOINER_NS),
             Role::Following { claims: false, .. } | Role::Joining { .. } => {
                 Some(self.heard_at + STANDBY_NS)
             }
@@ -252,9 +267,10 @@ impl Machine {
         if self.patience().is_none_or(|until| now < until) {
             return Ok(());
         }
-        if self.member.claim() {
-            self.ask_at = now;
-        } else if matches!(self.member.role(), Role::Joining { .. }) {
+        if self.claim(now) {
+            return Ok(());
+        }
+        if matches!(self.member.role(), Role::Joining { .. }) {
             self.renew(now)?;
         } else {
             self.leave_peer();
@@ -343,8 +359,7 @@ impl Machine {
         Ok(())
     }
 
-    // A machine without a live world drops them. One whose world is to reach a checkpoint, or whose
-    // kept log is nearly full, leaves them on the ring, which loses them as a wire does once full.
+    // A machine without a live world takes them to drop them.
     fn wants_service_frames(&self) -> bool {
         self.world
             .as_ref()
@@ -352,10 +367,24 @@ impl Machine {
             || self.stage == Stage::Running && self.history.room() > RESERVE
     }
 
-    pub(super) fn announce(&mut self, now: u64, position: u64) -> Result<(), Failure> {
+    // One that claims may have lost its term, and then would take the address from the new holder.
+    fn announces(&self) -> bool {
+        let is_live = self
+            .world
+            .as_ref()
+            .is_some_and(|world| world.channel.is_some());
+        is_live && !self.claims()
+    }
+
+    // A late frame of an earlier holder, or a lost announcement, turns a switch the wrong way.
+    pub(super) fn announce(&mut self, now: u64) -> Result<(), Failure> {
+        if !self.announces() || now < self.announce_at {
+            return Ok(());
+        }
+        self.announce_at = now + ANNOUNCE_NS;
         let mut frame = [0; FRAME_BYTES];
         let length = announcement(&mut frame).ok_or(Failure::Child)?;
-        self.withhold(now, &frame, length, position);
+        self.withhold(now, &frame, length, self.history.whole);
         Ok(())
     }
 
@@ -400,10 +429,18 @@ impl Machine {
         if self.peer.is_some() {
             deadline = deadline.min(self.sign_at);
         }
-        if self.probes {
-            deadline = deadline.min(now + PROBE_NS);
+        if self.announces() {
+            deadline = deadline.min(self.announce_at);
+        }
+        if self.probes || self.waits_for_channel() {
+            deadline = deadline.min(now + RETRY_NS);
         }
         deadline
+    }
+
+    // Nothing tells that a full channel has room again.
+    fn waits_for_channel(&self) -> bool {
+        self.inbound.is_some() && self.wants_service_frames() || self.stage == Stage::Asking
     }
 
     fn sleep(&mut self) -> Result<(), Failure> {
@@ -417,7 +454,7 @@ impl Machine {
         let for_service = self.inbound.is_none() && self.wants_service_frames();
         let is_idle = self.card.prepare_sleep(for_service, is_full)?;
         let patience = match deadline {
-            _ if !is_idle => Some(0),
+            _ if !is_idle || self.is_due() => Some(0),
             u64::MAX => None,
             deadline => Some(deadline.saturating_sub(now)),
         };

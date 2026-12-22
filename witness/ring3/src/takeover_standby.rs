@@ -67,7 +67,7 @@ impl Machine {
             self.send(now)?;
         }
         if !self.keep_up()? {
-            return self.lose_holder(now);
+            return self.discard_copy(now);
         }
         // The last word can have ended this machine's part in the term.
         let Some((term, is_following)) = self.standby_term() else {
@@ -98,6 +98,15 @@ impl Machine {
             Role::Joining { .. } => self.renew(now),
             _ => Ok(()),
         }
+    }
+
+    // The copy is not the world that the holder runs, so nobody may be served from it.
+    fn discard_copy(&mut self, now: u64) -> Result<(), Failure> {
+        // The next term can already be this identity's, and then no other machine gets it.
+        if self.claims() {
+            return Err(Failure::Child);
+        }
+        self.renew(now)
     }
 
     // Answers false when the link must end.
@@ -173,7 +182,7 @@ impl Machine {
         let checkpoint = Checkpoint::of(&mut self.program, snapshot, position)?;
         self.next = Some(Next::over(checkpoint));
         self.tell(Report::Digest(first_bits(&checkpoint.digest)))?;
-        self.agree()
+        Ok(true)
     }
 
     // Compares the two ways this machine came to one checkpoint, once it has gone both.
@@ -188,7 +197,7 @@ impl Machine {
         Ok(false)
     }
 
-    // Answers false when the copy no longer agrees with the holder's.
+    // Answers false when the copy is wrong.
     fn keep_up(&mut self) -> Result<bool, Failure> {
         if let Some(over) = self.ending.take() {
             if let Some(world) = self.world.take() {
@@ -196,8 +205,7 @@ impl Machine {
             }
             if over.check != 0 {
                 self.tell(Report::Strayed(over.check))?;
-                self.renew(self.heard_at)?;
-                return Ok(true);
+                return Ok(false);
             }
             self.is_over = true;
         }
@@ -210,12 +218,9 @@ impl Machine {
             let digest = digest_of(&mut self.program, snapshot)?;
             self.program.handle(Opcode::Close, snapshot)?;
             self.copying.replayed = Some((position, digest));
-            self.tell(Report::Digest(first_bits(&digest)))?;
-            if !self.agree()? {
-                return Ok(false);
-            }
+            self.tell(Report::Reached(first_bits(&digest)))?;
         }
-        self.adopt()
+        Ok(self.agree()? && self.adopt()?)
     }
 
     // An imported snapshot is the base once the kept log has its `Start` and the replay is past it.
@@ -284,8 +289,7 @@ impl Machine {
         Ok(())
     }
 
-    // On this machine's own grant. The replay gets the log up to `released`, which is all this
-    // machine ever told the lost primary that it holds, and nothing more.
+    // `released` is all that this machine ever told the lost primary it holds.
     pub(super) fn take_over(&mut self, now: u64, term: u64, released: u64) -> Result<(), Failure> {
         self.leave_peer();
         self.adopt()?;
@@ -298,6 +302,7 @@ impl Machine {
         if self.is_over {
             check = Some(0);
         }
+        let mut last = self.copying.replayed.map(|(_, digest)| digest);
         if check.is_none() {
             let mut world = match self.world.take() {
                 Some(world) => world,
@@ -306,7 +311,8 @@ impl Machine {
                     World::replay(&mut self.program, &mut self.log, &self.history, base)?
                 }
             };
-            let (_, over) = world.catch_up(&mut self.program, &mut self.log, &self.history)?;
+            let (later, over) = world.catch_up(&mut self.program, &mut self.log, &self.history)?;
+            last = later.or(last);
             check = match over {
                 Some(over) => Some(over.check),
                 None if world.take_over(&mut self.program)? => None,
@@ -319,7 +325,12 @@ impl Machine {
             // The lost primary can have asked for a checkpoint, and the world can be parked there.
             self.stage = Stage::Asking;
             self.probes = true;
-            return self.announce(now, released);
+            self.announce_at = now;
+            // The world may end without another checkpoint, and then this is its last.
+            if let Some(last) = last {
+                self.tell(Report::Digest(first_bits(&last)))?;
+            }
+            return Ok(());
         }
         // The world had ended before its machine was lost, so there is only its log to check.
         if let Some(world) = self.world.take() {

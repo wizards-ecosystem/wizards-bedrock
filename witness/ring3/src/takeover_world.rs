@@ -65,16 +65,15 @@ pub(super) struct Over {
     pub(super) check: u64,
 }
 
-// The one world of this machine, live or as a replay of the kept log. The kernel counts from the
-// `Start` its log begins with, which lies at `origin`.
+// Live or a replay. The kernel counts from the `Start` its log begins with, which lies at `origin`.
 pub(super) struct World {
     run: Run,
     // This machine's end of the channel once the world is live.
     pub(super) channel: Option<u64>,
     origin: u64,
-    // The kernel's position when last seen, and up to where this machine is done with the log: it
-    // has copied a live world's, and has handed over a replay's.
+    // The kernel's position when last looked at.
     seen: u64,
+    // Up to where this machine has copied a live world's log, or has handed a replay's over.
     done: u64,
     // The next checkpoint a replay goes on from.
     stop: Option<u64>,
@@ -134,8 +133,7 @@ impl World {
         self.origin + self.done
     }
 
-    // Whether a replay has gone on from the checkpoint at `position`, and so needs nothing of the
-    // kept log before it.
+    // Whether a replay has gone on from the checkpoint at `position`.
     pub(super) fn is_past(&self, position: u64) -> bool {
         self.passed() > position && self.stop.is_none_or(|stop| stop > position)
     }
@@ -152,8 +150,7 @@ impl World {
         Ok(())
     }
 
-    // Moves what a live world logged into the kept log and answers where its log ends now. The
-    // kernel gets the room back at the next look.
+    // Answers where a live world's log ends. The kernel gets the copied room back at the next look.
     pub(super) fn copy(
         &mut self,
         program: &mut BootProgram,
@@ -193,8 +190,7 @@ impl World {
         }
     }
 
-    // Hands a replay the whole records it has room for, up to the first checkpoint it goes on from.
-    // Answers where that lies once the replay is parked there.
+    // Hands over records up to the next checkpoint and answers where it lies once parked there.
     pub(super) fn follow(
         &mut self,
         program: &mut BootProgram,
@@ -241,8 +237,7 @@ impl World {
         Ok(())
     }
 
-    // Hands a replay the whole kept log and takes it past every checkpoint in it. Answers the digest
-    // at the last one, and how the log ended if it did.
+    // Answers the digest at the last checkpoint in the kept log, and how the log ended if it did.
     pub(super) fn catch_up(
         &mut self,
         program: &mut BootProgram,

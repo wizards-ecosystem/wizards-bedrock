@@ -2231,8 +2231,10 @@ checkpoint. The holder freezes the world, copies the log's end, where the `Start
 snapshot and lets the world go on. If there is a standby, it gets the snapshot as an increment over
 the base, in parts that go out only while no log byte waits, and answers with its digest. Then the
 snapshot is the new base on both, and the log before it is dropped. A holder without a standby does so
-as soon as the world has sent something again. So the world's last checkpoint never becomes the base,
-and the replay at the end always runs from an earlier one.
+as soon as the world has sent something again, so for it the world's last checkpoint does not become
+the base and the replay at the end runs from an earlier one. A standby adopts every snapshot it is
+sent, the last one too. If it then takes over, its replay has no later checkpoint to reach and
+answers with the base's own digest once it has read the log to its end.
 
 **Room.** Between its last frame in and the checkpoint a world can log no more than about 100 KiB: the
 at most 16 frames its channel holds, the empty message, and after each of them one window of answers.
@@ -2247,18 +2249,34 @@ joiner has the base with the same digest and lacks at most 64 KiB. After that me
 again what it holds. A link that breaks is not opened again in that term. A machine that joined but
 does not follow yet then begins again with a new identity and the same address.
 
-**Suspicion.** Either side says something at least every 200 ms. A standby claims after 2 seconds
-without a word. A primary claims after 3 seconds, or when a frame has waited that long, so of two that
-lost only the link the standby asks first. On its own grant a standby cuts its kept log to what it
+**A wrong copy.** When the standby's digest of a checkpoint differs from its own, the holder ends the
+link and claims at once, since its world is the one the clients saw. A standby whose replay and
+snapshot differ, or whose replay leaves the log, drops its copy and begins again with a new identity.
+One that has claimed cannot, because the next term may already be granted to the identity it has. It
+reports that and stops, and the service stops with it if the term is its own.
+
+**Suspicion.** The holder and a standby that follows each say something at least every 200 ms. A
+standby claims after 2 seconds without a word. A primary claims after 3 seconds, or when a frame has
+waited that long, so of two that lost only the link the standby asks first. Each looks at the link
+before it judges. A joiner is silent while it imports, so it has 30 seconds, and each part of a
+snapshot that its stack acknowledges counts as a word. Nothing else waits for it: the holder drops a
+joiner that keeps the world at a checkpoint or lets the kept log grow to 6 MiB, and one that was
+silent for 3 seconds when another comes. On its own grant a standby cuts its kept log to what it
 told the primary it holds, takes its replay to the end of that, calls `LogTakeOver`, announces the
 address and serves alone. The lost holder may have asked for a checkpoint already, so the new one
 looks each millisecond whether its world is parked until it had its first.
+
+**The address.** A frame that an earlier holder sends late, or a lost announcement, can turn a switch
+to the wrong machine. So a holder with a live world announces the service's address each second and
+whenever a joiner connects, through the queue of withheld frames. One that claims does not, since it
+may have lost its term.
 
 **The end.** When the server has ended and no frame of it waits, its holder replays base and kept log
 and reports the digest at the last checkpoint, which must be the one it reported before.
 
 **The loop.** One thread does all of this and sleeps in one batch of requests: the driver's event, the
-world's channel, its log and the nearest deadline. It cancels what is left of the batch before it
+world's channel, its log and the nearest deadline. It does not sleep while a step late in the pass
+has made an earlier one possible. It cancels what is left of the batch before it
 does anything else, so nothing is pending on its ring while it works. Snapshots, digests, exports and
 imports run in the same thread, because only the process that made a snapshot can use it. Frames wait
 for them.

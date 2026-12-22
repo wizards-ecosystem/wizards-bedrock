@@ -97,8 +97,7 @@ impl Card {
         Ok(())
     }
 
-    // Asks for a raise. Answers whether there is still nothing to do with the rings: `for_service`
-    // says that a frame for the service could be used, `for_room` that one waits for the card.
+    // Asks for a raise and answers whether the rings still have nothing to do.
     pub(super) fn prepare_sleep(
         &mut self,
         for_service: bool,

@@ -8,15 +8,13 @@ use crate::boot_program::{BootProgram, Failure};
 use crate::durable_link::{put_frame, take_frame};
 use crate::takeover_history;
 use crate::takeover_link::Broken;
-use crate::takeover_machine::{Machine, Peer, SIGN_NS, first_bits};
+use crate::takeover_machine::{Machine, PRIMARY_NS, Peer, SIGN_NS, first_bits};
 use crate::takeover_stream::PART_BYTES;
 use crate::takeover_world::{Checkpoint, Digest, World};
 
 // So much of the kept log after its base makes the next checkpoint worth its time.
 const LONG: u64 = 1 << 20;
-// Ten times what the world can still log once it is given no more frames: it reads the 16 messages
-// of 2304 bytes together that its channel can hold and the one that asks for the checkpoint, and
-// after each it sends its connection's 32 KiB at most once, in 23 frames logged with 104 bytes each.
+// Ten times what a world logs of the 17 messages its channel can hold, with 32 KiB sent after each.
 pub(super) const RESERVE: u64 = 1 << 20;
 const _: () = assert!(
     LONG + 2 * RESERVE <= takeover_history::BYTES as u64,
@@ -64,7 +62,8 @@ impl Machine {
         self.history.reset(base.position);
         self.world = Some(World::record(&mut self.program, &self.log, &base)?);
         self.base = Some(base);
-        self.announce(now, base.position)
+        self.announce_at = now;
+        Ok(())
     }
 
     // A frame of the live world, or its word that it goes to a checkpoint.
@@ -105,19 +104,24 @@ impl Machine {
 
     pub(super) fn serve_world(&mut self, now: u64) -> Result<(), Failure> {
         self.copy_log()?;
+        self.announce(now)?;
+        if self.is_finished() {
+            return self.finish();
+        }
         let Some(world) = &self.world else {
             return Ok(());
         };
         let channel = world.channel;
-        if self.ending.is_some() && channel.is_none() && self.withheld.first().is_none() {
-            return self.finish();
-        }
         if self.probes && world.try_freeze(&mut self.program)? {
             self.stage = Stage::Frozen;
             self.probes = false;
             self.empty_channel(now)?;
         }
         self.settle()?;
+        if self.is_held_up_by_joiner() {
+            self.leave_peer();
+            self.settle()?;
+        }
         if self.next.is_none() {
             if self.stage == Stage::Frozen {
                 self.checkpoint()?;
@@ -142,8 +146,7 @@ impl Machine {
         Ok(())
     }
 
-    // A probe can find the world parked before its word for that checkpoint was read. Read after the
-    // world goes on, it would pass for the word of another one.
+    // Read after the world goes on, its word for this checkpoint would pass for that of another.
     fn empty_channel(&mut self, now: u64) -> Result<(), Failure> {
         let mut frame = [0; FRAME_BYTES];
         while let Some(channel) = self.world.as_ref().and_then(|world| world.channel)
@@ -154,14 +157,40 @@ impl Machine {
         Ok(())
     }
 
-    // The later checkpoint takes the base's place once the standby, if there is one, has it. The
-    // world's last one never does, since the replay that ends the check starts before it.
+    // What later parts of a pass can make possible for `serve_world`.
+    pub(super) fn is_due(&self) -> bool {
+        self.member.grant().is_some()
+            && self.world.is_some()
+            && (self.is_finished() || self.can_settle())
+    }
+
+    fn is_finished(&self) -> bool {
+        let is_closed = self
+            .world
+            .as_ref()
+            .is_some_and(|world| world.channel.is_none());
+        self.ending.is_some() && is_closed && self.withheld.first().is_none()
+    }
+
+    // The world and its clients never wait for a machine that only joins.
+    fn is_held_up_by_joiner(&self) -> bool {
+        matches!(self.member.role(), Role::Alone { .. })
+            && self.peer.is_some()
+            && self.next.is_some()
+            && (self.stage == Stage::Frozen || self.history.room() < 2 * RESERVE)
+    }
+
+    // Not the world's last one, so the replay at the end has a part of the log to go through.
+    fn can_settle(&self) -> bool {
+        self.next.as_ref().is_some_and(|next| {
+            (next.is_passed || self.stage == Stage::Frozen)
+                && (next.is_confirmed || self.peer.is_none())
+        })
+    }
+
     fn settle(&mut self) -> Result<(), Failure> {
-        let has_peer = self.peer.is_some();
-        let is_frozen = self.stage == Stage::Frozen;
-        if let Some(next) = self
-            .next
-            .take_if(|next| (next.is_passed || is_frozen) && (next.is_confirmed || !has_peer))
+        if self.can_settle()
+            && let Some(next) = self.next.take()
         {
             self.rebase(next.checkpoint)?;
         }
@@ -188,8 +217,7 @@ impl Machine {
         self.tell(Report::Digest(first_bits(&checkpoint.digest)))
     }
 
-    // The world has ended and nothing of it waits to go out. Its base and the kept log must give the
-    // last checkpoint again.
+    // The base and the kept log must give the world's last checkpoint again.
     fn finish(&mut self) -> Result<(), Failure> {
         let Some(over) = self.ending.take() else {
             return Ok(());
@@ -198,6 +226,8 @@ impl Machine {
             world.end(&mut self.program)?;
         }
         self.is_over = true;
+        self.stage = Stage::Running;
+        self.probes = false;
         if over.check != 0 {
             return self.tell(Report::Strayed(over.check));
         }
@@ -207,10 +237,10 @@ impl Machine {
         }
     }
 
-    // The digest at the last checkpoint in the kept log of a world that has ended, or the check that
-    // its replay failed.
+    // The digest at the last checkpoint of a world that has ended, or the check its replay failed.
     pub(super) fn replay_again(&mut self) -> Result<Result<Digest, u64>, Failure> {
         let base = self.base.as_ref().ok_or(Failure::Child)?;
+        let first = base.digest;
         let mut world = World::replay(&mut self.program, &mut self.log, &self.history, base)?;
         let (digest, over) = world.catch_up(&mut self.program, &mut self.log, &self.history)?;
         let over = match over {
@@ -221,16 +251,20 @@ impl Machine {
         if over.check != 0 {
             return Ok(Err(over.check));
         }
-        digest.map(Ok).ok_or(Failure::Child)
+        // A standby's base can be the last checkpoint itself.
+        Ok(Ok(digest.unwrap_or(first)))
     }
 
     pub(super) fn serve_peer(&mut self, now: u64) -> Result<(), Failure> {
         while let Some(joiner) = self.host.joiner()? {
-            if matches!(self.member.role(), Role::Alone { .. }) && self.peer.is_none() {
+            let is_vacant = self.peer.is_none() || now >= self.heard_at + PRIMARY_NS;
+            if matches!(self.member.role(), Role::Alone { .. }) && is_vacant {
+                self.leave_peer();
                 self.link.open(joiner, &mut self.host);
                 self.peer = Some(Peer::default());
                 self.heard_at = now;
                 self.sign_at = now;
+                self.announce_at = now;
             } else {
                 self.host.abort(joiner);
             }
@@ -260,7 +294,7 @@ impl Machine {
                     term,
                     position,
                     digest,
-                })) => self.compare(term, position, digest)?,
+                })) => self.compare(now, term, position, digest)?,
                 Err(Broken) | Ok(Some(_)) => false,
             };
             if !is_known {
@@ -286,7 +320,13 @@ impl Machine {
         matches!(self.member.role(), Role::Alone { .. }) || self.member.acknowledged(message)
     }
 
-    fn compare(&mut self, term: u64, position: u64, digest: Digest) -> Result<bool, Failure> {
+    fn compare(
+        &mut self,
+        now: u64,
+        term: u64,
+        position: u64,
+        digest: Digest,
+    ) -> Result<bool, Failure> {
         let (Some(peer), Some(base)) = (&mut self.peer, &self.base) else {
             return Ok(false);
         };
@@ -302,6 +342,8 @@ impl Machine {
         };
         if mine != digest {
             self.tell(Report::DigestDiffers)?;
+            // The clients saw this machine's world, so it goes on without the other copy.
+            self.claim(now);
             return Ok(false);
         }
         *is_had = true;
@@ -375,6 +417,8 @@ impl Machine {
                 && let Some(next) = self.stream.next(grant.term, &mut part)
             {
                 peer.sent.get_or_insert(next.position);
+                // The standby's stack has acknowledged the part before.
+                self.heard_at = now;
                 Message::Snapshot(next)
             } else {
                 break;
