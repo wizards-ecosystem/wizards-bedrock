@@ -2122,6 +2122,24 @@ number and is added here, as one entry or as an amending id on the entry it chan
   `NetworkInterrupt` leaves its ring in one slot per pair and the handler takes it once. A driver
   can then wait for its card, its channels, its event and a timer in one place, and the handler's
   work stays constant.
+- **D-991** A TCP connection is a value of integers with no clock, buffer or queue of its own. One
+  function, `next_action`, decides both what `transmit` does now and when `next_deadline` falls due,
+  so a connection cannot want something at a time its service was not told about. The alternative, a
+  timer per purpose set by each path, is where such stalls come from.
+- **D-992** A closed window is probed with an empty segment numbered one before the first
+  unacknowledged byte. Every peer must answer that with its window, and it carries no data that
+  would need its own retransmission. A connection is not given up while its peer answers, and it is
+  given up only after its time has passed and three expiries went unanswered, so a service that
+  stalled does not end connections that it never retried.
+- **D-993** TIME-WAIT is 60 seconds, the receive window stays below 1 MiB and there are no
+  timestamps, so an old duplicate is refused by falling outside the window. The peer's segment size
+  is held between 88 and 1460 bytes, because a smaller one would let a peer make each byte cost a
+  frame.
+- **D-994** Every answer to an unacceptable empty segment, an unexpected SYN or an inexact reset is
+  limited to ten in five seconds, with SYNs, window probes and other strays counted apart. Without a
+  limit, two connections whose numbers one forged pair of segments moved apart answer each other for
+  ever. With one shared count, anyone who knows the addresses could use up the answers that a real
+  peer needs.
 
 ## Extensions
 
