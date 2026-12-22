@@ -284,7 +284,8 @@ impl Offered {
                 ..Submission::simple(Opcode::MemoryCreate, 0, PAGES.into())
             })?
             .value;
-        let base = SharedMemory::WINDOW.start;
+        // Past the link, which a sender may have too.
+        let base = network_link::END;
         session.map(0, memory, base, PAGES, flags::MAP_WRITE)?;
         let mut slots = SharedMemory::mapped(base, BYTES).ok_or(Failure::Child)?;
         for (tenant, program) in programs.iter().enumerate() {

@@ -522,6 +522,7 @@ dependencies = [
  "net-core",
  "packet-ring",
  "socket-abi",
+ "takeover",
  "tmpfs",
  "trace-ring",
  "virtio",

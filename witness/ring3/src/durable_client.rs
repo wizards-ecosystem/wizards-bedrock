@@ -2,18 +2,30 @@ use core::net::SocketAddrV4;
 
 use native_abi::witness::durable::Report;
 use net_core::connection::{Policy, State, Status};
-use net_core::stack::{Connection, Frame, Handle, Stack, Storage};
+use net_core::stack::{Connection, Frame, Handle, Interface, Stack, Storage};
+use net_core::wire::ethernet::MacAddress;
+use net_core::wire::ipv4::Ipv4Address;
 
 use crate::boot_program::{BootProgram, Failure};
 use crate::durable_link::{
-    ANSWER_BYTES, CLIENT, LENGTH_BYTES, LONGEST_PAYLOAD, PORT, REQUEST_BYTES, SERVER, Tally, draw,
-    stale, start,
+    ANSWER_BYTES, LENGTH_BYTES, LONGEST_PAYLOAD, PORT, REQUEST_BYTES, Tally, draw, stale, start,
 };
 use crate::replaying;
 
 pub(super) const REQUESTS: u32 = 48;
+pub(super) const SERVER: Interface = interface(1);
+const CLIENT: Interface = interface(2);
 
 type Stop = replaying::Stop<Report>;
+
+const fn interface(host: u8) -> Interface {
+    Interface {
+        hardware: MacAddress([0x02, 0x42, 0x44, 0x55, 0, host]),
+        address: Ipv4Address::new(10, 0, 0, host),
+        prefix_length: 24,
+        gateway: None,
+    }
+}
 
 // Sends each request as soon as the last was answered, and checks every byte it gets.
 pub(super) struct Client<'a> {

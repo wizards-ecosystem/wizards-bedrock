@@ -79,6 +79,13 @@ pub(super) fn parked<R>(
     shape: Shape,
     check: impl FnOnce(&mut BootProgram, u64) -> Result<(), Stop<R>>,
 ) -> Result<(), Stop<R>> {
+    let snapshot = snapshot(program, shape)?;
+    check(program, snapshot)?;
+    program.handle(Opcode::Close, snapshot)?;
+    Ok(())
+}
+
+pub(super) fn snapshot(program: &mut BootProgram, shape: Shape) -> Result<u64, Failure> {
     let world = create_world(program, shape.frames, 1)?;
     let process = program.spawn(Child {
         world,
@@ -88,10 +95,9 @@ pub(super) fn parked<R>(
     })?;
     freeze(program, world, 1)?;
     let snapshot = program.handle(Opcode::WorldSnapshot, world)?.value;
-    check(program, snapshot)?;
-    program.handle(Opcode::Close, snapshot)?;
     program.handle(Opcode::Close, process)?;
-    Ok(retire_world(program, world)?)
+    retire_world(program, world)?;
+    Ok(snapshot)
 }
 
 pub(super) fn start(

@@ -29,9 +29,9 @@ const SERVER: u64 = 0x4455_5202;
 
 fn start(entry: &Entry) -> u64 {
     let result = match entry.argument() {
-        SUPERVISOR => durable_gateway::launch(entry),
+        SUPERVISOR => durable_link::launch(entry, GATEWAY),
         GATEWAY => durable_gateway::run(entry),
-        SERVER => durable_server::run(entry),
+        SERVER => durable_server::run(entry, durable_client::SERVER),
         // A program the gateway started only to say this.
         report if Report::decode(report).is_some() => Ok(report),
         _ => Err(Failure::Entry),

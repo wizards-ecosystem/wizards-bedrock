@@ -5,7 +5,7 @@ use native_abi::address::LOADER;
 use crate::cargo;
 use crate::paths::{
     BOXES_BINARY, DURABLE_BINARY, LOADER_BINARY, NETWORK_BINARY, Paths, REPLAY_BINARY,
-    WITNESS_PACKAGE,
+    TAKEOVER_BINARY, WITNESS_PACKAGE,
 };
 
 const PAGE_BYTES: u64 = 4096;
@@ -33,6 +33,7 @@ pub(super) fn build(paths: &Paths, program: &str) -> Result<Payloads> {
         NETWORK_BINARY,
         REPLAY_BINARY,
         DURABLE_BINARY,
+        TAKEOVER_BINARY,
     ] {
         check(&read(binary)?).with_context(|| format!("{binary} breaks the image contract"))?;
     }

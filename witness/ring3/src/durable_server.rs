@@ -1,22 +1,24 @@
-use native_abi::timepage;
 use native_abi::witness::durable::Report;
+use native_abi::{Call, timepage};
 use net_core::connection::{End, State};
-use net_core::stack::{Connection, FRAME_BYTES, Handle, Stack, Storage};
-use witness_rt::Entry;
+use net_core::stack::{Connection, FRAME_BYTES, Handle, Interface, Stack, Storage};
+use witness_rt::{Data, Entry};
 
-use crate::boot_program::Failure;
+use crate::boot_program::{Failure, Session};
 use crate::durable_link::{
-    ANSWER_BYTES, LENGTH_BYTES, LONGEST_PAYLOAD, PORT, REQUEST_BYTES, SERVER, Tally, place,
-    put_frame, stale, start, take_frame,
+    ANSWER_BYTES, LENGTH_BYTES, LONGEST_PAYLOAD, PORT, REQUEST_BYTES, Tally, place, put_frame,
+    stale, start, take_frame,
 };
 use crate::recording::begin;
 
+const FULL_NS: u64 = 1_000_000;
+
 // Serves one connection until its client has finished. It never learns that it is recorded or
-// replayed, or that its log is taken over.
-pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
+// replayed, or that its log is taken over. An empty message asks it to go to a checkpoint.
+pub(super) fn run(entry: &Entry, interface: Interface) -> Result<u64, Failure> {
     let (_, mut data, link) = begin(entry)?;
     let (mut session, stack, storage) = place(entry)?;
-    start(&mut session, &data, stack, SERVER)?;
+    start(&mut session, &data, stack, interface)?;
     let listener = stack.listen(PORT).map_err(stale)?;
     let now = || witness_rt::time_word(entry, timepage::NOW_NS);
     let mut service = Service {
@@ -43,13 +45,34 @@ pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
         }
         let deadline = stack.next_deadline().unwrap_or(u64::MAX);
         if let Some(length) = take_frame(&mut data, link, deadline, &mut frame)? {
-            stack.receive(now(), &frame[..length], storage);
+            if length == 0 {
+                stop(&mut session, &mut data, link, now)?;
+            } else {
+                stack.receive(now(), &frame[..length], storage);
+            }
         }
     };
-    if end != Some(End::Finished) || witness_rt::checkpoint() != 0 {
+    if end != Some(End::Finished) {
         return Err(Failure::Child);
     }
+    stop(&mut session, &mut data, link, now)?;
     Ok(Report::Served(service.tally.state()).encode())
+}
+
+// An empty message says that the world goes to a checkpoint next.
+fn stop(
+    session: &mut Session,
+    data: &mut Data,
+    link: u64,
+    now: impl Fn() -> u64,
+) -> Result<(), Failure> {
+    while !put_frame(session, data, link, &[])? {
+        witness_rt::call_with(Call::EventWait, [0, now().saturating_add(FULL_NS), 0, 0, 0]);
+    }
+    match witness_rt::checkpoint() {
+        0 => Ok(()),
+        _ => Err(Failure::Child),
+    }
 }
 
 struct Service {

@@ -4,14 +4,15 @@ use native_abi::witness::durable::{Loss, Report};
 use native_abi::{Call, PAGE_BYTES, wait, witness};
 use net_core::sequence::SequenceNumber;
 use net_core::stack::{FRAME_BYTES, Stack, Storage};
+use net_core::wire::{ethernet, ipv4, tcp};
 use witness_rt::Entry;
 
-use crate::boot_program::{self, BootGrants, BootProgram, Child, Failure};
+use crate::SERVER;
+use crate::boot_program::{self, BootProgram, Child, Failure};
 use crate::durable_client::{Client, REQUESTS};
-use crate::durable_link::{STACK_PAGES, draw, place, put_frame, take_frame, text_end};
-use crate::recording::{FROZEN_FRAMES, digest};
+use crate::durable_link::{SERVER_FRAMES, STACK_PAGES, draw, place, put_frame, take_frame};
+use crate::recording::digest;
 use crate::replaying::{self, Log, Run, Shape, end, parked, replay_from, start};
-use crate::{GATEWAY, SERVER};
 
 const ROUNDS: u32 = 16;
 const MOST_ROUNDS: u32 = 96;
@@ -20,33 +21,11 @@ const POLL_NS: u64 = 1_000_000;
 // The loss comes this many steps or fewer after a request that this many others follow.
 const STEPS: u64 = 8;
 const _: () = assert!(REQUESTS as u64 > 2 * STEPS, "a loss could miss the stream");
-// The buffers of a stack beside what a frozen world needs.
-const SERVER_FRAMES: u32 = FROZEN_FRAMES + 2048;
 const STREAM_PAGES: u32 = 128;
 // A server's frame of this length or less has no byte of an answer.
 const EMPTY_FRAME: usize = 60;
 
 type Stop = replaying::Stop<Report>;
-
-// The loader's stack for a supervisor is too small to place a network stack from.
-pub(super) fn launch(entry: &Entry) -> Result<u64, Failure> {
-    let mut program = BootProgram::open(entry)?;
-    let grants = BootGrants {
-        image: program.grants.image,
-        quota: program.grants.quota,
-        ..BootGrants::default()
-    };
-    let gateway = program.spawn(Child {
-        world: 0,
-        argument: GATEWAY,
-        stack_pages: STACK_PAGES,
-        grants: Some(grants),
-    })?;
-    match program.wait(gateway)? {
-        (wait::EXITED, status) => Ok(status),
-        _ => Err(Failure::Child),
-    }
-}
 
 pub(super) fn run(entry: &Entry) -> Result<u64, Failure> {
     let mut program = BootProgram::open(entry)?;
@@ -404,4 +383,15 @@ impl Gateway<'_> {
     fn replay_copied(&mut self) -> Result<Run, Failure> {
         replay_from(self.program, self.snapshot, &self.logs.standby, self.copied)
     }
+}
+
+// The number after the last byte of a stream that a frame carries, `None` when it carries none.
+fn text_end(frame: &[u8]) -> Option<SequenceNumber> {
+    let (_, packet) = ethernet::parse(frame).ok()?;
+    let (addresses, segment) = ipv4::parse(packet).ok()?;
+    let (header, text) = tcp::parse(addresses, segment).ok()?;
+    let length = u32::try_from(text.len())
+        .ok()
+        .filter(|&length| length > 0)?;
+    Some(SequenceNumber(header.sequence).advance(length))
 }

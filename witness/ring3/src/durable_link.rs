@@ -1,21 +1,17 @@
 use native_abi::ring::{Opcode, Submission, status};
-use native_abi::{Call, PAGE_BYTES, message};
-use net_core::sequence::SequenceNumber;
+use native_abi::{Call, PAGE_BYTES, message, wait};
 use net_core::stack::{self, FRAME_BYTES, Frame, Interface, STORAGE_BYTES, Stack, Storage};
-use net_core::wire::ethernet::{self, MacAddress};
-use net_core::wire::ipv4::{self, Ipv4Address};
-use net_core::wire::tcp;
 use witness_rt::{Data, Entry, Ring};
 
-use crate::boot_program::{Failure, Session};
+use crate::boot_program::{BootGrants, BootProgram, Child, Failure, Session};
 use crate::packet::{offer_room, send_packet};
+use crate::recording::FROZEN_FRAMES;
 
 // A stack passes through the call stack once, on its way to memory of its own.
 pub(super) const STACK_PAGES: u32 = 64;
+// The buffers of a stack beside what a frozen world needs.
+pub(super) const SERVER_FRAMES: u32 = FROZEN_FRAMES + 2048;
 pub(super) const PORT: u16 = 7;
-pub(super) const SERVER: Interface = interface(1);
-pub(super) const CLIENT: Interface = interface(2);
-
 // A request is its payload's length, two bytes, and the payload.
 pub(super) const LENGTH_BYTES: usize = 2;
 pub(super) const LONGEST_PAYLOAD: usize = 3000;
@@ -24,15 +20,6 @@ pub(super) const ANSWER_BYTES: usize = 16;
 
 const STORAGE_AT: u64 = 0x5000_0000;
 const STACK_AT: u64 = STORAGE_AT + (STORAGE_BYTES as u64).next_multiple_of(PAGE_BYTES as u64);
-
-const fn interface(host: u8) -> Interface {
-    Interface {
-        hardware: MacAddress([0x02, 0x42, 0x44, 0x55, 0, host]),
-        address: Ipv4Address::new(10, 0, 0, host),
-        prefix_length: 24,
-        gateway: None,
-    }
-}
 
 // How many requests came and a hash of their bytes in order, so one that is lost, repeated, altered
 // or out of turn shows in every later answer.
@@ -60,6 +47,26 @@ impl Tally {
 
     pub(super) fn state(&self) -> u64 {
         self.hash ^ self.requests
+    }
+}
+
+// The loader's stack for a supervisor is too small to place a network stack from.
+pub(super) fn launch(entry: &Entry, argument: u64) -> Result<u64, Failure> {
+    let mut program = BootProgram::open(entry)?;
+    let grants = BootGrants {
+        image: program.grants.image,
+        quota: program.grants.quota,
+        ..BootGrants::default()
+    };
+    let child = program.spawn(Child {
+        world: 0,
+        argument,
+        stack_pages: STACK_PAGES,
+        grants: Some(grants),
+    })?;
+    match program.wait(child)? {
+        (wait::EXITED, status) => Ok(status),
+        _ => Err(Failure::Child),
     }
 }
 
@@ -93,17 +100,6 @@ pub(super) fn draw(session: &mut Session, data: &Data, into: &mut [u8]) -> Resul
 
 pub(super) fn stale(_: stack::Error) -> Failure {
     Failure::Child
-}
-
-// The number after the last byte of a stream that a frame carries, `None` when it carries none.
-pub(super) fn text_end(frame: &[u8]) -> Option<SequenceNumber> {
-    let (_, packet) = ethernet::parse(frame).ok()?;
-    let (addresses, segment) = ipv4::parse(packet).ok()?;
-    let (header, text) = tcp::parse(addresses, segment).ok()?;
-    let length = u32::try_from(text.len())
-        .ok()
-        .filter(|&length| length > 0)?;
-    Some(SequenceNumber(header.sequence).advance(length))
 }
 
 // Answers whether the peer's queue had room.
