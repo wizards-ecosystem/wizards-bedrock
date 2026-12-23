@@ -8,6 +8,11 @@ records what exists in the code today against this plan.
 
 ## 1. Position
 
+The goal is to give an operator control of a whole running workload. Can the operator bound
+its cost, recover it after failure and hand it to another machine while unrelated work keeps
+running? Judge those operations by the state they preserve, the authority they expose and the
+delay they impose on other worlds. The same questions apply to a native service and a Linux box.
+
 Everything runs in a world, and a world is something the kernel can hold.
 A world is a nesting group of processes together with everything it owns:
 its memory and the kernel's records about it, its handles, its rings, its
@@ -185,6 +190,21 @@ chosen later.
 - **A verified confidential-VM host.** After Phase 12, count exits per ten
   gigabytes of virtio traffic against KVM.
 - **Per-tenant hardware queues** behind Scalable IOV hardware.
+
+- **The cost of a short native job.** Compare a fresh world, an eligible clean clone and a
+  long-lived worker within one trust group. Give each the same Rust computation and input.
+  Separate loading, queueing, execution and reclamation. Account for failed starts, cancelled
+  jobs, residual handles and the tail latency of a busy sibling. Keep reuse outside the kernel
+  if the caller can obtain the same savings under the same limits.
+- **What survives a change of owner?** Compare starting the same immutable program under fresh
+  grants with restoring an eligible world for its original owner. A saved world can carry
+  private state and authority. It cannot stand in for a clean program image. Check that a new
+  invocation cannot use a previous caller's handles or read its private input. Keep lifecycle
+  operations with the manager and tenant traffic on its own network (D-743 to D-745).
+- **Where does recovery end?** Distinguish replay of one eligible program from comparing two
+  implementations on captured inputs. Identify which outputs have already reached an external
+  observer. A successful restore cannot retract those outputs. Require an application-level
+  comparison before drawing conclusions about equivalent behaviour across implementations.
 
 ## 7. Where the code stands
 
