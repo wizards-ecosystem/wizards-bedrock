@@ -208,6 +208,26 @@ chosen later.
   implementations on captured inputs. Identify which outputs have already reached an external
   observer. A successful restore cannot retract those outputs. Require an application-level
   comparison before drawing conclusions about equivalent behaviour across implementations.
+- **Does an acknowledged write survive a lost cache?** The recovery check kills the emulator and
+  leaves the host's cache of the scratch disk in place. For the receipt, only the model loses
+  power (`models/DurableReceipt.tla`). Give the check a block device that can drop every write no
+  flush has covered. First remove the flush a replacement driver makes after it finds a receipt,
+  cut the power right after its acknowledgment and require the check to fail. Then restore the
+  flush, cut the power at each step of a batch and compare the disk with what the client was told.
+  A missing acknowledged batch would reopen the receipt rule (D-820).
+- **What can a recorded world claim?** Milestone 4 covers the rules of replay. This track asks
+  which programs the claim covers. Compare the claim made today about every world that
+  `WorldRecord` admits, which names what the processor leaves outside the log
+  (`docs/statements.md`, Clock, Limit), with a claim about programs checked to use none of those
+  sources. Record and replay one program for each source. The question is settled when one wording
+  holds for all of them, or `WorldRecord` refuses the programs it does not hold for.
+- **What does an answer rest on?** A caller cannot tell whether one machine or two hold the log
+  its answer depends on. Compare two ways to say it. In the first, each reply names the log
+  position it depends on and how many machines hold the log up to there. A recorded world is told
+  neither today, so the trial must also show who adds them. In the second, the service publishes
+  two numbers: the last position answered and the last that two machines hold. End one machine at
+  drawn moments and check which answers the caller could have known were at risk. If both ways
+  name the same answers, leave the replies as they are.
 
 ## 7. Where the code stands
 
