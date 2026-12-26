@@ -28,7 +28,10 @@ Five rules hold from the first phase:
 2. **Everything that enters a world passes through the kernel.** Device
    data arrives as ring completions, and time and randomness are served by
    the kernel unless a world is granted raw access, so a world can be
-   recorded, rewound and kept alive on another machine.
+   recorded, rewound and kept alive on another machine. A processor
+   also shows ring 3 what it cannot trap, such as the output of its
+   random-number instructions, and no log holds that
+   (`docs/statements.md`, Clock, Limit).
 3. **A world has only what it was handed.** No ambient authority: a world
    starts with nothing and reaches only the handles it was given.
 4. **The walls are real and proven.** Isolation between worlds is the
@@ -67,7 +70,7 @@ of it on one kernel object, the world, with proofs of the rules that make it saf
 | Worlds | Processes live in kernel-enforced worlds that nest. Policy, limits and kill attach to a world. Each world keeps a flat set of its descendants rather than a tree, the layout that keeps the proof affordable |
 | Kernel memory | Each world owns an arena of frames its parent donated at spawn or later. Every kernel object the world creates is carved from its arena by the kernel's own allocator; object sizes stay private; a dead world's arena is freed whole after the grace period. The kernel never allocates from a shared pool for a user request. Arenas are copy-on-write clonable from the first version |
 | Cache colouring | The frame allocator knows each frame's cache colour from day one, kernel frames included. Policy decides per world: strangers sharing cores get disjoint colours; trusted or demanding worlds get huge pages and the whole cache |
-| Clock and randomness | A world never touches the hardware clock or random-number instructions unless granted. Each world runs in a mode: normal (a fast kernel clock page at a precision the kernel sets, the default), recorded (served and logged, for replay and durability) or raw (a granted right; the world is then neither replayable nor timing protected). A copied world receives fresh randomness. Handle numbers and address layout come from a per-world seed |
+| Clock and randomness | A world never reads the hardware clock unless granted. The kernel serves randomness too, but outside a guest a processor cannot trap its random-number instructions, so a world can still run them (`docs/statements.md`, Clock, Limit). Each world runs in a mode: normal (a fast kernel clock page at a precision the kernel sets, the default), recorded (served and logged, for replay and durability) or raw (a granted right; the world is then neither replayable nor timing protected). A copied world receives fresh randomness. Handle numbers and address layout come from a per-world seed |
 | Multi-core | Application processors start right after the process and IPC basics, with fine-grained locking from the first bring-up. This replaces the earlier plan of a late multi-core phase that started from one big kernel lock |
 | Drivers | Native drivers exist only where speed is the product: NVMe, the server NICs and the virtual devices of clouds and VMs. A native driver is safe Rust that reaches hardware only through tokens `wost` issues (D-13), sharded per core with one queue pair, one vector and one single-producer ring per core and no shared mutable state on the data path. It runs as a fenced process with its own address space, IOMMU domain and budget; small latency-sensitive drivers may run inside a budgeted kernel executor from the same source. Rings and buffers belong to the client, so a restarted driver is reconnected, not repaired. The intent log of submitted-but-incomplete operations is part of the ring contract, so storage restart is reset and resubmit. All other hardware is passed to a driver world: a Linux guest whose own drivers run the device behind the IOMMU and restart without touching the kernel |
 | Network stack | A program on top of the kernel, never inside it. The kernel hands out device queues; a stack service holds the protocol core, which stays a platform-independent crate so a world can carry its own stack over its own queue with no interface change. A durable world does, so freezing it or taking it over keeps its connections. Programs see one socket interface whatever the home. Queues between driver, stack and program are batched shared memory, which is what sets the per-packet cost. There is no in-kernel network stack, and the driver order stays virtio-net, then e1000 |
@@ -444,8 +447,9 @@ Phase 14:
 - Open in the phase: the proof of the checker's rules.
 
 Phase 15:
-- `WorldRecord` makes a clone of a snapshot whose every outside input goes to a log in the format of
-  `native_abi::replay`, time and randomness included, and with a flag replays such a log.
+- `WorldRecord` makes a clone of a snapshot whose every input through the kernel goes to a log in
+  the format of `native_abi::replay`, served time and randomness included, and with a flag replays
+  such a log.
   `LogAdvance` hands the log over in parts, as a standby would take it. A recorded world has one
   process and one thread, and none of the operations a log cannot cover.
 - `WorldDigest` hashes a snapshot. `cargo xtask replay-check` records two programs, replays each a
@@ -459,8 +463,8 @@ Phase 15:
   two processors that really differ.
 
 Phase 16:
-- A recorded world hands over every input it read before anything that depends on one leaves it, and
-  `LogTakeOver` lets a replay go on live where the handed log ends, with a new peer behind its
+- A recorded world hands over every input it logged before anything that depends on one leaves it,
+  and `LogTakeOver` lets a replay go on live where the handed log ends, with a new peer behind its
   outside endpoint and the same log (`kernel/src/world/recording/replay.rs`).
 - `libs/takeover` decides which machine answers. A frame leaves only once the standby holds the log
   it depends on, and an arbiter outside both machines grants each term once, so a machine that lost

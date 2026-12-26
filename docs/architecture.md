@@ -1090,7 +1090,7 @@ that read and the call ends the wait at once.
 | 64 | `ExtensionLoad` | checks and emits the rights program of `length` bytes at `at` in buffer 0, and charges its pages to the caller's own code quota `handle` (`MODIFY WRITE`). Completes with an extension handle `TRANSFER WRITE`. Answers `DENIED` for a program the checker refuses, `NO_QUOTA`, `LIMIT` past 8 live extensions of the world, `BUSY` while another load of the world runs, and `UNAVAILABLE` before the random generator is seeded |
 | 65 | `ExtensionAttach` | makes the extension `second` (`WRITE`) of the caller's world the rights policy of the world `handle` (`KILL`), a descendant of the caller's that never had a process. Completes with 0. Answers `DENIED` for any other world, one that has a policy or one that began a spawn, `DEAD` for a world that is gone or dying and `BUSY` while another operation holds the world's record |
 | 66 | `LogTakeOver` | makes what the replay log `handle` (`WRITE`) was handed all that it will be, after which its world goes on live and writes the same log. The endpoint `second` leaves the caller's table and gives the world's outside endpoint its peer; it is zero for a world recorded without one. Completes with the position where the world's own records start. Answers `DENIED` for the log of a recording and where the endpoint is missing, extra or short of rights, `BUSY` for a second takeover, while another prepares and, with an endpoint, while the world is frozen, `DEAD` once the log ended, was closed or stopped, and `NO_MEMORY` when the caller's own world has no frame to lend for the step. A refusal leaves the endpoint with the caller and the replay as it was. A world that ends while the operation runs can still give `OK`: the endpoint is then spent and its peer finds the channel closed |
-| 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input of the new world logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). With flag bit 0 `REPLAY` it instead replays the log whose `Start` the object already holds at byte 0, and `second` is zero. Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover and for a `Start` of another snapshot or ABI, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
+| 67 | `WorldRecord` | as `WorldClone` for the snapshot `handle` and the endpoint `second`, with every input the new world gets through the kernel logged into the memory object `argument` (`READ WRITE`, sealable, at least `native_abi::replay::LOG_BYTES`). With flag bit 0 `REPLAY` it instead replays the log whose `Start` the object already holds at byte 0, and `second` is zero. Returns the world handle, and in `extra` the log's one handle, `WRITE` alone. Answers `DENIED` for a snapshot that a log cannot cover and for a `Start` of another snapshot or ABI, `TOO_SMALL` for less memory and `UNAVAILABLE` without a clock |
 | 68 | `LogAdvance` | gives back the bytes of log `handle` (`WRITE`) before position `argument`, or in a replay hands over the bytes written before it, and completes with the kernel's position once it differs from `second`, at once when it already does. It has no deadline and accepts cancellation. Answers `DENIED` for a position the root cannot have reached, which after `LogTakeOver` is one past the kernel's, `DEAD` once the log has ended at `second`, with the last record's number in `value` and in `extra` why a replay stopped (`replay::check`, 0 for no fault), and `NO_ROOM` without a free pending slot |
 | 69 | `WorldDigest` | root writes the SHA-256 of the resident snapshot `handle` (`INSPECT`) into `buffer` at `at` and receives 32. A `length` below 32, or a range outside the buffer, answers `BAD_BUFFER`, and a stored snapshot or one with a guest `DENIED` |
 | 70 | `WorldMetrics` | writes the 80-byte record of `native_abi::metrics` for the world `handle` (`INSPECT`), or the caller's for 0, into `buffer` at `at`; completes with the record's size. A `length` below it, or a range outside the buffer, answers `BAD_BUFFER`, and a world that is not live `DEAD` |
@@ -1279,10 +1279,11 @@ The kernel restores all processes before allowing any to return to user mode.
 
 ### Recorded worlds
 
-`WorldRecord` starts a clone whose every outside input is written to a log before the world can see
-it (`kernel/src/world/recording.rs`). A snapshot fits when it is resident and has one process, one
-thread, no descendants, no raw time right and no guest. Any other answers `DENIED`, so no world is
-recorded in part.
+`WorldRecord` starts a clone whose every input through the kernel is written to a log before the
+world can see it (`kernel/src/world/recording.rs`). What a processor shows ring 3 and cannot trap,
+such as its random-number instructions, is not in the log (`docs/statements.md`, Clock, Limit). A
+snapshot fits when it is resident and has one process, one thread, no descendants, no raw time right
+and no guest. Any other answers `DENIED`, so no world is recorded in part.
 
 A recorded world may use only what the log can hold. The calls are `Exit`, `ThreadExit`,
 `RingEnter`, `RingWait`, `ThreadBase`, `Call`, `Receive`, `ReplyReceive`, `Uptime`, `EventWait`,
@@ -1366,13 +1367,13 @@ them. A capture is admitted only where a thread could start, and so is that `Sta
 
 The log's handle cannot be copied or moved. Closing it, or the end of the root process that holds
 it, ends the recorded world first, so no world runs on unlogged. A pending `LogAdvance` then answers
-`DEAD`. Once a world is dying nothing more is logged but its `End`, so a log is always what a live
-run saw and then how it ended.
+`DEAD`. Once a world is dying nothing more is logged but its `End`, so a log is always what the
+kernel told a live run and then how it ended.
 
 ### Replayed worlds
 
 `WorldRecord` with `REPLAY` starts another clone of the same snapshot and runs it against a log
-(`kernel/src/world/recording/replay.rs`, `kernel/src/queue/replay.rs`). The clone takes every outside
+(`kernel/src/world/recording/replay.rs`, `kernel/src/queue/replay.rs`). The clone takes every logged
 input from the log, does everything else itself, and is held to the log at each record a recording
 would write there.
 
