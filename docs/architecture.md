@@ -1438,6 +1438,10 @@ the log does not hold stops it. `Checkpoint` still parks a replay until the root
 did the recording. A program that was killed while it spun without entering the kernel spins in the
 replay too, until the root kills it.
 
+The log holds how a message, call or reply to the outside ended, and not its bytes. So a replay that
+sends other bytes of the same length is not stopped there. The difference is found only where it
+reaches a later record, or a digest that the root compares at a later checkpoint.
+
 ### Takeover
 
 `LogTakeOver` turns a replay into the world it replays. The root says that it hands over nothing

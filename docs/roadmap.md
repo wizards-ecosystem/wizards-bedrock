@@ -220,6 +220,9 @@ processor time, and each time is judged by its best of five boots.
 Phase 12 has the guest engine, the guest object, and a ring 3 monitor and world manager that boot
 and clone Linux boxes from the reference image that `cargo xtask linux-image` builds. A box can own
 a PCI device behind the IOMMU and run it with Linux's own driver.
+The VirtIO disk of a box is read-only. The kernel refuses to save, export or record a world with a
+guest, so a box is copied only in memory and no other machine can take it over. The world manager
+reads its orders from boot media alone.
 `cargo xtask box-check --kvm` passed on December 21, 2026 at `759b5c1e`, with VirtIO devices and
 with `--vmware-devices`. A stock Linux booted with network and block, sixteen clones of it ran
 without booting, and two boxes drove one NVMe controller in turn, the second after the first was
@@ -466,9 +469,10 @@ Phase 16:
 - A recorded world hands over every input it logged before anything that depends on one leaves it,
   and `LogTakeOver` lets a replay go on live where the handed log ends, with a new peer behind its
   outside endpoint and the same log (`kernel/src/world/recording/replay.rs`).
-- `libs/takeover` decides which machine answers. A frame leaves only once the standby holds the log
-  it depends on, and an arbiter outside both machines grants each term once, so a machine that lost
-  its term answers nothing new.
+- `libs/takeover` decides which machine answers. In a pair a frame leaves only once the standby
+  holds the log it depends on. A machine alone lets its frames out at once, and its loss is the loss
+  of the world. An arbiter outside both machines grants each term once, so a machine that lost its
+  term answers nothing new.
 - `bedrock-takeover` runs on both machines and keeps one TCP server alive. It sends the log as it is
   written and later snapshots as increments, and a machine that comes back joins as the standby.
 - `cargo xtask takeover-check` is the witness: two QEMU machines on one host with the arbiter and a
@@ -490,7 +494,8 @@ Phase 18:
   boot reads, reports and hands to its first program. `cargo xtask crash-log-check` is its witness.
 - Each processor keeps its last 1024 events in a ring that never stops (`libs/trace-ring`), and a
   ring 3 program reads them with `TraceRead`. `WorldMetrics` counts gate calls, switches, faults and
-  channel traffic for each world.
+  channel traffic for each world. No operation lists the worlds, the operations a world has in
+  flight or the calls it has taken and not answered.
 - Not started: A/B boot and kernel-to-kernel boot.
 
 Later phases:
