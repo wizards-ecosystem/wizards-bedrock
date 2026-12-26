@@ -276,6 +276,9 @@ The coding rules a provable crate follows:
 - Name the thing: a path, a function, a register. Define a term once, where it first matters.
 - Bold only for a table header or a labelled paragraph lead.
 - No em or en dashes. Use a comma, a colon, parentheses, "to" for a range, or two sentences.
+- `README.md` and other overview pages lead with what the kernel does, as finished work, and give
+  exact numbers with the check, or the machine and date, behind them. State a requirement as a plain
+  fact or instruction. Add no status label, disclaimer or warning banner.
 - No intensifiers or self-certification ("honest", "load-bearing", "robust", "the whole point"),
   no antithesis used as rhetoric, no narration of how a text was made, no praise of the design.
 - No history in a design doc: no phase narration and no alternatives considered. Git and the

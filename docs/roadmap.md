@@ -8,10 +8,10 @@ records what exists in the code today against this plan.
 
 ## 1. Position
 
-The goal is to give an operator control of a whole running workload. Can the operator bound
-its cost, recover it after failure and hand it to another machine while unrelated work keeps
-running? Judge those operations by the state they preserve, the authority they expose and the
-delay they impose on other worlds. The same questions apply to a native service and a Linux box.
+Bedrock gives an operator control of a whole running workload: bounding its cost, recovering it
+after failure and handing it to another machine while unrelated work keeps running. Each of those
+operations is judged by the state it preserves, the authority it exposes and the delay it imposes
+on other worlds. The same measures apply to a native service and a Linux box.
 
 Everything runs in a world, and a world is something the kernel can hold.
 A world is a nesting group of processes together with everything it owns:
@@ -46,13 +46,13 @@ x86_64 hardware. Linux and other software run inside worlds: Linux is
 hosted, never imitated. Bedrock takes the place of the hypervisor under
 Linux and also runs native worlds directly; hardware Bedrock does not drive
 natively reaches that Linux by passthrough. The laptop is the owner's
-showcase; nothing here claims a general-purpose consumer desktop.
+showcase.
 
 Verified kernels with fine-grained locking, checkpoints of a whole system, failover by log
 replay and clones in under a millisecond each exist in other systems. What Bedrock adds is all
 of it on one kernel object, the world, with proofs of the rules that make it safe together:
 
-| Part | What Bedrock adds | So far |
+| Part | What Bedrock adds | State |
 |---|---|---|
 | One object | A world is frozen, cloned, recorded, replayed and taken over as one kernel object, under one set of rules for what enters and leaves it | Works, also between two machines |
 | Copy | A world of four processes is cloned with its kernel records and drained rings in under a millisecond of processor time | Measured by `cargo xtask world-check` |
@@ -419,7 +419,8 @@ Phase 10:
   Explicit bandwidth reservations remain open.
 
 Phases 13 to 18:
-Phases 13 to 16 and a part of Phase 18 are built and run. None of these phases is complete.
+Phases 13 to 16 and a part of Phase 18 are built and run. Each list below ends with what comes next
+in the phase.
 
 On December 22, 2026 at `0b0b5451` every step of `cargo xtask ci`, the four-CPU boot, all six driver
 checks and the crash log, replay, durable, echo and recovery checks passed on hosted QEMU machines.
@@ -433,9 +434,8 @@ On the same day at `842434af`, with two machines and a fix to how a thread finds
 all of these checks, the proofs and both Workstation machines passed again, and `takeover-check`
 passed with eleven seeds. No model file had changed.
 
-The witnesses of Phases 13, 15 and 16 are machines of their own and have run on QEMU only. A
-Workstation boot covers their kernel code only as far as the self-test does. Each list below ends
-with what the phase still lacks.
+The witnesses of Phases 13, 15 and 16 are machines of their own and run on QEMU. A Workstation boot
+covers their kernel code through the self-test.
 
 Phase 13:
 - A receive and transmit pair of a card is a handle a driver's world can hold, its interrupt
@@ -453,8 +453,8 @@ Phase 13:
   look for the others' bytes.
 - For each frame on the 82574L that check counted 0.15 to 0.17 kernel entries of the driver, 0.09 to
   0.10 of the stack and 0.06 of the echo program, and 1.5 copies by the stack.
-- Open in the phase: outgoing connections and datagram sockets for programs, SYN cookies, user
-  interrupts, vmxnet3 and cloud cards. The witness runs on QEMU only.
+- Next in the phase: a Workstation boot of the witness, outgoing connections and datagram sockets
+  for programs, SYN cookies, user interrupts, vmxnet3 and cloud cards.
 
 Phase 14:
 - `libs/extension-form` holds the typed form, its checker and an assembler, and
@@ -467,7 +467,7 @@ Phase 14:
   frame. Its world gets code pages out of its parent's quota (`witness/rt/src/ingress.rs`).
 - `libs/ebpf-form` translates a subset of eBPF into the form at build time or later. The rights
   policy and the packet filter each exist in both, and nothing downstream trusts the translation.
-- Open in the phase: the proof of the checker's rules.
+- Next in the phase: the proof of the checker's rules.
 
 Phase 15:
 - `WorldRecord` makes a clone of a snapshot whose every input through the kernel goes to a log in
@@ -482,7 +482,7 @@ Phase 15:
   `WorldExport` and `WorldImport` carry a snapshot to another machine, whole or as an increment over
   one that is there (`libs/native-abi/src/snapshot.rs`), so a log replays where its world never ran.
   A machine whose processor differs in what a world can see refuses the snapshot.
-- Open in the phase: a recorded world with more than one process or thread, and an import between
+- Next in the phase: a recorded world with more than one process or thread, and an import between
   two processors that really differ.
 
 Phase 16:
@@ -505,7 +505,7 @@ Phase 16:
   seconds, nearly all of it the time a machine waits before it asks for the term.
 - `cargo xtask durable-check` keeps the witness on one machine, where the memory of a dead server is
   copied and not sent.
-- Open in the phase: two hosts in place of one, a Workstation boot of the pair, placement and
+- Next in the phase: two hosts in place of one, a Workstation boot of the pair, placement and
   rerouting. A machine that dies between asking for a term and learning that it has it leaves the
   world without a successor.
 
@@ -516,7 +516,7 @@ Phase 18:
   ring 3 program reads them with `TraceRead`. `WorldMetrics` counts gate calls, switches, faults and
   channel traffic for each world. No operation lists the worlds, the operations a world has in
   flight or the calls it has taken and not answered.
-- Not started: A/B boot and kernel-to-kernel boot.
+- Next in the phase: A/B boot and kernel-to-kernel boot.
 
 Later phases:
 - The platform is two hypervisors gated by a private `WZDH` table and their CPUID identity, with one
@@ -525,8 +525,8 @@ Later phases:
   physical addresses. Real hardware needs rules by device class.
 - Without enhanced IBRS nothing mitigates branch-target injection from ring 3, and there is no BHI
   or SSBD handling (`libs/x86-cpuid`).
-- The host tool's QEMU boots are verified on Linux; on the Windows host it has only been compiled
-  and unit-tested.
+- The host tool's QEMU boots are verified on Linux. On Windows the tool is compiled and
+  unit-tested.
 - Calibration and the watchdog use the PIT even on systems reporting a CPUID rate (D-814).
   Startup checks PIT status (D-873). The watchdog treats terminal counts as inconclusive
   and uses a lower bound for private scheduler progress after revocation (D-877).

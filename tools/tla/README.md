@@ -5,7 +5,7 @@
   (MIT, see the LICENSE inside the jar).
 - `CHECKSUMS`: its SHA-256. `cargo xtask model-check` refuses a jar that does not match.
 
-`model-check` runs both correct models in `models/` and requires each mutant configuration to
+`model-check` runs every correct model in `models/` and requires each mutant configuration to
 violate its named invariant. It needs a JVM on `PATH`, so it is not part of `cargo xtask ci`.
 
 To update, download a newer `tla2tools.jar` and update `CHECKSUMS` and this note in the same

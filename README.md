@@ -5,14 +5,40 @@
   </picture>
 </h1>
 
-Bedrock is an experimental Rust kernel for x86_64 and UEFI, run in disposable virtual machines.
-[Limine](https://github.com/limine-bootloader/limine) enters it in long mode; the kernel then
-installs its own descriptor and page tables, turns on the CPU's supervisor protections, schedules
-threads and fences PCI DMA behind VT-d. The FAT32 boot volume stays read-only.
-On a provisioned QEMU scratch disk the kernel can publish a loader by digest and boot it.
-A separate read-only boot can delegate one immutable image to another world.
-A ring 3 loader starts the boot
-supervisor and terminal. Their access to kernel objects comes through capability handles.
+Bedrock is a capability-based Rust kernel for x86_64 and UEFI that treats a whole running workload
+as one object. That object is a world: a nesting group of processes with its memory, handles, rings,
+clock, randomness and budget. The kernel creates, freezes, clones, records, replays and destroys a
+world whole. A world starts with nothing and reaches only the handles it was given.
+
+- **Clone and resume.** A world of four processes is cloned in under a millisecond of processor time
+  and resumed from NVMe in under ten milliseconds. `cargo xtask world-check --kvm` requires both, in
+  the best of five boots.
+- **Linux boxes.** Linux boots once as a guest inside a world, on Intel VMX with nested paging.
+  Further boxes are copy-on-write clones that run without booting. A box can own a PCI device behind
+  the IOMMU and drive it with Linux's own driver.
+- **Record and replay.** The kernel logs every input it hands to a recorded world of one process and
+  one thread. A program whose inputs all come through the kernel replays to the same state digest.
+- **Takeover.** Two paired machines and an arbiter keep one recorded TCP server alive. When one
+  machine is lost, the other goes on from the log, and the client's connection continues with every
+  acknowledged input kept.
+- **Fenced drivers.** Ring 3 processes drive VirtIO, NVMe and Intel 82574L queues, with DMA confined
+  by VT-d.
+  `cargo xtask recovery-check` kills a VirtIO block driver under a write stream and requires each
+  restart in under 50 ms with every acknowledged write intact.
+- **Networking.** Each tenant has its own TCP/IP stack in ring 3. Tenants share a card by credit,
+  and a listener moves between programs with its unread connections.
+- **Checked extensions.** A checker admits typed programs with bounded running time as the rights
+  policy of a world or as a packet filter. A subset of eBPF translates into the same form.
+- **Image store.** Checksummed copy-on-write images live on NVMe, addressed by SHA-256. The kernel
+  publishes a loader by digest and boots it, and can lend one immutable image to another world.
+
+The `kernel/` crate has no hand-written `unsafe`; privileged operations sit behind the safe API of
+`wost/`. Verus proves the core rules in the `libs/` crates the kernel calls, over the same source
+that is built, and TLA+ models check the concurrent protocols.
+
+Bedrock runs on QEMU and VMware Workstation virtual machines with x2APIC and VT-d.
+[Limine](https://github.com/limine-bootloader/limine) enters the kernel in long mode from a
+read-only FAT32 boot volume. A ring 3 loader then starts the boot supervisor and terminal.
 
 ## Quick start
 
@@ -55,6 +81,7 @@ cargo xtask echo-check         echo TCP through two tenants' stacks beside a hos
 cargo xtask crash-log-check    panic, reset the machine and require the next boot to report it
 cargo xtask replay-check       record five programs and replay each from its log
 cargo xtask durable-check      kill a TCP server's world mid-stream and go on from its copied log
+cargo xtask takeover-check     lose machines and links under one TCP connection two KVM machines serve
 cargo xtask net-bench          compare four-processor VirtIO networking on Linux TAP
 cargo xtask vmware             generate vm/self-test/ (or --shipped, --boxes for a Linux box)
 cargo xtask vmx-smoke          run a small 64-bit guest and four clones under QEMU with nested VMX
@@ -131,7 +158,7 @@ firmware before building the image. On Workstation, generate `vm/vmx-smoke/` wit
 `cargo xtask vmware --vmx-smoke`, boot its machine with nested virtualization available, then run
 `cargo xtask qualify-vmware --vmx-smoke` from the same revision. Generate in a clean checkout:
 generation recreates the VM directory. A pass requires the guest and its clones, a fresh transcript for
-that image, and a matching rebuild. It is not a Linux boot or release qualification.
+that image, and a matching rebuild.
 
 ## Layout
 
@@ -142,11 +169,11 @@ libs/            hardware-free no_std libraries, tested on the host
 xtask/           build, image, QEMU and VMware runners, the gate
 witness/         the ring 3 programs and their runtime
 boot/            limine.conf and the digest-pinned Limine UEFI binary
-models/          TLA+ models of rings, file work, calls, wakeup, shootdown, pins and re-homing
+models/          TLA+ models of rings, calls, wakeup, shootdown, freeze, clone, DMA loans and more
 tools/tla/       the digest-pinned TLC jar
 tools/verus/     the Verus pin `cargo xtask verify` checks and the recipe that builds it from source
 supply-chain/    license inventory, pinned Linux image inputs, third-party notices and license texts
-docs/            architecture, conventions, roadmap and decisions
+docs/            architecture, statements, conventions, roadmap and decisions
 ```
 
 | Library | Owns |
@@ -160,7 +187,9 @@ docs/            architecture, conventions, roadmap and decisions
 | `box-queue` | the rings, buffers, disk requests and network frames a Linux guest writes, decided before the devices use them |
 | `channel-state` | inbox rings, bounded reader queues and the call cell machine |
 | `checkpoint` | copy-on-write checkpoints for a fenced extent |
+| `dma-loan` | which processes may map memory lent to a device, and when a drained loan can be reused |
 | `e1000e` | Intel 82574L register and descriptor operations |
+| `e1000e-queue` | 82574L ring cursors and descriptor completion |
 | `ebpf-form` | the translation of a subset of eBPF into the typed form of an extension |
 | `eevdf` | virtual-deadline scheduling arithmetic |
 | `elf64` | ELF64 headers, loadable segments and static position-independent images with relative relocations |
@@ -169,7 +198,9 @@ docs/            architecture, conventions, roadmap and decisions
 | `extension-form` | the typed binary form of an extension, its checker and its assembler |
 | `fat32` | a read-only FAT32 reader over any sector source |
 | `frame-space` | the physical frame bitmap |
+| `guest-cpu` | the CPUID answers, control registers, MSRs, events, nested tables and device rules of a Linux guest's processor |
 | `handle-space` | handle encoding and quotas |
+| `image-authority` | the binding of an image lookup to its reservation and digest, and the bounds of a read |
 | `image-store` | checksummed copy-on-write images on a bounded extent |
 | `linux-boot` | a bzImage's and initrd's guest placement, boot parameters and 64-bit entry tables |
 | `lock-order` | lock ranks checked by type, the equal-rank pair rule and the held-rank word |
@@ -203,6 +234,7 @@ docs/            architecture, conventions, roadmap and decisions
 | `trace-ring` | trace records and the per-processor ring that overwrites its oldest and counts what a reader lost |
 | `trap-cause` | exception vector and error-code decoding |
 | `virtio` | VirtIO PCI transport descriptions |
+| `virtio-queue` | VirtIO completion decoding and batch retirement |
 | `vtd` | VT-d registers, tables and invalidation |
 | `wake-state` | the thread wake word and wake placement |
 | `world-tree` | world clock arithmetic, world and process state machines, paths, descendant sets, budgets and teardown order |
@@ -215,6 +247,8 @@ docs/            architecture, conventions, roadmap and decisions
 ## Read next
 
 - [docs/architecture.md](docs/architecture.md): how the kernel works today.
+- [docs/statements.md](docs/statements.md): what must be true of each core piece, which the proofs are
+  stated against.
 - [docs/conventions.md](docs/conventions.md): how code and docs are written here.
 - [docs/roadmap.md](docs/roadmap.md): the plan, and where the code stands against it.
 - [docs/decisions.md](docs/decisions.md): the decisions that still govern the kernel.

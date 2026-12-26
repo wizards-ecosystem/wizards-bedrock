@@ -1,4 +1,4 @@
-name: Source preview checks
+name: Source checks
 
 on:
   workflow_dispatch:
